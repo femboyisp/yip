@@ -1,7 +1,7 @@
 # OpenWrt package for yip, built in the OpenWrt SDK from the prebuilt static
 # musl release binaries (Rust is not cross-compiled inside the SDK).
 #
-#   make package/yip/compile YIP_VERSION=0.2.1 YIP_BIN_DIR=/path/to/binaries
+#   make package/yip/compile YIP_VERSION=0.3.0 YIP_BIN_DIR=/path/to/binaries
 #
 # YIP_BIN_DIR holds yipd, yip-ca, yip-rendezvous and example.config for the
 # SDK's target architecture. packaging/openwrt/build-openwrt.sh drives this.

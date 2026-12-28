@@ -35,7 +35,7 @@ Monero (XMR) is the privacy-preserving option, and fittingly on-brand.
 ## What support buys
 
 Development is milestone-based and lands in the open (see [`ROADMAP.md`](ROADMAP.md)):
-multi-core throughput, traffic-analysis defense, control-plane hardening, and a post-quantum
-handshake. No paywalls, no "enterprise edition" — the AGPL guarantees it stays that way.
+macOS and Windows support for the daemon, wider REALITY support, multi-hop routing, and the
+servers the public benchmarks run on. No paywalls, no "enterprise edition" — the AGPL guarantees it stays that way.
 
 **Contact:** open an issue, or reach the maintainer at the address in the repo profile.

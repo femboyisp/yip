@@ -1,0 +1,45 @@
+    20.60%  [.] ring_core_0_17_14__chacha20_poly1305_seal_avx2
+     9.27%  [.] <siphasher::sip::Hasher<siphasher::sip::Sip13Rounds> as core::hash::Hasher>::write
+             --8.84%--0x3ff84343c3addf72
+     7.16%  [k] _raw_spin_lock
+             --6.59%--xsk_sendmsg
+     4.52%  [k] rep_movs_alternative
+            |--3.74%--simple_copy_to_iter
+            |          |--0.98%--0x4d0a1451c3ca0000
+            |          |--0.97%--0x4d0a1451c3b80000
+            |          |--0.90%--0x4d0a1451c3c00000
+            |           --0.89%--0x4d0a1451c3be0000
+             --0.75%--skb_do_copy_data_nocache
+     4.45%  [k] intel_idle
+             --4.44%--cpuidle_enter_state
+     2.93%  [.] yip_io::tun_offload::split_gro
+     2.71%  [k] intel_idle_xstate
+             --2.70%--cpuidle_enter_state
+     2.62%  [.] <yip_transport::retxbuf::RetxBuffer>::put_inner
+     2.62%  [k] kernel_init_pages
+             --2.60%--post_alloc_hook
+                        --2.60%--alloc_pages_noprof
+                                   --2.59%--tcp_sendmsg_locked
+     2.21%  [.] yip_io::af_xdp::frame::build_udp_frame
+     2.15%  [.] <yipd::dataplane::SentLog>::insert
+     1.46%  [k] memset_orig
+             --1.35%--kmalloc_reserve
+                        --1.32%--xsk_build_skb
+     1.26%  [k] memcpy_orig
+             --0.98%--xsk_build_skb
+     1.18%  [.] <yipd::peer_manager::PeerManager>::on_tun_dispatch_into
+     0.92%  [k] skb_set_owner_w
+             --0.89%--sock_alloc_send_pskb
+     0.90%  [k] ena_io_poll
+             --0.89%--__napi_poll
+                        --0.89%--__irq_exit_rcu
+     0.85%  [k] ena_start_xmit
+             --0.84%--__dev_direct_xmit
+     0.75%  [.] <yipd::dataplane::DataPlane>::on_opened_control
+     0.61%  [.] yipd::dataplane::frame_symbols_with_class_into
+     0.60%  [.] 0x0000000000000a09
+     0.57%  [k] __alloc_skb
+             --0.56%--alloc_skb_with_frags
+                        --0.54%--xsk_build_skb
+     0.57%  [.] ring::aead::chacha20_poly1305::seal
+             --0.56%--ring::aead::algorithm::chacha20_poly1305_seal

@@ -1,0 +1,45 @@
+    20.84%  [.] ring_core_0_17_14__chacha20_poly1305_seal_avx2
+     9.26%  [.] <siphasher::sip::Hasher<siphasher::sip::Sip13Rounds> as core::hash::Hasher>::write
+             --8.98%--0x462666e195242dfc
+     7.43%  [k] _raw_spin_lock
+             --6.92%--xsk_sendmsg
+     4.62%  [k] rep_movs_alternative
+            |--3.82%--simple_copy_to_iter
+            |          |--1.01%--0x4d0a14519a5e0000
+            |          |--0.97%--0x4d0a14519a520000
+            |          |--0.94%--0x4d0a14519a480000
+            |           --0.90%--0x4d0a14519a6e0000
+             --0.79%--skb_do_copy_data_nocache
+     4.35%  [k] intel_idle
+             --4.34%--cpuidle_enter_state
+     3.01%  [k] intel_idle_xstate
+             --3.01%--cpuidle_enter_state
+     2.99%  [.] yip_io::tun_offload::split_gro
+     2.75%  [.] <yip_transport::retxbuf::RetxBuffer>::put_inner
+     2.70%  [k] kernel_init_pages
+     2.24%  [.] yip_io::af_xdp::frame::build_udp_frame
+     2.05%  [.] <yipd::dataplane::SentLog>::insert
+     1.37%  [k] memset_orig
+             --1.33%--kmalloc_reserve
+                        --1.29%--alloc_skb_with_frags
+                                   --1.28%--xsk_build_skb
+     1.27%  [k] memcpy_orig
+             --0.99%--xsk_build_skb
+     1.19%  [.] <yipd::peer_manager::PeerManager>::on_tun_dispatch_into
+     1.05%  [k] ena_start_xmit
+             --1.02%--__dev_direct_xmit
+     0.89%  [k] ena_io_poll
+             --0.88%--__napi_poll
+                        --0.88%--common_interrupt
+     0.86%  [k] skb_set_owner_w
+             --0.85%--sock_alloc_send_pskb
+                        --0.84%--xsk_build_skb
+     0.70%  [k] __alloc_skb
+             --0.68%--alloc_skb_with_frags
+                        --0.66%--xsk_build_skb
+     0.64%  [.] <yip_io::af_xdp::path::XdpPath>::send
+     0.57%  [.] <yip_wire::Codec>::frame_in_place
+     0.54%  [.] yip_wire::header_mask
+             --0.51%--0xdef0f6644c8700f
+     0.52%  [k] __irqentry_text_start
+             --0.52%--cpuidle_enter

@@ -1,0 +1,41 @@
+    26.02%  [.] ring_core_0_17_14__chacha20_poly1305_seal_avx2
+    11.46%  [.] <siphasher::sip::Hasher<siphasher::sip::Sip13Rounds> as core::hash::Hasher>::write
+             --11.08%--0x3ff84343c3addf72
+     8.96%  [k] _raw_spin_lock
+             --8.49%--xsk_sendmsg
+     4.52%  [k] rep_movs_alternative
+             --4.49%--simple_copy_to_iter
+                       |--1.29%--0x4d0a1451c3b80000
+                       |--1.11%--0x4d0a1451c3ca0000
+                       |--1.09%--0x4d0a1451c3c00000
+                        --1.01%--0x4d0a1451c3be0000
+     3.67%  [.] yip_io::tun_offload::split_gro
+     3.29%  [.] <yip_transport::retxbuf::RetxBuffer>::put_inner
+     2.80%  [.] yip_io::af_xdp::frame::build_udp_frame
+     2.59%  [.] <yipd::dataplane::SentLog>::insert
+     1.87%  [k] memset_orig
+             --1.75%--kmalloc_reserve
+     1.37%  [k] memcpy_orig
+             --1.16%--xsk_build_skb
+     1.28%  [.] <yipd::peer_manager::PeerManager>::on_tun_dispatch_into
+     1.19%  [k] ena_start_xmit
+             --1.18%--__dev_direct_xmit
+     1.07%  [k] skb_set_owner_w
+             --1.03%--sock_alloc_send_pskb
+                        --1.00%--xsk_build_skb
+     0.98%  [.] <yipd::dataplane::DataPlane>::on_opened_control
+     0.89%  [.] <yip_io::af_xdp::path::XdpPath>::send
+     0.79%  [k] __alloc_skb
+             --0.77%--alloc_skb_with_frags
+                        --0.76%--xsk_build_skb
+     0.72%  [.] ring::aead::chacha20_poly1305::seal
+             --0.70%--ring::aead::algorithm::chacha20_poly1305_seal
+     0.71%  [.] <yip_wire::Codec>::frame_in_place
+     0.66%  [.] yipd::dataplane::frame_symbols_with_class_into
+     0.61%  [.] 0x0000000000000a09
+                --0.54%--<yip_io::af_xdp::path::XdpPath>::send
+     0.60%  [k] __iowrite64_copy
+     0.59%  [.] yip_wire::header_mask
+             --0.58%--0xdef0f6644c8700f
+     0.59%  [.] <hashbrown::map::HashMap<yip_transport::classify::FlowKey, yip_transport::flow::FlowStat, rustc_hash::FxBuildHasher>>::get_mut::<yip_transport::classify::FlowKey>
+     0.50%  [k] __kmalloc_node_track_caller_noprof

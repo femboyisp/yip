@@ -173,7 +173,7 @@ The diagram below illustrates how packet loss is handled in a traditional tunnel
 [CWND Maintained at Line Rate]                |                             |
      |                                        |                             |
      * Total Penalty: 0.0 ms of physical network transit (sub-microsecond SIMD repair)
-     * Result: TCP sender never sees packet loss; CWND stays open; transfers fly.
+     * Result: when the repair succeeds, the TCP sender sees no loss and keeps its window.
 ```
 
 ---
@@ -200,7 +200,7 @@ Where:
 
 Two critical mathematical relationships emerge from this formulation:
 1. **Linear Inverse Dependency on Round-Trip Time ($1 / \text{RTT}$):** As the physical distance between endpoints increases, throughput drops proportionally. On a trans-oceanic link with RTT = 120 ms, throughput is half of what it would be on a RTT = 60 ms trans-continental link under identical loss.
-2. **Quadratic Inverse Dependency on Loss ($1 / \sqrt{p}$):** Throughput is sharply constrained by even miniscule packet loss rates. Increasing loss from 0.01% ($p = 0.0001$) to 1% ($p = 0.01$) cuts maximum throughput by a factor of 10. Increasing loss to 4% ($p = 0.04$) cuts throughput by another factor of 2.
+2. **Inverse Square-Root Dependency on Loss ($1 / \sqrt{p}$):** Throughput is sharply constrained by even miniscule packet loss rates. Increasing loss from 0.01% ($p = 0.0001$) to 1% ($p = 0.01$) cuts maximum throughput by a factor of 10. Increasing loss to 4% ($p = 0.04$) cuts throughput by another factor of 2.
 
 When packet loss increases beyond 3% to 5%, the classical Mathis equation becomes an optimistic upper bound. Real-world TCP stacks break down further because packet loss ceases to be isolated: multiple drops occur within a single round-trip window, causing TCP to abandon fast retransmit and enter **Retransmission Timeout (RTO) exponential backoff**.
 
@@ -331,28 +331,29 @@ Source Block (K = 4)          Parity (R = 2)
 Reed-Solomon erasure coding operates over Galois Fields (finite fields). `yip` implements systematic Cauchy Reed-Solomon over $GF(2^8)$ ($2^8 = 256$ elements):
 1. **Cauchy Matrix Invertibility:** Unlike classic Vandermonde matrices, Cauchy generator matrices guarantee that every possible square submatrix is non-singular and invertible over $GF(2^8)$. This means any subset of $K$ received packets out of the total $K + R$ packets is mathematically guaranteed to reconstruct the full original dataset.
 2. **SIMD Vectorization:** Galois Field multiplication is accelerated using hardware vector SIMD intrinsics:
-   - **AVX-512 / AVX2 (x86_64):** Utilizes `vpclmulqdq` (carryless multiplication) and vectorized lookup tables (`vpshufb`) to achieve encoding and decoding throughput exceeding **$8\text{ GB/s}$ per CPU core**.
-   - **ARM NEON (aarch64):** Uses polynomial multiplication (`vmull.p8`) and table lookups (`vtbl1_u8`) for high-speed operation on mobile processors and Apple Silicon.
+   - **x86_64:** GFNI affine transforms (`gf2p8affineqb`) where the CPU has them, else nibble lookup tables (`pshufb`) with AVX-512BW, AVX2 or SSSE3.
+   - **ARM NEON (aarch64):** The same nibble tables with `vqtbl1q_u8`.
+   - Measured rates are in [05. Benchmarks](05-benchmarking-and-performance.md#4-vector-galois-field-arithmetic--microbenchmarks).
 
 Because reconstruction completes in sub-microsecond time, the repair overhead is negligible compared to physical network transit latency.
 
 ### Clean Performance & The Real-World Loss Dynamic
 
-On a clean path `yip` is slower than kernel WireGuard. Single-stream TCP over the EC2 WAN path was 214.9 Mbit/s for yip against 401.15 Mbit/s for WireGuard (median of 24 runs); the local netns head-to-head is pending: re-run with committed output. An AF_XDP data path is opt-in (`driver=xdp`, #537); in copy mode it is expected to be slower than the kernel socket.
+With no loss, one TCP stream over the EC2 WAN path of the 0.3.0 run reached 2,250 Mbit/s through yip and 1,513 through kernel WireGuard. Tailscale, AmneziaWG and wireguard-go were faster than yip; with 4 streams between two network namespaces on one computer, the medians of five runs were 3.66 Gbit/s for yip (2.26 to 4.65) and 2.45 for WireGuard. An AF_XDP data path is opt-in (`driver=xdp`, #537); in copy mode it was 6–12% slower on EC2 than the kernel socket with the NIC's default queues and MTU.
 
-On cellular data, satellite, crowded Wi-Fi, and cross-continental WAN transit, packet loss is common. Once loss appears, **the order between WireGuard and yip reverses**.
+On cellular data, satellite, crowded Wi-Fi, and cross-continental WAN transit, packet loss is common. Once loss appears, **the gap between WireGuard and yip becomes very large**.
 
 ### Empirical Head-to-Head Performance Benchmark
 
-TCP goodput across an AWS inter-region path (`us-east-1` to `us-west-2`, ~55 ms base RTT, `t3.small`) with loss injected via Linux `tc-netem`: median of 24 runs, min–max in brackets ([`crates/yip-bench/wan/results/summary.csv`](../crates/yip-bench/wan/results/summary.csv)). The runs span many commits as well as cloud variance.
+One TCP stream across an AWS inter-region path (`us-east-1` to `us-west-2`, ~55 ms base RTT, `c7i.2xlarge`), with loss injected in both directions by `tc netem`. Median of 3 connections, range in brackets, from the 0.3.0 run ([`wan.csv`](../crates/yip-bench/wan/results/20261228T021603Z/wan.csv)); one run on one pair of servers. The 0.0% row has the loss set-up in place with nothing dropped.
 
 | Injected Loss Rate | Linux Kernel WireGuard | OpenVPN (UDP) | yip (`yip0`) |
 |:------------------|:-----------------------|:--------------|:-------------|
-| **0.0% (Clean, single stream)** | 401.15 (311.9–453.1) Mbit/s | 25.4 (16.6–42.7) Mbit/s | **214.9 (92.3–312.9) Mbit/s** |
-| **1.0% Loss**     | 2.25 (1.6–3.5) Mbit/s  | 2.65 (1.9–3.8) Mbit/s | **128.05 (11.3–349.3) Mbit/s** |
-| **3.0% Loss**     | 1.2 (0.9–1.6) Mbit/s   | 1.2 (0.8–1.9) Mbit/s  | **124.2 (11.6–372.3) Mbit/s** |
-| **5.0% Loss**     | 0.8 (0.7–1.2) Mbit/s   | 0.85 (0.7–1.3) Mbit/s | **68.65 (12.4–348.1) Mbit/s** |
-| **10.0% Loss**    | 0.5 (0.4–0.6) Mbit/s   | 0.5 (0.4–0.7) Mbit/s  | **41.8 (5.2–200.1) Mbit/s** |
+| **0.0%** | 1,243 (1,171–1,306) Mbit/s | 530 (413–677) Mbit/s | **2,225 (1,983–2,517) Mbit/s** |
+| **1.0% Loss**     | 2.4 (2.3–2.5) Mbit/s  | 2.7 (2.1–2.8) Mbit/s | **1,733 (1,205–1,824) Mbit/s** |
+| **3.0% Loss**     | 1.1 (1.0–1.2) Mbit/s  | 1.0 (0.9–1.0) Mbit/s | **1,212 (801–1,314) Mbit/s** |
+| **5.0% Loss**     | 0.7 (0.6–1.0) Mbit/s  | 0.6 (0.6–0.7) Mbit/s | **586 (458–928) Mbit/s** |
+| **10.0% Loss**    | 0.5 (0.3–0.6) Mbit/s  | 0.35 (0.35–0.43) Mbit/s | **651 (190–687) Mbit/s** |
 
 ### The TCP Preservation Illusion
 
@@ -360,9 +361,8 @@ Why does `yip` maintain high goodput while standard tunnels collapse?
 
 The answer is the **TCP preservation illusion**:
 - By catching and repairing packet erasures below the overlay TUN network interface, `yip` hides physical channel degradation from the operating system's TCP stack.
-- To the host kernel's TCP congestion control algorithm (BBR, CUBIC, or Reno), the network appears as a clean channel with zero drops.
-- The TCP sender never experiences duplicate ACKs, never cuts its congestion window (`cwnd`), and never enters exponential backoff.
-- The application receives its bytes in strict sequence without Head-of-Line blocking delays.
+- A repaired packet reaches the host's TCP stack in time, so its congestion control (BBR, CUBIC or Reno) sees no drop: no duplicate ACKs, no cut of the congestion window (`cwnd`).
+- Repair does not always succeed, and what it misses TCP still sees. That is why yip's goodput falls with loss too, only far less (table above).
 
 ---
 
@@ -385,10 +385,10 @@ To help different engineering disciplines navigate our technical documentation, 
 +-----------------------------+-----------------------------+-----------------------------+
 |                             | 4. SECURITY REVIEWERS                                     |
 |                             |                                                           |
-|                             | Formal STRIDE Threat Model                                |
+|                             | Formal Threat Model                                       |
 |                             | Post-Quantum Hybrid KEM (ML-KEM-768/1024/512 + X25519)     |
 |                             | Zero Fixed Wire Signatures (No Magic Bytes)               |
-|                             | 4-Engine DPI Test Oracle (nDPI, tshark, Suricata, Zeek)   |
+|                             | 5-Engine DPI Oracle (nDPI, tshark, Suricata, Zeek, Snort) |
 |                             |                                                           |
 |                             | Guide: 04, 03                                             |
 +-----------------------------+-----------------------------------------------------------+
@@ -435,7 +435,7 @@ If your goal is contributing to the codebase, extending driver backends, or audi
    - Understand the three driver tiers:
      - Tier 1: Standard POSIX vectorized sockets (`sendmmsg` / `recvmmsg` with GSO/GRO).
      - Tier 2: Linux `io_uring` asynchronous rings (single-shot `recvmsg` receives).
-     - Tier 3 (opt-in, #537): Linux `AF_XDP` (XSK) driver with dedicated UMEM frame rings (`driver=xdp`). In copy mode it is expected to be slower than the kernel socket.
+     - Tier 3 (opt-in, #537): Linux `AF_XDP` (XSK) driver with dedicated UMEM frame rings (`driver=xdp`). In copy mode it was 6–12% slower on EC2 than the kernel socket with the NIC's default queues and MTU.
 
 ### Pathway 3: For Network Researchers and Academics
 
@@ -444,7 +444,7 @@ If you are evaluating mathematical models of forward error correction, validatin
 1. **Galois Field Vector Arithmetic:**
    - Consult [05-benchmarking-and-performance.md#4-vector-galois-field-arithmetic--microbenchmarks](05-benchmarking-and-performance.md#4-vector-galois-field-arithmetic--microbenchmarks).
    - Analyze microbenchmark throughput comparisons of AVX-512, AVX2, and ARM NEON implementations against scalar baselines.
-   - Review the algebraic proof and benchmark comparing Systematic Cauchy Reed-Solomon against Rateless Random Linear Network Coding (RLNC), demonstrating Cauchy's deterministic $O(K \times R)$ decoding efficiency over rateless Gaussian elimination.
+   - Review the benchmark comparing systematic Cauchy Reed-Solomon with rateless Random Linear Network Coding (RLNC, library only).
 2. **Mathematical Modeling of TCP Throughput:**
    - Read [05-benchmarking-and-performance.md#1-benchmark-reading-guide--mental-model](05-benchmarking-and-performance.md#1-benchmark-reading-guide--mental-model).
    - Compare empirical testbed results against Mathis equation predictions across symmetric drop rates from 0.0% to 10.0%.
@@ -476,7 +476,7 @@ If your goal is auditing the cryptographic foundations, session ratchets, threat
    - Inspect [04-security-and-threat-model.md#6-continuous-5-engine-dpi-test-oracle-verification](04-security-and-threat-model.md#6-continuous-5-engine-dpi-test-oracle-verification).
    - Review the CI check that runs yip's traffic through nDPI, tshark, Suricata, Zeek, and Snort 3 with stock rules.
 6. **Formal Threat Model and Security Boundaries:**
-   - Review [04-security-and-threat-model.md#7-formal-threat-model--security-boundaries](04-security-and-threat-model.md#7-formal-threat-model--security-boundaries) for the complete STRIDE analysis, adversary capability tiers, and explicit in-scope and out-of-scope boundaries.
+   - Review [04-security-and-threat-model.md#7-formal-threat-model--security-boundaries](04-security-and-threat-model.md#7-formal-threat-model--security-boundaries) for the protected assets, adversary capability tiers, and explicit in-scope and out-of-scope boundaries.
 
 ---
 
@@ -489,6 +489,6 @@ For complete details on configuring, running, and developing `yip`, consult our 
 | **[01. Getting Started & Quickstart](01-getting-started.md)** | Step-by-step installation, init service deployment (systemd, OpenRC, runit), and first tunnel creation | Operators & New Users |
 | **[02. Configuration Reference](02-configuration.md)** | Complete parameter reference dictionary, starter topologies, dynamic reload, and `yipctl` command guide | Operators & Administrators |
 | **[03. Systems Architecture & Internals](03-architecture.md)** | Dual-path data plane, SPSC ring buffers, kernel-bypass engines (AF_XDP / io_uring), and Cauchy RS-FEC | Developers & Systems Engineers |
-| **[04. Security Specification & Threat Model](04-security-and-threat-model.md)** | Post-quantum hybrid handshake, STRIDE threat model, zero-signature wire framing, and 5-engine DPI test oracle | Cryptographers & Security Reviewers |
+| **[04. Security Specification & Threat Model](04-security-and-threat-model.md)** | Post-quantum hybrid handshake, threat model, masked wire framing, and 5-engine DPI test oracle | Cryptographers & Security Reviewers |
 | **[05. Benchmarking & Performance Guide](05-benchmarking-and-performance.md)** | Real-world WAN testbed data, Galois Field SIMD microbenchmarks, Mathis equation models, and reproduction scripts | Researchers & Performance Engineers |
 | **[06. Troubleshooting Runbook](06-troubleshooting.md)** | Structured diagnostic trees, failure symptom remediation, MTU discovery fixes, and kernel log signatures | Operators & Site Reliability Engineers |

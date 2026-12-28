@@ -1,0 +1,37 @@
+    20.47%  [.] ring_core_0_17_14__chacha20_poly1305_open_avx2
+     9.32%  [.] <siphasher::sip::Hasher<siphasher::sip::Sip13Rounds> as core::hash::Hasher>::write
+     4.31%  [k] intel_idle
+             --4.30%--cpuidle_enter_state
+     3.50%  [k] rep_movs_alternative
+            |--2.71%--simple_copy_to_iter
+            |           --2.70%--tcp_recvmsg_locked
+             --0.73%--copy_page_from_iter
+     3.43%  [k] intel_idle_xstate
+             --3.41%--cpuidle_enter_state
+                        --3.32%--start_secondary
+     3.07%  [.] yip_io::af_xdp::frame::udp_checksum_ok
+     1.61%  [k] kernel_init_pages
+             --1.60%--post_alloc_hook
+                        --1.60%--alloc_pages_noprof
+     1.19%  [.] <yipd::peer_manager::PeerManager>::on_udp_dispatch
+     1.06%  [k] ena_af_xdp_io_poll
+             --1.04%--__napi_poll
+                        --0.63%--__irq_exit_rcu
+                                   --0.63%--common_interrupt
+     1.02%  [.] <yip_crypto::session::Session>::open_phased_in_place
+     0.91%  [.] <yipd::peer_manager::PeerManager>::route_data
+             --0.60%--0x7c509012b820
+     0.88%  [.] <yip_transport::fec::ObjectTable>::find_slot
+     0.83%  [.] 0x00000000001bc712
+     0.76%  [k] bpf_prog_d7c1047b734d9545
+             --0.75%--bpf_dispatcher_xdp_func
+     0.71%  [.] 0x00000000001bc393
+     0.63%  [.] <yip_wire::Codec>::deframe_borrowed
+     0.62%  [.] <yip_io::af_xdp::path::XdpPath>::recv_into
+     0.56%  [k] ena_com_rx_pkt
+             --0.53%--ena_af_xdp_io_poll
+     0.53%  [.] <yip_crypto::session::SharedReplay>::lock
+     0.53%  [.] yip_wire::header_mask
+     0.52%  [.] 0x00000000000ba939
+     0.52%  [.] 0x00000000001bc5e4
+     0.52%  [.] 0x0000000000000a09

@@ -1,0 +1,51 @@
+scope	mode	direction	step	spec	probe	check
+calibration-try1	both	A-B	0%	0%	lost_pct=0.000 bursts=0 mean_burst=NA received=20000	ok
+calibration-try1	both	B-A	0%	0%	lost_pct=0.000 bursts=0 mean_burst=NA received=20000	ok
+calibration-try1	both	A-B	1%	1%	lost_pct=0.860 bursts=170 mean_burst=1.01 received=19828	ok
+calibration-try1	both	B-A	1%	1%	lost_pct=0.915 bursts=180 mean_burst=1.02 received=19817	ok
+calibration-try1	both	A-B	3%	3%	lost_pct=2.910 bursts=562 mean_burst=1.04 received=19418	ok
+calibration-try1	both	B-A	3%	3%	lost_pct=3.075 bursts=597 mean_burst=1.03 received=19385	ok
+calibration-try1	both	A-B	5%	5%	lost_pct=4.705 bursts=905 mean_burst=1.04 received=19059	ok
+calibration-try1	both	B-A	5%	5%	lost_pct=4.835 bursts=921 mean_burst=1.05 received=19033	ok
+calibration-try1	both	A-B	10%	10%	lost_pct=10.265 bursts=1857 mean_burst=1.11 received=17947	ok
+calibration-try1	both	B-A	10%	10%	lost_pct=10.245 bursts=1834 mean_burst=1.12 received=17951	ok
+calibration-try1	both	A-B	gemodel 0.2525% 25.0000%	gemodel 0.2525% 25.0000%	lost_pct=0.955 bursts=55 mean_burst=3.47 received=19809	ok
+calibration-try1	both	B-A	gemodel 0.2525% 25.0000%	gemodel 0.2525% 25.0000%	lost_pct=0.985 bursts=52 mean_burst=3.79 received=19803	ok
+calibration-try1	both	A-B	gemodel 0.7732% 25.0000%	gemodel 0.7732% 25.0000%	lost_pct=2.560 bursts=137 mean_burst=3.74 received=19488	ok
+calibration-try1	both	B-A	gemodel 0.7732% 25.0000%	gemodel 0.7732% 25.0000%	lost_pct=3.295 bursts=159 mean_burst=4.14 received=19341	ok
+calibration-try1	both	A-B	gemodel 1.3158% 25.0000%	gemodel 1.3158% 25.0000%	lost_pct=4.670 bursts=238 mean_burst=3.92 received=19066	ok
+calibration-try1	both	B-A	gemodel 1.3158% 25.0000%	gemodel 1.3158% 25.0000%	lost_pct=5.265 bursts=267 mean_burst=3.94 received=18947	ok
+baseline	both	A-B	path-try1	0%	lost_pct=0.000 bursts=0 mean_burst=NA received=20000	ok
+baseline	both	B-A	path-try1	0%	lost_pct=0.000 bursts=0 mean_burst=NA received=20000	ok
+yip	both	A-B	path-try1	0%	lost_pct=0.000 bursts=0 mean_burst=NA received=20000	ok
+yip	both	B-A	path-try1	0%	lost_pct=0.000 bursts=0 mean_burst=NA received=20000	ok
+yip-sharded	both	A-B	path-try1	0%	lost_pct=0.000 bursts=0 mean_burst=NA received=20000	ok
+yip-sharded	both	B-A	path-try1	0%	lost_pct=0.000 bursts=0 mean_burst=NA received=20000	ok
+yip-obf	both	A-B	path-try1	0%	lost_pct=0.000 bursts=0 mean_burst=NA received=20000	ok
+yip-obf	both	B-A	path-try1	0%	lost_pct=0.000 bursts=0 mean_burst=NA received=20000	ok
+yip-quic	both	A-B	path-try1	0%	lost_pct=0.000 bursts=0 mean_burst=NA received=20000	ok
+yip-quic	both	B-A	path-try1	0%	lost_pct=0.000 bursts=0 mean_burst=NA received=20000	ok
+yip-uring	both	A-B	path-try1	0%	lost_pct=0.000 bursts=0 mean_burst=NA received=20000	ok
+yip-uring	both	B-A	path-try1	0%	lost_pct=0.000 bursts=0 mean_burst=NA received=20000	ok
+wireguard	both	A-B	path-try1	0%	lost_pct=0.000 bursts=0 mean_burst=NA received=20000	ok
+wireguard	both	B-A	path-try1	0%	lost_pct=0.000 bursts=0 mean_burst=NA received=20000	ok
+wireguard-go	both	A-B	path-try1	0%	lost_pct=0.000 bursts=0 mean_burst=NA received=20000	ok
+wireguard-go	both	B-A	path-try1	0%	lost_pct=0.000 bursts=0 mean_burst=NA received=20000	ok
+amneziawg	both	A-B	path-try1	0%	lost_pct=0.000 bursts=0 mean_burst=NA received=20000	ok
+amneziawg	both	B-A	path-try1	0%	lost_pct=0.000 bursts=0 mean_burst=NA received=20000	ok
+openvpn	both	A-B	path-try1	0%	lost_pct=0.000 bursts=0 mean_burst=NA received=20000	ok
+openvpn	both	B-A	path-try1	0%	lost_pct=0.000 bursts=0 mean_burst=NA received=20000	ok
+n2n	both	A-B	path-try1	0%	lost_pct=0.000 bursts=0 mean_burst=NA received=20000	ok
+n2n	both	B-A	path-try1	0%	lost_pct=0.000 bursts=0 mean_burst=NA received=20000	ok
+zerotier	both	A-B	path-try1	0%	lost_pct=0.000 bursts=0 mean_burst=NA received=20000	ok
+zerotier	both	B-A	path-try1	0%	lost_pct=0.000 bursts=0 mean_burst=NA received=20000	ok
+tailscale	both	A-B	path-try1	0%	lost_pct=0.000 bursts=0 mean_burst=NA received=20000	ok
+tailscale	both	B-A	path-try1	0%	lost_pct=0.000 bursts=0 mean_burst=NA received=20000	ok
+netbird	both	A-B	path-try1	0%	lost_pct=0.000 bursts=0 mean_burst=NA received=20000	ok
+netbird	both	B-A	path-try1	0%	lost_pct=0.000 bursts=0 mean_burst=NA received=20000	ok
+nebula	both	A-B	path-try1	0%	lost_pct=0.000 bursts=0 mean_burst=NA received=20000	ok
+nebula	both	B-A	path-try1	0%	lost_pct=0.000 bursts=0 mean_burst=NA received=20000	ok
+openziti	both	A-B	path-try1	0%	lost_pct=0.000 bursts=0 mean_burst=NA received=20000	ok
+openziti	both	B-A	path-try1	0%	lost_pct=0.000 bursts=0 mean_burst=NA received=20000	ok
+netmaker	both	A-B	path-try1	0%	lost_pct=0.000 bursts=0 mean_burst=NA received=20000	ok
+netmaker	both	B-A	path-try1	0%	lost_pct=0.000 bursts=0 mean_burst=NA received=20000	ok

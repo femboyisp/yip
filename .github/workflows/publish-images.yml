@@ -1,0 +1,119 @@
+name: Publish images of a release
+
+# For a release whose oci-publish job failed because of something in the
+# tagged commit, so that a re-run would fail too (packaging/README.md,
+# "Publishing, and what each release moves"). Pushes, signs and tags the OCI
+# archives which the tag's own Release run built and tested. Builds nothing.
+'on':
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag, e.g. v0.3.0'
+        required: true
+        type: string
+      run_id:
+        description: "Id of the tag's Release run"
+        required: true
+        type: string
+      digest_yipd:
+        description: 'Digest its "oci (yipd)" job printed (sha256:...)'
+        required: true
+        type: string
+      digest_yip_rendezvous:
+        description: 'Digest its "oci (yip-rendezvous)" job printed'
+        required: true
+        type: string
+      digest_yip_ctrl:
+        description: 'Digest its "oci (yip-ctrl)" job printed'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  publish-images:
+    name: publish images
+    # main only: the signature names the ref.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+      id-token: write
+    # The group of release.yml's publishing jobs.
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
+    env:
+      TAG: ${{ inputs.tag }}
+      RUN_ID: ${{ inputs.run_id }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: packaging
+
+      - name: Check that the run is the tag's Release run and its image jobs passed
+        run: |
+          set -o pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "not a release tag" >&2; exit 1; }
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]] || { echo "not a run id" >&2; exit 1; }
+          sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$TAG" --jq .sha)"
+          run="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" --jq '[.path, .event, .head_branch, .head_sha] | join(" ")')"
+          if [ "$run" != ".github/workflows/release.yml push $TAG $sha" ]; then
+            echo "run $RUN_ID is not the Release run of $TAG at $sha: $run" >&2
+            exit 1
+          fi
+          passed="$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs?per_page=100" \
+            --jq '.jobs[] | select(.conclusion == "success") | .name')"
+          for job in 'oci (yipd)' 'oci (yip-rendezvous)' 'oci (yip-ctrl)' 'install.sh tests' publish; do
+            grep -qxF "$job" <<<"$passed" || { echo "job $job of run $RUN_ID did not pass" >&2; exit 1; }
+          done
+
+      - name: Download the OCI archives of that run
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: oci-*
+          merge-multiple: true
+          path: oci
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Decide what this release moves
+        id: channel
+        run: |
+          set -o pipefail
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' > released
+          if [[ "$TAG" == *-* ]]; then
+            python3 packaging/scripts/release-channel.py "$TAG" < released | tee -a "$GITHUB_OUTPUT"
+          else
+            python3 packaging/scripts/release-channel.py "$TAG" --require-released < released | tee -a "$GITHUB_OUTPUT"
+          fi
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
+
+      # Checks each archive against its digest before it pushes anything of it.
+      - name: Push, sign and tag the images
+        env:
+          IMAGE_PREFIX: ghcr.io/${{ github.repository_owner }}
+          DIGEST_yipd: ${{ inputs.digest_yipd }}
+          DIGEST_yip_rendezvous: ${{ inputs.digest_yip_rendezvous }}
+          DIGEST_yip_ctrl: ${{ inputs.digest_yip_ctrl }}
+          COSIGN_IDENTITY: ${{ github.server_url }}/${{ github.workflow_ref }}
+          MOVE_MINOR: ${{ steps.channel.outputs.minor_latest }}
+          MOVE_LATEST: ${{ steps.channel.outputs.latest }}
+        run: |
+          SKOPEO="$PWD/packaging/oci/skopeo.sh" SKOPEO_DIR="$PWD/oci" \
+            bash packaging/oci/publish-images.sh oci "$TAG" "$MOVE_MINOR" "$MOVE_LATEST"

@@ -1,0 +1,2 @@
+yipd: control: no group `yip`: the socket is for root and the daemon's user only
+yipd: note: pipeline: on (workers=4)

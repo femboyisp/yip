@@ -21,7 +21,7 @@ supervisor="supervise-daemon"
 # yipd ends within 45 s: putting the host's DNS back can wait for other
 # programs. The default is to give it 5 s.
 retry="TERM/50/KILL/5"
-capabilities="^cap_net_admin,^cap_net_raw,^cap_bpf,^cap_ipc_lock"
+capabilities="^cap_net_admin,^cap_net_raw,^cap_bpf,^cap_ipc_lock,^cap_net_bind_service"
 
 rc_ulimit="-l unlimited"
 extra_started_commands="reload"

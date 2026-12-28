@@ -13,8 +13,8 @@ variant) ran in window 1 only and is not part of the decision.
 TUN pipeline sent the copies a batch made due ahead of that batch's own
 packets (fixed in 1119ae8), and the branch was merged with main 78beba6. The
 build that ships is therefore not dffc9a2; these files stay as the record of
-what was measured, and the same cells are measured again on the merged build
-(own preregistration, own directory).
+what was measured. Cells measured again on the later build:
+[`remeasure-2026-12/`](remeasure-2026-12/README.md).
 
 ## Rules, fixed before the runs
 

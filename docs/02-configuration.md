@@ -3,8 +3,8 @@
 This document is the definitive configuration guide and topology catalog for `yip` and its core daemon, `yipd`. It covers end-to-end deployment topologies, complete annotated parameter specifications verified against [`bin/yipd/src/config.rs`](../bin/yipd/src/config.rs), validation procedures, and runtime socket management.
 
 For initial installation and system service setup, see [01-getting-started.md](01-getting-started.md).
-For wire protocol internals and cryptography specifications, see [architecture.md](architecture.md).
-For automated benchmarks and performance tuning, see [testing-and-benchmarking.md](testing-and-benchmarking.md).
+For wire protocol internals and cryptography specifications, see [03-architecture.md](03-architecture.md).
+For automated benchmarks and performance tuning, see [05-benchmarking-and-performance.md](05-benchmarking-and-performance.md).
 A baseline commented configuration file is maintained at [`example.config`](../example.config).
 
 ---
@@ -37,7 +37,8 @@ A baseline commented configuration file is maintained at [`example.config`](../e
   - [Dynamic Reloading via SIGHUP](#dynamic-reloading-via-sighup)
   - [Runtime Socket Management (`yipctl`)](#runtime-socket-management-yipctl)
 - [5. `yip-ca` Command-Line Reference](#5-yip-ca-command-line-reference)
-- [6. Troubleshooting Common Failures](#6-troubleshooting-common-failures)
+- [6. Command-Line Reference](#6-command-line-reference)
+- [7. Troubleshooting Common Failures](#7-troubleshooting-common-failures)
 
 ---
 
@@ -164,18 +165,16 @@ endpoint=198.51.100.1:443
 
 #### Network Interface Bring-Up & Verification
 
-Once `yipd` is launched on both hosts, assign overlay addresses to the virtual interfaces:
+`yipd` brings `yip0` up and gives it the node's self-certifying IPv6 address itself. Add any other overlay addresses you want to use:
 
 **On Host A:**
 ```sh
-sudo ip link set yip0 up
 sudo ip addr add 10.100.0.1/24 dev yip0
 sudo ip addr add fc00::1/64 dev yip0
 ```
 
 **On Host B:**
 ```sh
-sudo ip link set yip0 up
 sudo ip addr add 10.100.0.2/24 dev yip0
 sudo ip addr add fc00::2/64 dev yip0
 ```
@@ -308,7 +307,8 @@ flowchart TD
 On a public VPS outside censorship boundaries:
 
 ```sh
-yip-rendezvous 0.0.0.0:51821 \
+# --allow-unsigned: see Scenario B; use --roots or --roots-dir with certificates
+yip-rendezvous 0.0.0.0:51821 --allow-unsigned \
   --obf-psk 6d752f062201ce61222b06e28317c4568f0f3501d0eb4a5e28c0ac0b541f8f18 \
   --listen-tcp 0.0.0.0:443 \
   --reality-dest www.microsoft.com:443 \
@@ -317,7 +317,7 @@ yip-rendezvous 0.0.0.0:51821 \
   --reality-short-id 0123456789abcdef
 ```
 
-*Note: The corresponding public key for private key `a588ac85...f527` is derived via `yipd --genkey` or `yip-rendezvous` key utility (e.g. `9246fe11...9366`).*
+*Note: The corresponding public key for private key `a588ac85...f527` is the `public=` line `yipd --genkey` printed with it (here `9246fe11...9366`).*
 
 #### Client Node Configuration (`/etc/yip/yipd.conf`)
 
@@ -358,7 +358,7 @@ pq_public_key=<pq_public-hex-from-peer-yipd-genkey>
 This scenario configures a high-throughput enterprise edge gateway serving hundreds of concurrent tunnels across a multi-core server with hardware RSS packet steering and multi-queue TUN allocations.
 
 > [!NOTE]
-> This scenario uses the sharded kernel-socket data plane (`shards=8`) and does not set `driver=xdp`, which is opt-in (#537) and, in copy mode, expected to be slower than the kernel socket.
+> This scenario uses the sharded kernel-socket data plane (`shards=8`) and does not set `driver=xdp`, which is opt-in (#537) and, in copy mode, slower than the kernel socket.
 
 ```mermaid
 flowchart TD
@@ -580,7 +580,7 @@ Parameters governing the virtual Linux network adapter and kernel packet datapat
 | `dns_suffix` | String | `internal` | DNS label, not `local` | The last part of mesh DNS names. Described under [Node-Level IPv4 Mesh Directives](#node-level-ipv4-mesh-directives-node--top-level). |
 | `overlay_ip` | String (CIDR) | *None* | IPv4 CIDR (e.g. `10.42.0.1/24`; a bare address is `/32`) | The tunnel interface's IPv4 address: the same setting as `ipv4=`. Setting both to different addresses is refused. The IPv6 overlay address is derived from `local_public` (`yipd --addr`) and cannot be set, so an IPv6 value is refused. A change needs a restart. |
 | `mtu` | Integer | `1400` | `576` to `65535` | Maximum Transmission Unit. Fixed raw-UDP wire overhead is guaranteed at **100 B (IPv6)** / **80 B (IPv4)** (`52 B` UDP payload; `+10 B` minimum with `obf_psk`), so the default `1400` fits 1500 B Ethernet over IPv6 with zero fragmentation. Use `1392` (IPv6) / `1412` (IPv4) on 1492 B PPPoE links, or up to `9000` on jumbo-frame LANs. |
-| `shards`<br/>*(Alias: `threads`)* | Integer / String | `auto` | `1` to `N`, or `auto` | Number of worker execution threads. `auto` selects `1` for single-peer configs (allowing `pipeline = auto`) and `min(CPUs, 8)` for multi-peer or `cert` mesh configs. Values > 1 allocate `IFF_MULTI_QUEUE` descriptors, pin workers to discrete cores, and force `crypto_workers = 0`. |
+| `shards`<br/>*(Alias: `threads`)* | Integer / String | `auto` | `1` to `8`, or `auto` | Number of worker execution threads. More than 8 is taken as 8, with a warning. `auto` is `1`. Nodes with a certificate, a relay, `obf_psk` or a controller then run one single-threaded loop (see `pipeline`), and more shards can carry about twice as much there on a clean, fast network. More than one is opt-in: it shares many connections out over several cores, but each connection stays on one shard, and on a long or lossy path a connection can run far slower than with one shard (median 77 against 1,733 Mbit/s at 1% loss and a 55 ms round trip, see [RESULTS.md](../crates/yip-bench/RESULTS.md)). With no loss 4 shards were faster on that path (3,115 against 2,250 Mbit/s, one stream), but not in every run. Measure your own path before you use it. Values > 1 allocate `IFF_MULTI_QUEUE` descriptors, pin workers to discrete cores, and force `crypto_workers = 0`. |
 | `shard_cpu_offset` | Integer | `0` | `0` to `N` | First CPU core for worker shards: shard `k` is pinned to core `(offset + k) % cores`. Give two daemons on one machine different offsets so their shards do not share cores. |
 | `driver` | String | `epoll` | `epoll` (alias `poll`), `uring` (alias `io_uring`), `xdp` (alias `af_xdp`) | Datapath socket engine (`--driver`). `uring` also takes `YIP_USE_URING=1` / `YIP_URING_BUSYPOLL=1` from the environment. `xdp` (or `xdp=true`, `--xdp`) is opt-in and experimental: see [AF_XDP data path](#af_xdp-data-path-driverxdp) below. |
 | `xdp_ifname` | String | default-route interface | Interface name | Underlay interface for `driver=xdp`. |
@@ -600,7 +600,7 @@ Parameters governing the virtual Linux network adapter and kernel packet datapat
 - **Queues.** It opens one AF_XDP socket per live RX queue of `xdp_ifname` (`ethtool -l`). Queue `q` is read by shard `q % shards`. A shard with no queue uses the kernel socket only. Give the interface at least as many queues as `shards`.
 - **Steering.** The NIC's RSS hash picks the queue, and so the shard, from the outer addresses and ports, so all of one peer's datagrams land on one shard. On the kernel socket, yipd spreads a peer's data packets over the shards by their counter; on the AF_XDP path it does not, so one peer's traffic is handled by one shard.
 - **Memory.** Each socket gets its own UMEM of 4096 chunks of 4 KiB: 16 MiB per RX queue, faulted in at startup (512 MiB on a 32-queue NIC). Lower the interface's queue count (`ethtool -L`) if that is too much, or set `YIP_XDP_CHUNK_SIZE=2048` in yipd's environment to halve it (8 MiB per queue; drivers that take only 4 KiB buffers, such as ENA in zero-copy, refuse it).
-- **Multi-buffer (jumbo MTU).** In native mode the XDP program is loaded multi-buffer-aware (`BPF_F_XDP_HAS_FRAGS`, Linux 5.18+; older kernels get the single-buffer program), so native XDP attaches at jumbo MTUs on drivers with multi-buffer XDP: veth (which refuses a single-buffer program, with `ERANGE`, above [a page less its XDP headroom and `skb_shared_info`](https://github.com/torvalds/linux/blob/ec8fa15f156edcd80643ae3ea2b1ffac847b71ec/drivers/net/veth.c#L1622)) and Amazon's out-of-tree ENA driver from 2.14 ([its single-buffer limit](https://github.com/amzn/amzn-drivers/blob/ena_linux_2.19.0/kernel/linux/ena/ena_xdp.h#L24)). Generic mode gets the single-buffer program: it attaches at any MTU, and a frags-aware program there makes the kernel copy each frame into page-pool pages, which is expected to cost more; not measured (the earlier veth run's raw data was not kept, and `af-xdp-ec2.sh` does not cover generic mode with the frags-aware program). **At a jumbo MTU native attach now succeeds, but in copy mode, which is expected to be slower than the kernel socket:** on EC2 at MTU 9001 (seen in the #545 run, whose raw files were lost), `xdp_mode=native` used to fail to attach and fall back to the kernel socket; it now runs AF_XDP copy mode, expected to be slower than that kernel-socket fallback (copy mode builds an skb per frame on TX, where the kernel socket sends GSO batches); the raw data from the run that showed it was not kept; to be re-measured on EC2 (the v0.3.0 re-run, against the same sharded loop on the kernel socket). `xdp_mode=auto` changes too: where native attach used to fail and auto fell back to generic copy mode (`EINVAL` on ENA) or to the kernel socket (`ERANGE` on veth), it now attaches natively in copy mode; if native is still refused, generic mode attaches and the startup line says why native was refused. Zero-copy on ENA needs a smaller MTU: the largest MTU at which ENA takes a zero-copy bind depends on the driver ([amzn-drivers checks the pool's chunk and frame sizes](https://github.com/amzn/amzn-drivers/blob/ena_linux_2.19.0/kernel/linux/ena/ena_xdp.c#L439)); in the #545 run (whose raw files were lost) it refused at MTU 9001 with `EINVAL`, and `XDP_USE_SG` with `EOPNOTSUPP`. yipd assumes no limit: when the bind is refused it binds copy mode and the startup line says `zero-copy bind refused: <error>`. No recommendation is made between this mode and `driver=epoll` at a jumbo MTU until the re-run. The mainline ENA driver caps the MTU for native XDP at [`ENA_XDP_MAX_MTU`](https://github.com/torvalds/linux/blob/ea5c460023aad8d97e206e57ca4ce9d1b733c430/drivers/net/ethernet/amazon/ena/ena_xdp.h#L17) (a page less the Ethernet headers, XDP headroom and `skb_shared_info`) whatever the program. The sockets bind with `XDP_USE_SG` (Linux 6.6+) when the kernel and driver take it, else without, and the startup line says which. A yip datagram is at most 2048 bytes, so at the default 4 KiB chunks every frame fits one chunk; with 2 KiB chunks a frame longer than one is received over chained descriptors and sent over two, and without `XDP_USE_SG` such frames go through the kernel socket instead.
+- **Multi-buffer (jumbo MTU).** In native mode the XDP program is loaded multi-buffer-aware (`BPF_F_XDP_HAS_FRAGS`, Linux 5.18+; older kernels get the single-buffer program), so native XDP attaches at jumbo MTUs on drivers with multi-buffer XDP: veth (which refuses a single-buffer program, with `ERANGE`, above [a page less its XDP headroom and `skb_shared_info`](https://github.com/torvalds/linux/blob/ec8fa15f156edcd80643ae3ea2b1ffac847b71ec/drivers/net/veth.c#L1622)) and Amazon's out-of-tree ENA driver from 2.14 ([its single-buffer limit](https://github.com/amzn/amzn-drivers/blob/ena_linux_2.19.0/kernel/linux/ena/ena_xdp.h#L24)). Generic mode gets the single-buffer program: it attaches at any MTU, and a frags-aware program there makes the kernel copy each frame into page-pool pages, which is expected to cost more; not measured (the earlier veth run's raw data was not kept, and `af-xdp-ec2.sh` does not cover generic mode with the frags-aware program). **At a jumbo MTU native attach now succeeds, but in copy mode, which is slower than the kernel socket:** on EC2 at MTU 9001, `xdp_mode=native` used to fail to attach and fall back to the kernel socket; it now runs AF_XDP copy mode, slower than that kernel-socket fallback (one TCP stream: 3439 Mbit/s against 3889): copy mode builds an skb per frame on TX, where the kernel socket sends GSO batches. `xdp_mode=auto` changes too: where native attach used to fail and auto fell back to generic copy mode (`EINVAL` on ENA) or to the kernel socket (`ERANGE` on veth), it now attaches natively in copy mode; if native is still refused, generic mode attaches and the startup line says why native was refused. Zero-copy on ENA needs a smaller MTU: the largest MTU at which ENA takes a zero-copy bind depends on the driver ([amzn-drivers checks the pool's chunk and frame sizes](https://github.com/amzn/amzn-drivers/blob/ena_linux_2.19.0/kernel/linux/ena/ena_xdp.c#L439)); in the 0.3.0 EC2 run it refused at MTU 9001 with `EINVAL`. yipd assumes no limit: when the bind is refused it binds copy mode and the startup line says `zero-copy bind refused: <error>`. Against `driver=epoll` at MTU 9001, this mode was faster with one TCP stream (3439 against 1916 Mbit/s) and slower with four (3397 against 3864) and with UDP. The mainline ENA driver caps the MTU for native XDP at [`ENA_XDP_MAX_MTU`](https://github.com/torvalds/linux/blob/ea5c460023aad8d97e206e57ca4ce9d1b733c430/drivers/net/ethernet/amazon/ena/ena_xdp.h#L17) (a page less the Ethernet headers, XDP headroom and `skb_shared_info`) whatever the program. The sockets bind with `XDP_USE_SG` (Linux 6.6+) when the kernel and driver take it, else without, and the startup line says which. A yip datagram is at most 2048 bytes, so at the default 4 KiB chunks every frame fits one chunk; with 2 KiB chunks a frame longer than one is received over chained descriptors and sent over two, and without `XDP_USE_SG` such frames go through the kernel socket instead.
 - **Receive.** An XDP program redirects a UDP datagram into the queue's socket only if it is for the listen port, its destination address is one the listening socket takes (the listen address, or any address of the host for a wildcard listen, kept current as addresses change; an IPv4-only listener takes no IPv6), and its destination MAC is the interface's. Everything else goes to the kernel as usual (`XDP_PASS`): transit traffic on a router, datagrams to other local addresses when yipd is bound to one, other MACs, VLAN-tagged frames, fragments, frames too large for a UMEM chunk, and datagrams on a queue with no socket. yipd checks the destination address again, and verifies the IPv4 header checksum.
 - **Send.** yipd builds the Ethernet, IP and UDP headers itself. The destination MAC is the route's next hop (the gateway when the peer is off-link), taken from the kernel's neighbour table. The source address is the listen address, or the route's preferred source. A daemon bound to one address looks its routes up from that address, so `ip rule from ...` policy routing applies (yipd sets no socket mark). Until the next hop resolves, and for peers routed out of another interface, datagrams go out on the kernel socket, which also makes the kernel resolve the neighbour. A background thread does the route and neighbour lookups and follows link, address, route and neighbour changes, so the shards never wait on netlink.
 - **Path MTU.** IPv4 datagrams are sent with DF set, and only when they fit the path MTU: the route's MTU (one set on the route, or a path MTU the kernel learned from ICMP "fragmentation needed", re-read every second), else the interface's MTU (re-read when the link changes). Larger datagrams go out on the kernel socket, which fragments them.
@@ -624,20 +624,21 @@ Also:
 - `YIP_EGRESS_POOL` source ports are not used for datagrams sent through AF_XDP: they leave from the listen port.
 - TOS/traffic class is 0, as on the kernel socket, which yipd does not mark either; the inner packet's ECN bits are not copied to the outer header on either path.
 
-**Performance: `driver=xdp` is opt-in; in copy mode it is expected to be slower than the kernel socket.** Figures are pending: raw files from the v0.3.0 re-run. They were measured on EC2 on 2026-12-21 with yipd from the #545 branch, but the raw files were lost, so none are quoted here until the v0.3.0 re-run commits them. `crates/yip-bench/wan/af-xdp-ec2.sh` reproduces that run: a c7i.4xlarge pair, us-east-1 to us-west-2, kernel 7.0, one RX queue and one shard, iperf3 through the tunnel, medians of 3 interleaved rounds, TCP buffers raised to 64 MiB (the default 4 MiB `tcp_wmem` caps one stream below the tunnel's rate over that path).
+**Performance: `driver=xdp` is opt-in, and was not faster than the kernel socket on EC2.** Measured on 2026-12-28 with `crates/yip-bench/wan/af-xdp-ec2.sh`: a c7i.4xlarge pair, us-east-1 to us-west-2, kernel 7.0, one shard and (except on host defaults) one RX queue, iperf3 through the tunnel, no loss. Mbit/s, median of 3 interleaved rounds with the range in brackets, TCP buffers raised to 64 MiB (the default 4 MiB `tcp_wmem` caps one stream below the tunnel's rate over that path). [Raw files](../crates/yip-bench/wan/results/af-xdp-ec2/20261228T063743Z/table.md).
 
 | | TCP x1 | TCP x4 | UDP, delivered |
 |---|---|---|---|
-| `driver=epoll` (the default), host defaults (8 queues, MTU 9001) | pending | pending | pending |
-| kernel socket, same sharded loop, host defaults (8 queues, MTU 9001) | pending | pending | pending |
-| kernel socket, same loop, 1 queue, MTU 1500 | pending | pending | pending |
-| AF_XDP copy (generic attach) | pending | pending | pending |
-| AF_XDP zero-copy (native, Amazon's ENA driver 2.19) | pending | pending | pending |
+| `driver=epoll` (the default), host defaults (8 queues, MTU 9001) | 1916 (1619–2275) | 3864 (3823–3995) | 3252 (2881–4090) |
+| kernel socket, same sharded loop, host defaults (8 queues, MTU 9001) | 3889 (3887–3892) | 3785 (3684–3842) | 3285 (3200–3470) |
+| kernel socket, same loop, 1 queue, MTU 1500 | 3182 (2643–3856) | 3306 (3155–3751) | 3219 (3153–3279) |
+| AF_XDP copy (generic attach) | 3463 (3423–3498) | 3419 (3387–3420) | 3054 (2982–3106) |
+| AF_XDP copy (native attach) | 3434 (3267–3462) | 3381 (3308–3409) | 3089 (3077–3137) |
+| AF_XDP zero-copy (native, Amazon's ENA driver 2.19) | 3915 (3768–3974) | 3720 (3507–3916) | 3266 (3248–3313) |
 
-- **Copy mode** (generic XDP, and native XDP on drivers without zero-copy: veth, the mainline ENA driver) is expected to be slower than the kernel socket (by how much: pending re-measurement (0.3.0 EC2 run)): every datagram is copied into UMEM, the kernel builds an skb per sent frame (no UDP GSO; a multi-buffer descriptor chain is one frame, so it cannot batch datagrams either), and generic XDP wakes the socket per received frame. On veth the kernel socket's GSO buffer also crosses the pair as one packet, which widens the gap there (not measured: `af-xdp-ec2.sh` runs on EC2 NICs, not veth).
-- **Zero-copy** removes the per-frame skb. It needs a driver with AF_XDP zero-copy: on EC2, Amazon's out-of-tree ENA driver (amzn-drivers 2.13 or later, built with DKMS; the mainline driver has none). How it compares with the kernel socket and with `driver=epoll`, the default, is pending: raw files from the v0.3.0 re-run. On ENA the largest MTU at which ENA takes a zero-copy bind depends on the driver ([amzn-drivers checks the pool's chunk and frame sizes](https://github.com/amzn/amzn-drivers/blob/ena_linux_2.19.0/kernel/linux/ena/ena_xdp.c#L439)); in the #545 run (whose raw files were lost) it refused at MTU 9001 with `EINVAL`, and `XDP_USE_SG` with `EOPNOTSUPP`. yipd assumes no limit: when the bind is refused it binds copy mode and the startup line says `zero-copy bind refused: <error>`. Binding or releasing a zero-copy socket on ENA restarts the interface (`ena_down`/`ena_up`), so starting or stopping yipd briefly drops all traffic on that NIC, SSH included.
-- The receive checks yipd does in place of the kernel's (UDP checksum, martian sources) cost some UDP throughput when the receiving shard is CPU-bound (pending: raw files from the v0.3.0 re-run).
-- Need-wakeup stays on, as a zero-copy driver that runs out of fill entries waits to be woken; yipd has no setting to turn it off. (On and off against each other: pending: raw files from the v0.3.0 re-run.)
+- **Copy mode** (generic XDP, and native XDP on drivers without zero-copy: veth, the mainline ENA driver) was 6–12% slower than the kernel socket on host defaults, which AF_XDP can't use as they are (it ran with 1 queue). With the kernel socket also held to 1 queue and MTU 1500, copy mode's TCP medians were higher and its UDP lower, with overlapping TCP ranges. Its costs: every datagram is copied into UMEM, the kernel builds an skb per sent frame (no UDP GSO; a multi-buffer descriptor chain is one frame, so it cannot batch datagrams either), and generic XDP wakes the socket per received frame. On veth the kernel socket's GSO buffer also crosses the pair as one packet, which widens the gap there (not measured: `af-xdp-ec2.sh` runs on EC2 NICs, not veth).
+- **Zero-copy** removes the per-frame skb. It needs a driver with AF_XDP zero-copy: on EC2, Amazon's out-of-tree ENA driver (amzn-drivers 2.13 or later, built with DKMS; the mainline driver has none). It was level with the kernel socket on host defaults. `driver=epoll`, the default, was about half as fast with one TCP stream in this run and level with four. On ENA the largest MTU at which ENA takes a zero-copy bind depends on the driver ([amzn-drivers checks the pool's chunk and frame sizes](https://github.com/amzn/amzn-drivers/blob/ena_linux_2.19.0/kernel/linux/ena/ena_xdp.c#L439)); in the 0.3.0 EC2 run it refused at MTU 9001 with `EINVAL`. yipd assumes no limit: when the bind is refused it binds copy mode and the startup line says `zero-copy bind refused: <error>`. Binding or releasing a zero-copy socket on ENA restarts the interface (`ena_down`/`ena_up`), so starting or stopping yipd briefly drops all traffic on that NIC, SSH included.
+- The receive checks yipd does in place of the kernel's (UDP checksum, martian sources) cost some UDP throughput when the receiving shard is CPU-bound (not measured on its own).
+- Need-wakeup stays on, as a zero-copy driver that runs out of fill entries waits to be woken; yipd has no setting to turn it off. (On and off were not compared.)
 - `YIP_XDP_BIND=copy` forces a copy bind under native attach, to compare the two modes on one NIC.
 
 Measure on your own NIC before using it.
@@ -1024,6 +1025,7 @@ Parameters defined within repeatable `[peer]` blocks to establish connections to
 | Configuration Directive | Type | Default Value | Valid Range / Format | Operational Impact |
 | :--- | :--- | :--- | :--- | :--- |
 | `public_key` | String (Hex) | *None* (Required) | 64 hex characters (32 bytes) | Remote peer's public X25519 key. Authenticates the peer during Noise-IK key exchange. |
+| `alias` | String | *None* (Optional) | A device name | Your own name for this peer, shown by `yipctl` and used by the DNS stub. It wins over the name the peer publishes. |
 | `endpoint` | String | *None* (Optional) | `IP:port` (IPv4 or `[IPv6]:port`) | Direct UDP endpoint. If omitted, the peer is reached via rendezvous-coordinated hole punching or blind relaying. |
 | `kem` | String | *Inherits node `kem`* | `mlkem768`, `mlkem1024`, `mlkem512` | Optional per-peer post-quantum KEM override. |
 | `pq_public_key` | String (Hex) | *Required for static peers* (optional with CA `cert`) | Hex string (1,184 B / 2,368 hex chars for `mlkem768`, 1,568 B for `1024`, 800 B for `512`) | Static post-quantum public encapsulation key for this peer (`pq_public=` from `yipd --genkey` — use `--kem <algo>` for non-default KEMs; the remote node must also set its matching `local_pq_seed=`). Required for static `[peer]` blocks when no CA membership `cert` distributes keys (GHSA-cw9q-4c58-hv9p). |
@@ -1171,12 +1173,12 @@ Within one step, the node whose certificate was first issued earliest wins, then
 
 | `dns_mode` | What `yipd` changes | Under the shipped systemd unit |
 | :--- | :--- | :--- |
-| `systemd-resolved` | The DNS settings of its own interface, with `resolvectl`. Only mesh names and split-DNS domains go to the stub. The mesh domain is also a search domain, so short names such as `laptop` work, and while `yipd` runs `/etc/resolv.conf` lists it in its `search` line. | Works. The unit has no `CAP_NET_BIND_SERVICE`, so the stub uses port 5354 there unless `dns_listen` is set. |
-| `resolvconf` | Registers with `openresolv` as the only server; the servers of the other interfaces become the stub's upstreams, and are read again every 10 s. Needs port 53. | Does not work: `/etc` is read-only and port 53 can't be bound. |
+| `systemd-resolved` | The DNS settings of its own interface, with `resolvectl`. Only mesh names and split-DNS domains go to the stub. The mesh domain is also a search domain, so short names such as `laptop` work, and while `yipd` runs `/etc/resolv.conf` lists it in its `search` line. | Works. If port 53 can't be bound (`yipd` runs without `CAP_NET_BIND_SERVICE`), the stub uses port 5354 unless `dns_listen` is set. |
+| `resolvconf` | Registers with `openresolv` as the only server; the servers of the other interfaces become the stub's upstreams, and are read again every 10 s. Needs port 53. | Does not work: `/etc` is read-only. |
 | `resolv-conf` | Replaces `/etc/resolv.conf`, keeping `search` and `options`; its nameservers become the stub's upstreams. If another program writes the file, its new servers are adopted. Needs port 53. | Does not work, as above. |
 | `auto` | `systemd-resolved` if it is running, else `openresolv`, else nothing. Never replaces `/etc/resolv.conf`. | As for the backend. |
 
-The unit is not loosened for the last two: a daemon that may write all of `/etc` is a poor trade for hosts that don't need it. On a host without `systemd-resolved` or `openresolv`, run the stub alone and point your resolver at it for the mesh domain. Under the shipped unit that takes `dns=on` and `dns_listen=` with a port from 1024 up, such as `dns_listen=127.0.0.1:5354`, because port 53 can't be bound there either. The OpenRC and runit services run as root without a sandbox, and all modes work there. On OpenWrt `/etc/resolv.conf` is a symlink, which `resolv-conf` refuses; use `dns=on` and a `server=/<domain>/<address>` rule in dnsmasq.
+The unit is not loosened for the last two: a daemon that may write all of `/etc` is a poor trade for hosts that don't need it. On a host without `systemd-resolved` or `openresolv`, run the stub alone and point your resolver at it for the mesh domain. That takes `dns=on`, and `dns_listen=` if another program on the host should reach it at an address of your choice, such as `dns_listen=127.0.0.1:5354`. The OpenRC and runit services run as root without a sandbox, and all modes work there. On OpenWrt `/etc/resolv.conf` is a symlink, which `resolv-conf` refuses; use `dns=on` and a `server=/<domain>/<address>` rule in dnsmasq.
 
 **What it refuses.** `yipd` leaves the host alone, and says why in its log, if `/etc/resolv.conf` is a symlink (another program writes the target), if there is no nameserver that the stub could forward to, if the stub isn't bound over UDP or, except for `systemd-resolved`, isn't on port 53, and if another `yipd` already manages this host's DNS. With `openresolv` also: if another entry is exclusive (`wg-quick` registers a VPN's that way), because only that VPN's servers are meant to be used, and if `resolvconf.conf` or an entry names a resolver on this host (`127.0.0.1` for a local dnsmasq), which could ask the stub in turn, or if `resolvconf.conf` sets `name_servers=`, which come before the stub (`name_servers_append=` is fine). A VPN that comes up later makes `yipd` withdraw within 10 s. What was refused is checked again every 30 s. An attempt that changed something and then failed is repeated after a minute, and then at growing intervals of up to 5 minutes. If `openresolv` did not put the stub first, that waits for an hour, or until `resolvconf.conf` changes. `yipctl reload` or a `SIGHUP` tries at once. The servers of private entries are not used as upstreams; name their domains in `split_dns`.
 
@@ -1534,11 +1536,592 @@ restores the nonces with it.
 
 ---
 
-## 6. Troubleshooting Common Failures
+## 6. Command-Line Reference
+
+What each program prints for `--help`, taken from the programs by `scripts/generate-cli-reference.py` (CI checks that it matches). What the output means, and which commands refuse what, is in the [troubleshooting runbook](06-troubleshooting.md#3-cli-diagnostic-command-cheat-sheet). `yip-ca` is in [section 5](#5-yip-ca-command-line-reference). `yipctl cert` has no help text of its own: it takes `status` or `renew`.
+
+<!-- AUTO-GENERATED by scripts/generate-cli-reference.py: do not edit by hand -->
+
+<details>
+<summary><code>yipd --help</code></summary>
+
+```text
+Usage: yipd <config-file> [OPTIONS]
+       yipd --control <URL> --ticket <TICKET> [CONTROLLER OPTIONS]
+       yipd <COMMAND> [OPTIONS]
+
+Commands:
+  status       Display daemon status and summary
+  peers        List connected peers and statistics
+  ticket       Generate or inspect network invitation tickets and QR codes
+  crypto       Inspect active cryptographic session states or trigger rekeying
+  metrics      Display runtime metrics and telemetry
+  top          Real-time ANSI telemetry dashboard
+
+Options:
+  -c, --control <SOCKET>  UNIX domain control socket path
+      --control-default <SOCKET> Control socket unless the config sets control_socket=; yipd runs without it if it cannot be opened
+      --cert <PATH>       Node certificate file, overriding the config's cert= (renewals are saved there)
+      --kem <ALGO>        Post-quantum KEM algorithm: mlkem768, mlkem1024, mlkem512 (default: mlkem768)
+      --mtu <BYTES>       TUN device MTU (576-65535, default: 1400)
+      --metrics-listen <ADDR> Prometheus/OTEL HTTP metrics listen address (e.g. 127.0.0.1:9184)
+      --shards <N|auto>   Worker shards, 1 to 8 (default auto: 1)
+      --crypto-workers <N|auto> Dedicated crypto workers (default: 0)
+      --driver <DRIVER>   I/O engine driver: epoll, uring, xdp
+      --xdp               Enable AF_XDP (XSK) zero-copy kernel bypass
+      --xdp-ifname <DEV>  Underlay network interface for AF_XDP binding
+      --xdp-mode <MODE>   XDP driver mode: auto, generic, native, offload
+      --accept-dns        Resolve mesh names on this host: run the DNS stub and point
+                          systemd-resolved or openresolv at it (dns_mode=auto)
+
+Controller options (yipd --control <URL>; the first start enrols with the ticket,
+later starts reuse the saved enrolment and need no ticket or controller):
+      --ticket <TICKET>   yip-ctrl enrolment ticket (first start only)
+      --state <PATH>      Where the enrolment is kept (default: /etc/yip/<device>.ctrl)
+      --control-ca <PEM>  CA bundle to verify an https:// controller (default: system)
+      --control-insecure  Allow plain http:// to a controller that is not loopback
+      --ca-public <HEX>   Pin a yip-ca key (needed for a CA-backed mesh; repeatable)
+      --control-public <HEX> Pin the controller's network map key (default: from enrolment)
+      --control-allow-unsigned-map Enrol with a controller that does not sign its map
+      --control-require-signed-map Refuse a map no pinned key verifies (default from 0.4.0)
+      --endpoint <IP:PORT> Endpoint to advertise (default: as the controller sees it)
+      --allow-exit        Accept default routes (an exit) from the controller
+      --accept-routes <cidrs> Accept these controller routes outside the mesh pool
+      --accept-split-dns <domains> Let the controller choose nameservers for these domains
+      --device <NAME>, --listen <ADDR>, --name <NAME>
+      --genkey [--kem <ALGO>] Generate fresh X25519 and ML-KEM keys (default: mlkem768)
+      --addr <HEX-KEY>    Derive self-certifying mesh IPv6 address
+      --node-id <HEX-KEY> Derive rendezvous node ID
+  -V, --version           Print version
+  -h, --help              Print help
+```
+
+</details>
+
+<details>
+<summary><code>yipctl --help</code></summary>
+
+```text
+Usage: yipctl <COMMAND> [OPTIONS]
+
+Commands:
+  status    Display daemon status and summary
+  peers     List connected peers and statistics
+  rename    Rename this node's local device DNS label
+  dns       Inspect DNS stub resolver status or query the NameTable
+  mdns      Inspect the mDNS / DNS-SD reflector (not ready yet)
+  config    Inspect active running daemon configuration
+  reload    Reload daemon configuration dynamically from file
+  crypto    Inspect active crypto session states or trigger rekeying
+  xdp       Inspect eBPF XDP telemetry or change the attach mode
+  metrics   Display runtime metrics and telemetry
+  nat       Display this node's NAT type and the probes behind it
+  routes    Display live mesh overlay routing table
+  topology  Display mesh topology graph projection
+  split     Inspect or configure split-tunnel rules
+  top       Real-time ANSI telemetry dashboard
+  ping      Probe round-trip latency to a peer
+  bert      Bit error rate test of the underlay path to a peer
+  trace     Show the hop to a peer and its measured round trip
+  peer      Dynamically add or remove peers
+  ticket    Generate or inspect network onboarding tickets and QR codes
+  fec       Query or configure dynamic Reed-Solomon FEC
+  daita     Query or configure dynamic DAITA traffic defense
+  cert      Display certificate status or trigger manual renewal
+
+Options:
+  -c, --control <SOCKET>    yipd's control socket (default /run/yipd/yip.sock)
+      --server-user <USER>  Also trust a socket this user serves (yipd's own user)
+  -V, --version             Print version
+  -h, --help                Print help
+```
+
+</details>
+
+<details>
+<summary><code>yipctl status --help</code></summary>
+
+```text
+Usage: yipctl status [OPTIONS]
+
+Display status and summary telemetry of the local yipd daemon.
+
+Options:
+  -c, --control <SOCKET>  Path to yipd UNIX control socket
+      --json              Output raw JSON
+  -h, --help              Print help
+```
+
+</details>
+
+<details>
+<summary><code>yipctl peers --help</code></summary>
+
+```text
+Usage: yipctl peers [OPTIONS]
+
+List peers and transport telemetry from the local yipd daemon.
+
+Options:
+  -c, --control <SOCKET>  Path to yipd UNIX control socket
+      --json              Output raw JSON
+  -h, --help              Print help
+```
+
+</details>
+
+<details>
+<summary><code>yipctl rename --help</code></summary>
+
+```text
+Usage: yipctl rename <LABEL> [OPTIONS]
+
+Rename this node's local device DNS label (requires admin role).
+
+Options:
+  -c, --control <SOCKET>  Path to yipd UNIX control socket
+      --json              Output raw JSON
+  -h, --help              Print help
+```
+
+</details>
+
+<details>
+<summary><code>yipctl dns --help</code></summary>
+
+```text
+Usage: yipctl dns <status|lookup <NAME>> [OPTIONS]
+
+Inspect DNS stub resolver status or query the local NameTable.
+
+Subcommands:
+  status                  Show active OS DNS backend, bind address, and split-DNS rules
+  lookup <NAME>           Look up a device label or FQDN in the daemon NameTable
+
+Options:
+  -c, --control <SOCKET>  Path to yipd UNIX control socket
+      --json              Output raw JSON
+  -h, --help              Print help
+```
+
+</details>
+
+<details>
+<summary><code>yipctl mdns --help</code></summary>
+
+```text
+Usage: yipctl mdns <status> [OPTIONS]
+
+Inspect the mDNS / DNS-SD mesh reflector. It is not ready yet and can't be switched on.
+
+Subcommands:
+  status                  Show mDNS allowlist, bound LAN interfaces, and reflected services
+
+Options:
+  -c, --control <SOCKET>  Path to yipd UNIX control socket
+      --json              Output raw JSON
+  -h, --help              Print help
+```
+
+</details>
+
+<details>
+<summary><code>yipctl config --help</code></summary>
+
+```text
+Usage: yipctl config [get] [OPTIONS]
+
+Inspect active running daemon configuration.
+
+Options:
+  -c, --control <SOCKET>  Path to yipd UNIX control socket
+      --json              Output raw JSON
+  -h, --help              Print help
+```
+
+</details>
+
+<details>
+<summary><code>yipctl reload --help</code></summary>
+
+```text
+Usage: yipctl reload [CONFIG_FILE] [OPTIONS]
+
+Dynamically reload daemon configuration from disk without network downtime.
+
+Options:
+  -c, --control <SOCKET>  Path to yipd UNIX control socket
+      --json              Output raw JSON
+  -h, --help              Print help
+```
+
+</details>
+
+<details>
+<summary><code>yipctl crypto --help</code></summary>
+
+```text
+Usage: yipctl crypto <status|rekey> [ARGS] [OPTIONS]
+
+Inspect active cryptographic session states or trigger on-demand rekeying.
+
+Commands:
+  status [PEER]  Display session epoch, handshake params, and replay floors
+  rekey <PEER>   Trigger immediate on-demand session rekeying
+
+Options:
+  -c, --control <SOCKET>  Path to yipd UNIX control socket
+      --json              Output raw JSON
+  -h, --help              Print help
+```
+
+</details>
+
+<details>
+<summary><code>yipctl xdp --help</code></summary>
+
+```text
+Usage: yipctl xdp <status|set> [OPTIONS]
+
+Inspect eBPF XDP zero-copy telemetry or change the attach mode.
+
+Commands:
+  status                       Query XDP driver mode, ring drops, and telemetry
+  set [--mode <M>] [M]         Set XDP attachment mode (auto, generic, native; offload is refused)
+
+Options:
+  -c, --control <SOCKET>  Path to yipd UNIX control socket
+  -m, --mode <MODE>       XDP attachment mode (auto, generic, native; offload is refused)
+      --json              Output raw JSON
+  -h, --help              Print help
+```
+
+</details>
+
+<details>
+<summary><code>yipctl metrics --help</code></summary>
+
+```text
+Usage: yipctl metrics [OPTIONS]
+
+Display system, transport, crypto, and peer metrics.
+
+Options:
+  -c, --control <SOCKET>  Path to yipd UNIX control socket
+      --json              Output raw JSON
+  -h, --help              Print help
+```
+
+</details>
+
+<details>
+<summary><code>yipctl nat --help</code></summary>
+
+```text
+Usage: yipctl nat [OPTIONS]
+
+Display this node's NAT type (RFC 4787 mapping and filtering), found by
+probing the primary UDP relay, and every probe the classification rests on.
+
+Options:
+  -c, --control <SOCKET>  Path to yipd UNIX control socket
+      --json              Output raw JSON
+  -h, --help              Print help
+```
+
+</details>
+
+<details>
+<summary><code>yipctl routes --help</code></summary>
+
+```text
+Usage: yipctl routes [OPTIONS]
+
+Display the live mesh overlay routing table and next-hop metrics.
+
+Options:
+  -c, --control <SOCKET>  Path to yipd UNIX control socket
+      --json              Output raw JSON
+  -h, --help              Print help
+```
+
+</details>
+
+<details>
+<summary><code>yipctl topology --help</code></summary>
+
+```text
+Usage: yipctl topology [OPTIONS]
+
+Display the interactive mesh topology graph with nodes and link categories.
+
+Options:
+  -c, --control <SOCKET>  Path to yipd UNIX control socket
+      --json              Output raw JSON
+  -h, --help              Print help
+```
+
+</details>
+
+<details>
+<summary><code>yipctl split --help</code></summary>
+
+```text
+Usage: yipctl split <status|set> [OPTIONS]
+
+Inspect or tune split-tunnel rules. Traffic they keep out of the tunnel is dropped.
+
+Commands:
+  status                               Query split-tunnel policy & telemetry
+  set [--enable|--disable] [--mode M]  Update the rules & subnets
+
+Options:
+  -c, --control <SOCKET>          Path to yipd UNIX control socket
+      --enable                    Enable split-tunnel policy enforcement
+      --disable                   Disable split-tunnel policy enforcement
+  -m, --mode <MODE>               Policy mode (exclude, include)
+      --cidrs <C1,C2,...>         Comma-separated subnets (e.g. 10.0.0.0/8)
+      --domains <D1,D2,...>       Domain rules: not supported, refused
+      --apps <A1,A2,...>          Application rules: not supported, refused
+      --json                      Output raw JSON
+  -h, --help                      Print help
+```
+
+</details>
+
+<details>
+<summary><code>yipctl top --help</code></summary>
+
+```text
+Usage: yipctl top [OPTIONS]
+
+Real-time terminal dashboard of daemon throughput, loss & FEC recovery.
+
+Options:
+  -c, --control <SOCKET>   Path to yipd UNIX control socket
+  -i, --interval <MILLIS>  Refresh interval in milliseconds [default: 500]
+  -h, --help               Print help
+```
+
+</details>
+
+<details>
+<summary><code>yipctl ping --help</code></summary>
+
+```text
+Usage: yipctl ping <PEER> [OPTIONS]
+
+Send echo probes to a mesh peer over its encrypted session and time the replies.
+Probes go one every 200 ms; a peer without a session is not probed.
+Exit status: 0 if at least one reply came back; 1 if none did, or on any error.
+
+Options:
+  -c, --control <SOCKET>  Path to yipd UNIX control socket
+  -n, --count <COUNT>     Number of probes to transmit, 1 to 20 [default: 4]
+  -W, --timeout <MILLIS>  Probe response timeout in milliseconds, up to 10000 [default: 2000]
+      --json              Output raw JSON
+  -h, --help              Print help
+```
+
+</details>
+
+<details>
+<summary><code>yipctl bert --help</code></summary>
+
+```text
+Usage: yipctl bert <PEER> [OPTIONS]
+       yipctl bert --stop [ID]
+
+Bit error rate test of the underlay path to a peer: send it a PRBS test
+stream outside the tunnel and print the errors it counted. The peer must
+allow it (bert_allow=true) and may lower the rate and duration. The test
+stream competes with other traffic on the path. Ctrl-C stops it at both ends;
+if the client is gone (a dropped session, a kill), `--stop` stops it from
+any client, on either node, or it ends by itself at its duration.
+
+Options:
+  -c, --control <SOCKET>    Path to yipd UNIX control socket
+      --pattern <PATTERN>   prbs7, prbs15, prbs23 or prbs31 [default: prbs31]
+      --rate <KBIT/S>       Test payload bit rate [default: 2000]
+      --duration <SECS>     How long to send [default: 10]
+      --size <BYTES>        UDP payload per packet, 64..=1452 [default: 1200]
+      --transport <MODE>    udp0 (zero UDP checksum) or udplite [default: udp0]
+      --stop [ID]           Stop test ID, or the one running, on this node
+      --json                Output raw JSON
+  -h, --help                Print help
+```
+
+</details>
+
+<details>
+<summary><code>yipctl trace --help</code></summary>
+
+```text
+Usage: yipctl trace <PEER> [OPTIONS]
+
+Send one echo probe to a mesh peer and report the hop to it (direct or
+through its relay) with the measured round trip. No session: not probed.
+Exit status: 0 if the peer answered; 1 if it did not, or on any error.
+
+Options:
+  -c, --control <SOCKET>  Path to yipd UNIX control socket
+      --json              Output raw JSON
+  -h, --help              Print help
+```
+
+</details>
+
+<details>
+<summary><code>yipctl peer --help</code></summary>
+
+```text
+Usage: yipctl peer <add|rm> [ARGS] [OPTIONS]
+
+Dynamically manage mesh peers at runtime.
+
+Commands:
+  add <PUBLIC_KEY> [ENDPOINT] [TRANSPORT]  Add peer dynamically
+  rm  <PUBLIC_KEY>                         Remove peer
+
+Options:
+  -c, --control <SOCKET>  Path to yipd UNIX control socket
+      --alias <ALIAS>     Human-readable nickname/alias for peer
+  -h, --help              Print help
+```
+
+</details>
+
+<details>
+<summary><code>yipctl ticket --help</code></summary>
+
+```text
+Usage: yipctl ticket <create|show> [ARGS] [OPTIONS]
+
+Generate or inspect network onboarding tickets and terminal QR codes.
+
+Commands:
+  create [--name <NAME>] [--route-mode <MODE>] [--endpoint <EP>]  Generate new ticket (needs the admin role)
+  show   <TICKET_OR_URI>                                          Display existing ticket
+
+Options:
+  -c, --control <SOCKET>    Path to yipd UNIX control socket
+      --name <NAME>         Network human-readable name
+  -m, --route-mode <MODE>   Label in the ticket (MeshOnly, ExitNode, SplitTunnel);
+                            it changes no routes: an exit is allowed_ips = 0.0.0.0/0, ::/0
+  -e, --endpoint <ADDR>     External endpoint (e.g. 203.0.113.1:51820)
+      --no-qr               Omit rendering terminal QR code
+      --json                Output raw JSON
+  -h, --help                Print help
+```
+
+</details>
+
+<details>
+<summary><code>yipctl fec --help</code></summary>
+
+```text
+Usage: yipctl fec <status|set> [OPTIONS]
+
+Inspect or dynamically tune Reed-Solomon Forward Error Correction (FEC).
+
+Commands:
+  status                               Query FEC recovery telemetry
+  set [--preset P] [--redundancy PCT]  Set the preset & redundancy ratio
+
+Options:
+  -c, --control <SOCKET>    Path to yipd UNIX control socket
+  -p, --preset <PRESET>     Preset (off, low, adaptive, hostile, custom)
+                            off: no parity and no copies; lost packets are still resent
+  -r, --redundancy <PCT>    Redundancy percentage (0..100)
+      --json                Output raw JSON
+  -h, --help                Print help
+```
+
+</details>
+
+<details>
+<summary><code>yipctl daita --help</code></summary>
+
+```text
+Usage: yipctl daita <status|set> [OPTIONS]
+
+Inspect or dynamically tune DAITA traffic analysis defenses.
+
+Commands:
+  status                               Query padding & decoy burst telemetry
+  set [--preset P] [--buckets B1,B2]   Update quantization & cover bursts
+
+Options:
+  -c, --control <SOCKET>          Path to yipd UNIX control socket
+  -p, --preset <PRESET>           Preset (off, low, balanced, max, paranoid)
+      --buckets <B1,B2,...>       Quantization buckets in bytes (e.g. 256,512,1024,1420)
+      --cover-interval <MILLIS>   Decoy burst interval in ms (0 to disable)
+      --burst <COUNT>             Decoy burst packet ceiling
+      --jitter <MILLIS>           Maximum egress micro-jitter delay in ms
+      --json                      Output raw JSON
+  -h, --help                      Print help
+```
+
+</details>
+
+<details>
+<summary><code>yip-ctrl --help</code></summary>
+
+```text
+yip-ctrl — self-hosted yip coordination service
+
+Usage:
+  yip-ctrl serve --listen <ip:port> --db <sqlite-path> --admin-token-file <path> [--trusted-proxy <ip,...>]
+      [--netmap-signing-key <path> (default <db>.netmap-key)] [--netmap-previous-key <path>] [--netmap-new-key]
+      [--relay-signing-key <path> [--relay-dwell-secs 50] [--relay-hydrate-timeout-secs 60]
+      [--relay-max-moves 50] [--relay-unhealthy-hold-secs 600]]
+  yip-ctrl mesh create --db <sqlite-path> --name <name> [--ipv4-cidr 10.42.0.0/16] [--ipv6-cidr <cidr>] [--ca-addr <ip:port>] [--ca-public <hex64>]
+  yip-ctrl ticket create --db <sqlite-path> --mesh <mesh_id> [--max-uses 1] [--ttl-secs 3600] [--bootstrap-token <hex>]
+```
+
+</details>
+
+<!-- END AUTO-GENERATED -->
+
+### `yip-rendezvous`: TLS, decoy and REALITY options
+
+These need `--listen-tcp <addr>`. The options for signed networks are under [pulling roots from `yip-ctrl`](#yip-rendezvous-pulling-roots-from-yip-ctrl), and a full REALITY example is [Scenario C](#scenario-c-censorship-circumvention-transport-reality--utls--daita).
+
+| Option | Default | Effect |
+| :--- | :--- | :--- |
+| `--tls-cert <path>`, `--tls-key <path>` | *None* | The TLS listener's certificate and key. Optional with `--reality-dest`, which forges a certificate per server name. |
+| `--decoy <addr>` | *None* | Where connections that are not from a yip node are passed on to. `--reality-dest` replaces it when both are given. |
+| `--reality-dest <host:port>` | *None* | The real site that unauthenticated connections are spliced to; turns REALITY on. |
+| `--reality-private-key <hex64>` | *None* | The relay's REALITY key. Clients put the public half in `pbk=`. |
+| `--reality-short-id <hex16>` | *None* (repeatable) | Accepted client ids (`sid=`). |
+| `--reality-server-name <name>` | *None* (repeatable) | Accepted server names (`sni=`). |
+| `--reality-cert-refresh-secs <secs>` | `3600` | How often the real site's certificate is fetched again. |
+| `--reality-cert-max-stale-secs <secs>` | `21600` | How long the last one is still used when fetching fails. After that, connections for that name are only spliced to the real site. |
+| `--reality-replay-max-bucket <n>` | `16384` | Size limit of the replay filter's buckets. |
+| `--reality-max-inflight <n>` | `1024` | Connections handled at the same time. |
+
+### Environment variables
+
+Tuning knobs that have no config key. Unset is right for almost everyone.
+
+| Variable | Read by | Effect |
+| :--- | :--- | :--- |
+| `YIP_USE_URING=1`, `YIP_URING_BUSYPOLL=1` | `yipd` | The io_uring driver, and busy polling in it (one shard only; `driver=uring` selects it in the config). |
+| `YIP_URING_SQPOLL` (any value) | `yipd` | Lets a kernel thread submit the io_uring driver's requests. Falls back to a normal ring if the kernel refuses. |
+| `YIP_MIN_BUSY_POLL_US`, `YIP_MAX_BUSY_POLL_US` | `yipd` | Range of the self-tuning busy poll of the sharded loop, in microseconds (default 10 and 200). |
+| `YIP_BUSY_POLL_US` | `yipd` | A fixed busy poll instead of that range. |
+| `YIP_EGRESS_POOL=1`, `YIP_EGRESS_POOL_SIZE` | `yipd` | Extra sending sockets per shard: see [Interface & Kernel Driver](#interface--kernel-driver-interface). |
+| `YIP_CTRL_ADMIN_TOKEN` | `yip-ctrl` | The admin token (at least 16 characters), if neither `--admin-token-file` nor `--admin-token` is given. Prefer the file: other processes of the same user can read the environment. |
+
+The AF_XDP variables are under [AF_XDP data path](#af_xdp-data-path-driverxdp), the handshake cookie ones under [Handshake cookies](#handshake-cookies-environment).
+
+---
+
+## 7. Troubleshooting Common Failures
 
 ### 1. `PermissionDenied` when binding port 443
 - **Cause**: Unprivileged process attempting to bind a network port below 1024.
-- **Remediation**: Grant `CAP_NET_BIND_SERVICE`. When `listen` is absent or has no port, `yipd` already falls back to port 8443 with a warning; a port set explicitly (`listen=0.0.0.0:443`) never falls back:
+- **Remediation**: Grant `CAP_NET_BIND_SERVICE`. The packaged services have it; a unit of your own, or a binary run as another user, may not. When `listen` is absent or has no port, `yipd` already falls back to port 8443 with a warning; a port set explicitly (`listen=0.0.0.0:443`) never falls back:
   ```sh
   sudo setcap cap_net_bind_service+ep /usr/local/bin/yipd
   ```
@@ -1564,6 +2147,6 @@ restores the nonces with it.
 ## Related Documentation
 
 - [01-getting-started.md](01-getting-started.md): Comprehensive installation and first tunnel guide.
-- [architecture.md](architecture.md): Internal datapath design, cryptographic state machines, and FEC mathematics.
-- [user-guide.md](user-guide.md): End-user operational guide and command recipes.
-- [testing-and-benchmarking.md](testing-and-benchmarking.md): Latency and loss recovery validation.
+- [03-architecture.md](03-architecture.md): Internal datapath design, cryptographic state machines, and FEC mathematics.
+- [06-troubleshooting.md](06-troubleshooting.md): Diagnostic runbook and what each `yipctl` command reports.
+- [05-benchmarking-and-performance.md](05-benchmarking-and-performance.md): Latency and loss recovery validation.

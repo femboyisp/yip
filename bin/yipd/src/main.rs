@@ -61,7 +61,7 @@ fn write_daemon_usage(out: &mut dyn std::io::Write) -> std::io::Result<()> {
     writeln!(out, "      --metrics-listen <ADDR> Prometheus/OTEL HTTP metrics listen address (e.g. 127.0.0.1:9184)")?;
     writeln!(
         out,
-        "      --shards <N|auto>   Worker shards for multi-core scaling (default: 1)"
+        "      --shards <N|auto>   Worker shards, 1 to 8 (default auto: 1)"
     )?;
     writeln!(
         out,
@@ -135,7 +135,7 @@ fn write_daemon_usage(out: &mut dyn std::io::Write) -> std::io::Result<()> {
     )?;
     writeln!(
         out,
-        "      --allow-exit        Accept default routes from the controller (not installed yet, #573)"
+        "      --allow-exit        Accept default routes (an exit) from the controller"
     )?;
     writeln!(
         out,
@@ -1869,9 +1869,7 @@ pub(crate) fn parse_daemon_flags(
                 )
             })?;
             let n = if sstr.eq_ignore_ascii_case("auto") {
-                std::thread::available_parallelism()
-                    .map(|p| p.get().min(8))
-                    .unwrap_or(1)
+                config::AUTO_SHARDS
             } else {
                 let parsed: usize = sstr.parse().map_err(|_| {
                     std::io::Error::new(
@@ -3639,6 +3637,10 @@ mod tests {
         assert_eq!(overrides.xdp, Some(true));
         assert_eq!(overrides.xdp_ifname.as_deref(), Some("eth0"));
         assert_eq!(overrides.xdp_mode.as_deref(), Some("native"));
+
+        let auto = vec!["--shards".to_string(), "auto".to_string()];
+        let auto = parse_daemon_flags(&mut auto.into_iter()).unwrap();
+        assert_eq!(auto.shards, Some(1));
 
         // When --driver epoll follows --xdp, it should reset xdp to false
         let args_reset = vec![
