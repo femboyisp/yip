@@ -65,7 +65,7 @@
     <rect x="24.00" y="74.00" width="992.00" height="120.00" rx="8.00" fill="url(#grad-control-card)" stroke="#6ea8fe" stroke-width="1.20" stroke-opacity="0.70" />
     <rect x="36.00" y="84.00" width="124.00" height="18.00" rx="4.00" fill="#141414" stroke="#6ea8fe" stroke-width="1.00" />
     <text x="98.00" y="97.00" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="700" fill="#6ea8fe" text-anchor="middle">CONTROL PLANE</text>
-    <text x="172.00" y="97.00" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11" fill="#b8b8b8">Session keys, certificate admission &amp; peer discovery</text>
+    <text x="172.00" y="97.00" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11" fill="#b8b8b8">Session keys, certificate admission, peer discovery; yip-ctrl for tickets and a signed network map (optional)</text>
     <rect x="36.00" y="106.00" width="312.00" height="76.00" rx="6.00" fill="#050505" stroke="#2e2e2e" stroke-width="1.00" />
     <text x="48.00" y="123.00" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12" font-weight="700" fill="#ededed">PQ Hybrid Handshake &amp; KDF</text>
     <text x="48.00" y="139.00" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10.5" fill="#b8b8b8">• ML-KEM-768 (default; 512/1024) + X25519</text>
@@ -177,7 +177,7 @@
     <text x="554.00" y="618.00" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10.5" fill="#b8b8b8">• quic: HTTP/3 datagrams; tls: BoringSSL TLS 1.3</text>
     <rect x="544.00" y="634.00" width="460.00" height="32.00" rx="6.00" fill="#141414" stroke="#ef4444" stroke-width="1.20" />
     <path d="M 564.00,644.00 L 570.00,642.00 L 576.00,644.00 L 576.00,650.00 C 576.00,655.00 570.00,658.00 570.00,658.00 C 570.00,658.00 564.00,655.00 564.00,650.00 Z" fill="#ef4444" />
-    <text x="784.00" y="654.00" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="700" fill="#ef4444" text-anchor="middle">4-ENGINE DPI ORACLE • CI, stock rules, raw mode with obf_psk</text>
+    <text x="784.00" y="654.00" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="700" fill="#ef4444" text-anchor="middle">5-ENGINE DPI ORACLE • CI, stock rules, all four modes</text>
   </g>
   <!-- Footer Bar -->
   <g id="footer">

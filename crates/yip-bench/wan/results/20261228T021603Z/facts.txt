@@ -1,0 +1,46 @@
+host sysctl=net.core.rmem_max=67108864,net.core.wmem_max=67108864,net.core.netdev_max_backlog=10000,net.ipv4.tcp_rmem=4096:131072:67108864,net.ipv4.tcp_wmem=4096:65536:67108864,net.core.default_qdisc=fq
+host_a instance=c7i.2xlarge cpu="Intel(R) Xeon(R) Platinum 8488C" vcpus=8 kernel=7.0.0-1021-aws os="Ubuntu 24.04.5 LTS" cc=cubic qdisc=fq iperf3=3.16
+host_b instance=c7i.2xlarge cpu="Intel(R) Xeon(R) Platinum 8488C" vcpus=8 kernel=7.0.0-1021-aws os="Ubuntu 24.04.5 LTS" cc=cubic qdisc=fq iperf3=3.16
+path rtt_ms=54.925
+run dur_s=12 udp_dur_s=10 udp_rate=unlimited udp_streams=4 ping_count=200 ping_interval_s=0.02 repeats=3 loss_steps=0 1 3 5 10 burst_steps=1 3 5 burst_len=4
+loss_A kernel=7.0.0-1021-aws nic_driver=ena rx_offload_defaults=generic-receive-offload=on,rx-gro-list=off,rx-udp-gro-forwarding=off,rx-gro-hw=off,large-receive-offload=off instance=c7i.2xlarge
+loss_B kernel=7.0.0-1021-aws nic_driver=ena rx_offload_defaults=generic-receive-offload=on,rx-gro-list=off,rx-udp-gro-forwarding=off,rx-gro-hw=off,large-receive-offload=off instance=c7i.2xlarge
+loss placement=receiver-ingress-ifb rx_offloads=off-for-every-loss-step dirs=both netem_limit=100000 probe=20000x4000pps fill_s=5 harness_sha=fc0fee17c49068ec3c84c01f525a3d060c476f89
+baseline path=direct-no-tunnel
+baseline status=measured
+yip version=yipd 0.2.1 mtu=1380 config=mtu=1380;;
+yip status=measured
+yip-sharded version=yipd 0.2.1 mtu=1380 config=mtu=1380;shards=4;;
+yip-sharded status=measured
+yip-obf version=yipd 0.2.1 mtu=1380 config=mtu=1380;obf_psk=<redacted>;;
+yip-obf status=measured
+yip-quic version=yipd 0.2.1 mtu=1380 config=mtu=1380;transport=quic;;
+yip-quic status=measured
+yip-uring version=yipd 0.2.1 mtu=1380 config=mtu=1380;driver=uring;;
+yip-uring status=measured
+wireguard mtu=1380
+wireguard version=kernel-7.0.0-1021-aws
+wireguard status=measured
+wireguard-go mtu=1380
+wireguard-go version=wireguard-go v0.0.20250522
+wireguard-go status=measured
+amneziawg mtu=1380
+amneziawg version=amneziawg-go 0.0.20230223 params=jc4,jmin40,jmax70,s1=15,s2=20
+amneziawg status=measured
+openvpn version=OpenVPN 2.6.19 mtu=1380 cipher=AES-256-GCM mode=p2p-tls-peer-fingerprint dco=off-userspace(disable-dco),read-back-tun
+openvpn status=measured
+n2n version=1.3.1~svn3789-7 mtu=1380
+n2n status=measured
+zerotier version=1.16.2 mtu=2800 path=direct
+zerotier status=measured
+tailscale version=1.106.6 mtu=1280 path=direct
+tailscale status=measured
+netbird version=0.86.0 mtu=1280 path=P2P
+netbird status=measured
+nebula version=Version: 1.12.0 mtu=1380
+nebula status=measured
+openziti version=v2.0.9 tunneler=v1.22.1 path=via-edge-router-on-A icmp=not-carried
+openziti status=measured
+openziti rtt=tcp-echo-no-icmp
+netmaker version=Error: unknown flag: --version mtu=1420
+netmaker status=measured

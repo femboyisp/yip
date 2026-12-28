@@ -162,6 +162,8 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Build
         run: cargo build --workspace
+      - name: Command reference in the docs matches the programs
+        run: python3 scripts/generate-cli-reference.py --check
       # The SIMD kernel tests skip a kernel the CPU lacks; show which ones ran.
       - name: CPU features for the SIMD kernel tests
         run: |

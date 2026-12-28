@@ -333,6 +333,34 @@ fn every_key_in_the_docs_config_blocks_is_one_yipd_reads() {
     assert!(refused.is_empty(), "{}", refused.join("\n"));
 }
 
+/// `listen=0.0.0.0:443` is in every guide, and an explicit port has no
+/// fallback: without this capability the service stops at start.
+#[test]
+fn the_shipped_services_may_bind_ports_below_1024() {
+    let read = |path: &str| std::fs::read_to_string(repo_root().join(path)).unwrap();
+
+    let unit = read("contrib/systemd/yipd.service");
+    for set in ["CapabilityBoundingSet=", "AmbientCapabilities="] {
+        let caps = unit.lines().find_map(|l| l.strip_prefix(set)).unwrap();
+        let granted = caps.split(' ').any(|c| c == "CAP_NET_BIND_SERVICE");
+        assert!(granted, "{set}{caps}");
+    }
+
+    let module = read("nix/module.nix");
+    for set in ["CapabilityBoundingSet = [", "AmbientCapabilities = ["] {
+        // The module's first such list is yipd's, the next yip-rendezvous's.
+        let list = module.split_once(set).unwrap().1.split_once(']').unwrap().0;
+        assert!(list.contains("\"CAP_NET_BIND_SERVICE\""), "{set}{list}");
+    }
+
+    let openrc = read("contrib/openrc/yipd");
+    let caps = openrc
+        .lines()
+        .find_map(|l| l.strip_prefix("capabilities="))
+        .unwrap();
+    assert!(caps.contains("^cap_net_bind_service"), "{caps}");
+}
+
 #[test]
 fn the_scan_catches_a_dead_key() {
     // The checks above only mean something if a dead key in a heredoc or

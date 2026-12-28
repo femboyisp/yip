@@ -4,7 +4,7 @@ This document is the authoritative technical reference for the internal systems 
 
 For deployment options and quick start tutorials, see [01-getting-started.md](01-getting-started.md).
 For configuration directives and runtime flags, see [02-configuration.md](02-configuration.md).
-For automated benchmarks, performance analysis, and tuning, see [testing-and-benchmarking.md](testing-and-benchmarking.md).
+For automated benchmarks, performance analysis, and tuning, see [05-benchmarking-and-performance.md](05-benchmarking-and-performance.md).
 
 ---
 
@@ -45,8 +45,8 @@ For automated benchmarks, performance analysis, and tuning, see [testing-and-ben
     - [Ring Mechanics & Zero-Copy Descriptors](#ring-mechanics--zero-copy-descriptors)
 - [6. Wire Protocol Framing & Anti-DPI Defense](#6-wire-protocol-framing--anti-dpi-defense)
   - [Wire Protocol Framing Diagram](#wire-protocol-framing-diagram)
-  - [Frame Layout & Header Bitfields](#frame-layout--header-bitfields)
-  - [Keyed Header Protection (ChaCha20 / SipHash-CTR Keystream Mask)](#keyed-header-protection-chacha20--siphash-ctr-keystream-mask)
+  - [Frame Layout & Header Fields](#frame-layout--header-fields)
+  - [Keyed Header Protection (SipHash-CTR Keystream Mask)](#keyed-header-protection-siphash-ctr-keystream-mask)
   - [SipHash-1-3 64-Bit Coverage Authentication Tag](#siphash-1-3-64-bit-coverage-authentication-tag)
   - [Zero Magic Bytes & Uniform Entropy Guarantees](#zero-magic-bytes--uniform-entropy-guarantees)
 - [7. End-to-End Packet Processing Lifecycles](#7-end-to-end-packet-processing-lifecycles)
@@ -76,7 +76,7 @@ For automated benchmarks, performance analysis, and tuning, see [testing-and-ben
 
 `yip` is engineered from first principles as an ultra-low latency, high-throughput, quantum-resistant overlay network daemon. The design is governed by three foundational axioms:
 
-1. **Latency Over Raw Bandwidth**: Traditional tunnels accept scheduling delays and ring buffer bloat to maximize bulk TCP throughput. `yip` treats jitter and packet delivery delay as its primary metrics. Cryptography operations consume under 2 µs per packet; kernel context switching, lock contention, and socket queue latency are the true bottlenecks.
+1. **Latency Over Raw Bandwidth**: Traditional tunnels accept scheduling delays and ring buffer bloat to maximize bulk TCP throughput. `yip` treats jitter and packet delivery delay as its primary metrics. Sealing a 1300-byte packet takes about 634 ns (`crates/yip-bench/RESULTS.md`, "Fast AEAD"); kernel context switching, lock contention, and socket queue latency are the true bottlenecks.
 2. **Zero Allocation on the Fast Path**: Once initialized, the data plane executes without dynamic heap allocations (`malloc`/`free`) during packet forwarding. Memory buffers, descriptor rings, and network envelopes are pre-allocated at startup and recycled deterministically.
 3. **Strict Separation of Concerns**: Control signaling and state negotiations are decoupled from packet switching. Control events execute asynchronously out-of-band, ensuring that rekey handshakes, discovery pings, or NAT updates cannot stall high-rate data packet flows.
 
@@ -128,7 +128,7 @@ The `yip` codebase is organized into modular Rust crates with strict interface b
 | [`crates/yip-io`](../crates/yip-io) | Vectorized `recvmmsg`/`sendmmsg`, GSO batching, `io_uring` driver, opt-in AF_XDP driver, lock-free SPSC rings. | Contains `unsafe` (syscalls, rings); not externally audited |
 | [`crates/yip-rendezvous`](../crates/yip-rendezvous) | Rendezvous and relay control protocol: node-id derivation, wire `Message` codec, server state machine, NAT classification probes (`Reflect`/`Reflected`) and signed NAT observations (`NatObs`). | `#![forbid(unsafe_code)]` |
 | [`crates/yip-dns`](../crates/yip-dns) | Zero-I/O DNS wire codec and split-DNS query router. | `#![forbid(unsafe_code)]` |
-| [`crates/yip-obf`](../crates/yip-obf) | Steganographic framing, SipHash-CTR masking, DAITA length quantization, and stochastic cover bursts. | `#![forbid(unsafe_code)]` |
+| [`crates/yip-obf`](../crates/yip-obf) | Obfuscation envelope (SipHash-CTR masking), DAITA length quantization, and stochastic cover bursts. | `#![forbid(unsafe_code)]` |
 | [`crates/yip-utls`](../crates/yip-utls) | TLS 1.3 Chrome ClientHello mimicry, ML-KEM-768 hybrid KEX, and REALITY active-probe camouflage. | `#![forbid(unsafe_code)]` |
 | [`bin/yipd`](../bin/yipd) | Core routing daemon, CLI management, configuration parsing, multi-core worker thread sharding. | Application |
 | [`bin/yip-ca`](../bin/yip-ca) | Threshold (RFC 9591 FROST) & offline root CA daemon, ROAST consensus engine, and client enrollment CLI. | Application |
@@ -143,10 +143,11 @@ The `yip` codebase is organized into modular Rust crates with strict interface b
 
 ### Node Identity Foundation
 
-Every node participating in a `yip` mesh network possesses an immutable identity keypair:
-- **Long-Term Signing Identity**: Standard Ed25519 (256-bit Edwards-curve Digital Signature Algorithm).
-- **Diffie-Hellman Key Agreement**: Curve25519 (X25519), derived directly or converted via birationally equivalent Edwards-to-Montgomery coordinate mapping ($u = (1 + y) / (1 - y)$).
-- **Public Identity Representation**: A 32-byte raw public key, base64-encoded in configuration files.
+Every node participating in a `yip` mesh network possesses a static identity keypair, and up to two more keys:
+- **Identity (`local_private`, `local_public`)**: A static X25519 key pair. The public key is the node's identity: the Noise handshake authenticates it, and the node's IPv6 address and rendezvous id are hashes of it.
+- **Post-Quantum Key (`local_pq_seed`)**: A 64-byte seed for the node's static ML-KEM key pair. Peers get the public half from `pq_public_key` or from the node's certificate.
+- **Record Signing (`member_sign_private`)**: In a mesh with certificates, a separate Ed25519 key that signs the node's own membership records. The certificate binds its public half to the X25519 key.
+- **Representation**: Keys are written in hex in configuration files (64 characters for a 32-byte key).
 
 Nodes prove authorization via signed certificates issued by a private root CA (`yip-ca`). Certificates bind node identity keys, mesh roles, and validity epochs without requiring centralized phone-home databases.
 
@@ -181,7 +182,7 @@ Split: (CipherState_Tx, CipherState_Rx)
 #### Post-Quantum Zero-Round-Trip Design
 
 To achieve post-quantum confidentiality without requiring multi-round key exchange or out-of-band pre-handshakes, the Initiator encapsulates against the Responder's known static ML-KEM encapsulation key (`ek_B`) directly in Message 1 (`skem` token). The resulting ML-KEM ciphertext `ct` is transmitted inside Message 1 immediately following the encrypted static key:
-- **Zero Round-Trip Penalty**: Full classical and post-quantum forward secrecy established in a single RTT ($1.0 \times \text{RTT}$).
+- **Zero Round-Trip Penalty**: Classical forward secrecy and post-quantum confidentiality in a single RTT ($1.0 \times \text{RTT}$). The ML-KEM key is long-lived, so there is no post-quantum forward secrecy ([guarantee 2](04-security-and-threat-model.md#7-formal-threat-model--security-boundaries)).
 - **FIPS 203 §7.2 Compliance**: The responder's encapsulation key is modulus-checked ($c_i < 3329$) before encapsulation; a tampered ciphertext gets ML-KEM's implicit rejection (IND-CCA2).
 - **Configurable Parameter Sets**: Defaults to `mlkem768` (NIST Category 3, 128-bit quantum security margin), with full support for `mlkem1024` (NIST Category 5) and `mlkem512` (NIST Category 1).
 
@@ -337,7 +338,7 @@ Self-certifying addresses eliminate entire classes of overlay network attacks:
 
 In multi-threaded deployments, incoming TUN packets must be directed to the worker core owning the peer's session without inter-thread locks.
 
-Because octets `[1..9]` of the IPv6 address represent the first 8 bytes of the BLAKE3 digest, hashing these octets directly yields the identical shard index as hashing the peer's public key (see [`bin/yipd/src/sharding.rs`](../bin/yipd/src/sharding.rs)):
+Because octets `[1..9]` of the IPv6 address represent the first 8 bytes of the BLAKE3 digest, reducing these octets modulo the shard count yields the same shard index whether it starts from the address or from the peer's public key (see [`bin/yipd/src/sharding.rs`](../bin/yipd/src/sharding.rs)):
 
 ```rust
 pub fn shard_for_addr(addr: Ipv6Addr, num_shards: usize) -> usize {
@@ -354,7 +355,7 @@ pub fn shard_for_addr(addr: Ipv6Addr, num_shards: usize) -> usize {
 }
 ```
 
-This alignment ensures that outbound packets routed by destination IPv6 address land on the core owning the session without cross-core cache line bouncing.
+This gives each peer one shard of its own (`shard_for_pubkey`). Packets read from the TUN device are spread by their [flow hash](#symmetric-flow-hashing--strict-fifo-ordering) instead, and use this function only when they carry no IPv4 or IPv6 flow that can be parsed.
 
 ---
 
@@ -364,7 +365,7 @@ This alignment ensures that outbound packets routed by destination IPv6 address 
 
 `yip` uses the Linux kernel's multi-queue TUN subsystem (`IFF_MULTI_QUEUE`) implemented in [`crates/yip-device`](../crates/yip-device).
 
-Instead of funneling all virtual interface traffic through a single file descriptor and contending on a kernel spinlock, `yipd` creates $N$ independent queues matching the number of worker shards ($N = \text{cores}$). Each worker core thread opens and services its own exclusive TUN file descriptor.
+Instead of funneling all virtual interface traffic through a single file descriptor and contending on a kernel spinlock, `yipd` creates $N$ independent queues matching the number of worker shards ($N$ = `shards`: 1 by default, at most 8). Each worker core thread opens and services its own exclusive TUN file descriptor.
 
 ```
 +-------------------------------------------------------------------------------+
@@ -388,8 +389,8 @@ Inter-thread cross-shard communication (e.g., when a packet ingress from network
 
 For $N$ worker shards, `yipd` instantiates an $N \times (N - 1)$ matrix of SPSC queues:
 - **Zero Mutex Contention**: Producers write exclusively using atomic release semantics; consumers read using atomic acquire semantics.
-- **Bounded Heap Consumption**: Queue capacities are static powers of two (e.g., $C = 2048$).
-- **Batch Drain Primitives**: Workers harvest messages in bursts (up to 64 datagrams per loop) to amortize atomic synchronization overhead.
+- **Bounded Heap Consumption**: Queue capacities are static powers of two ($C = 8192$ between worker shards).
+- **Batch Drain Primitives**: Workers harvest messages in bursts (up to 128 messages per ring and loop) to amortize atomic synchronization overhead.
 
 ### Cache-Line Padding & False-Sharing Prevention
 
@@ -409,7 +410,7 @@ struct RingBuffer<T, const CAP: usize> {
 }
 ```
 
-In addition, each producer and consumer retains a thread-local cached counterpart (`cached_tail: Cell<usize>` and `cached_head: Cell<usize>`). The producer checks its cached tail before issuing an atomic load across the inter-core interconnect, reducing memory bus traffic by over 90% during sustained bursts.
+In addition, each producer and consumer retains a thread-local cached counterpart (`cached_tail: Cell<usize>` and `cached_head: Cell<usize>`). The producer checks its cached tail before issuing an atomic load across the inter-core interconnect, so most pushes and pops touch only the core's own cache lines.
 
 ### Symmetric Flow Hashing & Strict FIFO Ordering
 
@@ -493,7 +494,7 @@ The crypto worker pool is configured in `yipd.conf` or overridden via CLI flags.
 ```ini
 # /etc/yip/yipd.conf
 
-# Number of dedicated crypto worker threads (0 = inline synchronous crypto, >0 = parallel pool, "auto" = logical core count)
+# Number of dedicated crypto worker threads (0 = inline synchronous crypto, >0 = parallel pool, "auto" = half the CPUs, at most 4; 0 with one or two CPUs)
 crypto_workers = 0
 
 # Legacy alias
@@ -502,11 +503,11 @@ crypto_workers = 0
 
 Command-line override:
 ```bash
-# Parallel crypto workers, one per logical core (measured slower; see the note above)
-yipd --crypto-workers auto /etc/yip/yipd.conf
+# Half the CPUs, at most 4 (measured slower; see the note above)
+yipd /etc/yip/yipd.conf --crypto-workers auto
 
 # Explicit worker count
-yipd --crypto-workers 4 /etc/yip/yipd.conf
+yipd /etc/yip/yipd.conf --crypto-workers 4
 ```
 
 ---
@@ -515,7 +516,7 @@ yipd --crypto-workers 4 /etc/yip/yipd.conf
 
 > [!IMPORTANT]
 > **Universal Compatibility First: You Do NOT Need AF_XDP**
-> `yip` does not require `AF_XDP`, eBPF or special NICs. The `AF_XDP` data path is opt-in (`driver=xdp`, #537); in copy mode it is expected to be slower than the kernel socket. The **Tier 1 Default Driver** uses standard Linux sockets (`epoll` + GSO/GRO + `recvmmsg`/`sendmmsg`). Measured tunnel throughput is below WireGuard's: in the WAN run, median of 24 runs, yip 214.9 Mbit/s against WireGuard 401.15 Mbit/s (single TCP stream, `crates/yip-bench/wan/results/summary.csv`); the netns head-to-head (`run-netns-wireguard-comp.sh`) is pending: re-run with committed output.
+> `yip` does not require `AF_XDP`, eBPF or special NICs. The `AF_XDP` data path is opt-in (`driver=xdp`, #537); in copy mode it was 6–12% slower on EC2 than the kernel socket with the NIC's default queues and MTU. The **Tier 1 Default Driver** uses standard Linux sockets (`epoll` + GSO/GRO + `recvmmsg`/`sendmmsg`). With one TCP stream over the 0.3.0 WAN run's clean path, yip reached 2,250 Mbit/s and WireGuard 1,513 (`crates/yip-bench/wan/results/20261228T021603Z`); between two network namespaces on one computer, 4 streams reached a median 3.66 Gbit/s through yip (2.26 to 4.65) and 2.45 through WireGuard (`crates/yip-bench/results/netns-wireguard`).
 
 `yip` supports three interchangeable datapath driver backends within [`crates/yip-io`](../crates/yip-io). The protocol logic remains identical across all backends.
 
@@ -525,7 +526,7 @@ yipd --crypto-workers 4 /etc/yip/yipd.conf
 | :--- | :--- | :--- | :--- | :--- | :---: | :--- |
 | **Tier 1 (Default)** | **Vectorized `epoll` + GSO/GRO** | Linux 3.10+ (5.x+ recommended) | None (Generic Linux / VPS) | `CAP_NET_ADMIN` (standard TUN) | See the WAN and netns figures above | **Default production engine.** |
 | **Tier 2** | **`io_uring` Rings** | Linux 5.11+ (6.x+ recommended) | Modern Kernel | `CAP_NET_ADMIN` | Not measured | Asynchronous ring engine; single-shot `recvmsg` receives, runs single-shard. |
-| **Tier 3 (Opt-in, #537)** | **`AF_XDP` (XSK)** | Linux 5.4+ (6.6+ for multi-buffer) | Zero-copy needs a driver with it (on EC2, Amazon's out-of-tree ENA driver); copy mode runs anywhere | `CAP_NET_ADMIN` + `CAP_BPF` | Pending re-measurement (0.3.0 EC2 run) | Opt-in `driver=xdp`: UMEM rings bound per RX queue, with an XDP redirect program; falls back to the kernel UDP socket when setup fails. In copy mode slower than the kernel socket. |
+| **Tier 3 (Opt-in, #537)** | **`AF_XDP` (XSK)** | Linux 5.4+ (6.6+ for multi-buffer) | Zero-copy needs a driver with it (on EC2, Amazon's out-of-tree ENA driver); copy mode runs anywhere | `CAP_NET_ADMIN` + `CAP_BPF` | 3.4 Gbit/s copy, 3.7 zero-copy (4 streams, 1 shard, EC2) | Opt-in `driver=xdp`: UMEM rings bound per RX queue, with an XDP redirect program; falls back to the kernel UDP socket when setup fails. In copy mode slower than the kernel socket. |
 
 ---
 
@@ -556,14 +557,14 @@ The `io_uring` engine ([`crates/yip-io/src/uring.rs`](../crates/yip-io/src/uring
   - `TAG_TUN_RECV`: Virtual interface frame read.
   - `TAG_SEND_SLOT`: Outbound send completion.
   - `TAG_REPROVIDE`: Replenishment of provided buffers.
-- **Adaptive Busy-Polling (`YIP_URING_BUSYPOLL=1`)**: Executes a non-blocking spin loop (`CQ_SPIN_BUDGET = 2_000_000`) polling the completion queue directly from userspace before falling back to blocking wait. This trades spare core cycles to achieve sub-300 µs round-trip latency.
+- **Adaptive Busy-Polling (`YIP_URING_BUSYPOLL=1`)**: Executes a non-blocking spin loop (`CQ_SPIN_BUDGET = 2_000_000`) polling the completion queue directly from userspace before falling back to blocking wait. This trades CPU time for a shorter wait; no latency figure for it is published.
 
 ---
 
 ### Engine 3: AF_XDP (XSK) Zero-Copy Engine
 
 > [!WARNING]
-> **Opt-in (`driver=xdp`, #537).** In copy mode it is expected to be slower than the kernel socket. The `yipd` data path ([`crates/yip-io/src/af_xdp/path.rs`](../crates/yip-io/src/af_xdp/path.rs)) gives each socket a pre-faulted, unlocked UMEM of 4,096 chunks of 4 KiB (16 MiB) and copies each received datagram out of its chunk. The `UmemSlab`, lazy-paging and `mlock` options described below are library primitives used by the `af_xdp_scale` microbenchmark, not by `yipd`.
+> **Opt-in (`driver=xdp`, #537).** In copy mode it was 6–12% slower on EC2 than the kernel socket with the NIC's default queues and MTU. The `yipd` data path ([`crates/yip-io/src/af_xdp/path.rs`](../crates/yip-io/src/af_xdp/path.rs)) gives each socket a pre-faulted, unlocked UMEM of 4,096 chunks of 4 KiB (16 MiB) and copies each received datagram out of its chunk. The `UmemSlab`, lazy-paging and `mlock` options described below are library primitives used by the `af_xdp_scale` microbenchmark, not by `yipd`.
 
 The AF_XDP engine ([`crates/yip-io/src/af_xdp.rs`](../crates/yip-io/src/af_xdp.rs)) bypasses the entire Linux network stack (including `sk_buff` allocation, netfilter, connection tracking, and routing lookup), steering raw Ethernet frames directly into userspace shared memory.
 
@@ -617,7 +618,7 @@ All four rings enforce a power-of-two capacity invariant ($C = 2^k$, default 2,0
 
 $$\text{SlotIndex} = \text{Index} \ \& \ (\text{Capacity} - 1)$$
 
-Memory barriers (`std::sync::atomic::fence`) ensure that descriptor contents are globally visible across the PCIe bus before the updated pointer index is published. Zero memory copies occur between the physical Ethernet wire and the cryptographic pipeline.
+Memory barriers (`std::sync::atomic::fence`) ensure that descriptor contents are visible to the kernel before the updated index is published. In zero-copy mode the NIC reads and writes UMEM directly; in copy mode the kernel copies each frame. Either way `yipd` copies each received datagram out of its chunk (see the note above).
 
 ---
 
@@ -631,68 +632,50 @@ The layout of data plane frames, post-quantum handshake tokens, key ratchet life
 
 ---
 
-### Frame Layout & Header Bitfields
+### Frame Layout & Header Fields
 
-The on-wire data plane datagram layout consists of three primary segments:
+A data datagram without `obf_psk` is one packet-type byte followed by a `yip-wire` frame ([`crates/yip-wire/src/lib.rs`](../crates/yip-wire/src/lib.rs)):
 
-```
- 0                   1                   2                   3
- 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                       Encrypted Header                        |
-|                     (Bytes 0..4 / 32 bits)                    |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                                                               |
-+                    SipHash-1-3 MAC Tag                        +
-|                     (Bytes 4..12 / 64 bits)                   |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                                                               |
-+                 ChaCha20-Poly1305 Ciphertext                  +
-|                    (Bytes 12..N / Variable)                   |
-|           [ RS-FEC Encoded Symbol + 16B Poly1305 Tag ]        |
-|                                                               |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-```
+| Offset | Size | Field | Protection |
+| :--- | :--- | :--- | :--- |
+| 0 | 1 B | Packet type: `2` (`Data`) or `9` (`SteeredData`) | In the clear |
+| 1 | 15 B | `yip-wire` header (below) | Masked; covered by the tag |
+| 16 | 8 B | AEAD counter (`u64`, big-endian). The top bit is the key phase | In the clear; covered by the tag |
+| 24 | 4 B | Object size (`u32`, big-endian) | In the clear; covered by the tag |
+| 28 | variable | FEC symbol: a slice of the ChaCha20-Poly1305 ciphertext and its 16 B tag, or parity over it | Encrypted; covered by the tag |
+| last 8 | 8 B | SipHash-1-3 coverage tag | Seeds the header mask |
 
-#### Unmasked Header Bitfields (32 bits / 4 Bytes)
+For a packet that fits one symbol that is 52 bytes on top of the inner packet: 1 + 15 + 8 + 4 + 16 + 8. All integers are big-endian.
 
-Before keystream masking, the 4-byte logical header encodes:
+With `obf_psk` the type byte is replaced by the `yip-obf` envelope (at least 11 bytes), which masks the whole datagram, so nothing in the table is in the clear any more.
 
-```
- 0                   1                   2                   3
- 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|Typ|  Epoch  |          Payload Length         |    Reserved   |
-|2 b|   6 b   |              16 bits            |     8 bits    |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-```
+#### The 15-Byte Header
 
-- **Type (2 bits)**: Datagram classification discriminator:
-  - `00`: Handshake Init / Response.
-  - `01`: Control / ARQ Feedback.
-  - `10`: Encrypted Data Plane Frame.
-  - `11`: Reserved.
-- **Epoch (6 bits)**: Active session key ratchet index ($0 \dots 63$), supporting up to 64 concurrently valid rotation cycles.
-- **Payload Length (16 bits)**: Exact byte length of the following AEAD ciphertext and FEC symbol ($0 \dots 65,535$).
-- **Reserved (8 bits)**: Extension flags, FEC padding alignment indicators, or zero-fill.
+| Bytes | Field | Meaning |
+| :--- | :--- | :--- |
+| 0..8 | `conn_tag` (`u64`) | Connection tag of the session epoch; changes with every rekey |
+| 8..10 | `object_id` (`u16`) | FEC object the symbol belongs to |
+| 10..14 | `payload_id` (4 B) | Codec tag (`0x01`, Reed-Solomon), symbol index (`u16`), code scheme |
+| 14 | `flags` (`u8`) | Flow class |
 
 ---
 
-### Keyed Header Protection (ChaCha20 / SipHash-CTR Keystream Mask)
+### Keyed Header Protection (SipHash-CTR Keystream Mask)
 
 Deep Packet Inspection (DPI) appliances (such as nDPI, Zeek, Suricata, and state-sponsored censorship firewalls) detect VPN protocols by matching static magic bytes, fixed header offsets, or packet type discriminators.
 
-`yip` obliterates all static wire signatures via **Keyed Header Protection** ([`crates/yip-wire/src/lib.rs`](../crates/yip-wire/src/lib.rs)):
+`yip` masks the header of every data frame via **Keyed Header Protection** ([`crates/yip-wire/src/lib.rs`](../crates/yip-wire/src/lib.rs)):
 
-1. A 16-byte header protection key $K_{\text{hp}}$ is derived during the Noise handshake.
-2. The 8-byte SipHash-1-3 authentication tag of the packet serves as a per-packet nonce/sample.
-3. A keystream mask is generated using SipHash in counter mode:
-   $$\text{Mask}_0 = \text{SipHash-1-3}(K_{\text{hp}}, \text{Tag} \mathbin{\Vert} \texttt{0\_u32})$$
-   $$\text{Mask}_1 = \text{SipHash-1-3}(K_{\text{hp}}, \text{Tag} \mathbin{\Vert} \texttt{1\_u32})$$
+1. A 16-byte header protection key $K_{\text{hp}}$ is derived for each direction of a session from the handshake's keys.
+2. The frame's 8-byte SipHash-1-3 tag serves as a per-packet nonce.
+3. A 15-byte mask is generated using SipHash in counter mode:
+   $$\text{Block}_0 = \text{SipHash-1-3}(K_{\text{hp}}, \text{Tag} \mathbin{\Vert} \texttt{0\_u32})$$
+   $$\text{Block}_1 = \text{SipHash-1-3}(K_{\text{hp}}, \text{Tag} \mathbin{\Vert} \texttt{1\_u32})$$
+   $$\text{Mask} = (\text{Block}_0 \mathbin{\Vert} \text{Block}_1)[0..15]$$
 4. The mask is XORed into the header bytes in-place:
-   $$\text{Header}_{\text{wire}} = \text{Header}_{\text{plain}} \oplus \text{Mask}[0..4]$$
+   $$\text{Header}_{\text{wire}} = \text{Header}_{\text{plain}} \oplus \text{Mask}$$
 
-Every byte on the wire (including the header, type bits, and length fields) exhibits uniform pseudo-random entropy. There are no magic numbers, no static offsets, and no unencrypted protocol identifiers.
+This hides the connection tag, object id, symbol index and flow class. On its own it does not hide that a datagram is yip's: the packet-type byte, the counter and the object size stay readable. Hiding those takes `obf_psk`, which masks the whole datagram.
 
 ---
 
@@ -700,7 +683,9 @@ Every byte on the wire (including the header, type bits, and length fields) exhi
 
 To prevent chosen-ciphertext attacks, blind UDP port probing, and resource exhaustion against the cryptographic AEAD engine, every frame carries an 8-byte authenticating tag computed via `SipHasher13`:
 
-$$\text{Tag} = \text{SipHash-1-3}(K_{\text{auth}}, \text{Header}_{\text{plain}} \mathbin{\Vert} \text{Ciphertext})$$
+$$\text{Tag} = \text{SipHash-1-3}(K_{\text{auth}}, \text{Header}_{\text{plain}} \mathbin{\Vert} \text{Payload})$$
+
+The payload is everything between the header and the tag: counter, object size and symbol.
 
 - **Performance**: In the isolated `mac_candidates` bench ([`mac-candidates-58.md`](../crates/yip-bench/mac-candidates-58.md)) the SipHash-1-3 MAC over 63 B costs 16.7 ns on a Ryzen 5 7640U and 31.8 ns on an EPYC VPS; the full receive path costs more.
 - **Pre-Authentication Gate**: On ingress, `yipd` verifies the 8-byte tag in constant time (`subtle::ConstantTimeEq`). Invalid packets, DPI probes, or random internet scans are rejected and discarded immediately, without invoking ChaCha20-Poly1305 decryption or allocating heap buffers.
@@ -714,7 +699,7 @@ With `obf_psk` set, `yip` frames carry no fixed bytes, so their content looks li
 
 > [!TIP]
 > **Clever Fox Tip: Blending Into the Shadows**
-> By eliminating fixed protocol signatures and masking headers with per-packet keystreams, yip leaves no fixed signature for DPI engines to match. With `obf_psk` set, stock nDPI classifies the raw transport as Unknown, with no VPN match and no obfuscated-traffic risk. CI does not fail the raw transport on nDPI's suspicious-entropy risk (`bin/yipd/tests/run-multi-dpi-oracle.sh`), so high-entropy traffic is not claimed to be invisible.
+> With `obf_psk` set, every datagram is masked with a per-packet keystream, so there is no fixed signature for DPI engines to match: stock nDPI classifies the raw transport as Unknown, with no VPN match and no obfuscated-traffic risk. CI does not fail the raw transport on nDPI's suspicious-entropy risk (`bin/yipd/tests/run-multi-dpi-oracle.sh`), so high-entropy traffic is not claimed to be invisible.
 
 ---
 
@@ -740,7 +725,7 @@ The egress path moves an IP packet originating from the host operating system to
 4. Systematic RS-FEC Encoding (Generate Cauchy repair symbols in GF(256))
             |
             v
-5. Wire Framing & Obfuscation (Keyed XOR header mask + SipHash-1-3 tag)
+5. Wire Framing & Obfuscation (SipHash-1-3 tag + keyed XOR header mask)
             |
             v
 6. Socket / Driver Transmission (AF_XDP Tx Ring / io_uring / sendmmsg GSO)
@@ -749,11 +734,11 @@ The egress path moves an IP packet originating from the host operating system to
 [Physical Network Interface Wire]
 ```
 
-1. **Host Read**: The worker thread reads up to 32 frames from its exclusive TUN queue descriptor.
+1. **Host Read**: The worker thread reads from its own TUN queue, up to 256 reads per wakeup; with offloads on, one read can carry a 64 KB super-packet.
 2. **Classification**: `FlowTuple::extract` identifies IP protocol, source/destination IPs, and ports, computing the symmetric shard affinity.
 3. **AEAD Sealing**: The inner packet is sealed with ChaCha20-Poly1305 using SIMD instructions (AVX2 on x86_64, NEON on ARM64). When `crypto_workers > 0`, sealing is offloaded to the `OutboundCryptoPool` across dedicated worker threads and retired in strict sequence through the `ReorderBuffer`.
 4. **RS-FEC Encoding**: Ciphertext blocks are passed to the Systematic Cauchy Reed-Solomon encoder. For every $K$ source symbols, $R$ parity symbols are generated.
-5. **Wire Framing**: The logical header is assembled, protected with the XOR keystream mask, and tagged with the 64-bit SipHash MAC.
+5. **Wire Framing**: The 15-byte header is assembled, the frame is tagged with the 64-bit SipHash MAC, and the header is masked with the keystream that tag seeds.
 6. **Transmission**: Datagrams are submitted to the NIC via the selected driver engine (AF_XDP Tx Ring, `io_uring` SQE, or `sendmmsg` with `UDP_SEGMENT`).
 
 ---
@@ -769,12 +754,12 @@ The ingress path reverses the processing stages with early verification gates:
 1. Driver Reception (AF_XDP Rx Ring / io_uring / recvmmsg batch)
             |
             v
-2. Stack-Allocated SipHash-1-3 Tag Verification (<17 ns)
+2. Header Unmasking (XOR keystream from hp_key and the frame's tag)
+            |
+            v
+3. Stack-Allocated SipHash-1-3 Tag Verification
    [Fail -> Drop immediately without allocation]
             | (Pass)
-            v
-3. Header Unmasking (XOR deprotection using derived hp_key)
-            |
             v
 4. Systematic Cauchy RS-FEC Decoding (Reconstruct missing symbols if loss occurred)
             |
@@ -793,8 +778,8 @@ The ingress path reverses the processing stages with early verification gates:
 ```
 
 1. **Driver Harvest**: Driver harvests datagrams directly from kernel bypass rings or vectorized sockets.
-2. **Pre-Auth Check**: SipHash-1-3 tag is checked in constant time. Unauthorized or malformed packets are dropped instantly.
-3. **Deprotection**: The 4-byte header is recovered on the stack by XORing the keystream mask.
+2. **Deprotection**: The 15-byte header is recovered on the stack by XORing the keystream mask, which the frame's tag seeds.
+3. **Pre-Auth Check**: The SipHash-1-3 tag is recomputed over the recovered header and the payload and compared in constant time. Unauthorized or malformed packets are dropped here.
 4. **RS-FEC Reconstruction**: The FEC decoder checks object completion. If loss occurred but at least $K$ of $K+R$ symbols arrived, Gaussian elimination over $\text{GF}(256)$ recovers the missing symbols with zero retransmission latency.
 5. **AEAD Verification**: The AEAD layer verifies the Poly1305 MAC, checks the sliding replay bitmap, and decrypts the payload (inline; the crypto pool only seals outbound packets).
 6. **Self-Certification Gate**: Inner source IP is validated against the peer's public key (`verify_addr`).
@@ -810,8 +795,8 @@ The ingress path reverses the processing stages with early verification gates:
 - **Cauchy Generator Matrix**: Employs Cauchy matrices rather than traditional Vandermonde matrices:
   $$A_{i,j} = \frac{1}{x_i \oplus y_j}$$
   Every submatrix of a Cauchy matrix is non-singular over $\text{GF}(256)$, guaranteeing that any $K$ received symbols out of $K + R$ can reconstruct the original block.
-- **SIMD Matrix Multiplication**: Accelerated using x86 AVX2 (`_mm256_shuffle_epi8` / PSHUFB) and ARM NEON table-lookup vector instructions, achieving processing speeds exceeding 15 GB/s per core.
-- **Zero-RTT Recovery**: Under packet loss rates up to 30%, packets are recovered immediately at the receiver without waiting for round-trip ARQ retransmissions.
+- **SIMD Matrix Multiplication**: Uses the best kernel the CPU has: GFNI (`gf2p8affineqb`), AVX-512BW, AVX2 or SSSE3 nibble tables (PSHUFB) on x86, NEON table lookups on ARM. Measured rates are in [05. Benchmarks](05-benchmarking-and-performance.md#4-vector-galois-field-arithmetic--microbenchmarks).
+- **Zero-RTT Recovery**: As long as any $K$ of an object's $K + R$ symbols arrive, the receiver rebuilds the rest without waiting a round trip for a retransmission.
 - **Zero-Allocation Hot-Path Reassembly**:
   - **Contiguous Buffer Slicing**: Replaces per-shard dynamic `HashMap<u16, Vec<u8>>` allocations with a pre-allocated contiguous `payload: Vec<u8>` buffer and a 256-bit bitset (`seen_mask: [u64; 4]`). Incoming systematic source shards ($idx < K$) copy directly into `payload[idx * shard_len ..]` with zero heap allocations.
   - **In-Place Clean Delivery**: When all $K$ source shards arrive ($source\_count == K$), the completed object is extracted instantly via `std::mem::take(&mut state.payload)` and truncated to original byte size, completely bypassing RS decoding and vector stitching. Reassembly latency drops to **117 ns** for $K=1$ (1400B) and **173 ns** for $K=3$ (4200B).
@@ -858,12 +843,12 @@ To defeat packet replay attacks across high-speed connections, `crates/yip-crypt
 ### Side-Channel Mitigation & Memory Zeroization
 
 - **Constant-Time Verification**: All cryptographic comparisons (SipHash tags, Poly1305 MACs, Noise channel bindings) use constant-time operations (`subtle::ConstantTimeEq`).
-- **Memory Zeroization**: Ephemeral keys, ML-KEM decapsulation seeds, and intermediate shared secrets implement the `Zeroize` and `ZeroizeOnDrop` traits, ensuring that secrets are purged from RAM immediately after use.
+- **Memory Zeroization**: Ephemeral keys, ML-KEM decapsulation keys and seeds, and intermediate shared secrets are wiped when they are dropped (`Zeroize`, `ZeroizeOnDrop`).
 - **Compiler Barrier Enforcement**: Memory scrubbing uses volatile memory writes and compiler fences to prevent dead-store elimination optimizations.
 
 ### Blind Packet Injection & DoS Defense
 
-1. **State-Free Discard**: Forged UDP packets injected by third parties fail the 8-byte SipHash-1-3 tag check and are dropped in under 17 ns without allocating heap memory or modifying daemon state.
+1. **State-Free Discard**: Forged UDP packets injected by third parties fail the 8-byte SipHash-1-3 tag check and are dropped without allocating heap memory or modifying session state. The MAC alone costs 16.7 ns over 63 B on a Ryzen 5 7640U (isolated bench).
 2. **Amplification Prevention**: Message 2 is 49 bytes plus the responder's certificate and the address it saw; Message 1 is 1,214 bytes plus the initiator's certificate (ML-KEM-768), and only an Init that ends in a valid `mac1` gets a reply. Senders cannot use `yipd` nodes as reflection amplification vectors.
 3. **Stateless Responder Cookie** (#566): a responder answers an Init with a 41-byte `HandshakeCookie` (type 10) instead of a handshake, and keeps no state about it, in two cases:
    - **Load.** More than `YIP_HANDSHAKE_COOKIE_THRESHOLD` Inits (default 128) arrive in the current or previous second. Every direct Init without a valid cookie then gets a cookie before any X25519 or ML-KEM work is done.

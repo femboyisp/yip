@@ -157,7 +157,7 @@ def build_architecture_svg() -> str:
     # Section Header Pill with generous padding
     lines.append(f'    <rect x="36.00" y="84.00" width="124.00" height="18.00" rx="4.00" fill="{COLOR_CONTROL_BG}" stroke="{COLOR_CONTROL}" stroke-width="1.00" />')
     lines.append(f'    <text x="98.00" y="97.00" font-family="{FONT_MONO}" font-size="10" font-weight="700" fill="{COLOR_CONTROL_LIGHT}" text-anchor="middle">CONTROL PLANE</text>')
-    lines.append(f'    <text x="172.00" y="97.00" font-family="{FONT_SANS}" font-size="11" fill="{COLOR_TEXT_MUTED}">Session keys, certificate admission &amp; peer discovery</text>')
+    lines.append(f'    <text x="172.00" y="97.00" font-family="{FONT_SANS}" font-size="11" fill="{COLOR_TEXT_MUTED}">Session keys, certificate admission, peer discovery; yip-ctrl for tickets and a signed network map (optional)</text>')
 
     # 3 Control Plane Modules
     card_w = 312.00
@@ -394,7 +394,7 @@ def build_architecture_svg() -> str:
     # Banner: the CI DPI check (vector shield)
     lines.append(f'    <rect x="{sp_x + 12:.2f}" y="{out1_y:.2f}" width="{sc1_w:.2f}" height="{out1_h:.2f}" rx="6.00" fill="{COLOR_STEALTH_BG}" stroke="{COLOR_STEALTH}" stroke-width="1.20" />')
     lines.append(f'    <path d="M {sp_x + 32:.2f},{out1_y + 10:.2f} L {sp_x + 38:.2f},{out1_y + 8:.2f} L {sp_x + 44:.2f},{out1_y + 10:.2f} L {sp_x + 44:.2f},{out1_y + 16:.2f} C {sp_x + 44:.2f},{out1_y + 21:.2f} {sp_x + 38:.2f},{out1_y + 24:.2f} {sp_x + 38:.2f},{out1_y + 24:.2f} C {sp_x + 38:.2f},{out1_y + 24:.2f} {sp_x + 32:.2f},{out1_y + 21:.2f} {sp_x + 32:.2f},{out1_y + 16:.2f} Z" fill="{COLOR_STEALTH_LIGHT}" />')
-    lines.append(f'    <text x="{sp_x + bottom_w / 2 + 10:.2f}" y="{out1_y + 20:.2f}" font-family="{FONT_MONO}" font-size="10" font-weight="700" fill="{COLOR_STEALTH_LIGHT}" text-anchor="middle">4-ENGINE DPI ORACLE • CI, stock rules, raw mode with obf_psk</text>')
+    lines.append(f'    <text x="{sp_x + bottom_w / 2 + 10:.2f}" y="{out1_y + 20:.2f}" font-family="{FONT_MONO}" font-size="10" font-weight="700" fill="{COLOR_STEALTH_LIGHT}" text-anchor="middle">5-ENGINE DPI ORACLE • CI, stock rules, all four modes</text>')
     lines.append('  </g>')
 
     # =========================================================================

@@ -1458,8 +1458,8 @@ impl OsDnsManager {
         }
         Err(format!(
             "the DNS stub answers on {}, and resolv.conf can only name servers on port 53; \
-             port 53 needs CAP_NET_BIND_SERVICE, which the shipped systemd unit does not grant \
-             (use systemd-resolved there)",
+             port 53 needs CAP_NET_BIND_SERVICE \
+             (or use systemd-resolved, which takes any port)",
             cfg.listen
         ))
     }

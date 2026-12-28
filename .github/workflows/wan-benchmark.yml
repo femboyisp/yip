@@ -213,16 +213,16 @@ jobs:
 
       - name: provision hosts and overlays
         if: steps.check-secrets.outputs.skip != 'true' && steps.check-secrets.outputs.mode != 'aws-poweroff'
-        timeout-minutes: 45
+        timeout-minutes: 20
         run: bash crates/yip-bench/wan/provision.sh
 
-      # Step time limits: 20 + 45 + 260 + 15 (AWS teardown) + 10 + 5 = 355
+      # Step time limits: 20 + 20 + 285 + 15 (AWS teardown) + 10 + 5 = 355
       # minutes at most, inside the job's 6 h limit. The benchmark step takes
-      # about 210 min without retries.
+      # about 260 min (260 on 2026-12-28, which hit the old limit); provisioning took 4.
       - name: run benchmark matrix
         id: bench
         if: steps.check-secrets.outputs.skip != 'true' && steps.check-secrets.outputs.mode != 'aws-poweroff'
-        timeout-minutes: 260
+        timeout-minutes: 285
         env:
           LOSS_DIRS: ${{ inputs.loss_dirs || 'both' }}
           # Empty: every contender. Checked by trial-inputs.sh.
