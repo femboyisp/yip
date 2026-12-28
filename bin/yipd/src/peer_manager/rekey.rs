@@ -209,13 +209,26 @@ impl PeerManager {
         if now_ms.saturating_sub(last_sent_ms) < retry_ms {
             return;
         }
-        let pkt = epochs
-            .rekey
-            .as_ref()
-            .expect("checked is_some above")
-            .init_pkt
-            .clone();
-        // Resend the SAME `init_pkt` verbatim, relay-wrapped when `rk_via_relay`
+        let rekey = epochs.rekey.as_mut().expect("checked is_some above");
+        // As for a cold start (#568): a peer that started after the Init was
+        // made refuses it, so one that goes unanswered gets a new timestamp,
+        // after 4, 12, 28... s.
+        let n = rekey.hs.init_refreshes();
+        if n < crate::handshake::MAX_INIT_REFRESHES
+            && now_ms.saturating_sub(started_ms) >= INIT_REFRESH_FIRST_GAP_MS * ((2 << n) - 1)
+        {
+            let cert = self
+                .membership
+                .as_ref()
+                .map(Membership::own_cert_bytes)
+                .unwrap_or_default();
+            match rekey.hs.refresh_init(&cert) {
+                Ok(pkt) => rekey.init_pkt = pkt,
+                Err(e) => eprintln!("peer_manager: rekey Init not refreshed: {e}"),
+            }
+        }
+        let pkt = rekey.init_pkt.clone();
+        // Resend `init_pkt` verbatim, relay-wrapped when `rk_via_relay`
         // (a `relay_wrap` `None` skips this send only — the round stays in
         // flight and retries again next tick), else direct to `target`.
         let frag_len = handshake_frag_len_for(self.max_egress_len);
@@ -737,6 +750,7 @@ impl PeerManager {
         if self.crypto_workers > 0 {
             dp.set_crypto_workers(self.crypto_workers);
         }
+        let peer_goes_first = self.local_pub > self.peers[idx].pubkey;
         let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
             unreachable!("state cannot change between the two borrows above")
         };
@@ -747,6 +761,13 @@ impl PeerManager {
             (!via_relay).then_some(canon_src),
             now_ms,
         );
+        // Both sides may rekey at once (#618). If both handshakes completed, each
+        // side would move the other off the epoch it had just moved to. So only
+        // the one of the designated initiator (the smaller key) goes on, and
+        // the answer to ours finds nothing in flight.
+        if peer_goes_first {
+            epochs.rekey = None;
+        }
         if self.num_shards > 1 {
             self.record_next_epoch(idx);
         }

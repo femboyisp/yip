@@ -250,7 +250,7 @@ Epoch N:     [========= TX + RX ================][ RX only, 15 s ][retired]
 Epoch N+1:                                      [========= TX + RX ==========>
 ```
 
-1. Once an epoch that has carried data is 96–120 s old (`REKEY_INTERVAL_MS = 120_000`, shortened per session by `rekey_interval_for`), a background Noise handshake derives epoch $N+1$.
+1. Once an epoch that has carried data is 96–120 s old (`REKEY_INTERVAL_MS = 120_000`, shortened per session by `rekey_interval_for`), a background Noise handshake derives epoch $N+1$. So does data that has gone out for 15 s with nothing of the peer's coming back: the peer may have restarted and lost the session.
 2. The initiator switches outbound to $N+1$ when the handshake completes; the responder when the first datagram under $N+1$ opens.
 3. For the next 15 s, epoch $N$ stays receive-only, so late or reordered datagrams under it still open.
 4. Then epoch $N$ is dropped and its keys are zeroized ([`zeroize::ZeroizeOnDrop`](https://docs.rs/zeroize)).
