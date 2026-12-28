@@ -1308,6 +1308,25 @@ mod layout_tests {
     use super::*;
 
     /// A session's replay windows live in their classes: no allocation per class.
+    /// Up to 8 sending shards never push each other's counters out of the window,
+    /// however unevenly they send. With 16 they do: why yipd runs at most 8.
+    #[test]
+    fn a_busy_shard_starves_a_quiet_one_only_above_eight_shards() {
+        let quiet_accepted = |shards: u64| {
+            (1..shards).all(|quiet| {
+                let replay = SharedReplay::new();
+                for k in 0..60_000 {
+                    assert!(replay.commit(k * shards));
+                }
+                replay.commit(quiet)
+            })
+        };
+        for shards in 2..=8 {
+            assert!(quiet_accepted(shards), "{shards} shards");
+        }
+        assert!(!quiet_accepted(16));
+    }
+
     #[test]
     fn shared_replay_keeps_each_class_bitmap_inline() {
         let replay = SharedReplay::new();

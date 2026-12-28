@@ -1237,7 +1237,7 @@ jobs:
           # FOLLOW-UP (REALITY.3/CI, not yet built): the oracle above still
           # exercises the 3c.3 Trojan `--decoy` model (own self-signed cert +
           # self-hosted decoy backend). REALITY.1 (server-side --reality-dest
-          # splice, see docs/configuration.md's "REALITY-style TLS front"
+          # splice, see docs/02-configuration.md's "TLS, decoy and REALITY options"
           # section) needs its own active-probe oracle: dial the relay with
           # --reality-dest set and NO valid REALITY auth (no key, or a
           # wrong/absent short_id) and assert the TLS cert returned is

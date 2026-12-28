@@ -47,7 +47,7 @@ For cryptographic threat modeling and anti-DPI verification, see [04-security-an
 
 > [!IMPORTANT]
 > **Dispel the Myth: yip is NOT an AF_XDP-Only Dataplane**
-> `yip` does not require `AF_XDP`, eBPF or special NICs. The `AF_XDP` data path is opt-in (`driver=xdp`, #537); in copy mode it is expected to be slower than the kernel socket. The **Tier 1 Default Driver** uses standard Linux sockets (`epoll` + GSO/GRO + `recvmmsg`/`sendmmsg`). On a clean path yip is slower than kernel WireGuard: single-stream TCP median 214.9 against 401.15 Mbit/s over 24 EC2 WAN runs, and 1.05 against 2.71 Gbps in the netns head-to-head (Testbed 3).
+> `yip` does not require `AF_XDP`, eBPF or special NICs. The `AF_XDP` data path is opt-in (`driver=xdp`, #537); in copy mode it is expected to be slower than the kernel socket. The **Tier 1 Default Driver** uses standard Linux sockets (`epoll` + GSO/GRO + `recvmmsg`/`sendmmsg`). On a clean path yip is slower than kernel WireGuard: single-stream TCP median 214.9 against 401.15 Mbit/s over 24 EC2 WAN runs. The netns head-to-head (Testbed 3) is pending: re-run with committed output.
 
 Evaluating a transport-layer overlay tunnel like `yip` requires a fundamentally different mental model than evaluating traditional point-to-point tunnels (such as kernel WireGuard or OpenVPN). Traditional tunnels treat the underlying IP transit network as a reliable, lossless pipe, delegating error recovery entirely to upper-layer protocols (primarily TCP). When transit links degrade, this delegation causes catastrophic performance collapse.
 
@@ -199,9 +199,27 @@ Median, with min–max in brackets, of the 24 committed EC2 runs (AWS `t3.small`
 
 | Driver Tier | Implementation | Kernel / Hardware Requirements | Measured Throughput | Privileges Required |
 | :--- | :--- | :--- | :---: | :--- |
-| **Tier 1 (Default)** | **Vectorized `epoll` + GSO/GRO** | Any Linux kernel 5.x+, commodity VPS | See the WAN table and Testbed 3 | `CAP_NET_ADMIN` (TUN) |
-| **Tier 2** | **`io_uring` Rings** (single-shot `recvmsg`, single-shard) | Linux kernel 6.x+, standard systems | Not measured | `CAP_NET_ADMIN` (TUN) |
+| **Tier 1 (Default)** | **Vectorized `epoll` + GSO/GRO** | Any Linux kernel 5.x+, commodity VPS | Up to 7.17 Gbit/s ([below](#throughput-by-worker-threads-ec2)) | `CAP_NET_ADMIN` (TUN) |
+| **Tier 2** | **`io_uring` Rings** (single-shot `recvmsg`, single-shard) | Linux kernel 6.x+, standard systems | 1.76 Gbit/s ([below](#throughput-by-worker-threads-ec2)) | `CAP_NET_ADMIN` (TUN) |
 | **Tier 3 (Opt-in, #537)** | **`AF_XDP`** | `driver=xdp`, Linux 5.4+; copy mode expected to be slower than the kernel socket; zero-copy needs a driver with it (on EC2, Amazon's out-of-tree ENA driver) | Pending re-measurement (0.3.0 EC2 run) | Requires root / CAP_NET_ADMIN & eBPF |
+
+---
+
+### Throughput by Worker Threads (EC2)
+
+![Throughput by worker threads](../assets/bench-scaling.svg)
+
+Gbit/s between two `c6in.16xlarge` servers in one placement group: `iperf3`, 32 TCP streams, 15 s, no loss, the better of two runs; a range where two sessions measured the same step.
+
+| Data path | 1 | 2 | 4 | 8 |
+|:---|---:|---:|---:|---:|
+| yip, threaded pipeline (default with one peer) | 6.44 | **7.17** | 6.99 | 7.15 |
+| yip, sharded (`shards=N`, `pipeline=off`) | 2.62–2.89 | 6.60 | 5.80 | 6.27–6.28 |
+| yip, `driver=xdp` | 3.14 | 3.17 | 2.58 | 3.12 |
+| yip, `driver=uring` (one shard only) | 1.76 | | | |
+| Kernel WireGuard (has no such setting) | 5.00–5.01 | | | |
+
+More than two workers did not help here, and AF_XDP was slower than the threaded default at every step. A single long-distance stream is a different case: there WireGuard is faster on a clean path. Raw data, method and the rows left out: [`results/scale`](../crates/yip-bench/results/scale/README.md).
 
 ---
 
@@ -531,7 +549,7 @@ In addition to Cauchy Reed-Solomon coding, `yip` incorporates a streaming **Rate
 | **Rateless RLNC** | Window $W = 32$, 1500 B | 1,400.9 ns | 0.71 Mpps | 8.57 Gbps |
 | **Cauchy RS-FEC** | $K = 32, R = 4$, 1500 B | 1,378.4 ns | 0.72 Mpps | 8.70 Gbps |
 
-RLNC generation operates within 2–14% of Cauchy RS performance while unlocking rateless fountain properties (producing an unbounded stream of linearly independent parity symbols on demand without fixed block constraints). RLNC is library-only: `yipd` does not use it.
+In this table RLNC is about 29% faster than Cauchy RS at 8 symbols, 14% slower at 16 and 2% slower at 32. It has rateless fountain properties (an unbounded stream of parity symbols on demand, without fixed block constraints). RLNC is library-only: `yipd` does not use it.
 
 ### Zero-Copy In-Place AEAD & Ring Buffer Latencies
 
@@ -551,11 +569,11 @@ All benchmarks, network namespace tests, and SVG assets in `yip` are engineered 
 
 ### Prerequisites & Build Configuration
 
-Building `yip` with maximum performance requires a modern Rust toolchain (`1.85+`), `cmake`, and standard Linux development packages:
+Building `yip` with maximum performance requires a Rust toolchain (`1.89+`), `cmake`, `clang` with `libclang`, and standard Linux development packages:
 
 ```bash
 # Install toolchain and dependencies (Debian/Ubuntu)
-sudo apt-get update && sudo apt-get install -y build-essential cmake pkg-config linux-headers-$(uname -r) iproute2 iperf3
+sudo apt-get update && sudo apt-get install -y build-essential cmake clang libclang-dev pkg-config linux-headers-$(uname -r) iproute2 iperf3
 
 # Clone repository
 git clone https://github.com/femboyisp/yip.git

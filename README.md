@@ -18,7 +18,7 @@
 
 <p align="center">
   <a href="assets/yip-tour.mp4"><img src="assets/yip-tour.gif" width="100%" alt="A tour of yip 0.3.0 in 14 chapters: speed under loss, FEC and post-quantum keys, joining, NAT traversal, roaming, exit node, disguised traffic, padding, the split CA, line tests, AF_XDP, the dashboard and the everyday tools" /></a>
-  <br/><sub>The whole tour, from recordings of real runs, sped up. Click for the <a href="assets/yip-tour.mp4">video</a>; the clips at full length are under <a href="#see-it-run">See It Run</a>.</sub>
+  <br/><sub>The whole tour, from recordings of real runs, a little sped up. Click for the <a href="assets/yip-tour.mp4">video</a>; the clips at full length are under <a href="#see-it-run">See It Run</a>.</sub>
 </p>
 
 </div>
@@ -29,7 +29,7 @@
 
 Standard VPNs collapse the moment a physical link drops packets. WireGuard delivers exceptional throughput on clean fiber, but on lossy Wi-Fi, cellular networks, or congested trans-oceanic routes, a few percent of packet loss forces TCP into backoff. In this repo's WAN runs (AWS us-east-1 to us-west-2, ~55 ms RTT, median of 24 runs), WireGuard's single TCP stream fell from 407.9 Mbit/s of goodput at 0% injected loss to 2.25 Mbit/s at 1%.
 
-**yip fixes this at the root.** It is a high-performance peer-to-peer mesh VPN in Rust that bakes Reed-Solomon forward error correction (FEC) directly into the datapath. Missing packets are reconstructed from parity in-flight, so most drops never reach the kernel TCP stack.
+**yip fixes this at the root.** It is a high-performance peer-to-peer mesh VPN in Rust that bakes Reed-Solomon forward error correction (FEC) directly into the datapath. Missing packets are reconstructed from parity in-flight, and a repaired drop never reaches the TCP connections inside the tunnel.
 
 Under the hood, yip pairs proactive loss recovery with a **multi-core sharded data plane** (with an opt-in AF_XDP data path, `driver=xdp`), post-quantum **ML-KEM-768 handshakes** (with ML-KEM-1024 and ML-KEM-512 support), an online ***t*-of-*n* Decentralized Threshold CA** (RFC 9591 FROST), and **Chrome-like TLS mimicry** (the REALITY relay dial's ClientHello matches Chrome's JA4) for networks that block unknown protocols.
 
@@ -77,16 +77,16 @@ yip is engineered as a modern, direct successor to WireGuard for Linux and Andro
 
 | Capability | Linux Kernel WireGuard | yip | Why It Matters |
 | :--- | :--- | :--- | :--- |
-| **Point-to-Point Simplicity** | 5-line static `wg0.conf` | 5-line static `yipd.conf` (Mode 1) | Drop-in operational parity; no complex CA or mesh required for simple tunnels |
+| **Point-to-Point Simplicity** | Short static `wg0.conf` | Short static `yipd.conf` (Mode 1) | No CA or mesh required for simple tunnels |
 | **Clean-Path Throughput** | 401 Mbit/s TCP, 1 stream (WAN median); netns figure pending: re-run with committed output | 214.9 Mbit/s TCP, 1 stream (WAN median); netns figure pending: re-run with committed output | yip is slower than in-kernel WireGuard on clean paths; it spends the CPU on userspace crypto and FEC |
-| **Lossy Links (1%–10% Loss)** | 2.25 Mbit/s at 1%, 0.8 at 5%, 0.5 at 10% (WAN medians) | 128 Mbit/s at 1%, 68.7 at 5%, 41.8 at 10% (WAN medians; runs ranged widely) | Proactive Cauchy RS-FEC repairs most drops before TCP sees them |
+| **Lossy Links (1%–10% Loss)** | 2.25 Mbit/s at 1%, 0.8 at 5%, 0.5 at 10% (WAN medians) | 128 Mbit/s at 1%, 68.7 at 5%, 41.8 at 10% (WAN medians; runs ranged widely) | Cauchy RS-FEC and fast retransmission repair drops before TCP sees them |
 | **Post-Quantum Cryptography** | Vulnerable (Classical Curve25519) | NIST FIPS 203 ML-KEM-768/1024/512 Hybrid | Immune to store-now-decrypt-later attacks against Curve25519 |
 | **Censorship & DPI Resistance** | None (Trivially fingerprinted & filtered) | 4 Anti-DPI Modes (TLS mimicry, QUIC, Obf, Blind Relays) | Tested against 5 DPI engines with stock rules; no external wrappers needed |
 | **NAT Traversal & Roaming** | Roaming only (Requires open ports) | Hole-punching through a `yip-rendezvous` server, blind relay fallback, authenticated roaming | Reaches peers behind NAT, falling back to a relay when punching fails |
 | **Zero-Trust Mesh & Certificate Renewal** | None (Static keys manually distributed) | Optional decentralized *t*-of-*n* threshold CA with automated renewal | Scales from 2 nodes to enterprise meshes without single point of failure |
 
 > [!NOTE]
-> **Platform Scope**: `yip` currently provides production-grade daemons for Linux infrastructure (servers, routers, edge gateways) and Android mobile (`yip-client`). Native graphical desktop clients for macOS and Windows are in active development. If migrating from existing WireGuard setups on Linux, see the [WireGuard Migration Guide](docs/migrating-from-wireguard.md).
+> **Platform Scope**: The `yipd` daemon runs on Linux (servers, routers, edge gateways, containers). Desktop and mobile apps are in development in [`yip-client`](https://github.com/femboyisp/yip-client); macOS and Windows support for `yipd` itself is on the [roadmap](ROADMAP.md). If migrating from existing WireGuard setups on Linux, see the [WireGuard Migration Guide](docs/migrating-from-wireguard.md).
 
 ---
 
@@ -258,10 +258,10 @@ Any two of three signers issue a certificate; here one is down.
 Set up an encrypted, forward-error-corrected tunnel with post-quantum hybrid key exchange between two Linux nodes:
 
 ```bash
-# 1. Install binaries
-cargo install yipd yip-ca yip-ctrl
-# Or automated installer: curl -fsSL https://raw.githubusercontent.com/femboyisp/yip/main/install.sh | sh
-# Or pre-compiled binary: cargo binstall yipd yip-ca yip-ctrl
+# 1. Install the release binaries, yipctl and the yipd service
+curl -fsSL https://raw.githubusercontent.com/femboyisp/yip/main/install.sh | sh
+# Or a package for your distribution: docs/01-getting-started.md
+# Or the binaries only (no service, no yipctl link): cargo install yipd yip-ca yip-ctrl
 
 # 2. Generate identity keypair (prints private=, public=, local_pq_seed=, and pq_public=)
 #    and print the self-certifying overlay IPv6 address
@@ -272,22 +272,19 @@ yipd --addr $(grep '^public=' /etc/yip/node.key | cut -d= -f2)
 
 # 3. Install configuration (/etc/yip/yipd.conf)
 # yip defaults to NIST FIPS 203 ML-KEM-768 hybrid key exchange (kem=mlkem768).
-# Turnkey reference configs are in examples/point-to-point/ (yipd-host-a.conf / yipd-host-b.conf).
+# Reference configs are in examples/point-to-point/: yipd-host-a.conf here, yipd-host-b.conf on the other host.
 # Replace local_private, local_public, local_pq_seed, and each [peer]'s public_key,
 # pq_public_key (from the peer's `pq_public=` line), and endpoint with your hosts' values.
-sudo cp examples/point-to-point/yipd-host-a.conf /etc/yip/yipd.conf
+sudo curl -fsSLo /etc/yip/yipd.conf https://raw.githubusercontent.com/femboyisp/yip/main/examples/point-to-point/yipd-host-a.conf
 sudo chmod 0600 /etc/yip/yipd.conf
 
 # 4. Start the daemon (systemd service or direct configuration file invocation)
 sudo systemctl start yipd
 # Or run manually in foreground: sudo yipd /etc/yip/yipd.conf
 
-# 5. Bring up the TUN interface with your overlay IPv6 address (on both hosts)
-sudo ip link set yip0 up
-sudo ip -6 addr add <this-host-overlay-ip>/64 dev yip0
-
-# 6. Verify telemetry, post-quantum session status, and ping overlay peer
-yipctl status
+# 5. Check the session and ping the peer. yipd has brought yip0 up, given it this
+#    host's overlay address and added a route to the peer's (both from `yipd --addr`)
+sudo yipctl status
 ping -6 <peer-overlay-ip>
 ```
 
@@ -364,6 +361,7 @@ Eliminates single-point-of-compromise root keys. Online signers jointly issue an
 # /etc/yip/yipd.conf (Enrolled Node with Automated Renewal)
 local_private       = 2f2b5880cc15f29f826e876f5396c6f418e2366b73b415c5441f152b23c0334d
 local_public        = 4cbc48cf095389d829abf3c7d78747ca35c96483375bd73860b2ebba94c99d50
+local_pq_seed       = <128-hex-char local_pq_seed= from this node's yipd --genkey>
 kem                 = mlkem768
 listen              = 0.0.0.0:443
 device              = yip0
@@ -518,7 +516,11 @@ Every figure here comes from raw output committed under [`crates/yip-bench`](cra
 | **`io_uring`** | **`io_uring` (single shard, single-shot receives)** | Linux with `io_uring` | `CAP_NET_ADMIN` |
 | **Opt-in (#537)** | **`AF_XDP`** (`driver=xdp`) | Linux; copy mode on drivers without zero-copy | Root / `CAP_NET_ADMIN` and eBPF |
 
-No multi-core throughput figure is published for these drivers yet (#561).
+<p align="center">
+  <img src="assets/bench-scaling.svg" width="80%" alt="TCP throughput of yip's threaded, sharded and AF_XDP data paths by worker threads, with kernel WireGuard for comparison" />
+</p>
+
+Between two large servers in one data centre (EC2 `c6in.16xlarge`, 32 TCP streams, no loss), yip's default threaded data path reached 7.17 Gbit/s and kernel WireGuard 5.01. More than two worker threads did not help, and AF_XDP was slower than the default. With one stream over a long clean path WireGuard is still faster (above). [Raw data and method](crates/yip-bench/results/scale/README.md).
 
 ### Comparison With Other Tunnels
 
@@ -567,7 +569,7 @@ Full methodology and reproducible test harnesses are documented in [`crates/yip-
 ├───────────────────────────────────────┼───────────────────────────────────────┤
 │ [+] Payload Confidentiality & Integrity│ [-] Physical Peer IP Concealment       │
 │   ChaCha20-Poly1305 with post-quantum │   Peers authenticate directly and     │
-│   hybrid ML-KEM-768 forward secrecy   │   exchange traffic peer-to-peer       │
+│   hybrid X25519 + ML-KEM-768 keys     │   exchange traffic peer-to-peer       │
 ├───────────────────────────────────────┼───────────────────────────────────────┤
 │ [+] Single-Point-of-Failure CA Defense │ [-] Mix-Net Anonymity                  │
 │   t-of-n FROST quorum ensures master  │   yip is not Tor; it does not route   │
@@ -599,7 +601,7 @@ Explore the full documentation curriculum organized by role and interest:
 | [`02. Configuration Reference`](docs/02-configuration.md) | **Operator / Admin** | Comprehensive parameter reference, deployment recipes, and `yipctl` command guide |
 | [`03. Architecture & Internals`](docs/03-architecture.md) | **Developer / Architect** | Control vs data plane, sharded socket I/O (opt-in AF_XDP), Cauchy RS-FEC, and FROST threshold CA |
 | [`04. Security & Threat Model`](docs/04-security-and-threat-model.md) | **Security Reviewer** | Post-quantum hybrid handshake, adversary model, anti-DPI verification, and crypto ledger |
-| [`05. Benchmarks & Performance`](docs/05-benchmarking-and-performance.md) | **Researcher / Tester** | Real-world WAN test data, multi-core scaling charts, loss-recovery mathematical proofs |
+| [`05. Benchmarks & Performance`](docs/05-benchmarking-and-performance.md) | **Researcher / Tester** | Real-world WAN test data, multi-core scaling charts, FEC microbenchmarks |
 | [`06. Troubleshooting Runbook`](docs/06-troubleshooting.md) | **Operator / SRE** | Diagnostic flowcharts, MTU discovery issues, NAT traversal debugging, and telemetry inspection |
 | [`Motivation & Philosophy`](docs/motivation.md) | **Everyone** | Design philosophy, anti-censorship regulatory context, and the problem with traditional VPNs |
 | [`Turnkey Threshold CA Tutorial`](examples/threshold-ca/README.md) | **Operator** | Step-by-step setup of a 2-of-3 threshold CA quorum with systemd units |
@@ -612,7 +614,7 @@ The `yip` workspace publishes a unified facade crate [`yip-mesh`](crates/yip-mes
 
 ```toml
 [dependencies]
-yip-mesh = { version = "0.2", features = ["full"] }
+yip-mesh = { version = "0.3", features = ["full"] }
 ```
 
 ### Modular Feature Flags
@@ -624,7 +626,7 @@ yip-mesh = { version = "0.2", features = ["full"] }
 - **`device`**: TUN/TAP virtual network device abstractions across Linux.
 - **`io`**: High-throughput I/O engines supporting Linux `epoll` and `io_uring` with ring buffer pools.
 - **`rendezvous`**: Rendezvous and relay protocol (node ids, message codec, server state machine) used for hole-punching and relay fallback.
-- **`obf`**: Steganographic wire framing, padding transforms, and timing-jitter obfuscation.
+- **`obf`**: Obfuscation envelope, padding, and timing jitter.
 - **`utls`**: TLS 1.3 browser mimicry and REALITY camouflage transport.
 - **`ca`**: RFC 9591 FROST threshold certificate authority signer and coordinator protocols.
 - **`full`**: Enables all modules above.

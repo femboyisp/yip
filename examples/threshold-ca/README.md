@@ -15,8 +15,8 @@ Unlike the offline single-key CA model where an operator holds the master privat
                │             (Listens on 0.0.0.0:4443 / WAN)            │
                └───────────▲───────────────────────────▲────────────────┘
                            │                           │
-              mTLS / Noise │ Persistent                │ Persistent
-              Stream       │ Nonce Stock               │ Nonce Stock
+              Plain TCP    │ Persistent                │ Persistent
+              (no encryp-  │ Nonce Stock               │ Nonce Stock
                            ▼                           ▼
             ┌────────────────────────────┐  ┌────────────────────────────┐
             │       Signer Daemon 1      │  │       Signer Daemon 2      │

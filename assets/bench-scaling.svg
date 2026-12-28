@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 490" width="100%" height="100%">
+  <defs>
+    <style>
+      text { text-rendering: geometricPrecision; }
+    </style>
+  </defs>
+  <rect width="100%" height="100%" rx="10" fill="#000000" stroke="#1f1f1f" stroke-width="1.5"/>
+  <text x="32.00" y="34.00" fill="#ededed" font-size="16" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="bold" text-anchor="start">Throughput by Worker Threads</text>
+  <text x="32.00" y="53.00" fill="#a3a3a3" font-size="10.5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">two EC2 c6in.16xlarge in one placement group · iperf3 32 streams</text>
+  <line x1="80.00" y1="80.00" x2="98.00" y2="80.00" stroke="#ff6600" stroke-width="3.00"/>
+  <circle cx="89.00" cy="80.00" r="3.20" fill="#ff6600"/>
+  <text x="104.00" y="84.00" fill="#ededed" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="start">yip, threaded (default with one peer)</text>
+  <line x1="356.80" y1="80.00" x2="374.80" y2="80.00" stroke="#00ff88" stroke-width="2.00"/>
+  <circle cx="365.80" cy="80.00" r="3.20" fill="#00ff88"/>
+  <text x="380.80" y="84.00" fill="#ededed" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="start">yip, sharded</text>
+  <line x1="473.60" y1="80.00" x2="491.60" y2="80.00" stroke="#a855f7" stroke-width="2.00"/>
+  <circle cx="482.60" cy="80.00" r="3.20" fill="#a855f7"/>
+  <text x="497.60" y="84.00" fill="#ededed" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="start">yip, AF_XDP</text>
+  <line x1="584.00" y1="80.00" x2="602.00" y2="80.00" stroke="#38bdf8" stroke-width="2.00" stroke-dasharray="6,4"/>
+  <circle cx="593.00" cy="80.00" r="3.20" fill="#38bdf8"/>
+  <text x="608.00" y="84.00" fill="#ededed" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="start">kernel WireGuard</text>
+  <line x1="80.00" y1="410.00" x2="890.00" y2="410.00" stroke="#141414" stroke-width="1.00"/>
+  <text x="72.00" y="414.00" fill="#a3a3a3" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="end">0</text>
+  <line x1="80.00" y1="335.00" x2="890.00" y2="335.00" stroke="#141414" stroke-width="1.00"/>
+  <text x="72.00" y="339.00" fill="#a3a3a3" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="end">2</text>
+  <line x1="80.00" y1="260.00" x2="890.00" y2="260.00" stroke="#141414" stroke-width="1.00"/>
+  <text x="72.00" y="264.00" fill="#a3a3a3" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="end">4</text>
+  <line x1="80.00" y1="185.00" x2="890.00" y2="185.00" stroke="#141414" stroke-width="1.00"/>
+  <text x="72.00" y="189.00" fill="#a3a3a3" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="end">6</text>
+  <line x1="80.00" y1="110.00" x2="890.00" y2="110.00" stroke="#141414" stroke-width="1.00"/>
+  <text x="72.00" y="114.00" fill="#a3a3a3" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="end">8</text>
+  <line x1="80.00" y1="110.00" x2="80.00" y2="410.00" stroke="#141414" stroke-width="1.00"/>
+  <text x="80.00" y="428.00" fill="#a3a3a3" font-size="11" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="middle">1</text>
+  <line x1="350.00" y1="110.00" x2="350.00" y2="410.00" stroke="#141414" stroke-width="1.00"/>
+  <text x="350.00" y="428.00" fill="#a3a3a3" font-size="11" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="middle">2</text>
+  <line x1="620.00" y1="110.00" x2="620.00" y2="410.00" stroke="#141414" stroke-width="1.00"/>
+  <text x="620.00" y="428.00" fill="#a3a3a3" font-size="11" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="middle">4</text>
+  <line x1="890.00" y1="110.00" x2="890.00" y2="410.00" stroke="#141414" stroke-width="1.00"/>
+  <text x="890.00" y="428.00" fill="#a3a3a3" font-size="11" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="middle">8</text>
+  <text x="485.00" y="448.00" fill="#ededed" font-size="11" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="middle">Worker threads (pipeline workers or shards)</text>
+  <text x="24.00" y="260.00" fill="#ededed" font-size="11" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="middle" transform="rotate(-90 24.00 260.00)">TCP throughput (Gbit/s)</text>
+  <polyline points="80.00,222.31 350.00,222.31 620.00,222.31 890.00,222.31" fill="none" stroke="#38bdf8" stroke-width="2.00" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="6,4"/>
+  <circle cx="80.00" cy="222.31" r="3.00" fill="#38bdf8" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="350.00" cy="222.31" r="3.00" fill="#38bdf8" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="620.00" cy="222.31" r="3.00" fill="#38bdf8" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="890.00" cy="222.31" r="3.00" fill="#38bdf8" stroke="#000000" stroke-width="1.50"/>
+  <polyline points="80.00,292.25 350.00,291.12 620.00,313.25 890.00,293.00" fill="none" stroke="#a855f7" stroke-width="2.00" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="80.00" cy="292.25" r="4.50" fill="#a855f7" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="350.00" cy="291.12" r="4.50" fill="#a855f7" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="620.00" cy="313.25" r="4.50" fill="#a855f7" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="890.00" cy="293.00" r="4.50" fill="#a855f7" stroke="#000000" stroke-width="1.50"/>
+  <polyline points="80.00,306.69 350.00,162.50 620.00,192.50 890.00,174.69" fill="none" stroke="#00ff88" stroke-width="2.00" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="80.00" cy="306.69" r="3.00" fill="#00ff88" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="350.00" cy="162.50" r="3.00" fill="#00ff88" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="620.00" cy="192.50" r="3.00" fill="#00ff88" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="890.00" cy="174.69" r="3.00" fill="#00ff88" stroke="#000000" stroke-width="1.50"/>
+  <polyline points="80.00,168.50 350.00,141.12 620.00,147.88 890.00,141.88" fill="none" stroke="#ff6600" stroke-width="3.00" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="80.00" cy="168.50" r="4.50" fill="#ff6600" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="350.00" cy="141.12" r="4.50" fill="#ff6600" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="620.00" cy="147.88" r="4.50" fill="#ff6600" stroke="#000000" stroke-width="1.50"/>
+  <circle cx="890.00" cy="141.88" r="4.50" fill="#ff6600" stroke="#000000" stroke-width="1.50"/>
+  <text x="80.00" y="158.50" fill="#ff7b1a" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="bold" text-anchor="middle">6.44</text>
+  <text x="350.00" y="131.12" fill="#ff7b1a" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="bold" text-anchor="middle">7.17</text>
+  <text x="620.00" y="137.88" fill="#ff7b1a" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="bold" text-anchor="middle">6.99</text>
+  <text x="890.00" y="131.88" fill="#ff7b1a" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="bold" text-anchor="middle">7.15</text>
+  <text x="80.00" y="472.00" fill="#737373" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">yip fc0fee1. Better of two runs per session. Source: results/scale/scale.csv.</text>
+</svg>

@@ -166,6 +166,19 @@ fn ipv6_in_cidr(addr: std::net::Ipv6Addr, net: std::net::Ipv6Addr, prefix: u8) -
     (u128::from(addr) & mask) == (u128::from(net) & mask)
 }
 
+/// The most worker shards a node runs. A peer keeps the replay windows of up to
+/// 8 sending shards apart ([`yip_crypto::SharedReplay`]); with more, two shards
+/// share a window, and the slower one's packets are refused as too old.
+const MAX_SHARDS: usize = 8;
+
+/// `shards`, or [`MAX_SHARDS`] with a warning if it is more.
+fn cap_shards(shards: usize) -> usize {
+    if shards > MAX_SHARDS {
+        eprintln!("yipd: warning: shards={shards} is more than {MAX_SHARDS}; using {MAX_SHARDS}");
+    }
+    shards.min(MAX_SHARDS)
+}
+
 fn auto_pipeline_workers_for(cpus: usize) -> usize {
     cpus.saturating_sub(4).clamp(1, 4)
 }
@@ -755,7 +768,7 @@ impl CliOverrides {
         if let Some(addr) = self.metrics_listen {
             config.metrics_listen = Some(addr);
         }
-        if let Some(shards) = self.shards {
+        if let Some(shards) = self.shards.map(cap_shards) {
             config.shards = shards;
             config.shards_set = Some(shards);
         }
@@ -2406,7 +2419,7 @@ impl Config {
                                 "shards must be at least 1",
                             ));
                         }
-                        shards = Some(parsed);
+                        shards = Some(cap_shards(parsed));
                     }
                 }
                 "shard_cpu_offset" => {
@@ -3168,7 +3181,7 @@ impl Config {
 
         let resolved_shards = shards.unwrap_or_else(|| {
             if peers.len() > 1 || cert.is_some() {
-                available_cpus().min(8)
+                available_cpus().min(MAX_SHARDS)
             } else {
                 1
             }
@@ -3547,6 +3560,16 @@ mod tests {
         let text_threads = format!("{base}threads=8\n");
         let c2 = Config::parse(&text_threads).unwrap();
         assert_eq!(c2.shards, 8);
+
+        // More than a peer can tell apart is capped, in the file and on the command line.
+        let mut c3 = Config::parse(&format!("{base}shards=16\n")).unwrap();
+        assert_eq!((c3.shards, c3.shards_set), (8, Some(8)));
+        let cli = CliOverrides {
+            shards: Some(9),
+            ..Default::default()
+        };
+        cli.apply_to(&mut c3);
+        assert_eq!((c3.shards, c3.shards_set), (8, Some(8)));
 
         let text_zero = format!("{base}shards=0\n");
         assert!(Config::parse(&text_zero).is_err());

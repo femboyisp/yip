@@ -173,7 +173,7 @@ The diagram below illustrates how packet loss is handled in a traditional tunnel
 [CWND Maintained at Line Rate]                |                             |
      |                                        |                             |
      * Total Penalty: 0.0 ms of physical network transit (sub-microsecond SIMD repair)
-     * Result: TCP sender never sees packet loss; CWND stays open; transfers fly.
+     * Result: when the repair succeeds, the TCP sender sees no loss and keeps its window.
 ```
 
 ---
@@ -200,7 +200,7 @@ Where:
 
 Two critical mathematical relationships emerge from this formulation:
 1. **Linear Inverse Dependency on Round-Trip Time ($1 / \text{RTT}$):** As the physical distance between endpoints increases, throughput drops proportionally. On a trans-oceanic link with RTT = 120 ms, throughput is half of what it would be on a RTT = 60 ms trans-continental link under identical loss.
-2. **Quadratic Inverse Dependency on Loss ($1 / \sqrt{p}$):** Throughput is sharply constrained by even miniscule packet loss rates. Increasing loss from 0.01% ($p = 0.0001$) to 1% ($p = 0.01$) cuts maximum throughput by a factor of 10. Increasing loss to 4% ($p = 0.04$) cuts throughput by another factor of 2.
+2. **Inverse Square-Root Dependency on Loss ($1 / \sqrt{p}$):** Throughput is sharply constrained by even miniscule packet loss rates. Increasing loss from 0.01% ($p = 0.0001$) to 1% ($p = 0.01$) cuts maximum throughput by a factor of 10. Increasing loss to 4% ($p = 0.04$) cuts throughput by another factor of 2.
 
 When packet loss increases beyond 3% to 5%, the classical Mathis equation becomes an optimistic upper bound. Real-world TCP stacks break down further because packet loss ceases to be isolated: multiple drops occur within a single round-trip window, causing TCP to abandon fast retransmit and enter **Retransmission Timeout (RTO) exponential backoff**.
 
@@ -331,8 +331,9 @@ Source Block (K = 4)          Parity (R = 2)
 Reed-Solomon erasure coding operates over Galois Fields (finite fields). `yip` implements systematic Cauchy Reed-Solomon over $GF(2^8)$ ($2^8 = 256$ elements):
 1. **Cauchy Matrix Invertibility:** Unlike classic Vandermonde matrices, Cauchy generator matrices guarantee that every possible square submatrix is non-singular and invertible over $GF(2^8)$. This means any subset of $K$ received packets out of the total $K + R$ packets is mathematically guaranteed to reconstruct the full original dataset.
 2. **SIMD Vectorization:** Galois Field multiplication is accelerated using hardware vector SIMD intrinsics:
-   - **AVX-512 / AVX2 (x86_64):** Utilizes `vpclmulqdq` (carryless multiplication) and vectorized lookup tables (`vpshufb`) to achieve encoding and decoding throughput exceeding **$8\text{ GB/s}$ per CPU core**.
-   - **ARM NEON (aarch64):** Uses polynomial multiplication (`vmull.p8`) and table lookups (`vtbl1_u8`) for high-speed operation on mobile processors and Apple Silicon.
+   - **x86_64:** GFNI affine transforms (`gf2p8affineqb`) where the CPU has them, else nibble lookup tables (`pshufb`) with AVX-512BW, AVX2 or SSSE3.
+   - **ARM NEON (aarch64):** The same nibble tables with `vqtbl1q_u8`.
+   - Measured rates are in [05. Benchmarks](05-benchmarking-and-performance.md#4-vector-galois-field-arithmetic--microbenchmarks).
 
 Because reconstruction completes in sub-microsecond time, the repair overhead is negligible compared to physical network transit latency.
 
@@ -360,9 +361,8 @@ Why does `yip` maintain high goodput while standard tunnels collapse?
 
 The answer is the **TCP preservation illusion**:
 - By catching and repairing packet erasures below the overlay TUN network interface, `yip` hides physical channel degradation from the operating system's TCP stack.
-- To the host kernel's TCP congestion control algorithm (BBR, CUBIC, or Reno), the network appears as a clean channel with zero drops.
-- The TCP sender never experiences duplicate ACKs, never cuts its congestion window (`cwnd`), and never enters exponential backoff.
-- The application receives its bytes in strict sequence without Head-of-Line blocking delays.
+- A repaired packet reaches the host's TCP stack in time, so its congestion control (BBR, CUBIC or Reno) sees no drop: no duplicate ACKs, no cut of the congestion window (`cwnd`).
+- Repair does not always succeed, and what it misses TCP still sees. That is why yip's goodput falls with loss too, only far less (table above).
 
 ---
 
@@ -385,7 +385,7 @@ To help different engineering disciplines navigate our technical documentation, 
 +-----------------------------+-----------------------------+-----------------------------+
 |                             | 4. SECURITY REVIEWERS                                     |
 |                             |                                                           |
-|                             | Formal STRIDE Threat Model                                |
+|                             | Formal Threat Model                                       |
 |                             | Post-Quantum Hybrid KEM (ML-KEM-768/1024/512 + X25519)     |
 |                             | Zero Fixed Wire Signatures (No Magic Bytes)               |
 |                             | 5-Engine DPI Oracle (nDPI, tshark, Suricata, Zeek, Snort) |
@@ -444,7 +444,7 @@ If you are evaluating mathematical models of forward error correction, validatin
 1. **Galois Field Vector Arithmetic:**
    - Consult [05-benchmarking-and-performance.md#4-vector-galois-field-arithmetic--microbenchmarks](05-benchmarking-and-performance.md#4-vector-galois-field-arithmetic--microbenchmarks).
    - Analyze microbenchmark throughput comparisons of AVX-512, AVX2, and ARM NEON implementations against scalar baselines.
-   - Review the algebraic proof and benchmark comparing Systematic Cauchy Reed-Solomon against Rateless Random Linear Network Coding (RLNC), demonstrating Cauchy's deterministic $O(K \times R)$ decoding efficiency over rateless Gaussian elimination.
+   - Review the benchmark comparing systematic Cauchy Reed-Solomon with rateless Random Linear Network Coding (RLNC, library only).
 2. **Mathematical Modeling of TCP Throughput:**
    - Read [05-benchmarking-and-performance.md#1-benchmark-reading-guide--mental-model](05-benchmarking-and-performance.md#1-benchmark-reading-guide--mental-model).
    - Compare empirical testbed results against Mathis equation predictions across symmetric drop rates from 0.0% to 10.0%.
@@ -476,7 +476,7 @@ If your goal is auditing the cryptographic foundations, session ratchets, threat
    - Inspect [04-security-and-threat-model.md#6-continuous-5-engine-dpi-test-oracle-verification](04-security-and-threat-model.md#6-continuous-5-engine-dpi-test-oracle-verification).
    - Review the CI check that runs yip's traffic through nDPI, tshark, Suricata, Zeek, and Snort 3 with stock rules.
 6. **Formal Threat Model and Security Boundaries:**
-   - Review [04-security-and-threat-model.md#7-formal-threat-model--security-boundaries](04-security-and-threat-model.md#7-formal-threat-model--security-boundaries) for the complete STRIDE analysis, adversary capability tiers, and explicit in-scope and out-of-scope boundaries.
+   - Review [04-security-and-threat-model.md#7-formal-threat-model--security-boundaries](04-security-and-threat-model.md#7-formal-threat-model--security-boundaries) for the protected assets, adversary capability tiers, and explicit in-scope and out-of-scope boundaries.
 
 ---
 
@@ -489,6 +489,6 @@ For complete details on configuring, running, and developing `yip`, consult our 
 | **[01. Getting Started & Quickstart](01-getting-started.md)** | Step-by-step installation, init service deployment (systemd, OpenRC, runit), and first tunnel creation | Operators & New Users |
 | **[02. Configuration Reference](02-configuration.md)** | Complete parameter reference dictionary, starter topologies, dynamic reload, and `yipctl` command guide | Operators & Administrators |
 | **[03. Systems Architecture & Internals](03-architecture.md)** | Dual-path data plane, SPSC ring buffers, kernel-bypass engines (AF_XDP / io_uring), and Cauchy RS-FEC | Developers & Systems Engineers |
-| **[04. Security Specification & Threat Model](04-security-and-threat-model.md)** | Post-quantum hybrid handshake, STRIDE threat model, zero-signature wire framing, and 5-engine DPI test oracle | Cryptographers & Security Reviewers |
+| **[04. Security Specification & Threat Model](04-security-and-threat-model.md)** | Post-quantum hybrid handshake, threat model, masked wire framing, and 5-engine DPI test oracle | Cryptographers & Security Reviewers |
 | **[05. Benchmarking & Performance Guide](05-benchmarking-and-performance.md)** | Real-world WAN testbed data, Galois Field SIMD microbenchmarks, Mathis equation models, and reproduction scripts | Researchers & Performance Engineers |
 | **[06. Troubleshooting Runbook](06-troubleshooting.md)** | Structured diagnostic trees, failure symptom remediation, MTU discovery fixes, and kernel log signatures | Operators & Site Reliability Engineers |

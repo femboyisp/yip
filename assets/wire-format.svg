@@ -23,13 +23,13 @@
   <rect x="40.00" y="84.00" width="82.00" height="20.00" fill="#431407" rx="4.00" stroke="#f97316" stroke-width="1.00" />
   <text x="81.00" y="98.00" fill="#fb923c" font-size="9.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="middle">PANEL A</text>
   <text x="132.00" y="98.00" fill="#f0f6fc" font-size="13.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="700" text-anchor="start">Data-Plane Datagram Framing</text>
-  <text x="40.00" y="118.00" fill="#8b949e" font-size="10.5" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="start">Anti-DPI Keyed Header Protection (XOR Keystream &amp; SipHash MAC)</text>
+  <text x="40.00" y="118.00" fill="#8b949e" font-size="10.5" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="start">Byte 0: Packet Type, then a Keyed Masked Header &amp; SipHash MAC</text>
   <rect x="40.00" y="130.00" width="140.00" height="46.00" fill="#271406" rx="4.00" stroke="#f97316" stroke-width="1.00" />
-  <text x="110.00" y="144.00" fill="#fb923c" font-size="9.0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="middle">Bytes 0..15 (15B)</text>
+  <text x="110.00" y="144.00" fill="#fb923c" font-size="9.0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="middle">Bytes 1..16 (15B)</text>
   <text x="110.00" y="158.00" fill="#f0f6fc" font-size="10.5" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="700" text-anchor="middle">Masked Wire Header</text>
   <text x="110.00" y="170.00" fill="#8b949e" font-size="8.5" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="middle">SipHash-1-3 CTR Mask</text>
   <rect x="184.00" y="130.00" width="206.00" height="46.00" fill="#083344" rx="4.00" stroke="#06b6d4" stroke-width="1.00" />
-  <text x="287.00" y="144.00" fill="#22d3ee" font-size="9.0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="middle">Bytes 15..(N-8) (Variable MTU)</text>
+  <text x="287.00" y="144.00" fill="#22d3ee" font-size="9.0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="middle">Bytes 16..(N-8) (Variable MTU)</text>
   <text x="287.00" y="158.00" fill="#f0f6fc" font-size="10.5" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="700" text-anchor="middle">Encrypted Symbol Payload</text>
   <text x="287.00" y="170.00" fill="#8b949e" font-size="8.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="middle">Counter(8B) ‖ Size(4B) ‖ Ciphertext + Poly1305</text>
   <rect x="394.00" y="130.00" width="100.00" height="46.00" fill="#1c1917" rx="4.00" stroke="#f97316" stroke-width="1.00" />
@@ -49,12 +49,12 @@
   <rect x="428.00" y="204.00" width="66.00" height="36.00" fill="#161b22" rx="3.00" stroke="#6e7681" stroke-width="1.00" />
   <text x="461.00" y="218.00" fill="#8b949e" font-size="6.8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="middle">flags (1B / 8b)</text>
   <text x="461.00" y="232.00" fill="#6e7681" font-size="8.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="middle">Flow Class</text>
-  <text x="40.00" y="251.00" fill="#fb923c" font-size="8.8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="normal" text-anchor="start">⊕ Zero heap-alloc SipHash-1-3 CTR mask; datagrams appear random to DPI.</text>
+  <text x="40.00" y="251.00" fill="#fb923c" font-size="8.8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="normal" text-anchor="start">⊕ Zero heap-alloc SipHash-1-3 CTR mask; the masked header looks random.</text>
   <rect x="40.00" y="265.00" width="454.00" height="72.00" fill="#1c1917" rx="6.00" stroke="#f97316" stroke-width="1.00" />
   <path d="M 54.00,283.00 L 60.00,280.00 L 66.00,283.00 L 66.00,290.00 C 66.00,297.00 60.00,301.00 60.00,301.00 C 60.00,301.00 54.00,297.00 54.00,290.00 Z" fill="#fb923c" />
-  <text x="74.00" y="285.00" fill="#f0f6fc" font-size="10.5" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="700" text-anchor="start">Anti-DPI: No Static Signature in Data Packets</text>
+  <text x="74.00" y="285.00" fill="#f0f6fc" font-size="10.5" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="700" text-anchor="start">Anti-DPI: Masked Frame Header</text>
   <text x="74.00" y="300.00" fill="#8b949e" font-size="9.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="start">15B header protected by SipHash-1-3 CTR keystream seeded by 8B trailing auth tag.</text>
-  <text x="74.00" y="313.00" fill="#8b949e" font-size="9.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="start">No magic bytes or cleartext packet type; handshakes need obf_psk for the same.</text>
+  <text x="74.00" y="313.00" fill="#8b949e" font-size="9.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="start">Packet type, counter and object size stay readable; obf_psk masks the whole datagram.</text>
   <text x="74.00" y="327.00" fill="#6e7681" font-size="8.5" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="start">Constant-time SipHash MAC tag check rejects forged headers before decode (16.7 ns at 63 B).</text>
   <rect x="40.00" y="344.00" width="454.00" height="24.00" fill="#0d1117" rx="4.00" stroke="#30363d" stroke-width="1.00" />
   <text x="267.00" y="360.00" fill="#34d399" font-size="9.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="middle">CI, 5 engines: nDPI, tshark, Suricata, Zeek, Snort 3 (obf_psk set)</text>

@@ -3,8 +3,8 @@
 This document is the definitive configuration guide and topology catalog for `yip` and its core daemon, `yipd`. It covers end-to-end deployment topologies, complete annotated parameter specifications verified against [`bin/yipd/src/config.rs`](../bin/yipd/src/config.rs), validation procedures, and runtime socket management.
 
 For initial installation and system service setup, see [01-getting-started.md](01-getting-started.md).
-For wire protocol internals and cryptography specifications, see [architecture.md](architecture.md).
-For automated benchmarks and performance tuning, see [testing-and-benchmarking.md](testing-and-benchmarking.md).
+For wire protocol internals and cryptography specifications, see [03-architecture.md](03-architecture.md).
+For automated benchmarks and performance tuning, see [05-benchmarking-and-performance.md](05-benchmarking-and-performance.md).
 A baseline commented configuration file is maintained at [`example.config`](../example.config).
 
 ---
@@ -165,18 +165,16 @@ endpoint=198.51.100.1:443
 
 #### Network Interface Bring-Up & Verification
 
-Once `yipd` is launched on both hosts, assign overlay addresses to the virtual interfaces:
+`yipd` brings `yip0` up and gives it the node's self-certifying IPv6 address itself. Add any other overlay addresses you want to use:
 
 **On Host A:**
 ```sh
-sudo ip link set yip0 up
 sudo ip addr add 10.100.0.1/24 dev yip0
 sudo ip addr add fc00::1/64 dev yip0
 ```
 
 **On Host B:**
 ```sh
-sudo ip link set yip0 up
 sudo ip addr add 10.100.0.2/24 dev yip0
 sudo ip addr add fc00::2/64 dev yip0
 ```
@@ -309,7 +307,8 @@ flowchart TD
 On a public VPS outside censorship boundaries:
 
 ```sh
-yip-rendezvous 0.0.0.0:51821 \
+# --allow-unsigned: see Scenario B; use --roots or --roots-dir with certificates
+yip-rendezvous 0.0.0.0:51821 --allow-unsigned \
   --obf-psk 6d752f062201ce61222b06e28317c4568f0f3501d0eb4a5e28c0ac0b541f8f18 \
   --listen-tcp 0.0.0.0:443 \
   --reality-dest www.microsoft.com:443 \
@@ -318,7 +317,7 @@ yip-rendezvous 0.0.0.0:51821 \
   --reality-short-id 0123456789abcdef
 ```
 
-*Note: The corresponding public key for private key `a588ac85...f527` is derived via `yipd --genkey` or `yip-rendezvous` key utility (e.g. `9246fe11...9366`).*
+*Note: The corresponding public key for private key `a588ac85...f527` is the `public=` line `yipd --genkey` printed with it (here `9246fe11...9366`).*
 
 #### Client Node Configuration (`/etc/yip/yipd.conf`)
 
@@ -581,7 +580,7 @@ Parameters governing the virtual Linux network adapter and kernel packet datapat
 | `dns_suffix` | String | `internal` | DNS label, not `local` | The last part of mesh DNS names. Described under [Node-Level IPv4 Mesh Directives](#node-level-ipv4-mesh-directives-node--top-level). |
 | `overlay_ip` | String (CIDR) | *None* | IPv4 CIDR (e.g. `10.42.0.1/24`; a bare address is `/32`) | The tunnel interface's IPv4 address: the same setting as `ipv4=`. Setting both to different addresses is refused. The IPv6 overlay address is derived from `local_public` (`yipd --addr`) and cannot be set, so an IPv6 value is refused. A change needs a restart. |
 | `mtu` | Integer | `1400` | `576` to `65535` | Maximum Transmission Unit. Fixed raw-UDP wire overhead is guaranteed at **100 B (IPv6)** / **80 B (IPv4)** (`52 B` UDP payload; `+10 B` minimum with `obf_psk`), so the default `1400` fits 1500 B Ethernet over IPv6 with zero fragmentation. Use `1392` (IPv6) / `1412` (IPv4) on 1492 B PPPoE links, or up to `9000` on jumbo-frame LANs. |
-| `shards`<br/>*(Alias: `threads`)* | Integer / String | `auto` | `1` to `N`, or `auto` | Number of worker execution threads. `auto` selects `1` for single-peer configs (allowing `pipeline = auto`) and `min(CPUs, 8)` for multi-peer or `cert` mesh configs. Values > 1 allocate `IFF_MULTI_QUEUE` descriptors, pin workers to discrete cores, and force `crypto_workers = 0`. |
+| `shards`<br/>*(Alias: `threads`)* | Integer / String | `auto` | `1` to `8`, or `auto` | Number of worker execution threads. More than 8 is taken as 8, with a warning. `auto` selects `1` for single-peer configs (allowing `pipeline = auto`) and `min(CPUs, 8)` for multi-peer or `cert` mesh configs. Values > 1 allocate `IFF_MULTI_QUEUE` descriptors, pin workers to discrete cores, and force `crypto_workers = 0`. |
 | `shard_cpu_offset` | Integer | `0` | `0` to `N` | First CPU core for worker shards: shard `k` is pinned to core `(offset + k) % cores`. Give two daemons on one machine different offsets so their shards do not share cores. |
 | `driver` | String | `epoll` | `epoll` (alias `poll`), `uring` (alias `io_uring`), `xdp` (alias `af_xdp`) | Datapath socket engine (`--driver`). `uring` also takes `YIP_USE_URING=1` / `YIP_URING_BUSYPOLL=1` from the environment. `xdp` (or `xdp=true`, `--xdp`) is opt-in and experimental: see [AF_XDP data path](#af_xdp-data-path-driverxdp) below. |
 | `xdp_ifname` | String | default-route interface | Interface name | Underlay interface for `driver=xdp`. |
@@ -1025,6 +1024,7 @@ Parameters defined within repeatable `[peer]` blocks to establish connections to
 | Configuration Directive | Type | Default Value | Valid Range / Format | Operational Impact |
 | :--- | :--- | :--- | :--- | :--- |
 | `public_key` | String (Hex) | *None* (Required) | 64 hex characters (32 bytes) | Remote peer's public X25519 key. Authenticates the peer during Noise-IK key exchange. |
+| `alias` | String | *None* (Optional) | A device name | Your own name for this peer, shown by `yipctl` and used by the DNS stub. It wins over the name the peer publishes. |
 | `endpoint` | String | *None* (Optional) | `IP:port` (IPv4 or `[IPv6]:port`) | Direct UDP endpoint. If omitted, the peer is reached via rendezvous-coordinated hole punching or blind relaying. |
 | `kem` | String | *Inherits node `kem`* | `mlkem768`, `mlkem1024`, `mlkem512` | Optional per-peer post-quantum KEM override. |
 | `pq_public_key` | String (Hex) | *Required for static peers* (optional with CA `cert`) | Hex string (1,184 B / 2,368 hex chars for `mlkem768`, 1,568 B for `1024`, 800 B for `512`) | Static post-quantum public encapsulation key for this peer (`pq_public=` from `yipd --genkey` — use `--kem <algo>` for non-default KEMs; the remote node must also set its matching `local_pq_seed=`). Required for static `[peer]` blocks when no CA membership `cert` distributes keys (GHSA-cw9q-4c58-hv9p). |
@@ -1172,12 +1172,12 @@ Within one step, the node whose certificate was first issued earliest wins, then
 
 | `dns_mode` | What `yipd` changes | Under the shipped systemd unit |
 | :--- | :--- | :--- |
-| `systemd-resolved` | The DNS settings of its own interface, with `resolvectl`. Only mesh names and split-DNS domains go to the stub. The mesh domain is also a search domain, so short names such as `laptop` work, and while `yipd` runs `/etc/resolv.conf` lists it in its `search` line. | Works. The unit has no `CAP_NET_BIND_SERVICE`, so the stub uses port 5354 there unless `dns_listen` is set. |
-| `resolvconf` | Registers with `openresolv` as the only server; the servers of the other interfaces become the stub's upstreams, and are read again every 10 s. Needs port 53. | Does not work: `/etc` is read-only and port 53 can't be bound. |
+| `systemd-resolved` | The DNS settings of its own interface, with `resolvectl`. Only mesh names and split-DNS domains go to the stub. The mesh domain is also a search domain, so short names such as `laptop` work, and while `yipd` runs `/etc/resolv.conf` lists it in its `search` line. | Works. If port 53 can't be bound (`yipd` runs without `CAP_NET_BIND_SERVICE`), the stub uses port 5354 unless `dns_listen` is set. |
+| `resolvconf` | Registers with `openresolv` as the only server; the servers of the other interfaces become the stub's upstreams, and are read again every 10 s. Needs port 53. | Does not work: `/etc` is read-only. |
 | `resolv-conf` | Replaces `/etc/resolv.conf`, keeping `search` and `options`; its nameservers become the stub's upstreams. If another program writes the file, its new servers are adopted. Needs port 53. | Does not work, as above. |
 | `auto` | `systemd-resolved` if it is running, else `openresolv`, else nothing. Never replaces `/etc/resolv.conf`. | As for the backend. |
 
-The unit is not loosened for the last two: a daemon that may write all of `/etc` is a poor trade for hosts that don't need it. On a host without `systemd-resolved` or `openresolv`, run the stub alone and point your resolver at it for the mesh domain. Under the shipped unit that takes `dns=on` and `dns_listen=` with a port from 1024 up, such as `dns_listen=127.0.0.1:5354`, because port 53 can't be bound there either. The OpenRC and runit services run as root without a sandbox, and all modes work there. On OpenWrt `/etc/resolv.conf` is a symlink, which `resolv-conf` refuses; use `dns=on` and a `server=/<domain>/<address>` rule in dnsmasq.
+The unit is not loosened for the last two: a daemon that may write all of `/etc` is a poor trade for hosts that don't need it. On a host without `systemd-resolved` or `openresolv`, run the stub alone and point your resolver at it for the mesh domain. That takes `dns=on`, and `dns_listen=` if another program on the host should reach it at an address of your choice, such as `dns_listen=127.0.0.1:5354`. The OpenRC and runit services run as root without a sandbox, and all modes work there. On OpenWrt `/etc/resolv.conf` is a symlink, which `resolv-conf` refuses; use `dns=on` and a `server=/<domain>/<address>` rule in dnsmasq.
 
 **What it refuses.** `yipd` leaves the host alone, and says why in its log, if `/etc/resolv.conf` is a symlink (another program writes the target), if there is no nameserver that the stub could forward to, if the stub isn't bound over UDP or, except for `systemd-resolved`, isn't on port 53, and if another `yipd` already manages this host's DNS. With `openresolv` also: if another entry is exclusive (`wg-quick` registers a VPN's that way), because only that VPN's servers are meant to be used, and if `resolvconf.conf` or an entry names a resolver on this host (`127.0.0.1` for a local dnsmasq), which could ask the stub in turn, or if `resolvconf.conf` sets `name_servers=`, which come before the stub (`name_servers_append=` is fine). A VPN that comes up later makes `yipd` withdraw within 10 s. What was refused is checked again every 30 s. An attempt that changed something and then failed is repeated after a minute, and then at growing intervals of up to 5 minutes. If `openresolv` did not put the stub first, that waits for an hour, or until `resolvconf.conf` changes. `yipctl reload` or a `SIGHUP` tries at once. The servers of private entries are not used as upstreams; name their domains in `split_dns`.
 
@@ -1564,7 +1564,7 @@ Options:
       --kem <ALGO>        Post-quantum KEM algorithm: mlkem768, mlkem1024, mlkem512 (default: mlkem768)
       --mtu <BYTES>       TUN device MTU (576-65535, default: 1400)
       --metrics-listen <ADDR> Prometheus/OTEL HTTP metrics listen address (e.g. 127.0.0.1:9184)
-      --shards <N|auto>   Worker shards for multi-core scaling (default: 1)
+      --shards <N|auto>   Worker shards (default auto: 1 for a single peer, else min(CPUs, 8))
       --crypto-workers <N|auto> Dedicated crypto workers (default: 0)
       --driver <DRIVER>   I/O engine driver: epoll, uring, xdp
       --xdp               Enable AF_XDP (XSK) zero-copy kernel bypass
@@ -2120,7 +2120,7 @@ The AF_XDP variables are under [AF_XDP data path](#af_xdp-data-path-driverxdp), 
 
 ### 1. `PermissionDenied` when binding port 443
 - **Cause**: Unprivileged process attempting to bind a network port below 1024.
-- **Remediation**: Grant `CAP_NET_BIND_SERVICE`. When `listen` is absent or has no port, `yipd` already falls back to port 8443 with a warning; a port set explicitly (`listen=0.0.0.0:443`) never falls back:
+- **Remediation**: Grant `CAP_NET_BIND_SERVICE`. The packaged services have it; a unit of your own, or a binary run as another user, may not. When `listen` is absent or has no port, `yipd` already falls back to port 8443 with a warning; a port set explicitly (`listen=0.0.0.0:443`) never falls back:
   ```sh
   sudo setcap cap_net_bind_service+ep /usr/local/bin/yipd
   ```

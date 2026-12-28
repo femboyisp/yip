@@ -61,7 +61,7 @@ fn write_daemon_usage(out: &mut dyn std::io::Write) -> std::io::Result<()> {
     writeln!(out, "      --metrics-listen <ADDR> Prometheus/OTEL HTTP metrics listen address (e.g. 127.0.0.1:9184)")?;
     writeln!(
         out,
-        "      --shards <N|auto>   Worker shards for multi-core scaling (default: 1)"
+        "      --shards <N|auto>   Worker shards (default auto: 1 for a single peer, else min(CPUs, 8))"
     )?;
     writeln!(
         out,

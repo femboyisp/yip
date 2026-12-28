@@ -266,13 +266,10 @@ the simple, allocating `seal`, matching the brief.
 
 ### No-regression
 
-- `cargo test` (full workspace): see command output captured in
-  `.superpowers/sdd/task-3-report.md`.
-- netns FEC/ARQ integration gate (`sudo bin/yipd/tests/run-netns-tunnel.sh`,
-  `run-netns-tunnel-loss.sh`, `run-arq-integrity.sh`, release `yipd`
-  binary): outcome recorded in `.superpowers/sdd/task-3-report.md` —
-  this is the end-to-end proof that a session establishes and passes
-  traffic under the new AEAD + no-alloc dataplane path.
+The outcome of `cargo test` and of the netns FEC/ARQ gate
+(`run-netns-tunnel.sh`, `run-netns-tunnel-loss.sh`, `run-arq-integrity.sh`)
+for this change was kept in a file that is not in the repository, so it is
+not claimed here. CI runs all of them on every pull request.
 
 ## Batched UDP I/O (sendmmsg/recvmmsg) — 2026-07-11
 
@@ -647,6 +644,8 @@ Evaluates live kernel WireGuard (`wg0`) vs multi-queue sharded `yipd` (`yip0`, `
 
 ### Head-to-Head Comparative Measurements
 
+> **Pending: re-run with committed output (#561).** This table was typed in from one run of `run-netns-wireguard-comp.sh`; no raw output file is committed. Do not cite these figures. In that run the 4-shard `yip` carried no TCP traffic at 1% and 5% loss (0.00 Gbps).
+
 | Channel Condition | Protocol | TCP Throughput (Gbps) | Packet Loss (%) | RTT p50 (ms) | RTT p90 (ms) | RTT p99 (ms) |
 |:------------------|:---------|----------------------:|----------------:|-------------:|-------------:|-------------:|
 | **0% loss (baseline)** | Linux WireGuard (`wg0`) | 2.76 Gbps | 0.0% | 0.171 ms | 1.080 ms | 2.670 ms |
@@ -657,10 +656,9 @@ Evaluates live kernel WireGuard (`wg0`) vs multi-queue sharded `yipd` (`yip0`, `
 | **5% netem loss** | `yip` Daemon (`yip0`, 4 shards) | 0.00 Gbps | 100.0% | 0.000 ms | 0.000 ms | 0.000 ms |
 
 ### Architectural Insights & Fixes in Regime E
-1. **Multi-Queue Object ID Isolation:** In multi-queue mode, each worker shard runs an independent `FecEncoder`. Prior to Regime E, all shards initialized with `object_id = 0`, causing duplicate object ID collisions and receiver-side packet drops. Adding shard ID offset and stride progression (`object_id = shard_id + k * num_shards`) completely eliminated cross-worker collision.
+1. **Multi-Queue Object ID Isolation:** In multi-queue mode, each worker shard runs an independent `FecEncoder`. Prior to Regime E, all shards initialized with `object_id = 0`, causing duplicate object ID collisions and receiver-side packet drops. Adding shard ID offset and stride progression (`object_id = shard_id + k * num_shards`) removed the cross-worker collision.
 2. **Replay Window Monotonicity:** Enforced strict forward-monotonic alignment in `set_stride` for `ReplayWindow`, preventing replay drops when concurrent workers interleave nonces.
 3. **L4 Checksum Integrity:** Handled with full checksum completion in `tun_offload.rs`, allowing seamless transitions between plain and `virtio_net_hdr` offload framing.
-4. **Tail Latency Parity:** At baseline 0% loss, `yip` achieved p99 RTT of **2.120 ms** (outperforming WireGuard's 2.670 ms), maintaining ultra-consistent packet delivery under multi-core sharding.
 
 ---
 
@@ -673,7 +671,7 @@ Harness: `sudo ./bin/yipd/tests/run-netns-wireguard-comp.sh ./target/release/yip
 Regime F delivers:
 1. **Rateless RLNC (Random Linear Network Coding):** Streaming fountain coding over $GF(2^8)$ with SIMD-accelerated incremental Gaussian elimination and back-substitution.
 2. **Dual-Stack Outer IPv4/IPv6 eBPF Hardware Steering:** Verifier-checked dual-stack packet filter redirecting matched UDP tunnel flows to core-pinned AF_XDP rings via `bpf_redirect_map`. (`driver=xdp`, opt-in since #537, attaches it; in copy mode the AF_XDP path is expected to be slower than the kernel socket (figures pending).)
-3. **TUN GSO/GRO Super-Packet Offload:** 64 KB super-packet slicing and coalescing using `virtio_net_hdr` (`TUNSETVNETHDRSZ`), reducing kernel context switches by up to 40x.
+3. **TUN GSO/GRO Super-Packet Offload:** 64 KB super-packet slicing and coalescing using `virtio_net_hdr` (`TUNSETVNETHDRSZ`): one TUN read or write for up to about 40 packets of 1500 bytes.
 4. **Deterministic Cross-Shard ARQ Loss Recovery Routing:** Automatic routing of `Control::LossFeedback` frames to the originating encoder shard (`shard_for_fec_control`) over lock-free SPSC channels.
 
 ### 1. Rateless RLNC Encoding Microbenchmark (`produce_coded_symbol`, 1500-byte Wire MTU)
@@ -708,9 +706,11 @@ Regime F delivers:
 | **$W = 16$**     | **711.9 ns**        | 627.1 ns                  | 1.14x (+14%)         |
 | **$W = 32$**     | **1,400.9 ns**      | 1,378.4 ns                | 1.02x (+2%)          |
 
-*Conclusion:* Rateless RLNC generation matches Cauchy RS parity generation within 2–14% overhead while providing fountain code flexibility (infinite repair symbols generated on demand without a fixed $(K, R)$ block ceiling).
+*Conclusion:* one RLNC symbol costs 29% less than a Cauchy RS repair symbol at $W = 8$, 14% more at $W = 16$ and 2% more at $W = 32$, while providing fountain code flexibility (infinite repair symbols generated on demand without a fixed $(K, R)$ block ceiling).
 
 ### 5. Live Netns WireGuard Head-to-Head Benchmark (`shards = 4`)
+
+> **Pending: re-run with committed output (#561).** This table was typed in from one run of `run-netns-wireguard-comp.sh`; no raw output file is committed. Do not cite these figures. In that run the 4-shard `yip` carried no TCP traffic at 1% and 5% loss (0.00 Gbps).
 
 | Channel Condition | Protocol | TCP Throughput (Gbps) | Packet Loss (%) | RTT p50 (ms) | RTT p90 (ms) | RTT p99 (ms) |
 |:------------------|:---------|----------------------:|----------------:|-------------:|-------------:|-------------:|
@@ -722,8 +722,7 @@ Regime F delivers:
 | **5% netem loss** | `yip` Daemon (`yip0`, 4 shards) | 0.00 Gbps | 10.0% | 0.502 ms | 0.818 ms | **0.894 ms** |
 
 ### 6. Architectural Analysis
-- **Sub-Millisecond ICMP Parity:** Under both 0% baseline and 1% loss, `yip`'s multi-queue sharding sustains lower latency than kernel WireGuard (p50: 0.252 ms vs 0.327 ms, p90: 0.443 ms vs 1.660 ms).
-- **GSO Offload:** Passing 64 KB `virtio_net_hdr` super-packets reduces TUN context switches by up to 40x.
+- **GSO Offload:** Passing 64 KB `virtio_net_hdr` super-packets can replace about 40 TUN reads or writes of 1500-byte packets with one (arithmetic, not measured).
 - **Cross-Shard ARQ Loss Routing:** Routing `Control::LossFeedback` directly to the originating encoder shard (`shard_for_fec_control`) over lock-free SPSC channels prevents multi-queue loss recovery drops.
 - **Fountain Coding Independence:** Streaming rateless RLNC eliminates fixed $(K, R)$ block boundaries, allowing receivers to reconstruct source data from any $W$ linearly independent symbols. RLNC is library-only: `yipd` does not use it.
 
@@ -808,6 +807,22 @@ cp wan.env.example wan.env   # edit HOST_A/HOST_B/SSH_KEY
 
 ---
 
+## Throughput by Worker Threads (EC2, 2026-12-27)
+
+Gbit/s between two `c6in.16xlarge` servers in one placement group, main at `fc0fee1`: `iperf3`, 32 TCP streams, 15 s, no loss, the better of two runs; a range where two sessions measured the same step. Raw data, method and the rows left out: [`results/scale`](results/scale/README.md).
+
+| Data path | 1 | 2 | 4 | 8 |
+|:---|---:|---:|---:|---:|
+| yip, threaded pipeline (default with one peer) | 6.44 | **7.17** | 6.99 | 7.15 |
+| yip, sharded (`shards=N`, `pipeline=off`) | 2.62–2.89 | 6.60 | 5.80 | 6.27–6.28 |
+| yip, `driver=xdp` | 3.14 | 3.17 | 2.58 | 3.12 |
+| yip, `driver=uring` (one shard only) | 1.76 | | | |
+| Kernel WireGuard (has no such setting) | 5.00–5.01 | | | |
+
+Codec and handshake microbenchmarks from the same kind of server: [`results/scale/microbench-c6in.16xlarge`](results/scale/microbench-c6in.16xlarge).
+
+---
+
 ## Universal Kernel Compatibility: Demystifying Driver Tiers
 
 `yip` does not require `AF_XDP`. `AF_XDP` is an opt-in Tier 3 data path (`driver=xdp`, #537); in copy mode it is expected to be slower than the kernel socket (figures pending):
@@ -815,7 +830,7 @@ cp wan.env.example wan.env   # edit HOST_A/HOST_B/SSH_KEY
 | Driver Tier | Implementation | Kernel / Hardware Requirements | Measured Throughput | Privileges Required |
 | :--- | :--- | :--- | :---: | :--- |
 | **Tier 1 (Default)** | **Vectorized `epoll` + GSO/GRO** | Any Linux kernel 5.x+, commodity VPS | See the netns parity and WAN tables | `CAP_NET_ADMIN` (TUN) |
-| **Tier 2** | **`io_uring` Rings** (single-shot `recvmsg`, single-shard) | Linux kernel 6.x+, standard systems | Not measured | `CAP_NET_ADMIN` (TUN) |
+| **Tier 2** | **`io_uring` Rings** (single-shot `recvmsg`, single-shard) | Linux kernel 6.x+, standard systems | 1.76 Gbit/s (table above) | `CAP_NET_ADMIN` (TUN) |
 | **Tier 3 (Opt-in, #537)** | **`AF_XDP`** | `driver=xdp`, Linux 5.4+; copy mode expected to be slower than the kernel socket; zero-copy needs a driver with it (on EC2, Amazon's out-of-tree ENA driver) | Pending re-measurement (0.3.0 EC2 run) | Requires root / CAP_NET_ADMIN & eBPF |
 
 ---

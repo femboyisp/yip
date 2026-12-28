@@ -7,6 +7,7 @@ Deterministic vector SVG benchmark charts for yip, drawn only from measured data
   2. assets/bench-fec-recovery.svg     effective loss vs injected loss (WAN runs)
   3. assets/bench-clean-matrix.svg     clean-path TCP throughput, every tunnel
                                        of the latest run (wan/results/<run>/wan.csv)
+  4. assets/bench-scaling.svg          throughput by worker threads (results/scale/scale.csv)
 
 The loss charts read crates/yip-bench/wan/results/summary.csv (wan/reduce_runs.py
 over every committed results/<run>/wan.csv) and plot the median of every run
@@ -827,6 +828,36 @@ def generate_fec_recovery_chart(data: dict | None = None) -> str:
         footer="Ping loss through each tunnel. Runs span several commits. Source: wan/results/summary.csv.")
 
 
+SCALE_STYLE = {
+    "yip": ("yip, threaded (default with one peer)", COLOR_YIP, "", 3.0),
+    "recvmmsg": ("yip, sharded", COLOR_SUCCESS, "", 2.0),
+    "af_xdp": ("yip, AF_XDP", COLOR_NEBULA, "", 2.0),
+    "wireguard": ("kernel WireGuard", COLOR_WIREGUARD, "6,4", 2.0),
+}
+
+
+def generate_scale_chart(path: Path) -> str:
+    """Throughput by worker threads, the mean over the sessions that measured a
+    step. WireGuard has no such setting: its value is drawn at every step."""
+    with path.open(encoding="utf-8", newline="") as f:
+        rows = list(csv.DictReader(f))
+    cells = {}
+    for r in rows:
+        name = "yip" if r["io"] == "pipeline" else r["io"]
+        cells.setdefault(name, {}).setdefault(int(r["shards"]), []).append(float(r["value"]))
+    means = {n: {x: sum(v) / len(v) for x, v in c.items()} for n, c in cells.items()}
+    xs = sorted({x for n, c in means.items() if n != "wireguard" for x in c})
+    series = {n: means[n] for n in ("yip", "recvmmsg", "af_xdp") if n in means}
+    series["wireguard"] = {x: means["wireguard"][0] for x in xs}
+    return line_chart(
+        "Throughput by Worker Threads",
+        f"two EC2 {rows[0]['instance_type']} in one placement group \u00b7 iperf3 {rows[0]['streams']} streams",
+        series, SCALE_STYLE, ["wireguard", "af_xdp", "recvmmsg", "yip"], xs,
+        "Worker threads (pipeline workers or shards)", "TCP throughput (Gbit/s)",
+        f"yip {rows[0]['commit']}. Better of two runs per session. Source: results/scale/scale.csv.",
+        x_fmt=str)
+
+
 def receiver_side(run) -> bool:
     """True for a run made with the receiver-side loss sweep (#530); the same
     rule reduce_runs.py uses to keep it apart in summary.csv."""
@@ -840,6 +871,9 @@ def build_targets(repo_root: Path):
     assets_dir = repo_root / "assets"
     run = load_wan_run(latest_run_csv(bench / "wan" / "results"))
     targets = {assets_dir / "bench-clean-matrix.svg": generate_clean_matrix_chart(run)}
+    scale = bench / "results" / "scale" / "scale.csv"
+    if scale.exists():
+        targets[assets_dir / "bench-scaling.svg"] = generate_scale_chart(scale)
     if receiver_side(run):
         targets[assets_dir / "bench-throughput-loss.svg"] = run_throughput_loss_chart(run)
         targets[assets_dir / "bench-fec-recovery.svg"] = run_fec_recovery_chart(run)

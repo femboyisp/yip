@@ -2,7 +2,7 @@
 """Make the README's tour from the recordings: assets/yip-tour.mp4 and .gif.
 
 One chapter per feature: a title, a sentence that explains it, and the clip that
-scripts/record-demos.sh recorded, sped up. Nothing in the clips is changed; a wide
+scripts/record-demos.sh recorded, a little faster than it ran. Nothing in the clips is changed; a wide
 table may run off the right edge.
 
     scripts/make-tour.py             # needs Pillow and ffmpeg
@@ -16,42 +16,45 @@ from PIL import Image, ImageDraw, ImageFont
 W, H, FPS = 1280, 720, 15
 BG, PANEL, TEXT, DIM, ACCENT = "#120d1d", "#1c1429", "#f5e9f7", "#b9a9c9", "#ff8a3c"
 VERSION = "0.3.0"
+# How much faster than real time the clips run, and how long each stands still
+# at its start (to read the title) and at its end (to read the result).
+SPEED, LEAD, HOLD = 1.3, 1.5, 3.5
 
-# clip, seconds, title, explanation
+# clip, title, explanation
 CHAPTERS = [
-    ("demo-wan", 15, "Fast where the network is bad",
+    ("demo-wan", "Fast where the network is bad",
      "Two real servers, Virginia and Tokyo. The link drops 2% of all packets: plain TCP crawls, "
      "yip repairs the loss before TCP notices it."),
-    ("demo-loss", 9, "Compared on one bad link",
+    ("demo-loss", "Compared on one bad link",
      "5% loss each way, 100 ms round trip: plain TCP, WireGuard and yip, one after the other."),
-    ("demo-keys", 11, "Repairs itself, with post-quantum keys",
+    ("demo-keys", "Repairs itself, with post-quantum keys",
      "Lost packets are rebuilt from spare data (FEC) or sent again. Every session uses ML-KEM keys, "
      "and replaces them about every two minutes."),
-    ("demo-join", 12, "Join with one ticket",
+    ("demo-join", "Join with one ticket",
      "Your own server hands out a ticket. A new device gets an address and knows the others: "
      "nothing else to set up."),
-    ("demo-nat", 10, "Gets through home routers",
+    ("demo-nat", "Gets through home routers",
      "Both sides are behind a router and no port is open. A relay introduces them; "
      "the traffic then goes straight across."),
-    ("demo-roam", 11, "Change networks without a break",
+    ("demo-roam", "Change networks without a break",
      "A phone leaves the Wi-Fi in the middle of a ping and carries on over mobile data, in the same session."),
-    ("demo-exit", 11, "Send everything through home",
+    ("demo-exit", "Send everything through home",
      "An exit node: all traffic leaves through another machine, so websites see that address."),
-    ("demo-hide", 9, "Hard to spot as a VPN",
+    ("demo-hide", "Hard to spot as a VPN",
      "The same ping four ways, named by Wireshark: WireGuard is recognised at once, yip reads as UDP, "
      "QUIC or TLS. CI checks this with five inspection engines."),
-    ("demo-pad", 11, "Hides packet sizes too",
+    ("demo-pad", "Hides packet sizes too",
      "Sizes give away what you do, even when encrypted. Padding and decoys leave only a few sizes to see."),
-    ("demo-ca", 9, "No single key to steal",
+    ("demo-ca", "No single key to steal",
      "The mesh's certificate authority is split over three machines. Any two can sign, "
      "so one can fail or be stolen."),
-    ("demo-bert", 11, "Tests the line itself",
+    ("demo-bert", "Tests the line itself",
      "A bit error rate test, like a line engineer's: it tells a link that damages bits from one that drops packets."),
-    ("demo-xdp", 9, "A fast path into the network card",
+    ("demo-xdp", "A fast path into the network card",
      "Experimental AF_XDP: more than a gigabit per second from Tokyo to Virginia over the public internet."),
-    ("yipctl-top", 10, "See what is going on",
+    ("yipctl-top", "See what is going on",
      "A live view of every peer: round trip, traffic, and how many packets were repaired."),
-    ("demo-tools", 10, "Names, routes, invitations",
+    ("demo-tools", "Names, routes, invitations",
      "Devices have names, the map and routes are one command away, and a phone joins with a QR code."),
 ]
 
@@ -92,7 +95,7 @@ def clip_frames(name):
     return [(t, f.crop((0, 0, right, bottom))) for t, f in frames]
 
 
-def chapter(n, name, seconds, title, text):
+def chapter(n, name, title, text):
     """Yield the chapter's frames at FPS."""
     base = Image.new("RGB", (W, H), BG)
     d = ImageDraw.Draw(base)
@@ -111,11 +114,11 @@ def chapter(n, name, seconds, title, text):
     for t, _ in frames:
         times.append(at)
         at += t
-    hold = 2.5
-    speed = max(1.0, (at - frames[-1][0]) / (seconds - hold))
+    # The recording ends with a long still frame of its own: HOLD replaces it.
+    seconds = LEAD + times[-1] / SPEED + HOLD
     last, shown = None, None
     for k in range(int(seconds * FPS)):
-        now = k / FPS * speed
+        now = max(0.0, k / FPS - LEAD) * SPEED
         i = max(j for j, t in enumerate(times) if t <= now)
         if i != last:
             shown = base.copy()
@@ -147,15 +150,15 @@ def card(lines, seconds, logo=False):
 def film():
     yield from card([
         ("A mesh VPN that keeps going when the network does not", 28, TEXT, "Bold"),
-        (f"Everything here is a recording of a real run of {VERSION}, sped up.", 19, DIM, "Regular"),
-    ], 3.5, logo=True)
+        (f"Everything here is a recording of a real run of {VERSION}, a little sped up.", 19, DIM, "Regular"),
+    ], 5, logo=True)
     for n, c in enumerate(CHAPTERS, 1):
         yield from chapter(n, *c)
     yield from card([
         (f"yip {VERSION}", 40, ACCENT, "Bold"),
         ("github.com/femboyisp/yip", 26, TEXT, "Regular"),
         ("Free software, AGPL-3.0. Linux today; more systems are on the way.", 19, DIM, "Regular"),
-    ], 4, logo=True)
+    ], 6, logo=True)
 
 
 def main():
