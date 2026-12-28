@@ -823,6 +823,9 @@ pub struct PeerManager {
     pub scheduled_egress: VecDeque<ScheduledDatagram>,
     /// Reused scratch for the egress of one TUN packet before it joins the batch.
     tun_egress_scratch: Vec<EgressDatagram>,
+    /// Earliest time any peer's copy may fall due (#522), a lower bound its
+    /// data planes lower; see `DataPlane::share_copy_hint`.
+    copy_hint: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// RaptorQ symbol size passed to `DataPlane::new` at every establish site
     /// (3c.1 Task 2). Defaults to `1200` — the pre-3c.1 hardcode, byte-identical
     /// for raw/obf mode. QUIC mode (3c.1 Tasks 4/5) overrides it via
@@ -1575,6 +1578,7 @@ impl PeerManager {
             traffic_defense: TrafficDefenseConfig::default(),
             scheduled_egress: VecDeque::new(),
             tun_egress_scratch: Vec::new(),
+            copy_hint: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
             data_symbol_size: DEFAULT_DATA_SYMBOL_SIZE,
             blackhole_check: true,
             data_symbol_pinned: false,
@@ -3226,7 +3230,6 @@ impl PeerManager {
         self.threshold_ca_server = addr;
     }
 
-    /// Returns a reference to the membership directory, if configured.
     /// Count a rekey in the shared metrics. Every shard promotes the epoch
     /// when traffic under it reaches that shard, so only shard 0's count is
     /// kept; the shared counter would otherwise grow up to once per shard.
@@ -3236,6 +3239,7 @@ impl PeerManager {
         }
     }
 
+    /// Returns a reference to the membership directory, if configured.
     pub fn membership(&self) -> Option<&Membership> {
         self.membership.as_ref()
     }
@@ -5439,6 +5443,40 @@ impl PeerManager {
         }
     }
 
+    /// A session's data plane as every establish site builds it: on this
+    /// node's clock, symbol size and pin, shard and crypto workers, and with
+    /// its replay window sized for `peer_shards` when the peer said.
+    fn new_dataplane(
+        &mut self,
+        established: Established,
+        conn_tag: u64,
+        peer_addr: SocketAddr,
+        peer_shards: Option<u8>,
+    ) -> Box<DataPlane> {
+        let mut dp = Box::new(DataPlane::new(
+            established,
+            conn_tag,
+            self.mode,
+            peer_addr,
+            self.obf_key.is_some(),
+            self.data_symbol_size,
+        ));
+        dp.set_clock_offset(self.fresh_clock_offset());
+        if self.data_symbol_pinned {
+            dp.pin_symbol_size();
+        }
+        // Both are no-ops at their defaults (one shard, no crypto workers).
+        dp.set_shard(self.shard_id, self.num_shards);
+        dp.size_replay_for_peer(peer_shards);
+        dp.set_crypto_workers(self.crypto_workers);
+        dp.share_copy_hint(self.copy_hint.clone());
+        // The node's FEC setting (#560) before anything is sent: `off` covers
+        // queued packets and relayed sessions too, and a rekeyed epoch takes
+        // the old one's controllers only once promoted.
+        dp.apply_fec_config(&self.fec_config);
+        dp
+    }
+
     /// Peer `idx`'s `next` epoch became current here, on a packet that came
     /// directly (`direct`) or over the relay: the other shards follow.
     pub(super) fn share_epoch_confirmed(&mut self, idx: usize, direct: bool) {
@@ -5530,7 +5568,7 @@ impl PeerManager {
 
     /// Rekey peer `peer_pk` at the next tick, if its current epoch is still
     /// `conn_tag`: another shard found that epoch's step clock out of line
-    /// with the peer's. Only shard 0 rekeys, and no sooner than
+    /// with the peer's, or its data unanswered. Only shard 0 rekeys, and no sooner than
     /// [`crate::epoch::DESYNC_REKEY_GAP_MS`] after the last such rekey.
     pub fn force_shard_rekey(&mut self, peer_pk: &[u8; 32], conn_tag: u64, now_ms: u64) {
         if self.shard_id != 0 {
@@ -5707,24 +5745,7 @@ impl PeerManager {
             self.peers[idx].path.on_direct_addr(ep);
         }
 
-        let mut dp = Box::new(DataPlane::new(
-            established,
-            conn_tag,
-            self.mode,
-            peer_ep,
-            self.obf_key.is_some(),
-            self.data_symbol_size,
-        ));
-        dp.set_clock_offset(self.fresh_clock_offset());
-        if self.data_symbol_pinned {
-            dp.pin_symbol_size();
-        }
-        if self.num_shards > 1 {
-            dp.set_shard(self.shard_id, self.num_shards);
-        }
-        if self.crypto_workers > 0 {
-            dp.set_crypto_workers(self.crypto_workers);
-        }
+        let dp = self.new_dataplane(established, conn_tag, peer_ep, None);
 
         self.by_tag.insert(conn_tag, idx);
         let addr = node_addr(peer_pk);
@@ -5740,7 +5761,8 @@ impl PeerManager {
             self.peers[idx].path.committed(path_kind);
             self.peers[idx].path_kind = Some(path_kind);
         }
-        let fec_config = self.fec_config;
+        // `new_dataplane` applied the FEC setting; a promoted epoch then takes
+        // over the controllers, and the loss they measured, of the old one.
         if let PeerSessionState::Established(ref mut epochs) = self.peers[idx].state {
             if confirmed {
                 epochs.promote_from_rekey(dp, now_ms);
@@ -5749,10 +5771,8 @@ impl PeerManager {
                 // handshake to match or resend.
                 epochs.install_next(dp, [0; 32], Vec::new(), None, now_ms);
             }
-            epochs.apply_fec_config(&fec_config);
         } else {
-            let mut epoch_set = Box::new(crate::epoch::EpochSet::new(dp, now_ms));
-            epoch_set.apply_fec_config(&fec_config);
+            let epoch_set = Box::new(crate::epoch::EpochSet::new(dp, now_ms));
             self.peers[idx].state = PeerSessionState::Established(epoch_set);
         }
     }
@@ -5797,6 +5817,7 @@ impl PeerManager {
     fn local_fec_adaptive_status(&self) -> yip_proto::control::FecAdaptiveStatus {
         let mut out = yip_proto::control::FecAdaptiveStatus {
             retransmits_tx: Some(0),
+            retransmit_symbols_tx: Some(0),
             ..Default::default()
         };
         for peer in &self.peers {
@@ -5811,6 +5832,11 @@ impl PeerManager {
                 );
                 out.bulk_raw_loss_pct = out.bulk_raw_loss_pct.max(s.bulk_raw_loss_pct);
                 out.bulk_proactive |= s.bulk_proactive;
+                out.retransmit_symbols_tx = Some(
+                    out.retransmit_symbols_tx
+                        .unwrap_or(0)
+                        .saturating_add(s.retransmit_symbols_tx.unwrap_or(0)),
+                );
             }
         }
         out
@@ -6845,8 +6871,26 @@ impl Dispatch for PeerManager {
         self.recycle(batch);
     }
 
-    fn next_timeout_ms(&self, now_ms: u64) -> Option<u64> {
+    fn flush_due(&mut self, now_ms: u64, out: &mut Vec<EgressDatagram>) {
+        self.tick_copies(now_ms, out);
+    }
+
+    fn next_flush_ms(&self, now_ms: u64) -> Option<u64> {
+        self.next_copy_delay_ms(now_ms)
+    }
+
+    fn next_tick_ms(&self, now_ms: u64) -> Option<u64> {
         self.next_scheduled_egress_delay_ms(now_ms)
+    }
+
+    fn next_timeout_ms(&self, now_ms: u64) -> Option<u64> {
+        match (
+            self.next_scheduled_egress_delay_ms(now_ms),
+            self.next_copy_delay_ms(now_ms),
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     fn prepare_inbound_batch(&mut self, batch: &mut yip_io::pipeline::Batch) {
@@ -6990,6 +7034,7 @@ impl Dispatch for PeerManager {
         if let Some(work) = state.downcast_mut::<PipelineBatchWork>() {
             work.inbound.clear();
             work.outbound.clear();
+            work.copies.clear();
             for i in 0..count {
                 let inner = &batch.bufs[i][..batch.lens[i]];
                 if self.mode == TunnelMode::L3Tun
@@ -7051,8 +7096,13 @@ impl Dispatch for PeerManager {
                 self.on_tun_into(&batch.bufs[i][..batch.lens[i]], now_ms, &mut batch.egress);
             }
         }
+        // Copies due now go behind this batch's packets, which the worker
+        // frames after this returns; with no packets planned, they go now.
+        match state.downcast_mut::<PipelineBatchWork>() {
+            Some(work) if !work.outbound.is_empty() => self.finish_tun(now_ms, &mut work.copies),
+            _ => self.finish_tun(now_ms, &mut batch.egress),
+        }
         batch.work_state = Some(state);
-        self.finish_tun(now_ms, &mut batch.egress);
     }
 }
 
@@ -7164,16 +7214,47 @@ impl PeerManager {
         self.tun_egress_scratch = fresh;
     }
 
-    /// End of a TUN burst: append packets still in the crypto pools to `out`.
+    /// End of a TUN burst: append packets still in the crypto pools, and the
+    /// copies now due (#522), to `out`.
     pub fn finish_tun(&mut self, now_ms: u64, out: &mut Vec<EgressDatagram>) {
-        if self.crypto_workers == 0 {
+        if self.crypto_workers == 0 && !self.copies_owed() {
             return;
         }
+        self.flush_owed(now_ms, out, true);
+    }
+
+    /// Copies due on time alone (#522), for the tick, `flush_due` and the
+    /// sharded loop: a copy owed to the last packet of a flight, or to a
+    /// retransmission, has no later packet to go out behind.
+    pub(crate) fn tick_copies(&mut self, now_ms: u64, out: &mut Vec<EgressDatagram>) {
+        if self.copies_owed() {
+            self.flush_owed(now_ms, out, false);
+        }
+    }
+
+    /// Append every established peer's due copies, and with `pools` what its
+    /// crypto pool still holds, relay-wrapped and obfuscated, to `out`.
+    fn flush_owed(&mut self, now_ms: u64, out: &mut Vec<EgressDatagram>, pools: bool) {
         let mut fresh = std::mem::take(&mut self.tun_egress_scratch);
         fresh.clear();
+        // Every peer is visited anyway: leave the hint exact, so
+        // `copies_owed` stops answering yes once the last copy has gone.
+        let mut next_due: Option<u64> = None;
         for idx in 0..self.peers.len() {
             if let PeerSessionState::Established(epochs) = &mut self.peers[idx].state {
-                epochs.current_mut().finish_tun(now_ms, &mut fresh);
+                let dp = epochs.current_mut();
+                if pools {
+                    dp.finish_tun(now_ms, &mut fresh);
+                }
+                dp.take_copies(now_ms, &mut fresh);
+                // The old epoch, in its grace, owes the copies of the
+                // retransmissions its NACKs asked for.
+                if let Some(prev) = epochs.previous_mut() {
+                    prev.take_copies(now_ms, &mut fresh);
+                }
+                if let Some(due) = epochs.next_copy_due_ms() {
+                    next_due = Some(next_due.map_or(due, |d| d.min(due)));
+                }
             }
             if fresh.is_empty() {
                 continue;
@@ -7188,10 +7269,62 @@ impl PeerManager {
             self.wrap_tun_egress(&mut fresh, now_ms);
             out.append(&mut fresh);
         }
+        self.copy_hint.store(
+            next_due.unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         // Jittered packets that are due go out even with nothing new.
         self.wrap_tun_egress(&mut fresh, now_ms);
         out.append(&mut fresh);
         self.tun_egress_scratch = fresh;
+    }
+
+    /// Whether any established peer may owe copies: the shared hint, which
+    /// every path that owes one lowers (a TUN packet, a retransmission, a
+    /// flush at a handshake, relay switch or rekey) and every flush and scan
+    /// sets exact again.
+    pub(crate) fn copies_owed(&self) -> bool {
+        // The hint is a lower bound of every owed copy's deadline, set
+        // whenever one is owed: `u64::MAX` means none, at no scan.
+        self.copy_hint.load(std::sync::atomic::Ordering::Relaxed) != u64::MAX
+    }
+
+    /// Milliseconds until the earliest copy owed falls due on time alone:
+    /// loops with their own timers (`run_quic`, `run_tls`) wait no longer.
+    pub(crate) fn next_copy_delay_ms(&self, now_ms: u64) -> Option<u64> {
+        use std::sync::atomic::Ordering;
+        let hint = self.copy_hint.load(Ordering::Relaxed);
+        if hint == u64::MAX {
+            return None;
+        }
+        if hint > now_ms {
+            // Nothing can be due before the hint; at worst it wakes a loop
+            // early, and the scan then puts it right.
+            return Some(hint - now_ms);
+        }
+        self.next_copy_due_ms()
+            .map(|due| due.saturating_sub(now_ms))
+    }
+
+    /// The earliest copy due over every peer, scanned, and stored back as
+    /// the hint (`u64::MAX` when none is owed).
+    fn next_copy_due_ms(&self) -> Option<u64> {
+        use std::sync::atomic::Ordering;
+        let hint = self.copy_hint.load(Ordering::Relaxed);
+        if hint == u64::MAX {
+            return None;
+        }
+        let due = self
+            .peers
+            .iter()
+            .filter_map(|p| match &p.state {
+                PeerSessionState::Established(epochs) => epochs.next_copy_due_ms(),
+                _ => None,
+            })
+            .min();
+        self.copy_hint
+            .store(due.unwrap_or(u64::MAX), Ordering::Relaxed);
+        due
     }
 
     /// Obfuscate and jitter datagrams that have not been through either.
@@ -7250,6 +7383,10 @@ impl PeerManager {
             self.drain_scheduled_egress(now_ms, &mut tick_egress);
             self.tick_egress = tick_egress;
         }
+        // After the obfuscation above: `tick_copies` wraps its own.
+        let mut tick_egress = std::mem::take(&mut self.tick_egress);
+        self.tick_copies(now_ms, &mut tick_egress);
+        self.tick_egress = tick_egress;
         if self.tick_egress.is_empty() {
             None
         } else {
@@ -7898,6 +8035,14 @@ impl PeerManager {
                         epochs.retire_previous_if_due(now_ms);
                         log_blackhole_fallback(epochs.current_mut());
                         self.set_path_mtu_checks(i, relay, epochs.current_mut());
+                        // Shard 0 does not see what goes unanswered here (#618).
+                        if epochs.current().unanswered(now_ms) {
+                            epochs.current_mut().unanswered_told();
+                            self.shard_msgs.push(crate::sharding::ShardMsg::ForceRekey {
+                                peer_pk: self.peers[i].pubkey,
+                                conn_tag: epochs.conn_tag(),
+                            });
+                        }
                         if let Some(pkts) = epochs.current_mut().tick(now_ms) {
                             if relay {
                                 let owned: Vec<Vec<u8>> =

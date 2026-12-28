@@ -554,8 +554,8 @@ pub struct XdpPathCounters {
 
 /// The adaptive FEC controller's state, summed over established peers (#522).
 ///
-/// The counters belong to each peer's current session epoch, so they restart
-/// at a rekey.
+/// The counters belong to each peer's session; a rekey carries them to the
+/// new epoch.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct FecAdaptiveStatus {
     /// Source symbols sent (one per packet for full-size packets).
@@ -566,15 +566,20 @@ pub struct FecAdaptiveStatus {
     /// Packets resent after the peer reported them lost (ARQ), each with
     /// one or two repair symbols of its own (none under `fec_preset=off`);
     /// none of it is in `source_symbols_tx` or `repair_symbols_tx`. `None`
-    /// from a daemon that does not report it. Like the other counters it
+    /// from a daemon that does not report it. Unlike the other counters it
     /// covers the current session epoch only and restarts at zero on each
-    /// rekey.
+    /// rekey. `retransmit_symbols_tx` counts the symbols of these resends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retransmits_tx: Option<u64>,
     /// The highest raw (pre-FEC) loss estimate of any peer's Bulk class, in %.
     pub bulk_raw_loss_pct: f32,
     /// Whether any peer's Bulk class is sending copies of every packet up front.
     pub bulk_proactive: bool,
+    /// Symbols sent again in answer to the peer's NACKs (ARQ): with the repair
+    /// symbols, the rest of the wire cost beyond the source. `None` from a
+    /// daemon that does not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retransmit_symbols_tx: Option<u64>,
 }
 
 /// A route left out of the kernel (see [`ControlResponse::Status`]).

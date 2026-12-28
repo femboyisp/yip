@@ -209,13 +209,26 @@ impl PeerManager {
         if now_ms.saturating_sub(last_sent_ms) < retry_ms {
             return;
         }
-        let pkt = epochs
-            .rekey
-            .as_ref()
-            .expect("checked is_some above")
-            .init_pkt
-            .clone();
-        // Resend the SAME `init_pkt` verbatim, relay-wrapped when `rk_via_relay`
+        let rekey = epochs.rekey.as_mut().expect("checked is_some above");
+        // As for a cold start (#568): a peer that started after the Init was
+        // made refuses it, so one that goes unanswered gets a new timestamp,
+        // after 4, 12, 28... s.
+        let n = rekey.hs.init_refreshes();
+        if n < crate::handshake::MAX_INIT_REFRESHES
+            && now_ms.saturating_sub(started_ms) >= INIT_REFRESH_FIRST_GAP_MS * ((2 << n) - 1)
+        {
+            let cert = self
+                .membership
+                .as_ref()
+                .map(Membership::own_cert_bytes)
+                .unwrap_or_default();
+            match rekey.hs.refresh_init(&cert) {
+                Ok(pkt) => rekey.init_pkt = pkt,
+                Err(e) => eprintln!("peer_manager: rekey Init not refreshed: {e}"),
+            }
+        }
+        let pkt = rekey.init_pkt.clone();
+        // Resend `init_pkt` verbatim, relay-wrapped when `rk_via_relay`
         // (a `relay_wrap` `None` skips this send only — the round stays in
         // flight and retries again next tick), else direct to `target`.
         let frag_len = handshake_frag_len_for(self.max_egress_len);
@@ -718,25 +731,13 @@ impl PeerManager {
             Some(ep) if !via_relay && !self.peers[idx].relay => ep,
             _ => reply_dst,
         };
-        let mut dp = Box::new(DataPlane::new(
+        let dp = self.new_dataplane(
             established,
             conn_tag,
-            self.mode,
             session_addr,
-            self.obf_key.is_some(),
-            self.data_symbol_size,
-        ));
-        dp.set_clock_offset(self.fresh_clock_offset());
-        if self.data_symbol_pinned {
-            dp.pin_symbol_size();
-        }
-        if self.num_shards > 1 {
-            dp.set_shard(self.shard_id, self.num_shards);
-        }
-        dp.size_replay_for_peer(self.peer_shard_count(idx));
-        if self.crypto_workers > 0 {
-            dp.set_crypto_workers(self.crypto_workers);
-        }
+            self.peer_shard_count(idx),
+        );
+        let peer_goes_first = self.local_pub > self.peers[idx].pubkey;
         let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
             unreachable!("state cannot change between the two borrows above")
         };
@@ -747,6 +748,13 @@ impl PeerManager {
             (!via_relay).then_some(canon_src),
             now_ms,
         );
+        // Both sides may rekey at once (#618). If both handshakes completed, each
+        // side would move the other off the epoch it had just moved to. So only
+        // the one of the designated initiator (the smaller key) goes on, and
+        // the answer to ours finds nothing in flight.
+        if peer_goes_first {
+            epochs.rekey = None;
+        }
         if self.num_shards > 1 {
             self.record_next_epoch(idx);
         }
@@ -883,28 +891,8 @@ impl PeerManager {
         }
 
         let conn_tag = conn_tag_from_keys(&established.auth_key, &established.hp_key);
-        let mut dp = Box::new(DataPlane::new(
-            established,
-            conn_tag,
-            self.mode,
-            peer_addr,
-            self.obf_key.is_some(),
-            self.data_symbol_size,
-        ));
-        dp.set_clock_offset(self.fresh_clock_offset());
-        if self.data_symbol_pinned {
-            dp.pin_symbol_size();
-        }
-        if self.num_shards > 1 {
-            dp.set_shard(self.shard_id, self.num_shards);
-        }
-        dp.size_replay_for_peer(self.peer_shard_count(idx));
-        if self.crypto_workers > 0 {
-            dp.set_crypto_workers(self.crypto_workers);
-        }
-        // The node's FEC setting before the prime below (#560): the epoch
-        // takes the old one's controllers only once promoted.
-        dp.apply_fec_config(&self.fec_config);
+        let mut dp =
+            self.new_dataplane(established, conn_tag, peer_addr, self.peer_shard_count(idx));
 
         // Prime the new epoch (BEFORE `dp` moves into `promote_from_rekey`
         // below), emitting via the helper. Clone the FULL `EgressDatagram`s

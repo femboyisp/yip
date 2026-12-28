@@ -532,6 +532,36 @@ fn count_packets(
     }
 }
 
+/// Copies due on time alone (#522), into `batch` (cleared first): whether
+/// there are any to send. Reads the clock (`now_ms`) only when a copy is
+/// owed at all, so a pass with none costs one load.
+pub(crate) fn send_due_copies(
+    manager: &mut crate::peer_manager::PeerManager,
+    now_ms: impl FnOnce() -> u64,
+    batch: &mut Vec<yip_io::poll::EgressDatagram>,
+) -> bool {
+    if !manager.copies_owed() {
+        return false;
+    }
+    let now_ms = now_ms();
+    if manager.next_copy_delay_ms(now_ms) != Some(0) {
+        return false;
+    }
+    batch.clear();
+    manager.tick_copies(now_ms, batch);
+    !batch.is_empty()
+}
+
+/// How long a shard waits for its fds: at most 10 ms, and no longer than
+/// until scheduled egress or a copy owed on time alone (#522) falls due.
+fn shard_wait_ms(scheduled_ms: Option<u64>, copy_ms: Option<u64>) -> i32 {
+    let due = match (scheduled_ms, copy_ms) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    crate::tunnel::clamp_reactor_timeout_ms(10, due)
+}
+
 /// Whether a worker's batch of egress datagrams is due to be sent.
 fn egress_batch_full(len: usize) -> bool {
     len >= yip_io::batch::BATCH_SIZE
@@ -1028,7 +1058,7 @@ pub enum ShardMsg {
         direct: bool,
     },
     /// Another shard found the step clock of epoch `conn_tag` out of line
-    /// with the peer's: shard 0 rekeys.
+    /// with the peer's, or its data unanswered (#618): shard 0 rekeys.
     ForceRekey { peer_pk: [u8; 32], conn_tag: u64 },
     /// A worker got the peer's data from `addr`, which is not where its
     /// traffic goes: shard 0 may ask whether the peer is there.
@@ -2953,9 +2983,9 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                         std::hint::spin_loop();
                         poller.wait(0)?
                     } else {
-                        let timeout_ms = crate::tunnel::clamp_reactor_timeout_ms(
-                            10,
+                        let timeout_ms = shard_wait_ms(
                             manager.next_scheduled_egress_delay_ms(cached_now_ms),
+                            manager.next_copy_delay_ms(cached_now_ms),
                         );
                         poller.wait(timeout_ms)?
                     };
@@ -3380,6 +3410,17 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                     }
 
                     share_with_shards(&mut manager, &tx_channels);
+
+                    // Copies due on time alone go now, on every pass (busy or
+                    // idle), not at the 50 ms tick: late, the peer has
+                    // NACKed the gap first. The clock is read only when a
+                    // copy is owed.
+                    let copy_clock =
+                        || u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    if send_due_copies(&mut manager, copy_clock, &mut egress_batch) {
+                        let _ = send_udp(&mut xdp_path, sock_fd, &mut egress_batch, &mut gso);
+                        manager.recycle(&mut gso.recycle);
+                    }
 
                     // 4. Cadence tick (feedback / keepalive / retransmit / cover)
                     // Coalesced to 20 Hz (50 ms interval) or every 2048 packets.
@@ -4315,6 +4356,34 @@ mod tests {
             "srtt {srtt} ms on a 62 ms path; a clock frozen for the burst reads up to 362"
         );
         assert!(rtt.has_headroom(), "no queueing seen");
+    }
+
+    /// #547: the sharded loop sends due copies on every pass, ahead of the
+    /// time check that throttles the cadence tick. Read from the source:
+    /// moving the call back under `should_check_time` fails here.
+    #[test]
+    fn shard_loop_sends_copies_outside_the_time_check() {
+        let src = include_str!("sharding.rs");
+        let body = &src[..src.find("#[cfg(test)]\nmod tests").expect("test module")];
+        let call = "if send_due_copies(&mut manager, copy_clock, &mut egress_batch)";
+        assert_eq!(body.matches(call).count(), 1, "one call in the loop");
+        let at = body.find(call).expect("the call");
+        // The last drain of the pass is the one right before the call.
+        let drained = body[..at]
+            .rfind("share_with_shards(&mut manager, &tx_channels);")
+            .expect("the drain");
+        let check = at
+            + body[at..]
+                .find("coalesced_timer.should_check_time(packets_this_iter)")
+                .expect("the time check after it");
+        assert!(drained < at && at < check);
+        // No time check between the drain and the call, and the cadence
+        // tick's block only opens after it.
+        assert!(!body[drained..at].contains("should_check_time"));
+        assert!(
+            body[at..check].contains("// 4. Cadence tick"),
+            "the call sits before the cadence tick"
+        );
     }
 
     #[test]
@@ -5475,6 +5544,12 @@ mod tests {
         assert_eq!(tun_packet_step(true, 2), TunPacketStep::Send);
         assert_eq!(tun_packet_step(false, 0), TunPacketStep::StartSession);
         assert_eq!(tun_packet_step(false, 2), TunPacketStep::PassToShardZero);
+        assert_eq!(shard_wait_ms(None, None), 10);
+        assert_eq!(shard_wait_ms(Some(4), None), 4);
+        assert_eq!(shard_wait_ms(None, Some(2)), 2, "a copy due in 2 ms");
+        assert_eq!(shard_wait_ms(Some(7), Some(1)), 1);
+        assert_eq!(shard_wait_ms(Some(1), Some(7)), 1);
+        assert_eq!(shard_wait_ms(Some(50), Some(30)), 10);
 
         let full = yip_io::batch::BATCH_SIZE;
         assert_eq!(full, 32);

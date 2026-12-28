@@ -463,6 +463,9 @@ struct Peeks<'a> {
 }
 
 impl TlsDispatch for Peeks<'_> {
+    fn next_wait_ms(&self, _now_ms: u64) -> Option<u64> {
+        None
+    }
     fn should_stop(&self) -> bool {
         false
     }

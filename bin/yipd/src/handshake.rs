@@ -537,7 +537,7 @@ pub const MAX_COOKIE_REBUILDS: usize = 3;
 /// (the boot floor); the rebuilt Init passes. The caller rebuilds at
 /// doubling ages (about 4, 12, 28 and 60 s into the attempt); a responder
 /// that starts more than 5 s after the last one waits for the next
-/// attempt. First handshakes only: rekey Inits are not rebuilt.
+/// attempt. First handshakes and rekeys alike.
 pub const MAX_INIT_REFRESHES: usize = 4;
 
 /// Field tag in a msg2 payload: the source address the responder saw the
