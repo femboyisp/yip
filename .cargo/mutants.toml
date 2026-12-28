@@ -660,6 +660,10 @@ exclude_re = [
     #       refresh would be due after the attempt has ended.
     "bin/yipd/src/peer_manager/rekey\\.rs:740:.*replace > with >= in PeerManager::rekey_init_core",
     "bin/yipd/src/peer_manager/rekey\\.rs:217:.*replace < with <= in PeerManager::drive_rekey_schedule",
+    # 77. #547:
+    #     - `schedule` `self.next_id += 1` -> `*=`: every copy gets the same id,
+    #       and taking due copies off the line spins until the 120 s timeout.
+    "bin/yipd/src/copy_line\\.rs:171:.*replace \\+= with \\*= in CopyLine::schedule",
 ]
 
 skip_calls = ["reserve"]

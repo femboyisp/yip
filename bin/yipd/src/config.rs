@@ -171,12 +171,17 @@ fn ipv6_in_cidr(addr: std::net::Ipv6Addr, net: std::net::Ipv6Addr, prefix: u8) -
 /// share a window, and the slower one's packets are refused as too old.
 const MAX_SHARDS: usize = 8;
 
+fn too_many_shards(shards: usize) -> bool {
+    shards > MAX_SHARDS
+}
+
 /// `shards`, or [`MAX_SHARDS`] with a warning if it is more.
 fn cap_shards(shards: usize) -> usize {
-    if shards > MAX_SHARDS {
+    if too_many_shards(shards) {
         eprintln!("yipd: warning: shards={shards} is more than {MAX_SHARDS}; using {MAX_SHARDS}");
+        return MAX_SHARDS;
     }
-    shards.min(MAX_SHARDS)
+    shards
 }
 
 fn auto_pipeline_workers_for(cpus: usize) -> usize {
@@ -3562,6 +3567,7 @@ mod tests {
         assert_eq!(c2.shards, 8);
 
         // More than a peer can tell apart is capped, in the file and on the command line.
+        assert!(!too_many_shards(8) && too_many_shards(9));
         let mut c3 = Config::parse(&format!("{base}shards=16\n")).unwrap();
         assert_eq!((c3.shards, c3.shards_set), (8, Some(8)));
         let cli = CliOverrides {
