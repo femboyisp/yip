@@ -131,6 +131,14 @@ do not run, so the repositories and images stay on the previous release.
 Fix the cause and use "Re-run failed jobs": that re-runs `sign-repos` and
 the jobs after it, and `publish-release` (already done) is not repeated.
 
+If `oci-publish` itself failed because of something in the tagged commit (as
+for v0.3.0, whose pinned skopeo image was gone), a re-run fails the same way.
+Fix it on `main` and dispatch `publish-images.yml` there within 14 days, with
+the tag, the id of the tag's Release run and the three digests its `oci` jobs
+printed. It publishes the archives that run built and tested, without building
+again. The signature then names `publish-images.yml@refs/heads/main`: say so in
+`docs/01-getting-started.md`.
+
 GitHub keeps one waiting job per group: a
 third release run reaching it while one publishes and one waits cancels the
 waiting one, visibly; re-run it.
@@ -202,7 +210,9 @@ Every container image the workflow and these scripts run is pinned by digest:
 - the test images (Debian, Ubuntu, Fedora, Alpine, Arch, the OpenWrt rootfs);
 - the OCI base (`oci/Dockerfile`), the binfmt emulators and the BuildKit
   builder (in `release.yml`; neither setup action uses the Actions cache);
-- skopeo, which pushes the images.
+- skopeo, which pushes the images. Pin its `-immutable` tag: quay.io rebuilds
+  the plain version tags every day or so and deletes the build before. The
+  `oci` job reads each archive with it, so pull requests notice if it is gone.
 
 The scripts take their digests from `images.lock` through `scripts/pinned-image.sh`, which refuses an image that isn't listed. Bumping an OpenWrt release or adding a distro therefore needs a lock entry in the same commit (`docker buildx imagetools inspect <name:tag>`).
 

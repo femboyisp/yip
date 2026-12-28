@@ -317,13 +317,21 @@ sudo cp example.config /etc/yip/yipd.conf.example
 
 ### Option D: Container / Docker Deployment
 
-> **Not yet available**: the images exist only from the first release published by the current release workflow (v0.3.0, or a pre-release before it); they do not need the packaging key. Until then, build them from source (`docker build --target yipd .`).
+> The first release with images is 0.3.0. They were pushed after the release itself. If a pull is refused, build them from source (`docker build --target yipd .`).
 
 Each release publishes multi-arch images (linux/amd64, linux/arm64) to GHCR, built from the release's static binaries: `ghcr.io/femboyisp/yipd`, `ghcr.io/femboyisp/yip-rendezvous` and `ghcr.io/femboyisp/yip-ctrl`. Each is tagged `<version>`; `<major>.<minor>` follows the highest release of that line, and `latest` the highest release of all, so a backport never moves `latest`. A pre-release (such as `0.3.0-rc1`) gets its version tag only. They carry SBOM and SLSA provenance attestations and are signed with cosign (keyless, from the release workflow on a `v*` tag) before any tag points at them. Verify one with:
 
 ```sh
 cosign verify ghcr.io/femboyisp/yipd:latest \
   --certificate-identity-regexp '^https://github.com/femboyisp/yip/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+The 0.3.0 images (also `0.3` and `latest` until the next release) were pushed by a separate workflow, from the archives the v0.3.0 release run built and tested. Their signature names that workflow, so verify them with:
+
+```sh
+cosign verify ghcr.io/femboyisp/yipd:0.3.0 \
+  --certificate-identity https://github.com/femboyisp/yip/.github/workflows/publish-images.yml@refs/heads/main \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
