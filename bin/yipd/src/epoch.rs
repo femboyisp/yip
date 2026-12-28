@@ -199,6 +199,19 @@ impl EpochSet {
         self.previous.as_deref_mut()
     }
 
+    /// The earliest copy owed by `current` or, during its grace, `previous`:
+    /// a NACK the old epoch answers schedules its copies on its own line.
+    pub fn next_copy_due_ms(&self) -> Option<u64> {
+        let prev = self
+            .previous
+            .as_deref()
+            .and_then(DataPlane::next_copy_due_ms);
+        match (self.current.next_copy_due_ms(), prev) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
     pub fn bulk_repair_ratio(&self) -> f32 {
         self.current.bulk_repair_ratio()
     }
@@ -207,6 +220,10 @@ impl EpochSet {
         self.current.apply_fec_config(config);
         if let Some(ref mut n) = self.next {
             n.dp.apply_fec_config(config);
+        }
+        // During its grace the old epoch still answers NACKs.
+        if let Some(ref mut p) = self.previous {
+            p.apply_fec_config(config);
         }
     }
 

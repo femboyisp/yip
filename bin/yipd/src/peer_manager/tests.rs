@@ -9791,6 +9791,7 @@ fn fec_adaptive_status_reads_established_peers() {
         empty,
         yip_proto::control::FecAdaptiveStatus {
             retransmits_tx: Some(0),
+            retransmit_symbols_tx: Some(0),
             ..Default::default()
         }
     );
@@ -9814,11 +9815,230 @@ fn fec_adaptive_status_reads_established_peers() {
         .transport_mut()
         .set_fec_repair_ratio(0.5);
     let _ = epochs.current_mut().on_tun_packet(&[7u8; 1400], 1);
+    epochs
+        .current_mut()
+        .transport_mut()
+        .note_retransmit_symbols(5);
     let own = epochs.fec_adaptive_status();
     assert!(own.source_symbols_tx > 0);
+    assert_eq!(own.retransmit_symbols_tx, Some(5));
     let s = pm_a.fec_adaptive_status();
     assert!(s.bulk_proactive);
     assert_eq!(s, own);
+}
+
+/// #522: a copy owed by the pipeline planner or the inline path leaves at the
+/// end of a later TUN burst or on the tick once due, and the event loop is
+/// told when to wake for it.
+#[test]
+fn owed_copies_leave_at_the_end_of_a_burst_or_on_the_tick() {
+    const ONE_COPY: u64 = crate::copy_line::COPY_GAP_MS + 1;
+    use yip_io::pipeline::Batch;
+    use yip_io::poll::Dispatch;
+
+    let (mut pm, _tag, ep) = pm_with_established_peer([1u8; 32], [2u8; 32], u64::MAX);
+    let PeerSessionState::Established(ref mut epochs) = pm.peers[0].state else {
+        panic!("established");
+    };
+    // Every one-symbol object owes one copy.
+    epochs
+        .current_mut()
+        .transport_mut()
+        .set_fec_repair_ratio(1.0);
+    assert_eq!(Dispatch::next_timeout_ms(&pm, 0), None);
+    let pkt = dummy_tun_pkt();
+
+    // Pipeline: the worker gets no copy to frame; it is owed.
+    let mut batch = Batch::new();
+    batch.push(&pkt, ep);
+    Dispatch::prepare_outbound_batch(&mut pm, &mut batch, 200);
+    let fate = batch
+        .work_state
+        .as_ref()
+        .unwrap()
+        .downcast_ref::<crate::pipeline_work::PipelineBatchWork>()
+        .unwrap()
+        .outbound[0]
+        .object_id;
+    assert!(batch.egress.is_empty());
+    assert!(pm.copies_owed());
+    assert_eq!(Dispatch::next_timeout_ms(&pm, 200), Some(ONE_COPY));
+    assert_eq!(Dispatch::next_timeout_ms(&pm, 200 + ONE_COPY - 1), Some(1));
+    // Not due at the end of the next burst...
+    let mut out = Vec::new();
+    pm.finish_tun(200 + ONE_COPY - 1, &mut out);
+    assert!(out.is_empty());
+    assert!(pm.copies_owed());
+    // ...due on the tick, and counted as sent.
+    let fec_tx = pm.metrics.fec_tx_symbols();
+    let ticked = pm
+        .tick(200 + ONE_COPY)
+        .map(<[_]>::to_vec)
+        .unwrap_or_default();
+    assert_eq!(ticked.iter().filter(|d| d.fate == fate).count(), 1);
+    assert_eq!(pm.metrics.fec_tx_symbols(), fec_tx + 1);
+    assert!(!pm.copies_owed());
+    assert_eq!(Dispatch::next_timeout_ms(&pm, 300), None);
+
+    // Inline: the packet now, its copy at the end of a burst once due.
+    let mut out = Vec::new();
+    pm.on_tun_into(&pkt, 400, &mut out);
+    assert_eq!(out.len(), 1);
+    assert!(pm.copies_owed());
+    pm.finish_tun(400 + ONE_COPY, &mut out);
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0].fate, out[1].fate);
+    assert_ne!(out[0].bytes, out[1].bytes);
+    assert!(!pm.copies_owed());
+    // Nothing owed: the end of a burst adds nothing.
+    pm.finish_tun(500, &mut out);
+    assert_eq!(out.len(), 2);
+
+    // A relayed peer's copy goes through the relay, as its packet did.
+    let relay: SocketAddr = "192.0.2.9:51820".parse().unwrap();
+    pm.rdv_server_addrs = vec![relay];
+    pm.peers[0].relay = true;
+    let mut out = Vec::new();
+    pm.on_tun_into(&pkt, 600, &mut out);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].dst, relay);
+    assert!(pm.copies_owed());
+    pm.finish_tun(600 + ONE_COPY, &mut out);
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[1].dst, relay);
+    assert_eq!(out[1].bytes[0], out[0].bytes[0], "wrapped alike");
+    assert_eq!(out[1].bytes.len(), out[0].bytes.len());
+}
+
+/// A confirmed rekey on a worker shard keeps the loss its controllers
+/// measured, and `fec off` reaches the old epoch, which still answers NACKs.
+#[test]
+fn a_worker_rekey_keeps_the_measured_loss_and_off_reaches_every_epoch() {
+    let peer_pk = [2u8; 32];
+    let (mut pm, _tag, ep) = pm_with_established_peer([1u8; 32], peer_pk, u64::MAX);
+    let loss = |pm: &PeerManager| pm.fec_adaptive_status().bulk_raw_loss_pct;
+    let fresh = loss(&pm);
+    let PeerSessionState::Established(ref mut epochs) = pm.peers[0].state else {
+        panic!("established");
+    };
+    for _ in 0..20 {
+        epochs.current_mut().transport_mut().observe_unprotected(
+            yip_transport::FlowClass::Bulk,
+            20,
+            100,
+        );
+    }
+    let measured = loss(&pm);
+    assert!(measured > fresh + 1.0, "{measured} over {fresh}");
+    pm.install_epoch(
+        &peer_pk,
+        established_for_test(3),
+        Some(ep),
+        1_000,
+        true,
+        false,
+    );
+    assert!((loss(&pm) - measured).abs() < 1e-3, "{}", loss(&pm));
+
+    let off = yip_proto::control::FecConfig {
+        preset: yip_proto::control::FecPreset::Off,
+        redundancy_pct: 0,
+    };
+    let PeerSessionState::Established(ref mut epochs) = pm.peers[0].state else {
+        panic!("established");
+    };
+    epochs.apply_fec_config(&off);
+    assert!(epochs.current().fec_off());
+    assert!(epochs.previous_mut().expect("in its grace").fec_off());
+}
+
+/// Nothing planned in a batch (here its one packet is link-scoped, and
+/// dropped): copies that are due go out at once, not with a worker's packets.
+#[test]
+fn due_copies_do_not_wait_for_a_batch_that_plans_nothing() {
+    use yip_io::pipeline::Batch;
+    use yip_io::poll::Dispatch;
+
+    let (mut pm, _tag, ep) = pm_with_established_peer([1u8; 32], [2u8; 32], u64::MAX);
+    let PeerSessionState::Established(ref mut epochs) = pm.peers[0].state else {
+        panic!("established");
+    };
+    epochs
+        .current_mut()
+        .transport_mut()
+        .set_fec_repair_ratio(1.0);
+    let mut pkt = dummy_tun_pkt();
+    let mut batch = Batch::new();
+    batch.push(&pkt, ep);
+    Dispatch::prepare_outbound_batch(&mut pm, &mut batch, 200);
+    assert!(pm.copies_owed());
+
+    pkt[16..20].copy_from_slice(&[224, 0, 0, 1]);
+    let mut batch = Batch::new();
+    batch.push(&pkt, ep);
+    let due = 200 + 10 * crate::copy_line::COPY_GAP_MS;
+    Dispatch::prepare_outbound_batch(&mut pm, &mut batch, due);
+    assert_eq!(batch.egress.len(), 1, "the copy");
+    assert!(!pm.copies_owed());
+}
+
+/// #547 review: in a pipeline batch the worker frames the batch's packets
+/// after planning, so copies the planning made due must go out behind those
+/// packets, not ahead of them: for batches of 20 and 64 packets, the batch's
+/// originals leave first, in order, and every copy leaves at least the copy
+/// line's depth behind its original.
+#[test]
+fn pipeline_copies_leave_behind_their_originals() {
+    use yip_io::pipeline::{Batch, Direction, StageWork};
+    let depth = usize::try_from(crate::copy_line::MIN_DEPTH).unwrap();
+    use yip_io::poll::Dispatch;
+
+    for n in [20usize, 64] {
+        let (mut pm, _tag, ep) = pm_with_established_peer([1u8; 32], [2u8; 32], u64::MAX);
+        let PeerSessionState::Established(ref mut epochs) = pm.peers[0].state else {
+            panic!("established");
+        };
+        // Every one-symbol object owes one copy.
+        epochs
+            .current_mut()
+            .transport_mut()
+            .set_fec_repair_ratio(1.0);
+        let pkt = dummy_tun_pkt();
+        let mut batch = Batch::new();
+        for _ in 0..n {
+            batch.push(&pkt, ep);
+        }
+        Dispatch::prepare_outbound_batch(&mut pm, &mut batch, 200);
+        let planned: Vec<u16> = batch
+            .work_state
+            .as_ref()
+            .unwrap()
+            .downcast_ref::<crate::pipeline_work::PipelineBatchWork>()
+            .unwrap()
+            .outbound
+            .iter()
+            .map(|item| item.object_id)
+            .collect();
+        assert_eq!(planned.len(), n);
+        crate::pipeline_work::PipelineStageWork.process(Direction::Outbound, &mut batch);
+        let fates: Vec<u16> = batch.egress.iter().map(|d| d.fate).collect();
+        assert!(fates.len() > n, "{n}: copies came due within the batch");
+        assert_eq!(
+            fates[..n],
+            planned[..],
+            "{n}: the originals leave first, in order"
+        );
+        for (at, fate) in fates.iter().enumerate().skip(n) {
+            let original = planned
+                .iter()
+                .position(|f| f == fate)
+                .expect("a copy of this batch");
+            assert!(
+                at >= original + depth,
+                "{n}: copy of packet {original} left at {at}, less than {depth} behind"
+            );
+        }
+    }
 }
 
 #[test]
@@ -9861,6 +10081,214 @@ fn worker_shard_traffic_reaches_the_shared_per_peer_stats() {
     let stats = shared.get_cached_peer_stats();
     assert_eq!(stats.len(), 1);
     assert_eq!((stats[0].tx_bytes, stats[0].rx_bytes), (9_500, 1_000));
+}
+
+/// #522 review: the QUIC, TLS and relay-TLS loops wake for a copy that falls
+/// due before their tick.
+#[test]
+fn quic_and_tls_loops_wake_for_owed_copies() {
+    use crate::tls::TlsDispatch;
+    let (mut pm, _tag, _ep) = pm_with_established_peer([1u8; 32], [2u8; 32], u64::MAX);
+    let start = std::time::Instant::now();
+    assert_eq!(
+        crate::quic::clamp_to_copy(10, &pm, &start),
+        10,
+        "nothing owed"
+    );
+    assert_eq!(TlsDispatch::next_wait_ms(&pm, 0), None);
+    assert_eq!(crate::relay_client::relay_tls_wait_ms(&pm, 0), 10);
+    let PeerSessionState::Established(ref mut epochs) = pm.peers[0].state else {
+        panic!("established");
+    };
+    epochs
+        .current_mut()
+        .transport_mut()
+        .set_fec_repair_ratio(1.0);
+    let mut out = Vec::new();
+    pm.on_tun_into(&dummy_tun_pkt(), 0, &mut out);
+    let waited = crate::quic::clamp_to_copy(10, &pm, &start);
+    let gap = i32::try_from(crate::copy_line::COPY_GAP_MS + 1).unwrap();
+    assert!((0..=gap).contains(&waited), "{waited}");
+    assert!(
+        crate::quic::clamp_to_copy(2, &pm, &start) <= 2,
+        "a shorter wait stays"
+    );
+    assert_eq!(
+        TlsDispatch::next_wait_ms(&pm, 1),
+        Some(crate::copy_line::COPY_GAP_MS)
+    );
+    // The relay-TLS loop too (#547 review).
+    assert_eq!(
+        crate::relay_client::relay_tls_wait_ms(&pm, 1),
+        i32::try_from(crate::copy_line::COPY_GAP_MS).unwrap()
+    );
+    assert_eq!(
+        crate::relay_client::relay_tls_wait_ms(&pm, 1_000),
+        0,
+        "overdue"
+    );
+}
+
+/// #522: the sharded loop sends a copy owed on time alone once it is due,
+/// on any pass, and nothing before.
+#[test]
+fn shard_loop_sends_timed_copies_when_due() {
+    use crate::copy_line::copy_due_ms;
+    let (mut pm, _tag, _ep) = pm_with_established_peer([1u8; 32], [2u8; 32], u64::MAX);
+    let PeerSessionState::Established(ref mut epochs) = pm.peers[0].state else {
+        panic!("established");
+    };
+    epochs
+        .current_mut()
+        .transport_mut()
+        .set_fec_repair_ratio(1.0);
+    let mut batch = Vec::new();
+    // Nothing owed: the clock is not even read.
+    assert!(!crate::sharding::send_due_copies(
+        &mut pm,
+        || panic!("read the clock with no copy owed"),
+        &mut batch
+    ));
+    let mut out = Vec::new();
+    pm.on_tun_into(&dummy_tun_pkt(), 100, &mut out);
+    assert_eq!(out.len(), 1, "the packet; its copy is owed");
+    let due = copy_due_ms(100, 1, 1);
+    assert!(!crate::sharding::send_due_copies(
+        &mut pm,
+        || due - 1,
+        &mut batch
+    ));
+    assert!(batch.is_empty());
+    assert!(crate::sharding::send_due_copies(
+        &mut pm,
+        || due,
+        &mut batch
+    ));
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].fate, out[0].fate, "the packet's copy");
+    assert!(!crate::sharding::send_due_copies(
+        &mut pm,
+        || due + 50,
+        &mut batch
+    ));
+    assert_eq!(pm.next_copy_delay_ms(due + 50), None, "nothing owed");
+}
+
+/// A shard's own FEC counters are its established peers' counters and
+/// adaptive state (#522).
+#[test]
+fn status_counters_are_the_shards_own() {
+    let (mut pm, _tag, _ep) = pm_with_established_peer([1u8; 32], [2u8; 32], u64::MAX);
+    let PeerSessionState::Established(ref mut epochs) = pm.peers[0].state else {
+        panic!("established");
+    };
+    // Every one-symbol object owes a copy, so repair symbols count too.
+    epochs
+        .current_mut()
+        .transport_mut()
+        .set_fec_repair_ratio(1.0);
+    for t in 0..4 {
+        assert!(!pm.on_tun(&dummy_tun_pkt(), t).is_empty());
+    }
+    let report = pm.status_counters();
+    let (total, recovered, drops, _) = pm.fec_status();
+    assert!(total > 0);
+    assert_eq!(report.fec_symbols_tx, total);
+    assert_eq!(report.fec_recovered, recovered);
+    assert_eq!(report.fec_lost, drops);
+    assert_eq!(report.fec_adaptive.source_symbols_tx, 4);
+    assert_eq!(report.fec_adaptive, pm.fec_adaptive_status());
+}
+
+/// #522 review: `yipctl fec status` on a sharded node shows every shard's
+/// FEC traffic, not shard 0's alone: counters summed, the highest raw-loss
+/// estimate, proactive copies on if any shard has them on.
+#[test]
+fn fec_status_sums_every_shards_report() {
+    use crate::control::{ControlCmd, ControlResponse};
+    use crate::metrics::ShardStatus;
+    use yip_proto::control::FecAdaptiveStatus;
+    let mut manager = make_test_peer_manager();
+    let own = manager.status_counters();
+    manager.metrics().update_shard_status(
+        1,
+        ShardStatus {
+            fec_symbols_tx: 1_000,
+            fec_recovered: 30,
+            fec_lost: 10,
+            fec_adaptive: FecAdaptiveStatus {
+                source_symbols_tx: 900,
+                repair_symbols_tx: 90,
+                bulk_raw_loss_pct: 55.0,
+                bulk_proactive: true,
+                retransmit_symbols_tx: Some(9),
+                retransmits_tx: Some(4),
+            },
+            ..ShardStatus::default()
+        },
+    );
+    // A stale report of this shard's own is replaced by its fresh one.
+    manager.metrics().update_shard_status(
+        0,
+        ShardStatus {
+            fec_symbols_tx: 77_777,
+            ..ShardStatus::default()
+        },
+    );
+    match manager.handle_control_cmd(ControlCmd::GetFecStatus) {
+        ControlResponse::FecStatus {
+            total_symbols_tx,
+            recovered_symbols_rx,
+            unrecoverable_burst_drops,
+            loss_recovery_rate_pct,
+            adaptive: Some(a),
+            ..
+        } => {
+            assert_eq!(total_symbols_tx, own.fec_symbols_tx + 1_000);
+            assert_eq!(recovered_symbols_rx, own.fec_recovered + 30);
+            assert_eq!(unrecoverable_burst_drops, own.fec_lost + 10);
+            assert!((loss_recovery_rate_pct.expect("a loss was seen") - 75.0).abs() < 1e-3);
+            assert_eq!(
+                a.source_symbols_tx,
+                own.fec_adaptive.source_symbols_tx + 900
+            );
+            assert_eq!(a.repair_symbols_tx, own.fec_adaptive.repair_symbols_tx + 90);
+            assert_eq!(
+                a.retransmit_symbols_tx,
+                own.fec_adaptive.retransmit_symbols_tx.map(|n| n + 9)
+            );
+            assert!((a.bulk_raw_loss_pct - 55.0).abs() < 1e-6);
+            assert!(a.bulk_proactive);
+        }
+        other => panic!("expected FecStatus, got: {other:?}"),
+    }
+}
+
+/// #522 review: two shards ticking publish their FEC reports into the one
+/// registry, and either reads the sum.
+#[test]
+fn shards_publish_fec_reports_through_the_registry() {
+    let shared = std::sync::Arc::new(crate::metrics::MetricsRegistry::new());
+    let mut shards: Vec<PeerManager> = (0..2)
+        .map(|i| {
+            let mut pm = make_test_peer_manager();
+            pm.set_shard_id(i);
+            pm.num_shards = 2;
+            pm.set_metrics(std::sync::Arc::clone(&shared));
+            pm
+        })
+        .collect();
+    for pm in &mut shards {
+        let _ = pm.tick(1_000);
+    }
+    let one = shards[0].status_counters();
+    let merged = shards[0].merged_status_counters();
+    assert_eq!(merged.fec_symbols_tx, 2 * one.fec_symbols_tx);
+    assert_eq!(
+        merged.fec_adaptive.source_symbols_tx,
+        one.fec_adaptive.source_symbols_tx
+            + shards[1].status_counters().fec_adaptive.source_symbols_tx
+    );
 }
 
 /// #514 review: `yipctl metrics` per-peer rows add worker shards' traffic,
@@ -10042,6 +10470,119 @@ fn tick_sets_each_sessions_mtu_checks() {
     let (bh, local, via) = dp0(&mut pm).mtu_checks();
     assert!(!bh && local, "relay: the local check only");
     assert_eq!(via, Some((mock_server(), relay::RELAY_SEND_OVERHEAD)));
+}
+
+/// #547: after a rekey the old epoch, in its grace, still answers NACKs and
+/// owes those retransmissions' copies on its own line: the flush and the
+/// wake-up deadline cover it too, so they go out on time and the manager
+/// stops owing them.
+#[test]
+fn the_previous_epochs_copies_still_go_after_a_rekey() {
+    const ONE_COPY: u64 = crate::copy_line::COPY_GAP_MS + 1;
+    use yip_io::poll::Dispatch;
+
+    let (mut pm, _tag, ep) = pm_with_established_peer([1u8; 32], [2u8; 32], u64::MAX);
+    let hint = pm.copy_hint.clone();
+    let PeerSessionState::Established(ref mut epochs) = pm.peers[0].state else {
+        panic!("established");
+    };
+    // The epoch about to be superseded sends a packet (kept for repair).
+    let old = epochs.current_mut();
+    old.transport_mut().set_fec_repair_ratio(1.0);
+    let mut out = Vec::new();
+    old.on_tun_into(&dummy_tun_pkt(), 200, &mut out);
+    let fate = out[0].fate;
+    // Rekey: it becomes `previous` (copies it owed stay behind, by design).
+    let mut new = fake_established_dataplane(0x0bad_cafe_0000_0001, ep);
+    new.share_copy_hint(hint);
+    epochs.promote_from_rekey(Box::new(new), 201);
+    let _ = pm.tick(201);
+    assert!(!pm.copies_owed());
+    // A NACK the old epoch answers in its grace owes a copy there.
+    let PeerSessionState::Established(ref mut epochs) = pm.peers[0].state else {
+        panic!("established");
+    };
+    epochs
+        .previous_mut()
+        .expect("in its grace")
+        .owe_copies(0, 1, 210);
+    assert!(pm.copies_owed());
+    assert_eq!(Dispatch::next_timeout_ms(&pm, 210), Some(ONE_COPY));
+    let ticked = pm
+        .tick(210 + ONE_COPY)
+        .map(<[_]>::to_vec)
+        .unwrap_or_default();
+    assert_eq!(
+        ticked.iter().filter(|d| d.fate == fate).count(),
+        1,
+        "the old epoch's copy went"
+    );
+    assert!(!pm.copies_owed());
+    assert_eq!(Dispatch::next_timeout_ms(&pm, 300), None);
+}
+
+/// #547: the pipelined loop sends owed copies through `flush_due` on the
+/// deadline `next_flush_ms` gives, apart from the tick.
+#[test]
+fn pipeline_flush_hooks_send_owed_copies_on_their_deadline() {
+    use crate::copy_line::copy_due_ms;
+    use yip_io::poll::Dispatch;
+    let (mut pm, _tag, _ep) = pm_with_established_peer([1u8; 32], [2u8; 32], u64::MAX);
+    let PeerSessionState::Established(ref mut epochs) = pm.peers[0].state else {
+        panic!("established");
+    };
+    epochs
+        .current_mut()
+        .transport_mut()
+        .set_fec_repair_ratio(1.0);
+    assert_eq!(Dispatch::next_flush_ms(&pm, 100), None, "nothing owed");
+    let mut out = Vec::new();
+    pm.on_tun_into(&dummy_tun_pkt(), 100, &mut out);
+    let due = copy_due_ms(100, 1, 1);
+    assert_eq!(Dispatch::next_flush_ms(&pm, 100), Some(due - 100));
+    assert_eq!(Dispatch::next_flush_ms(&pm, due - 1), Some(1));
+    let mut flushed = Vec::new();
+    Dispatch::flush_due(&mut pm, due - 1, &mut flushed);
+    assert!(flushed.is_empty(), "not due yet");
+    assert_eq!(Dispatch::next_flush_ms(&pm, due), Some(0));
+    Dispatch::flush_due(&mut pm, due, &mut flushed);
+    assert_eq!(flushed.len(), 1);
+    assert_eq!(flushed[0].fate, out[0].fate, "the packet's copy");
+    assert_eq!(Dispatch::next_flush_ms(&pm, due + 1), None);
+}
+
+/// #547: the shared copy deadline is a lower bound. While it is ahead it is
+/// answered without a scan (at worst a loop wakes early); once it has
+/// passed, a scan answers, and finds nothing when the copy went away
+/// (here, dropped with the old keys at a rekey).
+#[test]
+fn a_stale_copy_deadline_is_put_right_once_it_passes() {
+    use crate::copy_line::copy_due_ms;
+    let (mut pm, _tag, ep) = pm_with_established_peer([1u8; 32], [2u8; 32], u64::MAX);
+    let hint = pm.copy_hint.clone();
+    let PeerSessionState::Established(ref mut epochs) = pm.peers[0].state else {
+        panic!("established");
+    };
+    epochs
+        .current_mut()
+        .transport_mut()
+        .set_fec_repair_ratio(1.0);
+    let mut out = Vec::new();
+    epochs
+        .current_mut()
+        .on_tun_into(&dummy_tun_pkt(), 100, &mut out);
+    let due = copy_due_ms(100, 1, 1);
+    let mut new = fake_established_dataplane(0x0bad_cafe_0000_0002, ep);
+    new.share_copy_hint(hint);
+    epochs.promote_from_rekey(Box::new(new), 101);
+    // The copy is gone; the bound still stands, unscanned, while ahead.
+    assert!(pm.copies_owed());
+    assert_eq!(pm.next_copy_delay_ms(101), Some(due - 101));
+    assert_eq!(pm.next_copy_delay_ms(due - 1), Some(1));
+    // Once reached, the scan finds nothing owed and clears it.
+    assert_eq!(pm.next_copy_delay_ms(due), None);
+    assert!(!pm.copies_owed());
+    assert_eq!(pm.next_copy_delay_ms(due + 10), None);
 }
 
 /// What a roam must leave alone: the path state, the relay flag, the epoch
@@ -13755,8 +14296,12 @@ fn honest_status_helpers_daita_note_fec_status_and_mesh_ranges() {
     for d in &init {
         resp.extend(udp_of(pm_b.on_udp(ep_a, &d.bytes, 100)));
     }
+    // B gets what A answers with too: its copy goes out later, with the next
+    // packet, and would count as a recovery if the original never arrived.
     for d in &resp {
-        let _ = pm_a.on_udp(ep_b, &d.bytes, 100);
+        for c in udp_of(pm_a.on_udp(ep_b, &d.bytes, 100)) {
+            let _ = pm_b.on_udp(ep_a, &c.bytes, 100);
+        }
     }
 
     // Build a valid IPv6 packet (~2500B) to trigger multi-symbol FEC.

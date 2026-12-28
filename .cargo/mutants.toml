@@ -296,8 +296,8 @@ exclude_re = [
     "crates/yip-transport/src/fec\\.rs.*in FecScratchArena::ensure_capacity",
     "crates/yip-transport/src/fec\\.rs.*in FecReassembler::acquire_buffers",
     "crates/yip-transport/src/fec\\.rs.*in FecReassembler::recycle_state",
-    "crates/yip-transport/src/fec\\.rs:1179:.*replace \\|\\| with && in FecReassembler::push_inner",
-    "crates/yip-transport/src/fec\\.rs:(1282|1287):.*replace < with (<=|==|>) in FecReassembler::push_inner",
+    "crates/yip-transport/src/fec\\.rs:1210:.*replace \\|\\| with && in FecReassembler::push_inner",
+    "crates/yip-transport/src/fec\\.rs:(1313|1318):.*replace < with (<=|==|>) in FecReassembler::push_inner",
     "replace FecReassembler::recycle_state with ()",
     "replace FecReassembler::acquire_buffers -> ReassemblyBuffers with Default::default()",
     "replace < with <= in FecEncoder::build_with_arena",
@@ -626,7 +626,10 @@ exclude_re = [
     "bin/yipd/src/peer_manager/routing\\.rs:1252:.*replace \\|\\| with && in PeerManager::handle_data_or_control",
     "bin/yipd/src/peer_manager/mod\\.rs:5549:.*replace > with >= in PeerManager::remove_peer",
     "bin/yipd/src/nat\\.rs:1065:.*replace (> with >=|\\* with /) in Prediction::targets_after",
-    # 74. Exit routes (#573):
+    # 74. #547: an io_uring wait that says "a completion arrived" without
+    #     waiting makes the drive loop spin until the 120 s timeout.
+    "crates/yip-io/src/uring\\.rs:.*replace UringDriver::wait_for_completions -> io::Result<bool> with Ok\\(false\\)",
+    # 75. Exit routes (#573):
     #     - `gaps` `|` -> `^`: a prefix has zeros below its length, so the bit
     #       that makes the upper half is never set before.
     #     - `close` `held(p).does(e)` -> `true`: the wider entry that is not in
