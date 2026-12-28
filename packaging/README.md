@@ -262,8 +262,8 @@ last. Every tag is read back and must name the signed digest.
 If it fails because of something in the tagged commit, use
 `publish-images.yml` (see "Publishing, and what each release moves").
 
-GHCR creates a new package as private. After the first push of an image, an
-organization owner has to make its package public.
+GHCR creates a new package as private. After the first push of an image,
+someone with admin rights on its package has to make it public.
 
 `yipd` runs as root (it creates its TUN device); `yip-rendezvous` as uid
 10002 and `yip-ctrl` as uid 10001.
