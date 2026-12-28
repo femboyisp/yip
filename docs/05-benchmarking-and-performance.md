@@ -47,7 +47,7 @@ For cryptographic threat modeling and anti-DPI verification, see [04-security-an
 
 > [!IMPORTANT]
 > **Dispel the Myth: yip is NOT an AF_XDP-Only Dataplane**
-> `yip` does not require `AF_XDP`, eBPF or special NICs. The `AF_XDP` data path is opt-in (`driver=xdp`, #537); in copy mode it is expected to be slower than the kernel socket. The **Tier 1 Default Driver** uses standard Linux sockets (`epoll` + GSO/GRO + `recvmmsg`/`sendmmsg`). On a clean path yip is slower than kernel WireGuard: single-stream TCP median 214.9 against 401.15 Mbit/s over 24 EC2 WAN runs. The netns head-to-head (Testbed 3) is pending: re-run with committed output.
+> `yip` does not require `AF_XDP`, eBPF or special NICs. The `AF_XDP` data path is opt-in (`driver=xdp`, #537); in copy mode it is expected to be slower than the kernel socket. The **Tier 1 Default Driver** uses standard Linux sockets (`epoll` + GSO/GRO + `recvmmsg`/`sendmmsg`). On a long clean path one stream is slower than through kernel WireGuard: median 214.9 against 401.15 Mbit/s over 24 EC2 WAN runs. With 4 streams between two network namespaces on one computer, yip had the higher median (Testbed 3).
 
 Evaluating a transport-layer overlay tunnel like `yip` requires a fundamentally different mental model than evaluating traditional point-to-point tunnels (such as kernel WireGuard or OpenVPN). Traditional tunnels treat the underlying IP transit network as a reliable, lossless pipe, delegating error recovery entirely to upper-layer protocols (primarily TCP). When transit links degrade, this delegation causes catastrophic performance collapse.
 
@@ -129,7 +129,7 @@ On clean fiber, both tunnels provide more than enough bandwidth for typical inte
 
 > [!TIP]
 > **Clever Fox Tip: The In-Flight Loss Shield**
-> On a clean link `yip` is slower than kernel WireGuard (see above). Its in-flight Cauchy Reed-Solomon parity symbols pay off under loss: a single lost shard is repaired in about 630 ns (`fec_reassemble_loss_k3_r1`, 631.83 ns; clean delivery with no repair is 117 ns) before the host TCP stack sees a gap.
+> On a long clean link one stream through `yip` is slower than through kernel WireGuard (see above). Its in-flight Cauchy Reed-Solomon parity symbols pay off under loss: a single lost shard is repaired in about 630 ns (`fec_reassemble_loss_k3_r1`, 631.83 ns; clean delivery with no repair is 117 ns) before the host TCP stack sees a gap.
 
 ### Metrics That Matter: Goodput, P99 Tail Latency, and Recovery Ratios
 
@@ -471,15 +471,15 @@ Unlike loss-based CUBIC, BBR (Bottleneck Bandwidth and Round-trip propagation ti
 
 The Local Network Namespace Parity testbed removes cross-cloud internet transit variance, allowing direct, deterministic side-by-side comparison between the Linux in-kernel WireGuard module and `yipd`.
 
-- **Host Platform:** AMD Ryzen 5 7640U dev box (AVX-512 and AVX2). The kernel version was not recorded.
+- **Host Platform:** AMD Ryzen 5 7640U laptop (AVX-512 and AVX2), Linux 6.18.66.
 - **Namespace Topology:** Two network namespaces (`wg_ns_a` ↔ `wg_ns_b`) interconnected via a high-speed virtual Ethernet (`veth`) pair (`10.44.0.1/24` ↔ `10.44.0.2/24`), at the time no `txqueuelen` or MTU set by the harness.
 - **TCP Congestion Control:** Linux default CUBIC (`net.ipv4.tcp_congestion_control = cubic`), queuing discipline `fq_codel`.
 - **Interface Bindings & MTU Sizing:**
   - Kernel WireGuard: `wg0` (`10.88.0.1/24` ↔ `10.88.0.2/24`), default MTU.
-  - `yip` Daemon: `yip0` (`10.99.0.1/24` ↔ `10.99.0.2/24`), default MTU, release binary with AVX2 SIMD FEC on the default `epoll` driver (no busy-polling: that exists only for `io_uring`).
+  - `yip` Daemon: `yip0` (`10.99.0.1/24` ↔ `10.99.0.2/24`), MTU 1420, release binary with AVX2 SIMD FEC on the default `epoll` driver (no busy-polling: that exists only for `io_uring`).
 - **Workload:** 4 concurrent TCP streams via `iperf3 -P 4` and 50-packet sub-millisecond ICMP pings.
 - **Loss Injection Methodology:** Symmetric packet loss (0%, 1%, 5%) on both veth ends via Linux Traffic Control, with no added delay: `tc qdisc replace dev <veth> root netem loss X%`.
-- **Results:** Pending: re-run with committed output. The only record is a table typed into `RESULTS.md` from one run of `run-netns-wireguard-comp.sh`, with no raw file committed, so no figures from it are published here (#561).
+- **Results (0% loss, median and range of five runs):** yip 3.66 Gbit/s (2.26 to 4.65), WireGuard 2.45 Gbit/s (2.38 to 2.53). The loss rows are not a fair comparison, because yip's batches are dropped whole. All figures and raw output: [`results/netns-wireguard`](../crates/yip-bench/results/netns-wireguard/README.md).
 
 ---
 

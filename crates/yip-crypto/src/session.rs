@@ -1311,11 +1311,13 @@ mod layout_tests {
     /// Up to 8 sending shards never push each other's counters out of the window,
     /// however unevenly they send. With 16 they do: why yipd runs at most 8.
     #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri, and checks no unsafe code")]
     fn a_busy_shard_starves_a_quiet_one_only_above_eight_shards() {
         let quiet_accepted = |shards: u64| {
             (1..shards).all(|quiet| {
                 let replay = SharedReplay::new();
-                for k in 0..60_000 {
+                // The last 840 packets of 60,000 reach every class the busy shard uses.
+                for k in 60_000 - REPLAY_CLASSES..60_000 {
                     assert!(replay.commit(k * shards));
                 }
                 replay.commit(quiet)

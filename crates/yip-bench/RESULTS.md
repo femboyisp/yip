@@ -525,34 +525,35 @@ In this microbenchmark, throughput scales up to 40.27 Gbps (3.933 Mpps) at 8 wor
 
 ## Head-to-Head Live Parity: Linux Kernel WireGuard (`wg0`) vs `yip` (`yip0`)
 
-Generated: 2026-10-08 07:51 UTC
+Generated: 2026-12-28
 Harness: `sudo ./bin/yipd/tests/run-netns-wireguard-comp.sh ./target/release/yipd`
 
 ### Test Environment & Methodology Transparency
-- **Host:** AMD Ryzen 5 7640U dev box (AVX-512 and AVX2). The kernel version was not recorded.
+- **Host:** AMD Ryzen 5 7640U dev box (AVX-512 and AVX2), Linux 6.18.66.
 - **Topology:** Two isolated Linux network namespaces (`wg_ns_a` $\leftrightarrow$ `wg_ns_b`) interconnected via high-speed virtual Ethernet (`veth`) pair (`10.44.0.1/24` $\leftrightarrow$ `10.44.0.2/24`). The harness set no `txqueuelen` or veth MTU.
 - **Kernel WireGuard:** In-tree kernel WireGuard module (`wg0`), IPs `10.88.0.1/24` $\leftrightarrow$ `10.88.0.2/24`, default MTU.
-- **`yip` Daemon:** Release multi-core `yipd` (`yip0`) with Regime D optimizations (AVX2 SIMD FEC) on the default `epoll` kernel UDP socket driver (busy-polling exists only for `io_uring`, via `YIP_URING_BUSYPOLL`, which the harness does not set) (the harness sets no `driver` key, and the AF_XDP data path did not exist until #537), IPs `10.99.0.1/24` $\leftrightarrow$ `10.99.0.2/24`, default MTU at the time of this run (`run-netns-wireguard-comp.sh` now sets `yip0` to 1420). Framing overhead: yip = 76 bytes, WireGuard = 60 bytes.
+- **`yip` Daemon:** Release multi-core `yipd` (`yip0`) with Regime D optimizations (AVX2 SIMD FEC) on the default `epoll` kernel UDP socket driver (busy-polling exists only for `io_uring`, via `YIP_URING_BUSYPOLL`, which the harness does not set) (the harness sets no `driver` key, and the AF_XDP data path did not exist until #537), IPs `10.99.0.1/24` $\leftrightarrow$ `10.99.0.2/24`, MTU 1420. Framing overhead: yip = 76 bytes, WireGuard = 60 bytes.
 - **TCP Congestion Control:** Linux default CUBIC (`net.ipv4.tcp_congestion_control = cubic`), default queuing discipline `fq_codel`.
 - **Workload:** 4 concurrent TCP streams via `iperf3` (`-P 4`) and 50-packet sub-millisecond interval ICMP `ping` (`-c 50 -i 0.05`).
 - **Channel Degradation & Loss Injection:** Evaluated under 0% baseline, 1% simulated loss, and 5% simulated loss injected symmetrically via `tc netem` on both veth ends (`tc qdisc replace dev <veth> root netem loss X%`). No delay or jitter is added.
 
 ### Live Comparative Measurements
 
-> **Pending: re-run with committed output (#561).** This table was typed in from one run of `run-netns-wireguard-comp.sh`; no raw output file is committed. Do not cite these figures until a re-run commits its output.
+Median (min-max) of five runs at `130a951`. Raw output: [`results/netns-wireguard/`](results/netns-wireguard/README.md).
 
-| Channel Condition | Protocol | TCP Throughput (Gbps) | Packet Loss (%) | RTT p50 (ms) | RTT p90 (ms) | RTT p99 (ms) |
-|:------------------|:---------|----------------------:|----------------:|-------------:|-------------:|-------------:|
-| **0% loss (baseline)** | Linux WireGuard (`wg0`) | 2.71 Gbps | 0.0% | 0.162 ms | 0.744 ms | 2.750 ms |
-| **0% loss (baseline)** | `yip` Daemon (`yip0`) | 1.05 Gbps | 0.0% | 0.227 ms | 0.345 ms | **0.510 ms** |
-| **1% netem loss** | Linux WireGuard (`wg0`) | 2.61 Gbps | 2.0% | 0.268 ms | 0.681 ms | 2.590 ms |
-| **1% netem loss** | `yip` Daemon (`yip0`) | 0.98 Gbps | 0.0% | 0.231 ms | 0.426 ms | 5.960 ms |
-| **5% netem loss** | Linux WireGuard (`wg0`) | 0.15 Gbps | 10.0% | 0.244 ms | 2.030 ms | 3.090 ms |
-| **5% netem loss** | `yip` Daemon (`yip0`) | 0.80 Gbps | 0.0% | 0.243 ms | 0.493 ms | 5.390 ms |
+| Packet loss | Tunnel | TCP, 4 streams (Gbit/s) | Ping loss (%) | Ping p50 (ms) | Ping p99 (ms) |
+|:--|:--|--:|--:|--:|--:|
+| 0% | WireGuard | 2.45 (2.38-2.53) | 0 (0-0) | 0.16 (0.16-0.18) | 1.71 (0.55-3.00) |
+| 0% | yip | 3.66 (2.26-4.65) | 0 (0-0) | 0.61 (0.57-0.63) | 3.02 (1.42-4.33) |
+| 1% | WireGuard | 2.67 (2.62-2.81) | 2 (0-4) | 0.20 (0.19-0.24) | 3.07 (2.00-3.44) |
+| 1% | yip | 3.33 (2.13-4.09) | 0 (0-0) | 0.63 (0.57-0.67) | 3.59 (0.91-4.03) |
+| 5% | WireGuard | 0.17 (0.16-0.19) | 8 (2-12) | 0.19 (0.18-0.26) | 2.04 (1.21-4.10) |
+| 5% | yip | 2.47 (1.80-2.54) | 0 (0-0) | 0.64 (0.60-0.70) | 2.00 (1.15-4.31) |
 
 ### Takeaways
 
-In this single run, WireGuard's goodput fell sharply at 5% netem loss while yip's fell less, and yip's clean-path throughput was lower than WireGuard's. No multiplier or latency claim is drawn from it until a re-run commits its raw output.
+- **No loss:** yip's median was higher than WireGuard's, but its runs ranged widely and one was slower than WireGuard. yip's ping was about 0.4 ms slower.
+- **With loss:** The loss rows favour yip: netem sits on the sending veth, where yip's UDP segmentation offload hands it batches of packets, so one drop takes a whole batch and yip sees fewer, larger losses than WireGuard. For loss, use the WAN runs, which drop single packets.
 
 ---
 
@@ -642,18 +643,7 @@ Harness: `sudo ./bin/yipd/tests/run-netns-wireguard-comp.sh ./target/release/yip
 
 Evaluates live kernel WireGuard (`wg0`) vs multi-queue sharded `yipd` (`yip0`, `shards = 4`) in isolated network namespaces (`wg_ns_a` $\leftrightarrow$ `wg_ns_b`) with 4 worker threads handling `IFF_MULTI_QUEUE` TUN queues, monotonic stride nonces (`set_stride`), and sharded object ID isolation (`FecEncoder::set_shard`):
 
-### Head-to-Head Comparative Measurements
-
-> **Pending: re-run with committed output (#561).** This table was typed in from one run of `run-netns-wireguard-comp.sh`; no raw output file is committed. Do not cite these figures. In that run the 4-shard `yip` carried no TCP traffic at 1% and 5% loss (0.00 Gbps).
-
-| Channel Condition | Protocol | TCP Throughput (Gbps) | Packet Loss (%) | RTT p50 (ms) | RTT p90 (ms) | RTT p99 (ms) |
-|:------------------|:---------|----------------------:|----------------:|-------------:|-------------:|-------------:|
-| **0% loss (baseline)** | Linux WireGuard (`wg0`) | 2.76 Gbps | 0.0% | 0.171 ms | 1.080 ms | 2.670 ms |
-| **0% loss (baseline)** | `yip` Daemon (`yip0`, 4 shards) | 0.57 Gbps | 0.0% | 0.214 ms | 0.303 ms | **2.120 ms** |
-| **1% netem loss** | Linux WireGuard (`wg0`) | 2.70 Gbps | 8.0% | 0.236 ms | 0.357 ms | 0.730 ms |
-| **1% netem loss** | `yip` Daemon (`yip0`, 4 shards) | 0.00 Gbps | 2.0% | 0.205 ms | 0.307 ms | 6.280 ms |
-| **5% netem loss** | Linux WireGuard (`wg0`) | 0.14 Gbps | 14.0% | 0.257 ms | 0.895 ms | 2.000 ms |
-| **5% netem loss** | `yip` Daemon (`yip0`, 4 shards) | 0.00 Gbps | 100.0% | 0.000 ms | 0.000 ms | 0.000 ms |
+The 4-shard table that stood here was typed in from one run with no raw output and was removed (#561). Current figures: [Head-to-Head Live Parity](#head-to-head-live-parity-linux-kernel-wireguard-wg0-vs-yip-yip0).
 
 ### Architectural Insights & Fixes in Regime E
 1. **Multi-Queue Object ID Isolation:** In multi-queue mode, each worker shard runs an independent `FecEncoder`. Prior to Regime E, all shards initialized with `object_id = 0`, causing duplicate object ID collisions and receiver-side packet drops. Adding shard ID offset and stride progression (`object_id = shard_id + k * num_shards`) removed the cross-worker collision.
@@ -708,18 +698,9 @@ Regime F delivers:
 
 *Conclusion:* one RLNC symbol costs 29% less than a Cauchy RS repair symbol at $W = 8$, 14% more at $W = 16$ and 2% more at $W = 32$, while providing fountain code flexibility (infinite repair symbols generated on demand without a fixed $(K, R)$ block ceiling).
 
-### 5. Live Netns WireGuard Head-to-Head Benchmark (`shards = 4`)
+### 5. Live Netns WireGuard Head-to-Head Benchmark
 
-> **Pending: re-run with committed output (#561).** This table was typed in from one run of `run-netns-wireguard-comp.sh`; no raw output file is committed. Do not cite these figures. In that run the 4-shard `yip` carried no TCP traffic at 1% and 5% loss (0.00 Gbps).
-
-| Channel Condition | Protocol | TCP Throughput (Gbps) | Packet Loss (%) | RTT p50 (ms) | RTT p90 (ms) | RTT p99 (ms) |
-|:------------------|:---------|----------------------:|----------------:|-------------:|-------------:|-------------:|
-| **0% loss (baseline)** | Linux WireGuard (`wg0`) | 2.09 Gbps | 0.0% | 0.426 ms | 0.546 ms | 2.110 ms |
-| **0% loss (baseline)** | `yip` Daemon (`yip0`, 4 shards) | 0.38 Gbps | 0.0% | **0.397 ms** | 0.570 ms | **2.060 ms** |
-| **1% netem loss** | Linux WireGuard (`wg0`) | 2.61 Gbps | 2.0% | 0.327 ms | 1.660 ms | 3.560 ms |
-| **1% netem loss** | `yip` Daemon (`yip0`, 4 shards) | 0.00 Gbps | 2.0% | **0.252 ms** | **0.443 ms** | **3.400 ms** |
-| **5% netem loss** | Linux WireGuard (`wg0`) | 0.11 Gbps | 10.0% | 0.426 ms | 0.985 ms | 2.640 ms |
-| **5% netem loss** | `yip` Daemon (`yip0`, 4 shards) | 0.00 Gbps | 10.0% | 0.502 ms | 0.818 ms | **0.894 ms** |
+The 4-shard table that stood here was typed in from one run with no raw output and was removed (#561). Current figures: [Head-to-Head Live Parity](#head-to-head-live-parity-linux-kernel-wireguard-wg0-vs-yip-yip0).
 
 ### 6. Architectural Analysis
 - **GSO Offload:** Passing 64 KB `virtio_net_hdr` super-packets can replace about 40 TUN reads or writes of 1500-byte packets with one (arithmetic, not measured).
