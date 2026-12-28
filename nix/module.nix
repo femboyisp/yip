@@ -150,6 +150,8 @@ in
             "CAP_NET_RAW"
             "CAP_BPF"
             "CAP_IPC_LOCK"
+            # Ports below 1024: listen=0.0.0.0:443, the DNS stub's port 53.
+            "CAP_NET_BIND_SERVICE"
             # Gives the control socket to the yip group.
             "CAP_CHOWN"
           ];
@@ -158,6 +160,7 @@ in
             "CAP_NET_RAW"
             "CAP_BPF"
             "CAP_IPC_LOCK"
+            "CAP_NET_BIND_SERVICE"
           ];
           LimitMEMLOCK = "infinity";
           DeviceAllow = [ "/dev/net/tun rw" ];

@@ -1,0 +1,45 @@
+    20.72%  [.] ring_core_0_17_14__chacha20_poly1305_seal_avx2
+     9.73%  [.] <siphasher::sip::Hasher<siphasher::sip::Sip13Rounds> as core::hash::Hasher>::write
+             --9.45%--0x64cf57c41964ca42
+     5.78%  [k] ena_io_poll
+             --5.77%--__napi_poll
+                        --5.72%--cpuidle_enter_state
+     5.23%  [k] rep_movs_alternative
+            |--3.47%--simple_copy_to_iter
+            |          |--1.07%--0x4d0a1451d9d80000
+            |          |--0.94%--0x4d0a1451d9e20000
+            |          |--0.76%--0x4d0a1451d9d60000
+            |           --0.69%--0x4d0a1451d9ec0000
+            |--0.88%--ip_generic_getfrag
+             --0.74%--skb_do_copy_data_nocache
+     3.88%  [k] kernel_init_pages
+             --3.87%--post_alloc_hook
+                       |--2.79%--tcp_sendmsg_locked
+                        --1.08%--__ip_append_data
+     3.18%  [k] intel_idle_xstate
+             --3.17%--cpuidle_enter_state
+     3.07%  [k] __iowrite64_copy
+             --3.04%--ena_com_sq_update_tail
+     2.98%  [.] yip_io::tun_offload::split_gro
+     2.79%  [.] <yip_transport::retxbuf::RetxBuffer>::put_inner
+     2.18%  [.] <yipd::dataplane::SentLog>::insert
+     1.52%  [k] skb_release_data
+             --1.44%--napi_consume_skb
+                        --1.13%--__irq_exit_rcu
+                                   --1.06%--sysvec_call_function_single
+     1.49%  [k] ena_start_xmit
+             --1.48%--xmit_one.constprop.0
+                        --1.37%--__dev_xmit_skb
+     1.48%  [k] skb_segment
+     1.18%  [k] __alloc_skb
+             --1.04%--skb_segment
+     1.15%  [.] <yipd::peer_manager::PeerManager>::on_tun_dispatch_into
+     1.02%  [.] <yipd::dataplane::DataPlane>::on_opened_control
+     0.89%  [k] __raw_spin_lock_irqsave
+                --0.54%--__wake_up_sync_key
+                           --0.52%--sock_wfree
+     0.87%  [k] memset_orig
+             --0.68%--kmalloc_reserve
+                        --0.59%--skb_segment
+                                   --0.51%--__dev_xmit_skb
+     0.83%  [k] memcpy_orig

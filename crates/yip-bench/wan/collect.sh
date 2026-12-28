@@ -304,6 +304,11 @@ L.append(f"Each tunnel runs alone (the previous one is stopped first). TCP runs 
          f"older runs, which put netem on host A's egress, where GSO/TSO sends were dropped whole: not "
          f"comparable.\n")
 
+def version(f):
+    """The recorded version; a version command that printed an error recorded none."""
+    v = f.get("version", "—")
+    return "not recorded" if v.startswith("Error") else v
+
 L.append("### Tunnels\n")
 L.append("| tunnel | status | version | MTU | path / notes |")
 L.append("|---|---|---|--:|---|")
@@ -311,7 +316,7 @@ for t in attempted:
     f = facts.get(t, {})
     notes = ", ".join(f"{k}={v}" for k, v in f.items() if k not in ("status", "version", "mtu", "overlay_b"))
     L.append(f"| {label.get(t, t)} | {f.get('status', 'measured' if t in measured else 'not measured')} | "
-             f"{f.get('version', '—')} | {f.get('mtu', '—')} | {notes or '—'} |")
+             f"{version(f)} | {f.get('mtu', '—')} | {notes or '—'} |")
 
 L.append("\n### Clean path\n")
 L.append("| tunnel | TCP 1 stream | TCP 4 streams | UDP delivered | UDP loss | RTT idle | RTT loaded | sender CPU avg / busiest core | receiver CPU avg / busiest core |")

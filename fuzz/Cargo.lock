@@ -2525,7 +2525,7 @@ dependencies = [
 
 [[package]]
 name = "yip-ca"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "ed25519-dalek",
  "frost-core",
@@ -2545,7 +2545,7 @@ dependencies = [
 
 [[package]]
 name = "yip-crypto"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "chacha20poly1305",
@@ -2559,7 +2559,7 @@ dependencies = [
 
 [[package]]
 name = "yip-device"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "libc",
  "thiserror",
@@ -2567,7 +2567,7 @@ dependencies = [
 
 [[package]]
 name = "yip-dns"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "yip-membership",
 ]
@@ -2591,7 +2591,7 @@ dependencies = [
 
 [[package]]
 name = "yip-io"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "crossbeam-utils",
  "io-uring",
@@ -2602,7 +2602,7 @@ dependencies = [
 
 [[package]]
 name = "yip-membership"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "ed25519-dalek",
@@ -2610,7 +2610,7 @@ dependencies = [
 
 [[package]]
 name = "yip-obf"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "enum-map",
@@ -2623,7 +2623,7 @@ dependencies = [
 
 [[package]]
 name = "yip-proto"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "base64",
  "blake3",
@@ -2634,7 +2634,7 @@ dependencies = [
 
 [[package]]
 name = "yip-rendezvous"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "ed25519-dalek",
@@ -2645,7 +2645,7 @@ dependencies = [
 
 [[package]]
 name = "yip-transport"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "rustc-hash",
  "zeroize",
@@ -2653,7 +2653,7 @@ dependencies = [
 
 [[package]]
 name = "yip-utls"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "chacha20poly1305",
  "der",
@@ -2670,7 +2670,7 @@ dependencies = [
 
 [[package]]
 name = "yip-wire"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "siphasher",
  "subtle",
@@ -2679,7 +2679,7 @@ dependencies = [
 
 [[package]]
 name = "yipd"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "boring",

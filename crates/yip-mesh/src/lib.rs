@@ -19,13 +19,18 @@
 //! - `device`: TUN/TAP device drivers for userspace packet injection/capture.
 //! - `io`: Linux `epoll` and `io_uring` event dispatchers with zero-copy buffer slabs.
 //! - `rendezvous`: Symmetric NAT traversal and authenticated relay rendezvous protocols.
-//! - `obf`: Traffic padding transforms, steganographic masks, and anti-DPI framing.
+//! - `obf`: Obfuscation envelope, padding, and timing jitter.
 //! - `utls`: REALITY active-probe camouflage and TLS 1.3 browser fingerprint mimicry.
 //! - `ca`: RFC 9591 FROST threshold certificate authority coordinator and signer engines.
 //! - `full`: Activates all available features above.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
+
+/// Compiles and runs the README's examples as doctests.
+#[cfg(all(doctest, feature = "membership"))]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
 
 #[cfg(feature = "crypto")]
 #[cfg_attr(docsrs, doc(cfg(feature = "crypto")))]

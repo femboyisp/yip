@@ -179,9 +179,21 @@ class TestLatestRunCharts(unittest.TestCase):
         self.write_run("20261201T000000Z", old)
         self.write_run("20261202T000000Z", wan_rows("abc1234", "A->B", ["yip", "openvpn"], "2026-12-02T00:00:00Z"))
         svg = self.targets()["bench-throughput-loss.svg"]
-        self.assertNotIn("\u00d7 void", svg)
+        self.assertNotIn("\u00d7", svg)
         self.assertIn("Measured 2026-12-02", svg)
         self.assertIn("results/20261202T000000Z/wan.csv", svg)
+
+    def test_a_line_above_the_axis_leaves_at_the_top_and_says_its_value(self):
+        gg = generate_graphs_module
+        svg = gg.line_chart("t", "s", {"n2n": {0: 0.0, 5: 93.0, 10: 5.0}, "yip": {0: 0.0, 5: 1.0, 10: 2.0}},
+                            gg.TUNNEL_STYLE, gg.TUNNEL_ORDER, [0, 5, 10], "x", "y", "f", y_unit="%", y_cap=25.0)
+        self.assertIn("\u2191 n2n: 93% at 5%", svg)
+        self.assertIn(">25%<", svg)
+        self.assertNotIn(">100%<", svg)
+        lines = [e for e in ET.fromstring(svg).iter() if e.tag.endswith("polyline")]
+        self.assertEqual(len(lines), 3, "yip's line, and n2n's in two parts")
+        parts = gg.clip_top([(0, 100), (10, 0), (20, 100)], 50.0)
+        self.assertEqual(parts, [[(0, 100), (5.0, 50.0)], [(15.0, 50.0), (20, 100)]])
 
     def test_a_run_with_no_rows_is_skipped(self):
         self.write_run("20261201T000000Z", wan_rows("abc1234", "A->B", ["yip"]))

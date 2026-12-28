@@ -22,9 +22,10 @@ RestartSec=3s
 TimeoutStopSec=50
 
 # Privileges and capabilities
-# CAP_CHOWN gives the control socket to the yip group.
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_BPF CAP_IPC_LOCK CAP_CHOWN
-AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_BPF CAP_IPC_LOCK
+# CAP_NET_BIND_SERVICE binds ports below 1024 (listen=0.0.0.0:443, the DNS
+# stub's port 53); CAP_CHOWN gives the control socket to the yip group.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_BPF CAP_IPC_LOCK CAP_NET_BIND_SERVICE CAP_CHOWN
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_BPF CAP_IPC_LOCK CAP_NET_BIND_SERVICE
 LimitMEMLOCK=infinity
 
 # Device permissions
