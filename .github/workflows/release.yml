@@ -682,6 +682,19 @@ jobs:
           echo "sha256-$IMAGE_NAME=$(sha256sum "$IMAGE_NAME.tar" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           echo "$IMAGE_NAME: $DIGEST"
 
+      # oci-publish pushes with this skopeo, on a tag only: read the archive
+      # with it here too, so a pinned image that is gone fails a pull request
+      # instead of a release.
+      - name: Read the archive with the pinned skopeo
+        env:
+          DIGEST: ${{ steps.export.outputs[format('digest-{0}', matrix.image)] }}
+        run: |
+          set -o pipefail
+          SKOPEO_IMAGE="$(sh packaging/scripts/pinned-image.sh quay.io/skopeo/stable:v1.25.1-immutable)"
+          setsid -w docker run --rm -v "$PWD/$IMAGE_NAME.tar:/image.tar:ro" "$SKOPEO_IMAGE" \
+            inspect --raw oci-archive:/image.tar </dev/null > index-read.json
+          [ "sha256:$(sha256sum index-read.json | cut -d' ' -f1)" = "$DIGEST" ] || { echo "skopeo reads another digest than $DIGEST" >&2; exit 1; }
+
       - name: Smoke-test the amd64 image
         run: |
           docker buildx build --load --platform linux/amd64 --target "$IMAGE_NAME" -t "smoke-$IMAGE_NAME" oci
