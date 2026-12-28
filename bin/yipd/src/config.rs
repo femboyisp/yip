@@ -3618,6 +3618,8 @@ mod tests {
             Config::parse(&format!("{base}crypto_workers=2\nshards=4\n{peer1}{peer2}")).unwrap();
         assert_eq!((c_sharded.shards, c_sharded.crypto_workers), (4, 0));
         let mut c_flag = c_multi;
+        CliOverrides::default().apply_to(&mut c_flag);
+        assert_eq!((c_flag.shards, c_flag.crypto_workers), (1, 2));
         CliOverrides {
             shards: Some(4),
             ..Default::default()
