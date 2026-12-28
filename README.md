@@ -31,7 +31,7 @@ Standard VPNs collapse the moment a physical link drops packets. WireGuard deliv
 
 **yip fixes this at the root.** It is a high-performance peer-to-peer mesh VPN in Rust that bakes Reed-Solomon forward error correction (FEC) directly into the datapath. Missing packets are reconstructed from parity in-flight, and a repaired drop never reaches the TCP connections inside the tunnel.
 
-Under the hood, yip pairs proactive loss recovery with a **threaded data plane** (opt-in: several worker shards with `shards=N`, and an AF_XDP data path with `driver=xdp`), post-quantum **ML-KEM-768 handshakes** (with ML-KEM-1024 and ML-KEM-512 support), an online ***t*-of-*n* Decentralized Threshold CA** (RFC 9591 FROST), and **Chrome-like TLS mimicry** (the REALITY relay dial's ClientHello matches Chrome's JA4) for networks that block unknown protocols.
+Under the hood, yip pairs proactive loss recovery with a **threaded data plane** (one loop for mesh, relay and obfuscated nodes; opt-in: several worker shards with `shards=N`, and an AF_XDP data path with `driver=xdp`), post-quantum **ML-KEM-768 handshakes** (with ML-KEM-1024 and ML-KEM-512 support), an online ***t*-of-*n* Decentralized Threshold CA** (RFC 9591 FROST), and **Chrome-like TLS mimicry** (the REALITY relay dial's ClientHello matches Chrome's JA4) for networks that block unknown protocols.
 
 > [!TIP]
 > **Decentralized Threshold CA Hero Feature**:

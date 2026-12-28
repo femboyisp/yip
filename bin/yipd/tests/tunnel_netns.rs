@@ -223,7 +223,7 @@ fn triangle_mesh_ipv4_ping() {
 
 /// Run a netns script with `YIP_TEST_SHARDS=4`: `shards=auto` is one shard, so
 /// only a node that asks for more runs the sharded loop.
-fn sharded_mesh_script(name: &str, script: &str, with_ca: bool) {
+fn sharded_mesh_script(name: &str, script: &str, with_ca: bool, env: &[(&str, &str)]) {
     if !have_root() {
         eprintln!("SKIP {name}: needs root (run under sudo in CI)");
         return;
@@ -231,7 +231,8 @@ fn sharded_mesh_script(name: &str, script: &str, with_ca: bool) {
     let mut cmd = Command::new("bash");
     cmd.arg(format!("{}/tests/{script}", env!("CARGO_MANIFEST_DIR")))
         .arg(env!("CARGO_BIN_EXE_yipd"))
-        .env("YIP_TEST_SHARDS", "4");
+        .env("YIP_TEST_SHARDS", "4")
+        .envs(env.iter().copied());
     if with_ca {
         let yip_ca = yip_ca_bin();
         if !yip_ca.exists() {
@@ -252,6 +253,7 @@ fn triangle_full_mesh_ping_sharded() {
         "triangle_full_mesh_ping_sharded",
         "run-netns-triangle.sh",
         false,
+        &[],
     );
 }
 
@@ -261,6 +263,7 @@ fn triangle_mesh_ipv4_ping_sharded() {
         "triangle_mesh_ipv4_ping_sharded",
         "run-netns-mesh-ipv4.sh",
         false,
+        &[],
     );
 }
 
@@ -270,6 +273,17 @@ fn discovery_dynamic_ping_sharded() {
         "discovery_dynamic_ping_sharded",
         "run-netns-discovery.sh",
         true,
+        &[],
+    );
+}
+
+#[test]
+fn discovery_dynamic_ping_obfuscated_sharded() {
+    sharded_mesh_script(
+        "discovery_dynamic_ping_obfuscated_sharded",
+        "run-netns-discovery.sh",
+        true,
+        &[("OBF_PSK", OBF_PSK)],
     );
 }
 

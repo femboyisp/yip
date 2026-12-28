@@ -786,6 +786,10 @@ impl CliOverrides {
             config.crypto_workers = workers;
             config.crypto_workers_set = Some(workers);
         }
+        // As the file's own `shards=N`: several shards seal inline.
+        if config.shards > 1 {
+            config.crypto_workers = 0;
+        }
         if let Some(driver) = &self.driver {
             config.driver = Some(driver.clone());
         }
@@ -3613,6 +3617,13 @@ mod tests {
         let c_sharded =
             Config::parse(&format!("{base}crypto_workers=2\nshards=4\n{peer1}{peer2}")).unwrap();
         assert_eq!((c_sharded.shards, c_sharded.crypto_workers), (4, 0));
+        let mut c_flag = c_multi;
+        CliOverrides {
+            shards: Some(4),
+            ..Default::default()
+        }
+        .apply_to(&mut c_flag);
+        assert_eq!((c_flag.shards, c_flag.crypto_workers), (4, 0));
 
         // Explicit `shards=auto` must match omitted `shards` for both single-peer and multi-peer.
         let c_single_explicit = Config::parse(&format!("{base}shards=auto\n{peer1}")).unwrap();
