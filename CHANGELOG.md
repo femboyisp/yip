@@ -385,6 +385,7 @@ All notable changes to this project are documented here, following
 - **Jittered Idle Keepalives (`bin/yipd`).** With obfuscation on, an idle session's keepalives are now 20-25 s apart, drawn afresh after each one, instead of exactly every 25 s, so they carry no fixed period for traffic analysis to match. They never go past 25 s, to stay inside common 30 s NAT timeouts. Without obfuscation they stay exactly 25 s apart.
 
 ### Changed
+- **Faster configuration loading (`yipd`).** Checking peer aliases for duplicates now takes one pass over the peers.
 - **A Node's ML-KEM Key Has a Seed of Its Own (`bin/yipd`, `crates/yip-crypto`).** The static ML-KEM key pair used to be derived from `local_private`. The new `local_pq_seed=` key (128 hex characters, secret) holds an independent random seed instead.
   - `yipd --genkey` and `yipctl genkey` print it, and take `--kem` to print the `pq_public=` of another ML-KEM size.
   - Without the key the old derivation is used and `yipd` says so at start. Changing it needs a restart: `yipctl reload` refuses it.
