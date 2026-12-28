@@ -339,21 +339,21 @@ Because reconstruction completes in sub-microsecond time, the repair overhead is
 
 ### Clean Performance & The Real-World Loss Dynamic
 
-On a long clean path, one stream through `yip` is slower than through kernel WireGuard. Single-stream TCP over the EC2 WAN path was 214.9 Mbit/s for yip against 401.15 Mbit/s for WireGuard (median of 24 runs); with 4 streams between two network namespaces on one computer, the medians of five runs were 3.66 Gbit/s for yip (2.26 to 4.65) and 2.45 for WireGuard. An AF_XDP data path is opt-in (`driver=xdp`, #537); in copy mode it is expected to be slower than the kernel socket.
+With no loss, one TCP stream over the EC2 WAN path of the 0.3.0 run reached 2,250 Mbit/s through yip and 1,513 through kernel WireGuard. Tailscale, AmneziaWG and wireguard-go were faster than yip; with 4 streams between two network namespaces on one computer, the medians of five runs were 3.66 Gbit/s for yip (2.26 to 4.65) and 2.45 for WireGuard. An AF_XDP data path is opt-in (`driver=xdp`, #537); in copy mode it was 6–12% slower than the kernel socket on EC2.
 
-On cellular data, satellite, crowded Wi-Fi, and cross-continental WAN transit, packet loss is common. Once loss appears, **the order between WireGuard and yip reverses**.
+On cellular data, satellite, crowded Wi-Fi, and cross-continental WAN transit, packet loss is common. Once loss appears, **the gap between WireGuard and yip becomes very large**.
 
 ### Empirical Head-to-Head Performance Benchmark
 
-TCP goodput across an AWS inter-region path (`us-east-1` to `us-west-2`, ~55 ms base RTT, `t3.small`) with loss injected via Linux `tc-netem`: median of 24 runs, min–max in brackets ([`crates/yip-bench/wan/results/summary.csv`](../crates/yip-bench/wan/results/summary.csv)). The runs span many commits as well as cloud variance.
+One TCP stream across an AWS inter-region path (`us-east-1` to `us-west-2`, ~55 ms base RTT, `c7i.2xlarge`), with loss injected in both directions by `tc netem`. Median of 3 connections, range in brackets, from the 0.3.0 run ([`wan.csv`](../crates/yip-bench/wan/results/20261228T021603Z/wan.csv)); one run on one pair of servers. The 0.0% row has the loss set-up in place with nothing dropped.
 
 | Injected Loss Rate | Linux Kernel WireGuard | OpenVPN (UDP) | yip (`yip0`) |
 |:------------------|:-----------------------|:--------------|:-------------|
-| **0.0% (Clean, single stream)** | 401.15 (311.9–453.1) Mbit/s | 25.4 (16.6–42.7) Mbit/s | **214.9 (92.3–312.9) Mbit/s** |
-| **1.0% Loss**     | 2.25 (1.6–3.5) Mbit/s  | 2.65 (1.9–3.8) Mbit/s | **128.05 (11.3–349.3) Mbit/s** |
-| **3.0% Loss**     | 1.2 (0.9–1.6) Mbit/s   | 1.2 (0.8–1.9) Mbit/s  | **124.2 (11.6–372.3) Mbit/s** |
-| **5.0% Loss**     | 0.8 (0.7–1.2) Mbit/s   | 0.85 (0.7–1.3) Mbit/s | **68.65 (12.4–348.1) Mbit/s** |
-| **10.0% Loss**    | 0.5 (0.4–0.6) Mbit/s   | 0.5 (0.4–0.7) Mbit/s  | **41.8 (5.2–200.1) Mbit/s** |
+| **0.0%** | 1,243 (1,171–1,306) Mbit/s | 530 (413–677) Mbit/s | **2,225 (1,983–2,517) Mbit/s** |
+| **1.0% Loss**     | 2.4 (2.3–2.5) Mbit/s  | 2.7 (2.1–2.8) Mbit/s | **1,733 (1,205–1,824) Mbit/s** |
+| **3.0% Loss**     | 1.1 (1.0–1.2) Mbit/s  | 1.0 (0.9–1.0) Mbit/s | **1,212 (801–1,314) Mbit/s** |
+| **5.0% Loss**     | 0.7 (0.6–1.0) Mbit/s  | 0.6 (0.6–0.7) Mbit/s | **586 (458–928) Mbit/s** |
+| **10.0% Loss**    | 0.5 (0.3–0.6) Mbit/s  | 0.35 (0.35–0.43) Mbit/s | **651 (190–687) Mbit/s** |
 
 ### The TCP Preservation Illusion
 
@@ -435,7 +435,7 @@ If your goal is contributing to the codebase, extending driver backends, or audi
    - Understand the three driver tiers:
      - Tier 1: Standard POSIX vectorized sockets (`sendmmsg` / `recvmmsg` with GSO/GRO).
      - Tier 2: Linux `io_uring` asynchronous rings (single-shot `recvmsg` receives).
-     - Tier 3 (opt-in, #537): Linux `AF_XDP` (XSK) driver with dedicated UMEM frame rings (`driver=xdp`). In copy mode it is expected to be slower than the kernel socket.
+     - Tier 3 (opt-in, #537): Linux `AF_XDP` (XSK) driver with dedicated UMEM frame rings (`driver=xdp`). In copy mode it was 6–12% slower than the kernel socket on EC2.
 
 ### Pathway 3: For Network Researchers and Academics
 

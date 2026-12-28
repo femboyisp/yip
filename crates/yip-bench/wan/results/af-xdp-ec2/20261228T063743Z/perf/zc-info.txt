@@ -1,0 +1,7 @@
+shard tid 38262
+0.48 0.56 0.65 2/339 38689
+0.62 0.56 0.60 2/335 31444
+[SUM]   0.00-30.00  sec  12.4 GBytes  3.55 Gbits/sec  52553             sender
+[SUM]   0.00-30.07  sec  12.2 GBytes  3.50 Gbits/sec                  receiver
+
+iperf Done.

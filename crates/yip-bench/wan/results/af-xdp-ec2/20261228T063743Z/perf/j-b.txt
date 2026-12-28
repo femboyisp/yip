@@ -1,0 +1,45 @@
+    16.12%  [.] ring_core_0_17_14__chacha20_poly1305_open_avx2
+     7.62%  [.] <siphasher::sip::Hasher<siphasher::sip::Sip13Rounds> as core::hash::Hasher>::write
+     4.12%  [k] intel_idle
+             --4.10%--cpuidle_enter_state
+     3.27%  [k] intel_idle_xstate
+             --3.27%--cpuidle_enter_state
+                        --3.12%--start_secondary
+     2.96%  [.] 0x0000000000000a09
+               |--1.17%--<yip_io::af_xdp::path::XdpPath>::service
+               |--0.90%--yipd::sharding::run_sharded::{closure#8}
+               |           --0.55%--0
+                --0.83%--<yip_io::af_xdp::path::XdpPath>::tx_pending
+     2.71%  [k] rep_movs_alternative
+            |--2.15%--simple_copy_to_iter
+            |           --2.09%--tcp_recvmsg_locked
+             --0.52%--copy_page_from_iter
+     2.55%  [k] memcpy_orig
+             --2.52%--__xsk_map_redirect
+                        --2.51%--common_interrupt
+     1.87%  [.] 0x00000000001bc712
+            |--0.96%--0x73778528efb0
+             --0.86%--0x7377a1800010
+     1.62%  [.] yip_io::af_xdp::frame::udp_checksum_ok
+     1.39%  [k] bpf_prog_41e978acc0db540d
+             --1.39%--bpf_dispatcher_xdp_func
+                        --1.38%--cpuidle_enter_state
+     1.05%  [k] kernel_init_pages
+             --1.04%--post_alloc_hook
+                        --1.04%--alloc_pages_noprof
+     0.98%  [.] <yip_transport::fec::ObjectTable>::find_slot
+     0.91%  [.] <yipd::peer_manager::PeerManager>::on_udp_dispatch
+     0.88%  [k] __xdp_return
+             --0.85%--xdp_return_buff
+                        --0.83%--__xsk_map_redirect
+                                   --0.82%--cpuidle_enter_state
+     0.72%  [.] yipd::sharding::run_sharded::{closure#8}
+             --0.58%--0
+     0.70%  [.] <yip_crypto::session::Session>::open_phased_in_place
+             --0.68%--<yip_crypto::session::Session>::open_phased_into
+     0.69%  [k] _raw_spin_lock
+     0.65%  [k] entry_SYSCALL_64
+             --0.62%--0x7377a38b4892
+                        --0.50%--epoll_wait
+     0.65%  [.] yipd::sharding::share_with_shards::<8192>
+     0.64%  [.] 0x00000000001bc393

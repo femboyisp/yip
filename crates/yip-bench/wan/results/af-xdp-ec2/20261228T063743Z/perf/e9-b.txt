@@ -1,0 +1,45 @@
+    10.57%  [.] ring_core_0_17_14__chacha20_poly1305_open_avx2
+     6.76%  [.] <siphasher::sip::Hasher<siphasher::sip::Sip13Rounds> as core::hash::Hasher>::write
+             --0.66%--0xdef0f6644c8700f
+     5.25%  [k] intel_idle_xstate
+             --5.25%--cpuidle_enter_state
+                        --4.91%--start_secondary
+     3.86%  [k] rep_movs_alternative
+            |--1.73%--udp_recvmsg
+            |           --1.66%--____sys_recvmsg
+             --1.48%--simple_copy_to_iter
+                        --1.46%--tcp_recvmsg_locked
+     3.65%  [k] intel_idle
+             --3.64%--cpuidle_enter_state
+                        --3.38%--start_secondary
+     2.46%  [.] <yip_io::pipeline::waker::Waker>::wait::<<yip_io::pipeline::run::Ordered>::run<yipd::peer_manager::PeerManager>::{closure#5}>
+     1.89%  [.] <yip_io::pipeline::waker::Waker>::wait::<yip_io::pipeline::work::spawn_worker::{closure#0}::{closure#0}>
+     1.71%  [.] 0x00000000001bc54e
+     1.65%  [.] <yip_io::pipeline::run::Ordered>::input_ready
+     1.37%  [k] udp_recvmsg
+             --1.35%--inet_recvmsg
+                        --1.30%--____sys_recvmsg
+     1.27%  [.] <yip_io::pipeline::waker::Waker>::wait::<yip_io::pipeline::io_threads::wait_input::{closure#0}>
+     1.06%  [.] <yip_crypto::session::SharedReplay>::lock
+             --0.95%--0
+     1.03%  [k] ena_clean_rx_irq
+             --1.03%--ena_io_poll
+                        --0.89%--__irq_exit_rcu
+                                   --0.89%--common_interrupt
+                                              --0.89%--cpuidle_enter_state
+     0.89%  [k] check_heap_object
+             --0.88%--__check_object_size
+                        --0.72%--udp_recvmsg
+                                   --0.69%--____sys_recvmsg
+     0.75%  [k] pvclock_clocksource_read_nowd
+             --0.74%--kvm_sched_clock_read
+     0.71%  [k] __raw_spin_lock_irqsave
+             --0.66%--_raw_spin_lock_irqsave
+     0.70%  [.] <yipd::peer_manager::PeerManager as yip_io::poll::Dispatch>::on_udp_batch_item
+             --0.63%--0
+     0.68%  [k] skb_attempt_defer_free
+             --0.64%--skb_consume_udp
+                        --0.58%--____sys_recvmsg
+     0.67%  [k] kernel_init_pages
+             --0.67%--post_alloc_hook
+                        --0.67%--alloc_pages_noprof

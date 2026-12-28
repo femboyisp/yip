@@ -458,7 +458,7 @@ def load_wan_run(path):
         "commit": rows[-1]["commit"],
         "hosts": rows[-1]["host_pair"],
         "date": min(r["ts"] for r in rows)[:10],
-        "source": f"crates/yip-bench/wan/results/{path.parent.name}/wan.csv",
+        "source": f"wan/results/{path.parent.name}/wan.csv",
     }
 
 
@@ -572,13 +572,30 @@ def placeholder_chart(title: str, message: str, how: str) -> str:
     return canvas.render()
 
 
+def clip_top(points, top: float):
+    """The parts of a line at or below the plot's top edge."""
+    parts, cur = [], []
+    for i, (x, y) in enumerate(points):
+        if i and (y < top) != (points[i - 1][1] < top):
+            px, py = points[i - 1]
+            cur.append((px + (x - px) * (top - py) / (y - py), top))
+            if y < top:
+                parts.append(cur)
+                cur = []
+        if y >= top:
+            cur.append((x, y))
+    return parts + ([cur] if cur else [])
+
+
 def line_chart(title, subtitle, series, styles, order, xs, x_label, y_label,
-               footer, log=False, x_fmt=lambda x: f"{x}%", y_unit="", gaps=None):
+               footer, log=False, x_fmt=lambda x: f"{x}%", y_unit="", gaps=None, y_cap=None):
     """series: {name: {x: y}}. Only names present in series are drawn.
     gaps: {name: {x: "void" | "failed"}}, steps that have no value on purpose.
     A line never runs across an x without a value: it breaks there, and a
     gap is marked with an "x" (and its word) on the x axis in the line's
-    colour."""
+    colour.
+    y_cap: where a linear y axis ends. A line above it leaves the plot at the
+    top edge, and its values up there are written out."""
     gaps = gaps or {}
     names = [n for n in order if n in series and series[n]]
     names += sorted(n for n in series if n not in order and series[n])
@@ -607,7 +624,8 @@ def line_chart(title, subtitle, series, styles, order, xs, x_label, y_label,
             norm = (math.log10(v) - math.log10(y_min)) / (math.log10(y_max) - math.log10(y_min))
             return plot_bottom - norm * (plot_bottom - plot_top)
     else:
-        ticks = nice_linear_ticks(max(values) * 1.05 if values else 1.0)
+        top = max(values) * 1.05 if values else 1.0
+        ticks = nice_linear_ticks(top if y_cap is None else min(top, y_cap))
         y_max = ticks[-1]
 
         def to_y(v):
@@ -636,28 +654,41 @@ def line_chart(title, subtitle, series, styles, order, xs, x_label, y_label,
     for name in names:
         label, color, dash, width = styles.get(name, (name, COLOR_TEXT_MUTED, "", 1.6))
         pts = [(x_pos[x], to_y(series[name][x])) for x in xs if x in series[name]]
+        above = [x for x in xs if not log and series[name].get(x, 0.0) > y_max]
         run = []
         for x in xs + [None]:
             if x is not None and x in series[name]:
                 run.append((x_pos[x], to_y(series[name][x])))
                 continue
-            if len(run) >= 2:
-                canvas.polyline(run, stroke=color, stroke_width=width, stroke_dasharray=dash)
+            for part in clip_top(run, plot_top) if above else [run]:
+                if len(part) >= 2:
+                    canvas.polyline(part, stroke=color, stroke_width=width, stroke_dasharray=dash)
             run = []
         for x, why in sorted((x, w) for x, w in gaps.get(name, {}).items() if x in x_pos):
-            gy = plot_bottom - 6.0 - 11.0 * (names.index(name) % 4)
-            canvas.text(x_pos[x], gy, f"\u00d7 {why}", fill=color, font_size=9,
-                        font_family=FONT_MONO, text_anchor="middle")
+            gy = plot_bottom - 6.0 - 11.0 * ([n for n in names if gaps.get(n)].index(name) % 4)
+            last = len(xs) > 1 and x == xs[-1]
+            canvas.text(x_pos[x] - (4.0 if last else 0.0), gy, f"\u00d7 {label} {why}", fill=color,
+                        font_size=9, font_family=FONT_MONO, text_anchor="end" if last else "middle")
         primary = name in ("yip", "yip-sharded") or (name not in TUNNEL_STYLE and name == "af_xdp")
+        if above:
+            said = ", ".join(f"{_fmt(series[name][x])}{y_unit} at {x_fmt(x)}" for x in above)
+            canvas.text(x_pos[above[-1]] - 8.0, plot_top + 14.0, f"\u2191 {label}: {said}",
+                        fill=color, font_size=10, font_weight="600", text_anchor="end")
         for px, py in pts:
+            if py < plot_top - 0.01:
+                continue
             canvas.circle(px, py, 4.5 if primary else 3.0, fill=color,
                           stroke=COLOR_BG, stroke_width=1.5)
         if name == "yip":
             for x in xs:
                 if x in series[name]:
-                    canvas.text(x_pos[x], to_y(series[name][x]) - 10.0, _fmt(series[name][x]),
-                                fill=COLOR_YIP_HOVER, font_size=10, font_weight="bold",
-                                text_anchor="middle")
+                    # On a plate, so it stays readable where lines pass behind.
+                    said = f"{_fmt(series[name][x])}{y_unit}"
+                    w, ly = len(said) * 6.6 + 8.0, to_y(series[name][x]) - 11.0
+                    lx = min(max(x_pos[x], PLOT_LEFT + w / 2.0), PLOT_RIGHT - w / 2.0)
+                    canvas.rect(lx - w / 2.0, ly - 10.0, w, 13.0, rx=3.0, fill=COLOR_BG)
+                    canvas.text(lx, ly, said, fill=COLOR_YIP_HOVER, font_size=10,
+                                font_weight="bold", text_anchor="middle")
 
     draw_footer(canvas, plot_bottom + 62.0, footer)
     return canvas.render()
@@ -670,8 +701,8 @@ WAN_HOW = "Run crates/yip-bench/wan (aws-up.sh, provision.sh, run-wan-bench.sh, 
 
 def _wan_subtitle(run, what: str) -> str:
     rtt = wan_value(run, "baseline", "latency", "idle")
-    rtt_s = f", {rtt:.1f} ms idle RTT" if rtt is not None else ""
-    return f"{run['hosts']}{rtt_s} \u00b7 {what}"
+    # The hosts are in the footer: with them here the line ran past the edge.
+    return f"{rtt:.1f} ms idle RTT \u00b7 {what}" if rtt is not None else what
 
 
 def generate_clean_matrix_chart(run) -> str:
@@ -799,7 +830,7 @@ def run_fec_recovery_chart(run) -> str:
                              + (" (both directions, receive offloads off)" if both else "")),
         series, TUNNEL_STYLE, TUNNEL_ORDER, _loss_levels(series, gaps),
         "Injected packet loss on the outer path", "Packet loss inside the tunnel (%)",
-        provenance(run, run["source"]), y_unit="%", gaps=gaps)
+        provenance(run, run["source"]), y_unit="%", gaps=gaps, y_cap=25.0)
 
 
 def generate_throughput_loss_chart(data: dict | None = None) -> str:

@@ -1,0 +1,1 @@
+yipd: driver=xdp (xdp_mode=generic): AF_XDP data path on enp39s0: 1 RX queue, 4096-byte chunks, sockets bound in copy mode (multi-buffer, need-wakeup), XDP program attached in generic mode (single-buffer program), 2048 frames per TX kick; queues by shard: shard 0: 0

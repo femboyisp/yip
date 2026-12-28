@@ -8,7 +8,7 @@ This guide provides a practical, step-by-step walkthrough for migrating existing
 
 While WireGuard revolutionized VPN technology with its Noise IK handshake and minimal codebase, modern network reality imposes severe constraints on traditional tunnels:
 
-1. **In-Flight Loss Immunity**: WireGuard passes every lost packet on to the TCP connections inside it, and TCP takes loss for congestion: single-stream goodput fell by more than 99% at 1% loss in the runs below. `yip` computes Cauchy Reed-Solomon forward error correction in-flight. On an AWS `us-east-1` ↔ `us-west-2` path at 5% injected loss, TCP goodput was 68.65 Mbit/s for yip against 0.8 Mbit/s for WireGuard (median of 24 runs). On a clean path yip is slower: 214.9 against 401.15 Mbit/s single-stream.
+1. **In-Flight Loss Immunity**: WireGuard passes every lost packet on to the TCP connections inside it, and TCP takes loss for congestion: single-stream goodput fell by more than 99% at 1% loss in the runs below. `yip` computes Cauchy Reed-Solomon forward error correction in-flight. On an AWS `us-east-1` ↔ `us-west-2` path at 5% injected loss, TCP goodput was 586 Mbit/s for yip against 0.7 for WireGuard (0.3.0 WAN run). With no loss it was 2,250 against 1,513 with one stream; yip uses more CPU and bandwidth for that.
 2. **Post-Quantum Key Exchange**: WireGuard's Curve25519 key exchange is vulnerable to store-now-decrypt-later adversaries. `yip` implements NIST FIPS 203 ML-KEM-768/1024/512 hybrid handshakes out of the box.
 3. **Censorship & DPI Resistance**: WireGuard headers and fixed handshakes are trivially fingerprinted and filtered by state firewalls. `yip` provides 4 anti-DPI armor modes, including authentic Chrome TLS 1.3 mimicry (`yip-utls`).
 4. **Built-in NAT Traversal**: WireGuard requires static public IPs or manual port forwarding. `yip` learns its public address from peers' handshake reports (#527; there is no STUN client) and falls back to blind relays.
@@ -164,4 +164,4 @@ After starting `yipd`:
    ```bash
    sudo tc qdisc add dev eth0 root netem loss 5%
    ```
-   Re-run `iperf3`. WireGuard drops to a few Mbit/s or less; `yip` keeps far more throughput than WireGuard under loss, though less than on a clean link (EC2 medians at 5% loss: 68.65 against 0.8 Mbit/s).
+   Re-run `iperf3`. WireGuard drops to a few Mbit/s or less; `yip` keeps far more throughput than WireGuard under loss, though less than on a clean link (0.3.0 WAN run at 5% loss: 586 against 0.7 Mbit/s).
