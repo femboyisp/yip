@@ -136,7 +136,8 @@ for v0.3.0, whose pinned skopeo image was gone), a re-run fails the same way.
 Fix it on `main` and dispatch `publish-images.yml` there within 14 days, with
 the tag, the id of the tag's Release run and the three digests its `oci` jobs
 printed. It publishes the archives that run built and tested, without building
-again. The signature then names `publish-images.yml@refs/heads/main`: say so in
+again. It does not look at `sign-repos` and `publish-repos`: check those
+first. The signature then names `publish-images.yml@refs/heads/main`: say so in
 `docs/01-getting-started.md`.
 
 GitHub keeps one waiting job per group: a
@@ -257,6 +258,12 @@ written (`oci/smoke-docs-yip-ctrl.sh`).
 digest only, then signed with cosign keyless (GitHub OIDC) and verified, then
 tagged `X.Y.Z`, then `X.Y` and `latest` as the table above says, `latest`
 last. Every tag is read back and must name the signed digest.
+
+If it fails because of something in the tagged commit, use
+`publish-images.yml` (see "Publishing, and what each release moves").
+
+GHCR creates a new package as private. After the first push of an image, an
+organization owner has to make its package public.
 
 `yipd` runs as root (it creates its TUN device); `yip-rendezvous` as uid
 10002 and `yip-ctrl` as uid 10001.
