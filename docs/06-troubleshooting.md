@@ -114,18 +114,15 @@ flowchart TD
 ### Symptom 1: Tunnel Interface (yip0) Fails to Appear / Permission Denied / EPERM
 
 #### Observed Indicators
-- `yipd` exits immediately during startup with:
+- `yipd` exits during startup. Without the rights to create the interface:
   ```text
-  failed to open TUN device /dev/net/tun: Permission denied (os error 13)
+  Error: Custom { kind: Other, error: Io(Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }) }
   ```
-  or:
+  When `/dev/net/tun` is missing:
   ```text
-  failed to open TUN device /dev/net/tun: No such file or directory (os error 2)
+  Error: Custom { kind: Other, error: Io(Os { code: 2, kind: NotFound, message: "No such file or directory" }) }
   ```
-- With AF_XDP or io_uring driver enabled:
-  ```text
-  Failed to allocate UMEM / io_uring ring: Cannot allocate memory (os error 12)
-  ```
+- With `driver=xdp`, a failed AF_XDP setup is a warning, not an exit: see [AF_XDP](#af_xdp-driverxdp).
 - Command `ip link show dev yip0` returns `Device "yip0" does not exist`.
 
 #### Root Causes

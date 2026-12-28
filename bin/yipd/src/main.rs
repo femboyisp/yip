@@ -135,7 +135,7 @@ fn write_daemon_usage(out: &mut dyn std::io::Write) -> std::io::Result<()> {
     )?;
     writeln!(
         out,
-        "      --allow-exit        Accept default routes from the controller (not installed yet, #573)"
+        "      --allow-exit        Accept default routes (an exit) from the controller"
     )?;
     writeln!(
         out,

@@ -12,13 +12,13 @@ it's merged with tests. Dates are deliberately absent; work is shipped as it is 
   handshake path, stack-based ML-KEM-512 decapsulation, standard Noise IK token semantics (`se` = $DH(s_i, e_r)$),
   v2 BLAKE3 overlay IPv6 addressing (`fd00::/8`), and 128-bit BLAKE3 rendezvous registration authentication.
 - **eBPF XDP hardware offload & zero-copy packet telemetry (#186)** — real-time driver mode
-  tuning (`ControlCmd::SetXdpMode`, `yip xdp set`) and zero-copy telemetry inspection
-  (`ControlCmd::GetXdpStatus`, `yip xdp status`), exposing kernel Netlink and BPF attachment flags
+  tuning (`ControlCmd::SetXdpMode`, `yipctl xdp set`) and zero-copy telemetry inspection
+  (`ControlCmd::GetXdpStatus`, `yipctl xdp status`), exposing kernel Netlink and BPF attachment flags
   (`generic`/SKB, `native`/DRV, `offload`/HW), UMEM slab allocation metrics, fill ring drops, and
   RX/TX ring drop counters.
 - **On-demand epoch rekeying and crypto session status (#185)** — real-time cryptographic
-  session inspection (`ControlCmd::GetCryptoStatus`, `yip crypto status`) and on-demand session
-  rekeying (`ControlCmd::TriggerRekey`, `yip crypto rekey`), exposing active epochs, key ages,
+  session inspection (`ControlCmd::GetCryptoStatus`, `yipctl crypto status`) and on-demand session
+  rekeying (`ControlCmd::TriggerRekey`, `yipctl crypto rekey`), exposing active epochs, key ages,
   rekey in-flight states, monotonic transmit sequence counters, and anti-replay window bounds
   (`replay_floor`..`replay_latest`).
 - **Data plane + FEC transport** — encrypted L2/L3 tunnel over systematic Reed–Solomon-FEC
@@ -32,11 +32,11 @@ it's merged with tests. Dates are deliberately absent; work is shipped as it is 
   core-pinned flow hashing, lock-free chunked nonce dispensers, circular replay windows,
   per-core UMEM slab partitioning with vectorized ring recycling (#172), configurable lazy on-demand paging vs `MAP_POPULATE` and `mlock` page pinning (#173),
   and tunable 32/64/128-datagram syscall burst sizing in `BatchUdpSocket` (#173). The AF_XDP
-  data path (`driver=xdp`, #537) is opt-in; in copy mode it is slower than the kernel socket.
+  data path (`driver=xdp`, #537) is opt-in; in copy mode it is expected to be slower than the kernel socket.
 - **Control plane & mesh routing** — multi-peer routing, self-certifying key-derived addresses
   (`fd00::/8`), rendezvous NAT hole-punching with blind relay, CA-gated gossip discovery with
   relayed convergence, dynamic peer management, and headless daemon operation via UNIX domain
-  control socket (`yip-ctl`).
+  control socket (`yipctl`).
 - **Anti-DPI transports & verification panel** — 4 transport modes (`raw/obf`, `quic`, `tls`,
   `relay` Trojan front), REALITY TLS 1.3 browser mimicry with ML-KEM-768 hybrid key exchange,
   authenticated relay discriminator (constant-time BLAKE3-MAC), and an industry-standard
@@ -75,14 +75,14 @@ it's merged with tests. Dates are deliberately absent; work is shipped as it is 
 - **Comprehensive documentation overhaul & landing page architecture (#170, PR #175)** — transformed repository landing page into an accessible, structured guide with clear "What is yip?", "When to use / when not to use", simplified quickstart, audience-specific pathways, terminal telemetry demo GIF, sanitized production-grade zero-trust CA key management, standardized default port 443 (with 8443 unprivileged fallback), best-of-3 AWS WAN benchmark measurements, and 6 standalone guides in `docs/` (`01-getting-started.md`, `02-configuration.md`, `03-architecture.md`, `04-security-and-threat-model.md`, `05-benchmarking-and-performance.md`, `06-troubleshooting.md`, plus `motivation.md`).
 - **Decentralized Threshold CA Quorum via RFC 9591 FROST Ed25519 & ROAST (#39, PR #180)** — online threshold Certificate Authority daemon (`yip-ca serve --role coordinator` / `--role signer`, `yip-ca enroll`, `dealer-gen`) coexisting alongside offline CA root sets. Employs RFC 9591 FROST(Ed25519, SHA-512) and ROAST asynchronous coordination to tolerate up to *n* - *t* delayed or Byzantine signers without liveness stalls, pre-cached 1-RTT nonce pools, memory-locked (`mlock`) ZeroizeOnDrop ephemeral nonce vault bound to 128-bit CSPRNG boot-epoch IDs, CVE-2025-58359 threshold-drift defense, online lost-share repair, and automated zero-touch 70% TTL background rotation inside `yipd`.
 - **Unified Rust SDK Facade Crate (`yip-mesh`) & Crates.io Publishing Suite** — unified top-level facade library (`yip-mesh`) providing modular feature flags (`crypto`, `wire`, `transport`, `membership`, `device`, `io`, `rendezvous`, `obf`, `utls`, `ca`, `full`) and docs.rs documentation metadata across the 13 workspace crates.
-- **Live mesh routing table & interactive topology discovery (#183)** — live routing table queries (`ControlCmd::GetRoutes`) and interactive topology graph projection (`ControlCmd::GetTopology`) over UNIX domain control socket and CLI (`yip routes`, `yip topology`), mapping peers into latency categories (`Optimal`, `Normal`, `Elevated`) and computing next-hop metrics and MTU budgets.
-- **Split-tunnel CIDR, domain, and application route bypass control (#184)** — dynamic traffic bypass rule management (`ControlCmd::GetSplitTunnelStatus`, `ControlCmd::SetSplitTunnelConfig`, `yip split <status|set>`) with zero-allocation bitmask subnet filtering in `PeerManager::on_tun_dispatch` for IPv4 and IPv6 traffic.
+- **Live mesh routing table & interactive topology discovery (#183)** — live routing table queries (`ControlCmd::GetRoutes`) and interactive topology graph projection (`ControlCmd::GetTopology`) over UNIX domain control socket and CLI (`yipctl routes`, `yipctl topology`), mapping peers into latency categories (`Optimal`, `Normal`, `Elevated`) and computing next-hop metrics and MTU budgets.
+- **Split-tunnel CIDR, domain, and application route bypass control (#184)** — dynamic traffic bypass rule management (`ControlCmd::GetSplitTunnelStatus`, `ControlCmd::SetSplitTunnelConfig`, `yipctl split <status|set>`) with zero-allocation bitmask subnet filtering in `PeerManager::on_tun_dispatch` for IPv4 and IPv6 traffic.
 - **Path tracing and echo probes (#187, #558)** — `yipctl trace` sends one echo probe over the peer's encrypted session and reports the hop to it (direct, or through its relay) with the measured round trip; `yipctl ping` sends up to 20 probes and reports each reply's round trip, min/avg/max/stddev, and loss from probes that timed out. A peer without a session is not probed.
-- **Prometheus & OpenTelemetry telemetry exposition (#188)** — native Prometheus 0.0.4 text format exposition and OpenTelemetry mesh telemetry (`ControlCmd::GetMetrics`, `yip metrics`), lock-free atomic `MetricsRegistry` in `yipd`, and embedded zero-dependency HTTP/1.1 scraper endpoint (`--metrics-listen <ADDR>`, `GET /metrics`, `GET /healthz`).
+- **Prometheus & OpenTelemetry telemetry exposition (#188)** — native Prometheus 0.0.4 text format exposition and OpenTelemetry mesh telemetry (`ControlCmd::GetMetrics`, `yipctl metrics`), lock-free atomic `MetricsRegistry` in `yipd`, and embedded zero-dependency HTTP/1.1 scraper endpoint (`--metrics-listen <ADDR>`, `GET /metrics`, `GET /healthz`).
 
 ## Now
 
-- **Multi-platform native drivers** — macOS (NetworkExtension / utun) and Windows (Wintun).
+- **Multi-platform native drivers** — macOS (utun, #571) and Windows (Wintun, #555) for `yipd` itself.
 
 ## Next
 
@@ -94,7 +94,8 @@ it's merged with tests. Dates are deliberately absent; work is shipped as it is 
 
 ## Not goals (for now)
 
-- A hosted service, a GUI app, or mobile clients — yip is the protocol and daemon first.
+- A hosted service. This repository is the protocol and the daemon; desktop and mobile apps live in
+  [`yip-client`](https://github.com/femboyisp/yip-client).
 - Always-on anonymity — traffic-analysis defense and onion routing are opt-in dials, not
   costs everyone pays.
 
