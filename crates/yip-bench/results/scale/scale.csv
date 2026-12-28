@@ -1,0 +1,18 @@
+ts,host_pair,instance_type,commit,io,shards,streams,metric,value
+2026-12-28T02:16:26Z,EC2 us-east-1 (c6in.16xlarge)->EC2 us-east-1 (c6in.16xlarge),c6in.16xlarge,fc0fee1,wireguard,0,32,gbit_s,5.00
+2026-12-28T02:17:05Z,EC2 us-east-1 (c6in.16xlarge)->EC2 us-east-1 (c6in.16xlarge),c6in.16xlarge,fc0fee1,recvmmsg,1,32,gbit_s,2.89
+2026-12-28T02:17:51Z,EC2 us-east-1 (c6in.16xlarge)->EC2 us-east-1 (c6in.16xlarge),c6in.16xlarge,fc0fee1,recvmmsg,2,32,gbit_s,6.60
+2026-12-28T02:18:35Z,EC2 us-east-1 (c6in.16xlarge)->EC2 us-east-1 (c6in.16xlarge),c6in.16xlarge,fc0fee1,recvmmsg,4,32,gbit_s,5.80
+2026-12-28T02:19:18Z,EC2 us-east-1 (c6in.16xlarge)->EC2 us-east-1 (c6in.16xlarge),c6in.16xlarge,fc0fee1,recvmmsg,8,32,gbit_s,6.28
+2026-12-28T02:22:38Z,EC2 us-east-1 (c6in.16xlarge)->EC2 us-east-1 (c6in.16xlarge),c6in.16xlarge,fc0fee1,io_uring,1,32,gbit_s,1.76
+2026-12-28T02:28:09Z,EC2 us-east-1 (c6in.16xlarge)->EC2 us-east-1 (c6in.16xlarge),c6in.16xlarge,fc0fee1,af_xdp,1,32,gbit_s,3.14
+2026-12-28T02:28:54Z,EC2 us-east-1 (c6in.16xlarge)->EC2 us-east-1 (c6in.16xlarge),c6in.16xlarge,fc0fee1,af_xdp,2,32,gbit_s,3.17
+2026-12-28T02:29:38Z,EC2 us-east-1 (c6in.16xlarge)->EC2 us-east-1 (c6in.16xlarge),c6in.16xlarge,fc0fee1,af_xdp,4,32,gbit_s,2.58
+2026-12-28T02:30:25Z,EC2 us-east-1 (c6in.16xlarge)->EC2 us-east-1 (c6in.16xlarge),c6in.16xlarge,fc0fee1,af_xdp,8,32,gbit_s,3.12
+2026-12-28T02:46:16Z,EC2 us-east-1 (c6in.16xlarge)->EC2 us-east-1 (c6in.16xlarge),c6in.16xlarge,fc0fee1,wireguard,0,32,gbit_s,5.01
+2026-12-28T02:47:01Z,EC2 us-east-1 (c6in.16xlarge)->EC2 us-east-1 (c6in.16xlarge),c6in.16xlarge,fc0fee1,recvmmsg,1,32,gbit_s,2.62
+2026-12-28T02:47:49Z,EC2 us-east-1 (c6in.16xlarge)->EC2 us-east-1 (c6in.16xlarge),c6in.16xlarge,fc0fee1,recvmmsg,8,32,gbit_s,6.27
+2026-12-28T02:50:04Z,EC2 us-east-1 (c6in.16xlarge)->EC2 us-east-1 (c6in.16xlarge),c6in.16xlarge,fc0fee1,pipeline,1,32,gbit_s,6.44
+2026-12-28T02:50:49Z,EC2 us-east-1 (c6in.16xlarge)->EC2 us-east-1 (c6in.16xlarge),c6in.16xlarge,fc0fee1,pipeline,2,32,gbit_s,7.17
+2026-12-28T02:51:35Z,EC2 us-east-1 (c6in.16xlarge)->EC2 us-east-1 (c6in.16xlarge),c6in.16xlarge,fc0fee1,pipeline,4,32,gbit_s,6.99
+2026-12-28T02:52:19Z,EC2 us-east-1 (c6in.16xlarge)->EC2 us-east-1 (c6in.16xlarge),c6in.16xlarge,fc0fee1,pipeline,8,32,gbit_s,7.15

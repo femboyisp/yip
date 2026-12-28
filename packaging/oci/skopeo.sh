@@ -5,7 +5,7 @@
 # the same path. No TTY, stdin closed, own session.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
-image=$(sh "$here/../scripts/pinned-image.sh" quay.io/skopeo/stable:v1.25.1)
+image=$(sh "$here/../scripts/pinned-image.sh" quay.io/skopeo/stable:v1.25.1-immutable)
 auth=${DOCKER_CONFIG:-$HOME/.docker}/config.json
 [ -f "$auth" ] || { echo "no registry login at $auth" >&2; exit 1; }
 [ $# -gt 0 ] || { echo "usage: $0 <skopeo command> [args]" >&2; exit 2; }

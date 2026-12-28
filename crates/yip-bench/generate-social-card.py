@@ -26,14 +26,17 @@ LOSS_STEPS = [0, 1, 3, 5, 10]
 
 def wan_medians():
     """Median TCP goodput per loss step for yip and WireGuard, and the run
-    count, from wan/results/summary.csv (the host pair with the latest run)."""
+    count, from wan/results/summary.csv (the host pair with the latest run).
+    Loss in both directions (sloss_*) where that run has it, else A to B."""
     with SUMMARY.open(encoding="utf-8") as f:
         rows = list(csv.DictReader(f))
     pair = max(rows, key=lambda r: (r["last_ts"], r["host_pair"]))["host_pair"]
+    profiles = {r["profile"] for r in rows if r["host_pair"] == pair}
+    profile = "sloss_goodput" if "sloss_goodput" in profiles else "loss_goodput"
     med = {}
     n = 0
     for r in rows:
-        if r["host_pair"] != pair or r["profile"] != "loss_goodput":
+        if r["host_pair"] != pair or r["profile"] != profile:
             continue
         pct = int(r["param"][len("injected="):-len("pct")])
         med.setdefault(r["tunnel"], {})[pct] = float(r["median"])
@@ -127,14 +130,14 @@ def build_social_card_svg() -> str:
     lines.append(f'    <text x="24" y="32" font-family="{FONT_SANS}" font-size="14" font-weight="700" fill="#f0f6fc">TCP Goodput Under Packet Loss (AWS us-east-1 ↔ us-west-2, log scale)</text>')
 
     # Curves from the committed WAN runs: median per loss step, log scale
-    # (0.1 to 1000 Mbit/s mapped onto y=190..60), ending at x=900 so labels
+    # (0.1 to 10000 Mbit/s mapped onto y=190..60), ending at x=900 so labels
     # at x=918 fit inside the 1120 card.
     med, n_runs = wan_medians()
-    lines.append(f'    <text x="{gw - 24}" y="32" font-family="{FONT_MONO}" font-size="12" font-weight="700" fill="#fb923c" text-anchor="end">median of {n_runs} runs</text>')
+    lines.append(f'    <text x="{gw - 24}" y="32" font-family="{FONT_MONO}" font-size="12" font-weight="700" fill="#fb923c" text-anchor="end">{'1 run, median of 3 connections' if n_runs == 1 else f'median of {n_runs} runs'}</text>')
     xs = dict(zip(LOSS_STEPS, [80, 280, 490, 700, 900]))
 
     def y_of(v: float) -> float:
-        return 190.0 - (math.log10(max(v, 0.1)) + 1.0) / 4.0 * 130.0
+        return 190.0 - (math.log10(max(v, 0.1)) + 1.0) / 5.0 * 130.0
 
     yip_pts = [(xs[p], round(y_of(med["yip"][p]), 2)) for p in LOSS_STEPS]
     wg_pts = [(xs[p], round(y_of(med["wireguard"][p]), 2)) for p in LOSS_STEPS]
@@ -143,7 +146,7 @@ def build_social_card_svg() -> str:
     lines.append('    <line x1="80" y1="190" x2="900" y2="190" stroke="#21262d" stroke-width="1" />')
     lines.append(f'    <text x="60" y="194" font-family="{FONT_MONO}" font-size="10" fill="#6e7681" text-anchor="end">0.1M</text>')
     lines.append('    <line x1="80" y1="60" x2="900" y2="60" stroke="#21262d" stroke-width="1" stroke-dasharray="3,3" />')
-    lines.append(f'    <text x="60" y="65" font-family="{FONT_MONO}" font-size="10" fill="#6e7681" text-anchor="end">1000M</text>')
+    lines.append(f'    <text x="60" y="65" font-family="{FONT_MONO}" font-size="10" fill="#6e7681" text-anchor="end">10000M</text>')
 
     # Shaded area under yip
     shade_pts = [(80, 190)] + yip_pts + [(900, 190)]

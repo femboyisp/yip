@@ -10,7 +10,7 @@ Closes #
 - [ ] Added/updated tests that would fail without this change (boundary conditions included)
 - [ ] Ran the relevant `bin/yipd/tests/run-netns-*.sh` under `sudo` on both drivers, if the change touches the data/control plane
 - [ ] Updated docs / CHANGELOG if behavior or config changed
-- [ ] No new `unsafe` outside `yip-io`; no bare `#[allow]`; no `as` numeric casts
+- [ ] No new `unsafe` outside the places [`CONTRIBUTING.md`](../CONTRIBUTING.md#code-style) lists; no bare `#[allow]`; no `as` numeric casts
 
 > [!IMPORTANT]
 > Security-relevant change? See [`SECURITY.md`](../SECURITY.md) before disclosing details.

@@ -18,8 +18,8 @@ rather stay anonymous. There is no bounty program.
 
 | Version | Supported |
 | :--- | :--- |
-| 0.2.x | Yes |
-| < 0.2.0 | No |
+| 0.3.x | Yes |
+| < 0.3.0 | No, please upgrade |
 
 Fixes land on `main` and are tagged for release.
 
@@ -30,7 +30,7 @@ Fixes land on `main` and are tagged for release.
 - **Decentralized Root Authority**: Optional RFC 9591 FROST(Ed25519, SHA-512) threshold CA with ROAST asynchronous coordination, preprocessed 1-RTT nonces, and single-use nonce vaults in locked memory (`mlock`, left out of core dumps) bound to a per-boot epoch so a signer refuses nonces from before a restart (no protection against a restored VM snapshot), to eliminate single-point-of-compromise root key theft.
 - **Identity & Admission**: Mesh membership requires CA-signed certificates; handshake admission checks static keys; TAI64N monotonic timestamps prevent replay and endpoint-hijacking; endpoint roaming follows only authenticated packets; and rendezvous registration is cryptographically authenticated.
 - **Traffic Analysis Defense (DAITA)**: Discrete packet-length bucketing, stochastic multi-packet cover traffic bursts during idle periods, and bounded egress micro-jitter delay queues prevent statistical flow analysis.
-- **Content-DPI Resistance**: No fixed wire bytes or constant offsets when `obf_psk` is set; tested in CI against a 4-engine DPI oracle (nDPI, tshark, Suricata, Zeek) with stock rules, where raw obfuscated traffic is Unknown to nDPI but still trips its Suspicious Entropy risk (accepted in CI); an Xray-REALITY transport presents a Chrome-like TLS 1.3 ClientHello (JA4 matches Chrome) for hostile networks and splices unauthorized probers to authentic decoy servers.
+- **Content-DPI Resistance**: No fixed wire bytes or constant offsets when `obf_psk` is set; tested in CI against a 5-engine DPI oracle (nDPI, tshark, Suricata, Zeek, Snort 3) with stock rules, where raw obfuscated traffic is Unknown to nDPI but still trips its Suspicious Entropy risk (accepted in CI); an Xray-REALITY transport presents a Chrome-like TLS 1.3 ClientHello (JA4 matches Chrome) for hostile networks and splices unauthorized probers to authentic decoy servers.
 
 ## What yip does *not* protect — read this
 

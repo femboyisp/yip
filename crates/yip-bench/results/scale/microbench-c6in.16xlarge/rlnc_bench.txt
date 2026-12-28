@@ -1,0 +1,41 @@
+================================================================================
+================================================================================
+CPU Feature Detection:
+--------------------------------------------------------------------------------
+### 1. Rateless RLNC Encoding: produce_coded_symbol (Payload: 1500 B)
+| Window (W)      | Symbol Size (B) |   Latency (ns) |   Latency (µs) |  Pkt Rate (Mpps) | Throughput (Gbps) |
+|-----------------|-----------------|----------------|----------------|------------------|-------------------|
+| 8               | 1500            |       505.4 ns |       0.505 µs |        1.98 Mpps |        23.75 Gbps |
+| 16              | 1500            |      1108.4 ns |       1.108 µs |        0.90 Mpps |        10.83 Gbps |
+| 32              | 1500            |      2326.2 ns |       2.326 µs |        0.43 Mpps |         5.16 Gbps |
+### 2A. Incremental Gaussian Elimination: Mean Ingestion (0 -> W Rank)
+| Window (W)      | Symbol Size (B) |  Mean Lat (ns) |  Mean Lat (µs) | Ingestion (Mpps) |  Ingestion (Gbps) |
+|-----------------|-----------------|----------------|----------------|------------------|-------------------|
+| 8               | 1500            |      1330.7 ns |       1.331 µs |        0.75 Mpps |         9.02 Gbps |
+| 16              | 1500            |      1617.9 ns |       1.618 µs |        0.62 Mpps |         7.42 Gbps |
+| 32              | 1500            |      2367.5 ns |       2.367 µs |        0.42 Mpps |         5.07 Gbps |
+### 2B. Incremental GE Ingestion Latency by Rank Stage (First vs Midpoint vs Final)
+| Window (W)      |   Rank 0 (First) | Rank W/2 (Midpoint) |   Rank W-1 (Final) | Ratio (Last/1st) |
+|-----------------|------------------|---------------------|--------------------|------------------|
+| 8               |        1690.6 ns |           2006.0 ns |          2216.0 ns |            1.31x |
+| 16              |        2487.8 ns |           3259.4 ns |          3598.4 ns |            1.45x |
+| 32              |        3863.0 ns |           5666.6 ns |          6599.9 ns |            1.71x |
+### 3. Full Round-Trip Block Decode (Incremental GE 0->W + Back-Substitution)
+| Window (W)   |  GE Phase (µs) |    Back-Sub (µs) | Total Decode (µs) |   Goodput (Gbps) |    Rate (Mpps) |
+|--------------|----------------|------------------|------------------|------------------|----------------|
+| 8            |       10.56 µs |          2.43 µs |         13.15 µs |          7.30 Gbps |        0.61 Mpps |
+| 16           |       26.21 µs |          8.79 µs |         35.35 µs |          5.43 Gbps |        0.45 Mpps |
+| 32           |       75.62 µs |         33.87 µs |        109.44 µs |          3.51 Gbps |        0.29 Mpps |
+### 4A. Single Symbol Generation: 1 RLNC Coded Symbol vs 1 Cauchy RS Repair Symbol
+| Window / K   |  RLNC Coded (ns) |  Cauchy Rep (ns) |    RLNC (Gbps) |  Cauchy (Gbps) |     Cost Delta |
+|--------------|------------------|------------------|----------------|----------------|----------------|
+| 8            |         505.4 ns |         537.3 ns |       23.75 Gbps |       22.33 Gbps |          0.94x |
+| 16           |        1108.4 ns |        1051.1 ns |       10.83 Gbps |       11.42 Gbps |          1.05x |
+| 32           |        2326.2 ns |        2194.0 ns |        5.16 Gbps |        5.47 Gbps |          1.06x |
+### 4B. Block Comparison: RLNC Full Decode vs Cauchy RS Block Encoding (M = 4 Repair)
+| Window / K   | RLNC Decode (µs) |  Cauchy Enc (µs) |     RLNC Goodput |   Cauchy Goodput | Trade-Off Property        |
+|--------------|------------------|------------------|------------------|------------------|---------------------------|
+| 8            |         13.15 µs |          2.27 µs |          7.30 Gbps |         42.25 Gbps | Rateless / Fountain vs Fixed |
+| 16           |         35.35 µs |          4.20 µs |          5.43 Gbps |         45.66 Gbps | Zero-Coord vs Fixed R     |
+| 32           |        109.44 µs |          8.92 µs |          3.51 Gbps |         43.03 Gbps | Continuous Stream vs Fixed |
+================================================================================

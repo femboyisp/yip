@@ -1,0 +1,39 @@
+    26.82%  [.] ring_core_0_17_14__chacha20_poly1305_seal_avx2
+    11.98%  [.] <siphasher::sip::Hasher<siphasher::sip::Sip13Rounds> as core::hash::Hasher>::write
+             --11.53%--0x462666e195242dfc
+     9.43%  [k] _raw_spin_lock
+             --9.03%--xsk_sendmsg
+     5.03%  [k] rep_movs_alternative
+             --5.00%--simple_copy_to_iter
+                       |--1.45%--0x4d0a14519a5e0000
+                       |--1.20%--0x4d0a14519a6e0000
+                       |--1.18%--0x4d0a14519a520000
+                        --1.16%--0x4d0a14519a480000
+     3.93%  [.] yip_io::tun_offload::split_gro
+     3.18%  [.] <yip_transport::retxbuf::RetxBuffer>::put_inner
+     3.12%  [.] yip_io::af_xdp::frame::build_udp_frame
+     2.40%  [.] <yipd::dataplane::SentLog>::insert
+     2.04%  [k] memset_orig
+             --1.80%--kmalloc_reserve
+                        --1.78%--xsk_build_skb
+     1.50%  [.] <yipd::peer_manager::PeerManager>::on_tun_dispatch_into
+     1.45%  [k] memcpy_orig
+             --1.27%--xsk_build_skb
+     1.29%  [k] ena_start_xmit
+             --1.28%--__dev_direct_xmit
+     1.24%  [k] skb_set_owner_w
+             --1.23%--sock_alloc_send_pskb
+                        --1.20%--xsk_build_skb
+     0.83%  [k] __alloc_skb
+             --0.82%--alloc_skb_with_frags
+                        --0.80%--xsk_build_skb
+     0.68%  [.] 0x0000000000000a09
+                --0.54%--<yip_io::af_xdp::path::XdpPath>::send
+     0.66%  [.] ring::aead::chacha20_poly1305::seal
+     0.64%  [.] <yip_io::af_xdp::path::XdpPath>::send
+     0.61%  [.] <yip_wire::Codec>::frame_in_place
+     0.58%  [.] <hashbrown::map::HashMap<yip_transport::classify::FlowKey, yip_transport::flow::FlowStat, rustc_hash::FxBuildHasher>>::get_mut::<yip_transport::classify::FlowKey>
+     0.55%  [.] yip_wire::header_mask
+             --0.51%--0xdef0f6644c8700f
+     0.52%  [.] yipd::sharding::run_sharded::{closure#8}
+     0.51%  [.] yipd::dataplane::frame_symbols_with_class_into

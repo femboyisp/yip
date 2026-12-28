@@ -68,8 +68,8 @@ IPERF_PORT=5201
 read -r -a RUN_TUNNELS <<<"${ONLY:-${TUNNELS[*]}}"
 
 # The main run sweeps both directions only (the headline; the matrix takes
-# about 210 min on one host pair without retries, within the workflow's
-# 260-minute step limit). "ab" runs the A->B-only sweep instead, comparable
+# about 260 min on one host pair, within the workflow's
+# 285-minute step limit). "ab" runs the A->B-only sweep instead, comparable
 # in direction with runs before #598; "ab both" (both sweeps) is too long for
 # one job and is for runs by hand.
 LOSS_DIRS="${LOSS_DIRS:-both}"

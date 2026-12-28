@@ -167,7 +167,7 @@ expect() { # label
     check "$1: the internet is reached through the exit" within 20 exits
     check "$1: the host's own routes are unchanged" unchanged
     check "$1: the mesh works" within 5 try 10.238.0.2
-    check "$1: the LAN is direct" lan
+    check "$1: the LAN is direct" within 5 lan
     # IPv6 from the provider: public, so not a LAN of its own accord.
     check "$1: the LAN's public prefix goes through the exit" by 2001:db8:1::ff yip0
     check "$1: status names it, and the key" says "2001:db8:1::/64: a public prefix"

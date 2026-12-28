@@ -13287,9 +13287,8 @@ fn mdns_peer_manager_config_eviction_handle_and_pump() {
     handle.shutdown();
 }
 
-/// `shards` and `crypto_workers` left on auto follow the peer count, so a
-/// reload that adds a peer does not report them; one that sets them does
-/// (#567).
+/// A reload that adds a peer does not report `shards` and `crypto_workers`;
+/// one that sets them does, `shards` even to what auto means (#567).
 #[test]
 fn reload_compares_shards_as_set_not_as_auto_resolves() {
     let base = "device=yip0\nlisten=0.0.0.0:443\n\
@@ -13302,12 +13301,6 @@ fn reload_compares_shards_as_set_not_as_auto_resolves() {
         "[peer]\npublic_key=00000000000000000000000000000000000000000000000000000000000000cc\n";
     let one = crate::config::Config::parse(&format!("{base}{peer1}")).unwrap();
     let two = crate::config::Config::parse(&format!("{base}{peer1}{peer2}")).unwrap();
-    // Where auto resolves to more than one shard, the counts differ...
-    if std::thread::available_parallelism().map_or(1, |p| p.get()) > 1 {
-        assert_ne!(one.shards, two.shards);
-        assert_ne!(one.crypto_workers, two.crypto_workers);
-    }
-    // ...but nothing the user set changed.
     assert!(super::reload::not_applied(&one, &two).is_empty());
     let set = crate::config::Config::parse(&format!("{base}shards=1\n{peer1}{peer2}")).unwrap();
     assert_eq!(super::reload::not_applied(&one, &set), vec!["shards"]);

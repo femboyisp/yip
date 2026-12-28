@@ -95,6 +95,7 @@ local_pq_seed=${PQ_SEED_A}
 local_public=${PUB_A}
 listen=${IP_A}:${PORT}
 device=${TUN_DEV}
+shards=${YIP_TEST_SHARDS:-auto}
 device_kind=tun
 [peer]
 public_key=${PUB_B}
@@ -113,6 +114,7 @@ local_pq_seed=${PQ_SEED_B}
 local_public=${PUB_B}
 listen=${IP_B}:${PORT}
 device=${TUN_DEV}
+shards=${YIP_TEST_SHARDS:-auto}
 device_kind=tun
 [peer]
 public_key=${PUB_A}
@@ -131,6 +133,7 @@ local_pq_seed=${PQ_SEED_C}
 local_public=${PUB_C}
 listen=${IP_C}:${PORT}
 device=${TUN_DEV}
+shards=${YIP_TEST_SHARDS:-auto}
 device_kind=tun
 [peer]
 public_key=${PUB_A}

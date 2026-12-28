@@ -1,0 +1,4 @@
+instance=c6in.16xlarge
+cpu=Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz
+commit=fc0fee1
+date=2026-12-28

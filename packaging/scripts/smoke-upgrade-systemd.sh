@@ -61,6 +61,9 @@ trap 'userdel yipsmoke 2>/dev/null || true; cleanup' EXIT
 runuser -u yipsmoke -- yipctl status >/dev/null || { echo "FAIL: yipctl status as a member of yip"; exit 1; }
 pid=$(systemctl show -p MainPID --value yipd.service)
 echo "PASS the restarted yipd (pid $pid) serves yipctl on its control socket"
+# The example config names no port: 443, or 8443 if yipd may not bind that.
+ss -Hulnp 'sport = :443' | grep -q "pid=$pid," || { echo "FAIL: yipd does not listen on UDP port 443"; ss -Hulnp; journalctl -u yipd --no-pager | tail -20; exit 1; }
+echo "PASS yipd listens on UDP port 443 under its unit"
 
 dpkg -r yip
 sleep 1

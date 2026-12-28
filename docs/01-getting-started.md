@@ -4,9 +4,9 @@ This guide walks through system requirements, installation workflows, production
 
 For comprehensive configuration directives and wire protocol internals, refer to:
 - [migrating-from-wireguard.md](migrating-from-wireguard.md): Direct mapping guide for migrating existing Linux WireGuard tunnels to yip.
-- [configuration.md](configuration.md): Exhaustive configuration syntax and option reference.
-- [architecture.md](architecture.md): System architecture, packet pipeline, and crypto engine.
-- [user-guide.md](user-guide.md): Advanced topologies, NAT traversal, and mesh operation.
+- [02-configuration.md](02-configuration.md): Configuration syntax, every option, and the topology catalog (NAT traversal, mesh, relays).
+- [03-architecture.md](03-architecture.md): System architecture, packet pipeline, and crypto engine.
+- [06-troubleshooting.md](06-troubleshooting.md): What to check when a tunnel does not come up.
 
 ---
 
@@ -69,6 +69,7 @@ For comprehensive configuration directives and wire protocol internals, refer to
 | `CAP_NET_RAW` | Bind raw network sockets and construct low-overhead frames |
 | `CAP_BPF` | Load and attach eBPF programs for socket steering and packet classification |
 | `CAP_IPC_LOCK` | Lock memory pages (`mlock`) for io_uring buffers and AF_XDP UMEM rings (`driver=xdp`) |
+| `CAP_NET_BIND_SERVICE` | Bind ports below 1024: `listen=0.0.0.0:443`, and port 53 for the [DNS stub](02-configuration.md) |
 
 > [!IMPORTANT]
 > **Locked Memory Limit (`LimitMEMLOCK` / `ulimit -l`):**
@@ -77,7 +78,7 @@ For comprehensive configuration directives and wire protocol internals, refer to
 To assign capabilities to the binary directly on systems without init capability management:
 
 ```sh
-sudo setcap 'cap_net_admin,cap_net_raw,cap_bpf,cap_ipc_lock+ep' /usr/local/bin/yipd
+sudo setcap 'cap_net_admin,cap_net_raw,cap_bpf,cap_ipc_lock,cap_net_bind_service+ep' /usr/local/bin/yipd
 ```
 
 ### Kernel Requirements Matrix
@@ -88,7 +89,7 @@ sudo setcap 'cap_net_admin,cap_net_raw,cap_bpf,cap_ipc_lock+ep' /usr/local/bin/y
 | :--- | :--- | :--- |
 | **Linux 5.15+** | Vectorized Sockets | Baseline datapath. Uses `recvmmsg(2)` and `sendmmsg(2)` with `UDP_SEGMENT` Generic Segmentation Offload (GSO). |
 | **Linux 6.1+** *(Recommended)* | `io_uring` | Asynchronous completion rings for socket I/O. |
-| *Opt-in (#537)* (Linux 5.4+; multi-buffer 6.6+) | `AF_XDP` (copy mode and zero-copy) | `driver=xdp` carries tunnel datagrams through AF_XDP rings. In copy mode it is expected to be slower than the kernel socket; zero-copy needs a driver that has it (for EC2, Amazon's out-of-tree ENA driver); see [AF_XDP data path](02-configuration.md#af_xdp-data-path-driverxdp). |
+| *Opt-in (#537)* (Linux 5.4+; multi-buffer 6.6+) | `AF_XDP` (copy mode and zero-copy) | `driver=xdp` carries tunnel datagrams through AF_XDP rings. In copy mode it was 6–12% slower on EC2 than the kernel socket with the NIC's default queues and MTU; zero-copy needs a driver that has it (for EC2, Amazon's out-of-tree ENA driver); see [AF_XDP data path](02-configuration.md#af_xdp-data-path-driverxdp). |
 
 ---
 
@@ -286,8 +287,8 @@ cargo binstall yipd yip-ca yip-rendezvous yip-ctrl
 ### Option C: Building from Source
 
 #### Build Prerequisites
-- **Rust Toolchain**: Stable 1.85+ (`rustup update stable`)
-- **C Compiler & Build Tools**: `gcc` or `clang`, `make`, `cmake` (required by BoringSSL bindings in the TLS mimicry engine), and `musl-tools` if targeting static musl binaries.
+- **Rust Toolchain**: Stable 1.89+ (`rustup update stable`)
+- **C Compiler & Build Tools**: `gcc` or `clang`, `make`, `pkg-config`, and `cmake`, `clang` and `libclang` for the BoringSSL bindings of the TLS mimicry engine (Debian/Ubuntu: `sudo apt install build-essential cmake clang libclang-dev pkg-config`), and `musl-tools` if targeting static musl binaries.
 
 #### Clone and Compile
 
@@ -316,13 +317,21 @@ sudo cp example.config /etc/yip/yipd.conf.example
 
 ### Option D: Container / Docker Deployment
 
-> **Not yet available**: the images exist only from the first release published by the current release workflow (v0.3.0, or a pre-release before it); they do not need the packaging key. Until then, build them from source (`docker build --target yipd .`).
+> The first release with images is 0.3.0. To build them from source instead, run `docker build --target yipd .`.
 
-Each release publishes multi-arch images (linux/amd64, linux/arm64) to GHCR, built from the release's static binaries: `ghcr.io/femboyisp/yipd`, `ghcr.io/femboyisp/yip-rendezvous` and `ghcr.io/femboyisp/yip-ctrl`. Each is tagged `<version>`; `<major>.<minor>` follows the highest release of that line, and `latest` the highest release of all, so a backport never moves `latest`. A pre-release (such as `0.3.0-rc1`) gets its version tag only. They carry SBOM and SLSA provenance attestations and are signed with cosign (keyless, from the release workflow on a `v*` tag) before any tag points at them. Verify one with:
+Each release publishes multi-arch images (linux/amd64, linux/arm64) to GHCR, built from the release's static binaries: `ghcr.io/femboyisp/yipd`, `ghcr.io/femboyisp/yip-rendezvous` and `ghcr.io/femboyisp/yip-ctrl`. Each is tagged `<version>`; `<major>.<minor>` follows the highest release of that line, and `latest` the highest release of all, so a backport never moves `latest`. A pre-release (such as `0.3.0-rc1`) gets its version tag only. They carry SBOM and SLSA provenance attestations and are signed with cosign (keyless, from the release workflow on a `v*` tag) before any tag points at them. Verify a release after 0.3.0 with:
 
 ```sh
-cosign verify ghcr.io/femboyisp/yipd:latest \
+cosign verify ghcr.io/femboyisp/yipd:<version> \
   --certificate-identity-regexp '^https://github.com/femboyisp/yip/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+The 0.3.0 images were pushed by a separate workflow, from the archives the v0.3.0 release run built and tested. Their signature names that workflow, so verify them, and `0.3` and `latest` for as long as those point at 0.3.0, with:
+
+```sh
+cosign verify ghcr.io/femboyisp/yipd:0.3.0 \
+  --certificate-identity https://github.com/femboyisp/yip/.github/workflows/publish-images.yml@refs/heads/main \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
@@ -379,7 +388,7 @@ Or cherry-pick specific components in your `Cargo.toml`:
 
 ```toml
 [dependencies]
-yip-mesh = { version = "0.1", default-features = false, features = ["crypto", "transport", "wire"] }
+yip-mesh = { version = "0.3", default-features = false, features = ["crypto", "transport", "wire"] }
 ```
 
 ### Control Utility Symlink (`yipctl`)
@@ -431,14 +440,26 @@ Documentation=https://github.com/femboyisp/yip
 
 [Service]
 Type=simple
+# The control socket is on: root and yipd's own user control yipd, and
+# members of the yip group read its status (yipctl status, peers).
+# control_socket= in the config wins; if the socket cannot be opened, yipd
+# logs it and runs without one. To drop it, override ExecStart
+# (systemctl edit yipd).
 ExecStart=/usr/local/bin/yipd /etc/yip/yipd.conf --control-default /run/yipd/yip.sock
+# `systemctl reload yipd`: SIGHUP re-reads the config (see docs/02); a
+# refused file is logged and the running config is kept.
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=3s
+# yipd gives itself 45 s to put the host's routes and DNS back after
+# SIGTERM; the default 90 s is longer than needed, a shorter one cuts it off.
+TimeoutStopSec=50
 
 # Privileges and capabilities
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_BPF CAP_IPC_LOCK
-AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_BPF CAP_IPC_LOCK
+# CAP_NET_BIND_SERVICE binds ports below 1024 (listen=0.0.0.0:443, the DNS
+# stub's port 53); CAP_CHOWN gives the control socket to the yip group.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_BPF CAP_IPC_LOCK CAP_NET_BIND_SERVICE CAP_CHOWN
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_BPF CAP_IPC_LOCK CAP_NET_BIND_SERVICE
 LimitMEMLOCK=infinity
 
 # Device permissions
@@ -459,9 +480,17 @@ RestrictNamespaces=false
 
 # Runtime and configuration directories
 RuntimeDirectory=yipd
-# Keep the lock on exit routes when one of several yipds stops.
+RuntimeDirectoryMode=0755
+# The lock on exit routes is in there: a second yipd must not lose it when
+# this one stops.
 RuntimeDirectoryPreserve=yes
 ConfigurationDirectory=yip
+# ProtectSystem=strict leaves the configuration directory read-only; yipd
+# saves a renewed certificate over its cert= file there.
+ReadWritePaths=/etc/yip
+# /var/lib/yip, also writable: another place for a renewing node's cert=.
+StateDirectory=yip
+StateDirectoryMode=0700
 
 [Install]
 WantedBy=multi-user.target
@@ -499,7 +528,10 @@ else
 fi
 command_args="${yipd_conf}${yipd_control:+ --control-default ${yipd_control}}"
 supervisor="supervise-daemon"
-capabilities="^cap_net_admin,^cap_net_raw,^cap_bpf,^cap_ipc_lock"
+# yipd ends within 45 s: putting the host's DNS back can wait for other
+# programs. The default is to give it 5 s.
+retry="TERM/50/KILL/5"
+capabilities="^cap_net_admin,^cap_net_raw,^cap_bpf,^cap_ipc_lock,^cap_net_bind_service"
 
 rc_ulimit="-l unlimited"
 extra_started_commands="reload"
@@ -739,18 +771,16 @@ Once started, `yipd` creates the virtual network interface `yip0`.
 
 ### Step 6: Configure Network Interfaces & Addressing
 
-Assign the overlay IPv6 addresses and bring up the `yip0` interfaces:
+`yipd` has already brought `yip0` up and given it the node's self-certifying address (`/128`). Add the `fd00:1::` addresses this tutorial uses:
 
 #### On Host A:
 ```sh
 sudo ip -6 addr add fd00:1::1/64 dev yip0
-sudo ip link set yip0 up
 ```
 
 #### On Host B:
 ```sh
 sudo ip -6 addr add fd00:1::2/64 dev yip0
-sudo ip link set yip0 up
 ```
 
 *(Optional: If IPv4 overlay is preferred, you may assign `10.7.0.1/24` on Host A and `10.7.0.2/24` on Host B).*

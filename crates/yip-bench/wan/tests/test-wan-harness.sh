@@ -314,7 +314,7 @@ assert gg.wan_loss_gaps({"rows": rows}, "loss_effective", True) == {"yip": {1: "
 series, _ = gg.wan_loss_pick({"rows": rows}, "loss_goodput")
 svg = gg.line_chart("t", "s", series, gg.TUNNEL_STYLE, gg.TUNNEL_ORDER, gg._loss_levels(series, g), "x", "y", "f", gaps=g)
 assert "<polyline" not in svg, "a line was drawn across the void"
-assert "\u00d7 void" in svg and "\u00d7 failed" in svg, "gaps not marked"
+assert "\u00d7 yip void" in svg and "\u00d7 yip failed" in svg, "gaps not marked"
 svg = gg.line_chart("t", "s", series, gg.TUNNEL_STYLE, gg.TUNNEL_ORDER, [0, 1, 5], "x", "y", "f",
                     gaps={**g, "wireguard": {0: "void", 1: "void", 5: "void"}})
 assert "wireguard (kernel) (no valid steps)" in svg.lower(), "a tunnel with every step void left the chart"
@@ -371,7 +371,7 @@ assert "cargo build" not in "".join(steps), "the runner builds no yipd (provisio
 coll, i_coll = step("reduce results")
 assert "always()" in coll and "INCOMPLETE=1 ALLOW_PARTIAL=1" in coll, "a cut-off run must still be reduced, marked incomplete"
 assert i_down < i_coll, "the AWS teardown must not wait for collect"
-assert "timeout-minutes: 260" in bench, bench
+assert "timeout-minutes: 285" in bench, bench
 assert 'RUN="$(cat crates/yip-bench/wan/results/.current-run' in coll and 'collect.sh "$RUN"' in coll and re.search(r"collect\.sh *$", coll, re.M) is None, "collect.sh must get this run's folder"
 body = pr[pr.index("pr-body.md"):]
 for item in ("number of runs", "t3.small", "Comparison With Other Tunnels", "which contenders were measured", "host A's outer egress"):

@@ -5,7 +5,7 @@ This document is the authoritative security specification, active anti-DPI defen
 For deployment architectures and quick-start tutorials, see [01-getting-started.md](01-getting-started.md).
 For configuration syntax and runtime flags, see [02-configuration.md](02-configuration.md).
 For internal subsystem architecture and datapath engines, see [03-architecture.md](03-architecture.md).
-For automated benchmarks, performance analysis, and tuning, see [testing-and-benchmarking.md](testing-and-benchmarking.md).
+For automated benchmarks, performance analysis, and tuning, see [05-benchmarking-and-performance.md](05-benchmarking-and-performance.md).
 
 ---
 
@@ -47,6 +47,7 @@ For automated benchmarks, performance analysis, and tuning, see [testing-and-ben
   - [In-Scope Security Guarantees](#in-scope-security-guarantees)
   - [Explicit Out-of-Scope Non-Goals](#explicit-out-of-scope-non-goals)
 - [8. Cryptographic Asset Ledger & Algorithm Summary](#8-cryptographic-asset-ledger--algorithm-summary)
+- [9. Trust-Model Comparison: `yip` vs. OpenZiti & Netmaker](#9-trust-model-comparison-yip-vs-openziti--netmaker)
 
 ---
 
@@ -75,8 +76,8 @@ The table below summarizes the core cryptographic primitives employed across `yi
 
 The architecture enforces five fundamental security invariants across all implementations:
 
-1. **Defense in Depth via Hybrid Construction**: Every session derivation combines classical elliptic-curve Diffie-Hellman (X25519) with lattice-based post-quantum encapsulation (ML-KEM-768 by default, supporting ML-KEM-1024 and ML-KEM-512). Breaking forward secrecy requires breaking **both** hardness assumptions simultaneously.
-2. **No Fixed Wire Signatures with `obf_psk`**: With `obf_psk` set, every datagram is masked, so no static magic numbers, packet-type tags or constant protocol identifiers appear on the wire. Without `obf_psk`, handshake datagrams start with a plaintext 1-byte packet type (see Message 1 below) and handshake fragments with type `5`; data-packet headers are keystream-masked either way.
+1. **Defense in Depth via Hybrid Construction**: Every session derivation combines classical elliptic-curve Diffie-Hellman (X25519) with lattice-based post-quantum encapsulation (ML-KEM-768 by default, supporting ML-KEM-1024 and ML-KEM-512). Reading a recorded session without either node's private keys requires breaking **both** hardness assumptions. Forward secrecy, for when those keys are stolen later, rests on X25519 alone ([guarantee 2](#7-formal-threat-model--security-boundaries)).
+2. **No Fixed Wire Signatures with `obf_psk`**: With `obf_psk` set, every datagram is masked, so no static magic numbers, packet-type tags or constant protocol identifiers appear on the wire. Without `obf_psk`, handshake datagrams start with a plaintext 1-byte packet type (see Message 1 below) and handshake fragments with type `5`. Data packets then start with a type byte too, and their AEAD counter and object size are readable; their `yip-wire` header is keystream-masked either way ([layout](03-architecture.md#frame-layout--header-fields)).
 3. **Fail-Closed Processing**: Any packet failing authentication, tampering checks, modulus verification, or anti-replay validation is discarded immediately with zero error responses emitted to the network, preventing oracle side-channels.
 4. **Denial-of-Service Asymmetry Protection**: Inexpensive operations always precede expensive operations. Cheap 64-bit SipHash-1-3 verification (16.7 ns for the MAC at 63 B in an isolated bench) and read-only anti-replay checks reject unauthorized probes before triggering costly AEAD decryptions or cryptographic state allocations.
 5. **Memory Hygiene by Default**: All sensitive memory (decapsulation keys, intermediate shared secrets, symmetric keys) is wrapped in [`zeroize::Zeroizing`](https://docs.rs/zeroize) and scrubbed immediately after consumption or upon session retirement.
@@ -203,7 +204,7 @@ Message 2 base: 1 + 32 + 16 = 49 Bytes (OBF_MTU_BUDGET is 1,420 B)
 
 ### FIPS 203 §7.2 Modulus Verification & IND-CCA2 Security
 
-The responder's ML-KEM encapsulation key ($ek_B$, from `pq_public_key`) is checked before the initiator encapsulates against it, in [`crates/yip-crypto/src/lib.rs`](../crates/yip-crypto/src/lib.rs#L417-L440) according to NIST FIPS 203 Section 7.2 (`ByteDecode_12`):
+The responder's ML-KEM encapsulation key ($ek_B$, from `pq_public_key`) is checked before the initiator encapsulates against it, in [`crates/yip-crypto/src/lib.rs`](../crates/yip-crypto/src/lib.rs) according to NIST FIPS 203 Section 7.2 (`ByteDecode_12`):
 - The first $384k$ bytes of $ek_B$ (1,152 for ML-KEM-768) encode $256k$ polynomial coefficients, each represented by a 12-bit integer packed across 3 bytes per 2 coefficients:
   $$d_0 = \text{chunk}[0] \mid ((\text{chunk}[1] \& 0\text{x0F}) \ll 8)$$
   $$d_1 = (\text{chunk}[1] \gg 4) \mid (\text{chunk}[2] \ll 4)$$
@@ -230,7 +231,7 @@ Once the PQNoise handshake completes, transport keys are extracted directly via 
 
 - **Cipher**: ChaCha20 stream cipher with 20 rounds (RFC 8439).
 - **Authenticator**: Poly1305 one-time authenticator evaluating a polynomial over the Galois field $\text{GF}(2^{130} - 5)$ with a 128-bit authenticating tag.
-- **Hardware Acceleration**: Automatically dispatches to AVX2, AVX-512, or ARM NEON SIMD implementations in `ring` on x86_64 and aarch64 CPUs.
+- **Hardware Acceleration**: `ring` picks its AVX2 or SSE code on x86_64 and NEON on aarch64 at run time.
 - **Inner Frame Sealing**: The plaintext packet is authenticated and encrypted in-place; the 16-byte Poly1305 authentication tag is appended to the ciphertext.
 
 ### Explicit Monotonic Nonce Construction
@@ -240,11 +241,11 @@ To prevent nonce reuse (which catastrophically compromises ChaCha20 confidential
 - **Structure**: 4 zero bytes followed by an 8-byte (64-bit) little-endian packet counter:
   $$\text{Nonce} = [0\text{x}00, 0\text{x}00, 0\text{x}00, 0\text{x}00] \parallel \text{counter}_{64\text{-bit LE}}$$
 - **Counter Progression**: Monotonically increments for every transmitted packet. With a 64-bit counter space, transmitting 100 million packets per second continuously would require over 5,800 years before counter exhaustion.
-- **Worker Sharding Stride**: In multi-core sharded configurations, worker threads seal packets using interleaved counters with a fixed stride (e.g., Shard 0 uses counters $0, 4, 8 \dots$; Shard 1 uses $1, 5, 9 \dots$), preventing cross-thread lock contention while strictly preserving global uniqueness.
+- **Worker Sharding Stride**: With several worker shards, shard $i$ of $n$ uses the counters $i, i + n, i + 2n \dots$ (with four shards, shard 0 uses $0, 4, 8 \dots$ and shard 1 uses $1, 5, 9 \dots$), preventing cross-thread lock contention while strictly preserving global uniqueness.
 
 ### 131,072-Bit Adaptive Sliding Window
 
-Network transport over the internet routinely subjects UDP datagrams to packet reordering, delay jitter, and bursts. To distinguish legitimate out-of-order packets from malicious replays, `yip` maintains a lock-free circular ring bitmap sliding window ([`crates/yip-crypto/src/lib.rs`](../crates/yip-crypto/src/lib.rs#L163-L297)):
+Network transport over the internet routinely subjects UDP datagrams to packet reordering, delay jitter, and bursts. To distinguish legitimate out-of-order packets from malicious replays, `yip` maintains circular bitmap sliding windows (`ReplayWindow` in [`crates/yip-crypto/src/session.rs`](../crates/yip-crypto/src/session.rs)):
 
 ```
                         Sliding Replay Window Bitmap
@@ -264,13 +265,14 @@ Network transport over the internet routinely subjects UDP datagrams to packet r
 
 - **HighThroughput Profile**: Allocates 2,048 `u64` words (16 KB), providing an anti-replay window of **131,072 packets**. This allows multi-gigabit pipelines to absorb deep network reordering buffers without packet loss.
 - **Standard Profile**: Allocates 128 `u64` words (1 KB), providing an 8,192-packet window optimized for L1/L2 cache locality on memory-constrained nodes.
-- **Dynamic Promotion**: A session initialized with `Standard` profile dynamically promotes to `HighThroughput` upon detecting sustained high-throughput bursts, copying active window state without dropping protection.
+- **Dynamic Promotion**: A growing window starts at the `Standard` size and is enlarged to `HighThroughput` just before it would first reuse a slot, keeping what it has recorded.
+- **Per-Shard Windows**: When the peer says how many shards it sends from (1 to 8), each of them gets a window of its own, so a counter is looked up in window $c \bmod n$ at position $\lfloor c / n \rfloor$. If the count is not known, 840 small windows of 512 bits stand in. The windows are shared by all of this node's worker shards, each behind its own short lock, so a counter is accepted once whichever shard receives it.
 
 ### Check-Before-Commit Invariant (Anti-DoS)
 
 A subtle vulnerability in naive anti-replay implementations is the "state exhaustion DoS": if the sliding window commits a counter *before* authenticating the packet, an unauthenticated attacker can inject forged packets with inflated sequence numbers ($C_{\text{forge}} \gg C_{\text{latest}}$), leapfrog the window forward, and starve legitimate packets.
 
-`yip` strictly enforces the **Check-Before-Commit** invariant in [`crates/yip-crypto/src/lib.rs`](../crates/yip-crypto/src/lib.rs#L630-L648):
+`yip` strictly enforces the **Check-Before-Commit** invariant in [`crates/yip-crypto/src/session.rs`](../crates/yip-crypto/src/session.rs):
 
 ```mermaid
 flowchart TD
@@ -295,7 +297,7 @@ flowchart TD
 Even with strong authenticated encryption, holding static session keys indefinitely introduces risk: a physical memory dump, side-channel attack, or cryptographic compromise of a long-lived key would expose all historic traffic transmitted under that key.
 
 `yip` implements an autonomous **120-Second Epoch Ratchet** governed by [`bin/yipd/src/epoch.rs`](../bin/yipd/src/epoch.rs). An epoch that has carried data is rekeyed once it is 96–120 s old (the configured interval, `YIP_REKEY_INTERVAL_MS`, shortened by up to 20% per session so peers do not rekey in lockstep), whether or not data is still flowing. An epoch that has carried only keepalives, loss feedback and membership gossip is rekeyed after 8–10 minutes instead (`IDLE_REKEY_MS`), and at once if data starts moving after the interval has passed. These handshakes are what recovers a session after a key compromise. Each rekey is an in-band ephemeral rekey:
-- Rekeying executes a fresh Noise-IKpsk2 handshake with fresh ephemeral X25519 keys and fresh ML-KEM encapsulation keys.
+- Rekeying executes a fresh Noise-IKpsk2 handshake with fresh ephemeral X25519 keys and a fresh ML-KEM shared secret, encapsulated to the responder's long-lived ML-KEM key.
 - Completely new transport encryption and decryption keys are derived.
 - Rekeying occurs in the background while user traffic continues to transmit without interruption.
 
@@ -333,14 +335,14 @@ The in-epoch key steps described above use the same 15 s window (`PHASE_GRACE_MS
 
 Under lossy network conditions, handshake response datagrams can be dropped, leading the initiator to retransmit the rekey `HandshakeInit`. A responder that blindly mints a new session on every retransmission would create mismatched cryptographic state with an initiator that locked onto the first reply.
 
-To guarantee deterministic convergence, `EpochSet` records the initiator's ephemeral public key and the exact byte-level `HandshakeResp` in `NextEpoch` ([`bin/yipd/src/epoch.rs`](../bin/yipd/src/epoch.rs#L53-L69)). When a duplicate `HandshakeInit` with an identical ephemeral key is received, the responder resends the cached response verbatim without altering internal session state, preventing desynchronization.
+To guarantee deterministic convergence, `EpochSet` records the initiator's ephemeral public key and the exact byte-level `HandshakeResp` in `NextEpoch` ([`bin/yipd/src/epoch.rs`](../bin/yipd/src/epoch.rs)). When a duplicate `HandshakeInit` with an identical ephemeral key is received, the responder resends the cached response verbatim without altering internal session state, preventing desynchronization.
 
 ### Zeroization & Secure Memory Erasure
 
 Cryptographic key material residing in unscrubbed RAM is vulnerable to cold-boot attacks, memory scrapers, core dumps, and post-termination extraction. `yip` implements strict memory hygiene using the `zeroize` framework:
 
-- **ML-KEM Private Decapsulation Key**: The 1,632-byte decapsulation key `PqDecapsKey` is wrapped in [`zeroize::Zeroizing`](https://docs.rs/zeroize). Immediately upon decapsulating the shared secret in `read_message()`, `dk_A` is dropped and overwritten with zeroes ([`crates/yip-crypto/src/lib.rs`](../crates/yip-crypto/src/lib.rs#L446)).
-- **Post-Quantum Shared Secret**: The intermediate 32-byte secret $ss_{pq}$ returned by `pq_encapsulate` and `pq_decapsulate` is stored in `Zeroizing<[u8; 32]>` buffers. Once mixed into Noise PSK slot 2 via `set_psk()`, the memory is immediately zeroized.
+- **ML-KEM Private Decapsulation Key**: The node's static decapsulation key `PqDecapsKey` (1,632, 2,400 or 3,168 bytes for ML-KEM-512, 768 or 1024) is kept in memory while `yipd` runs, since every handshake it answers needs it, and is overwritten with zeroes when it is dropped ([`crates/yip-crypto/src/lib.rs`](../crates/yip-crypto/src/lib.rs)).
+- **Post-Quantum Shared Secret**: The intermediate 32-byte secret $ss_{pq}$ returned by `pq_encapsulate` and `pq_decapsulate` is stored in `Zeroizing<[u8; 32]>` buffers. They are mixed into the handshake's chaining key (`mix_key`) and zeroized when dropped.
 - **Session Transport Keys**: When an epoch expires and its `DataPlane` is dropped, the ChaCha20-Poly1305 symmetric keys and SipHash header protection keys are scrubbed from heap and stack memory before memory deallocation.
 
 ---
@@ -353,10 +355,10 @@ Modern deep packet inspection (DPI) middleboxes (e.g., the Great Firewall of Chi
 
 Traditional VPN protocols (including WireGuard, OpenVPN, and IPsec) expose fixed packet structures: WireGuard exposes a 1-byte message type (`0x01`, `0x02`, `0x03`, `0x04`) and 3-byte reserved zeroes, while OpenVPN exposes static opcodes. DPI firewalls easily identify and drop these packets using simple heuristic rules.
 
-`yip` eliminates all fixed wire signatures via **Keyed Header Protection** ([`crates/yip-wire/src/lib.rs`](../crates/yip-wire/src/lib.rs)):
+`yip` masks the header of every data frame via **Keyed Header Protection** ([`crates/yip-wire/src/lib.rs`](../crates/yip-wire/src/lib.rs)):
 
 ```
-                       Wire Datagram Format (23+ Bytes)
+             yip-wire Frame Format (23+ Bytes, after the packet-type byte)
 +-------------------------------------------------------------------------------+
 | Bytes 0..15:     Protected Header (XOR-masked via SipHash-CTR keystream)     |
 |   - [0..8]       conn_tag (64-bit epoch-rotating session identifier)          |
@@ -364,7 +366,8 @@ Traditional VPN protocols (including WireGuard, OpenVPN, and IPsec) expose fixed
 |   - [10..14]     payload_id (32-bit Reed-Solomon symbol descriptor)           |
 |   - [14..15]     flags (8-bit control flags)                                  |
 +-------------------------------------------------------------------------------+
-| Bytes 15..N-8:   Ciphertext Payload (ChaCha20-Poly1305 inner frame)           |
+| Bytes 15..N-8:   Payload: AEAD counter (8 B), object size (4 B), then a       |
+|                  symbol of the ChaCha20-Poly1305 ciphertext                   |
 +-------------------------------------------------------------------------------+
 | Bytes N-8..N:    Authentication Tag (64-bit SipHash-1-3 coverage-auth tag)    |
 +-------------------------------------------------------------------------------+
@@ -375,11 +378,11 @@ Traditional VPN protocols (including WireGuard, OpenVPN, and IPsec) expose fixed
    $$\text{Block}_1 = \text{SipHash13}(hp\_key, \text{tag} \parallel 1_{\text{u32}})$$
    $$\text{Mask} = (\text{Block}_0 \parallel \text{Block}_1)[0..15]$$
    Each direction of a session has its own `hp_key` and its own coverage-auth key, derived from the sender's first data key.
-2. **Entropy Indistinguishability**: To any observer without `hp_key`, the first 15 bytes are indistinguishable from uniform random noise. Every single datagram produces a completely distinct header mask because the 8-byte tag differs on every transmission.
+2. **Entropy Indistinguishability**: To any observer without `hp_key`, the first 15 bytes are indistinguishable from uniform random noise. The mask changes with the 8-byte tag, so it differs from datagram to datagram. The packet-type byte, the counter and the object size are not covered: hiding those takes `obf_psk`, which masks the whole datagram.
 
 ### SipHash-1-3 Authentication Pre-Filter (Fast Rejection)
 
-Before passing incoming datagrams to the cryptographic AEAD engine, `yip` evaluates a 64-bit coverage-authentication tag computed by `SipHasher13` over the header and payload ([`crates/yip-wire/src/lib.rs`](../crates/yip-wire/src/lib.rs#L55-L60)).
+Before passing incoming datagrams to the cryptographic AEAD engine, `yip` evaluates a 64-bit coverage-authentication tag computed by `SipHasher13` over the header and payload ([`crates/yip-wire/src/lib.rs`](../crates/yip-wire/src/lib.rs)).
 
 Benchmark results from [`crates/yip-bench/mac-candidates-58.md`](../crates/yip-bench/mac-candidates-58.md) demonstrate why SipHash-1-3 is selected:
 
@@ -433,7 +436,7 @@ flowchart TD
 
 1. **Decoy Domain Certificate Borrowing**: The server is configured with a high-reputation target domain (e.g., `gateway.icloud.com`, `learn.microsoft.com`). The relay does not need the private key of the target domain.
 2. **Stealth Authentication Seal**: Authenticated `yip` clients embed a 32-byte cryptographic authentication seal in the `legacy_session_id` field of their TLS `ClientHello`. The seal is encrypted under a symmetric key derived from an ephemeral X25519 Diffie-Hellman between the client's key share and the relay's private REALITY key.
-3. **Replay Defense (`reality_replay`)**: The relay tracks all received authentication seals across a rolling time window (`REALITY_SKEW_MIN = 10` minutes) using [`bin/yip-rendezvous/src/reality_replay.rs`](../bin/yip-rendezvous/src/reality_replay.rs). Replayed or expired seals are rejected.
+3. **Replay Defense (`reality_replay`)**: The relay tracks all received authentication seals for as long as their timestamps could still be accepted (the clocks may differ by `REALITY_SKEW_MIN = 10` minutes either way) using [`bin/yip-rendezvous/src/reality_replay.rs`](../bin/yip-rendezvous/src/reality_replay.rs). Replayed or expired seals are rejected.
 4. **Transparent TCP Splicing**:
    - If the seal is **valid and fresh**, the connection is handled by the `yip` rendezvous/tunnel engine.
    - If the seal is **invalid, missing, or malformed** (the signature of an active DPI probe or port scanner), the relay connects via raw TCP to the authentic destination server (`dest`, e.g. Apple or Microsoft CDN) and transparently splices the connection.
@@ -514,7 +517,7 @@ The test oracle evaluates PCAP traffic captures across all four supported `yip` 
 
 ### Pass/Fail Invariants & Statistical Thresholds
 
-The CI job ([`bin/yipd/tests/run-multi-dpi-oracle.sh`](../bin/yipd/tests/run-multi-dpi-oracle.sh#L960-L1380)) fails on any `FAIL` verdict and on any engine skipped in CI. The checks, simplified:
+The CI job ([`bin/yipd/tests/run-multi-dpi-oracle.sh`](../bin/yipd/tests/run-multi-dpi-oracle.sh)) fails on any `FAIL` verdict and on any engine skipped in CI. The checks, simplified:
 
 ```mermaid
 flowchart TD
@@ -569,7 +572,7 @@ The system is designed to safeguard five core assets:
 
 1. **User Payload Data**: All inner IPv4 and IPv6 traffic flowing between peer applications across the overlay tunnel.
 2. **Peer Identity Confidentiality**: Long-term cryptographic public keys, CA certificates, and overlay IP allocations.
-3. **Session Keying Material**: Ephemeral private keys ($e_A, e_B, dk_A$), pre-shared keys ($ss_{pq}$), and active AEAD transport keys ($k_{\text{send}}, k_{\text{recv}}$).
+3. **Session Keying Material**: Ephemeral private keys ($e_A, e_B$), the static ML-KEM decapsulation key ($dk_B$), its shared secrets ($ss_{pq}$), and active AEAD transport keys ($k_{\text{send}}, k_{\text{recv}}$).
 4. **Traffic Metadata & Timing**: Packet lengths, inter-packet arrival times, burst signatures, and protocol fingerprints.
 5. **Overlay Routing & Mesh Integrity**: Self-certifying address assignment, membership gossip state, and relay routing tables.
 
@@ -609,9 +612,11 @@ The threat model evaluates four distinct adversary tiers:
 Against the adversaries detailed above, `yip` formally provides the following guarantees:
 
 1. **Confidentiality & Authenticity against ADV-1 and ADV-2**: All payload traffic is encrypted and authenticated via ChaCha20-Poly1305. Any modified, truncated, or forged packet is discarded with zero plaintext leakage.
-2. **Post-Quantum Perfect Forward Secrecy against ADV-3**: Compromise of a node's long-term static private keys at time $T_1$ does not compromise traffic recorded at time $T_0 < T_1$. Furthermore, even with a quantum computer capable of breaking X25519, ML-KEM ensures the session keys cannot be reconstructed from recorded transcripts.
+2. **Forward Secrecy, and Confidentiality of Recorded Traffic against ADV-3**:
+   - *Without a quantum computer:* stealing a node's long-term keys at time $T_1$ does not reveal traffic recorded at $T_0 < T_1$, because each handshake uses ephemeral X25519 keys that are then erased.
+   - *With a quantum computer that breaks X25519:* recorded traffic stays confidential as long as the ML-KEM private key of the node that answered the handshake stays secret. That key is long-lived, so this is not post-quantum forward secrecy: whoever has both the quantum computer and that key can read recorded sessions. Closing this needs an ephemeral ML-KEM key in the handshake, which yip does not have yet.
 3. **Replay & Reordering Immunity against ADV-2**: The 131,072-bit sliding replay window rejects duplicate and late-arriving packets with zero false positives. The check-before-commit invariant prevents forged sequence numbers from causing denial-of-service starvation.
-4. **Key Compromise Impersonation (KCI) Protection**: Noise-IKpsk2 guarantees that an adversary who compromises initiator Node A's static private key **cannot** forge incoming handshakes pretending to be uncompromised Node B communicating with Node A.
+4. **Key Compromise Impersonation (KCI) Protection**: Noise-IKpsk2 guarantees that an adversary who compromises initiator Node A's static private key **cannot** complete a handshake with Node A as the uncompromised Node B: the session keys also need B's private key.
 5. **Initiator Identity Concealment against ADV-1**: Initiator static public keys and CA certificates are encrypted under the ephemeral Diffie-Hellman key before transmission in Message 1; a passive observer cannot learn the identity of the node establishing the tunnel.
 6. **Active Probing Resistance against ADV-4**: Probes sent to a `yip` endpoint by someone who does not know the node's public key are silently dropped (UDP mode): every Init must end in a `mac1` keyed from that key before anything, even a handshake cookie, is sent back (#566). In REALITY TLS mode they are spliced to authentic decoy web servers. What the cookie path still answers: an on-path observer who captured a genuine Init and replays it gets a cookie reply while the responder is past its handshake load threshold, at most 8 times at once and then once per 250 ms for each captured Init, and past that 2 at once, then 1 a second, from each address and port (a replayed Init past its 8 sightings is not counted toward the threshold, so one capture cannot push the node past it; many different captures, or real load, can), and, on a node without `obf_psk` (or with `YIP_HANDSHAKE_COOKIE_ON_STALE=on`), also when the replay is refused as stale. The reply is never larger than the Init. With `obf_psk` and below the load threshold, the cookie path sends nothing for a replayed Init.
 7. **DPI Signature Invariance against ADV-4**: Elimination of static magic bytes, SipHash-CTR header protection, `obf_psk` masking, and a Chrome 150 `ClientHello` (JA4 match) for the REALITY dial remove the fixed signatures DPI rules match on. The multi-engine oracle checks this against five open-source engines with stock rules; it does not show that no classifier can identify `yip` flows (see [section 6](#6-continuous-5-engine-dpi-test-oracle-verification) for what is checked).
@@ -648,19 +653,19 @@ The table below provides a quick reference to all cryptographic algorithms, key 
 
 | Functional Block | Algorithm / Standard | Key / Token Size | Source Code Reference | Primary Security Objective |
 | :--- | :--- | :--- | :--- | :--- |
-| **PQ KEM** | NIST FIPS 203 ML-KEM-768 (Default) | `ek`: 1,184 B, `dk`: 2,400 B, `ct`: 1,088 B, `ss`: 32 B | [`crates/yip-crypto/src/lib.rs`](../crates/yip-crypto/src/lib.rs#L46-L118) | Quantum-safe key encapsulation (also ML-KEM-1024 & ML-KEM-512) |
-| **Modulus Check** | FIPS 203 §7.2 ByteDecode_12 | Modulus $q = 3329$ | [`crates/yip-crypto/src/lib.rs`](../crates/yip-crypto/src/lib.rs#L417-L440) | Input validation, attack prevention |
-| **Classical DH** | X25519 (RFC 7748) | 32 B Public, 32 B Private | [`crates/yip-crypto/src/lib.rs`](../crates/yip-crypto/src/lib.rs#L42-L49) | Classical 128-bit Diffie-Hellman |
+| **PQ KEM** | NIST FIPS 203 ML-KEM-768 (Default) | `ek`: 1,184 B, `dk`: 2,400 B, `ct`: 1,088 B, `ss`: 32 B | [`crates/yip-crypto/src/lib.rs`](../crates/yip-crypto/src/lib.rs) | Quantum-safe key encapsulation (also ML-KEM-1024 & ML-KEM-512) |
+| **Modulus Check** | FIPS 203 §7.2 ByteDecode_12 | Modulus $q = 3329$ | [`crates/yip-crypto/src/lib.rs`](../crates/yip-crypto/src/lib.rs) | Input validation, attack prevention |
+| **Classical DH** | X25519 (RFC 7748) | 32 B Public, 32 B Private | [`crates/yip-crypto/src/lib.rs`](../crates/yip-crypto/src/lib.rs) | Classical 128-bit Diffie-Hellman |
 | **Noise Pattern** | `PQNoise_IKpsk2_25519_MLKEM768_ChaChaPoly_BLAKE3` | Transcript: 32 B | [`crates/yip-crypto/src/handshake.rs`](../crates/yip-crypto/src/handshake.rs) | 1-RTT mutual authentication & KDF (also ML-KEM-1024 & ML-KEM-512) |
-| **Data AEAD** | ChaCha20-Poly1305 (RFC 8439) | Key: 32 B, Nonce: 12 B, Tag: 16 B | [`crates/yip-crypto/src/session.rs`](../crates/yip-crypto/src/session.rs#L314-L424) | Inner payload confidentiality & integrity |
-| **Replay Window** | Monotonic Circular Bit Ring | 131,072 bits (16 KB) / 8,192 bits (1 KB) | [`crates/yip-crypto/src/session.rs`](../crates/yip-crypto/src/session.rs#L113-L304) | Anti-replay with zero false positives |
-| **Wire Codec** | SipHash-CTR Keystream | Key: 16 B, Header: 15 B | [`crates/yip-wire/src/lib.rs`](../crates/yip-wire/src/lib.rs#L126-L142) | Keyed header protection, zero magic bytes |
-| **Wire Tag** | SipHash-1-3 MAC | Key: 16 B, Tag: 8 B (64 bits) | [`crates/yip-wire/src/lib.rs`](../crates/yip-wire/src/lib.rs#L114-L119) | Unauthorized probe pre-filter (16.7 ns MAC at 63 B, isolated bench) |
-| **Epoch Ratchet** | Rekey Schedule (96–120 s / 15 s Grace) | Overlap: 15,000 ms (`PREVIOUS_EPOCH_GRACE_MS`) | [`bin/yipd/src/epoch.rs`](../bin/yipd/src/epoch.rs#L14-L20) | Continuous forward secrecy, 15 s receive grace |
-| **Obfuscation** | `yip-obf` Envelope Masking | Nonce: 8 B, Key: 16 B | [`crates/yip-obf/src/lib.rs`](../crates/yip-obf/src/lib.rs#L85-L150) | DPI entropy & length randomization |
+| **Data AEAD** | ChaCha20-Poly1305 (RFC 8439) | Key: 32 B, Nonce: 12 B, Tag: 16 B | [`crates/yip-crypto/src/session.rs`](../crates/yip-crypto/src/session.rs) | Inner payload confidentiality & integrity |
+| **Replay Window** | Monotonic Circular Bit Ring | 131,072 bits (16 KB) / 8,192 bits (1 KB) | [`crates/yip-crypto/src/session.rs`](../crates/yip-crypto/src/session.rs) | Anti-replay with zero false positives |
+| **Wire Codec** | SipHash-CTR Keystream | Key: 16 B, Header: 15 B | [`crates/yip-wire/src/lib.rs`](../crates/yip-wire/src/lib.rs) | Keyed header protection |
+| **Wire Tag** | SipHash-1-3 MAC | Key: 16 B, Tag: 8 B (64 bits) | [`crates/yip-wire/src/lib.rs`](../crates/yip-wire/src/lib.rs) | Unauthorized probe pre-filter (16.7 ns MAC at 63 B, isolated bench) |
+| **Epoch Ratchet** | Rekey Schedule (96–120 s / 15 s Grace) | Overlap: 15,000 ms (`PREVIOUS_EPOCH_GRACE_MS`) | [`bin/yipd/src/epoch.rs`](../bin/yipd/src/epoch.rs) | Continuous forward secrecy, 15 s receive grace |
+| **Obfuscation** | `yip-obf` Envelope Masking | Nonce: 8 B, Key: 16 B | [`crates/yip-obf/src/lib.rs`](../crates/yip-obf/src/lib.rs) | DPI entropy & length randomization |
 | **Browser Mimicry** | Chrome 150 TLS Profile | JA4 match (JA3 varies per connection) | [`crates/yip-utls/src/hello.rs`](../crates/yip-utls/src/hello.rs) | Censorship bypass via browser mimicry |
 | **REALITY Front** | TLS 1.3 Certificate Borrowing | Auth Seal: 32 B in `legacy_session_id` | [`bin/yip-rendezvous/src/reality.rs`](../bin/yip-rendezvous/src/reality.rs) | Active probe redirection via TCP splicing |
-| **CA Signatures** | Ed25519 (RFC 8032) | Public: 32 B, Signature: 64 B | [`crates/yip-membership/src/cert.rs`](../crates/yip-membership/src/cert.rs#L1-L50) | Node authorization without online PKI |
+| **CA Signatures** | Ed25519 (RFC 8032) | Public: 32 B, Signature: 64 B | [`crates/yip-membership/src/cert.rs`](../crates/yip-membership/src/cert.rs) | Node authorization without online PKI |
 | **Threshold CA** | RFC 9591 FROST(Ed25519, SHA-512) | Group PK: 32 B, Share: 32 B, Sig: 64 B | [`bin/yip-ca/src/threshold/mod.rs`](../bin/yip-ca/src/threshold/mod.rs) | *t*-of-*n* decentralized issuance & ROAST quorum |
 | **Self-Cert IPv6** | BLAKE3 Key Derivation (`fd00::/8`) | 128-bit IPv6 Address | [`bin/yipd/src/addr.rs`](../bin/yipd/src/addr.rs) | Cryptographic anti-spoofing overlay IP |
 
@@ -677,4 +682,4 @@ OpenZiti, Netmaker, and `yip` all target zero-trust overlay networking, but they
 | **Key Exchange & PQ** | Classical TLS/mTLS (X.509 certificates; no built-in ML-KEM hybrid) | Classical X25519 Noise_IK (standard WireGuard; no built-in ML-KEM hybrid) | **Hybrid Post-Quantum Noise** (`PQNoise_IKpsk2_25519_MLKEM768_ChaChaPoly_BLAKE3`) |
 | **Addressing & Anti-Spoofing** | Service-level DNS/IP interception (`intercept.v1` / `host.v1`) via `ziti-edge-tunnel` | Control-plane assigned IPv4/IPv6 with WireGuard `AllowedIPs` cryptokey routing | Cryptographic `fd00::/8` IPv6 (`BLAKE3-120`) + signed-cert/static IPv4 routing with strict ingress RPF |
 | **Loss Resilience** | TCP/TLS transport over underlay: vulnerable to TCP-over-TCP head-of-line blocking under packet loss | Unmitigated UDP/WireGuard: inner TCP collapses under 1–10% underlay loss | UDP datagram plane with **in-flight Cauchy RS-FEC** (`GF(256)`); see [05-benchmarking-and-performance.md](05-benchmarking-and-performance.md) for measured goodput under loss |
-| **DPI / Censorship Resistance** | Standard TLS 1.3 ALPN/SNI handshakes (identifiable by active TLS probing unless fronted) | Standard WireGuard UDP headers/handshake (easily fingerprinted by DPI) | Zero-magic-byte SipHash-CTR wire codec, `yip-obf` masking, Chrome TLS profile, and **REALITY** splice-on-probe |
+| **DPI / Censorship Resistance** | Standard TLS 1.3 ALPN/SNI handshakes (identifiable by active TLS probing unless fronted) | Standard WireGuard UDP headers/handshake (easily fingerprinted by DPI) | Keyed SipHash-CTR header mask, `yip-obf` masking, Chrome TLS profile, and **REALITY** splice-on-probe |

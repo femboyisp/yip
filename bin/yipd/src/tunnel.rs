@@ -801,8 +801,8 @@ pub(crate) fn build_membership(
 const UNPRIVILEGED_DNS_PORT: u16 = 5354;
 
 /// The DNS stub's address without a `dns_listen=`: port 53 of `ip`, unless
-/// this process may not bind that (the shipped systemd unit doesn't let it)
-/// and another port does as well.
+/// this process may not bind that (it runs without CAP_NET_BIND_SERVICE) and
+/// another port does as well.
 fn default_dns_listen(ip: std::net::IpAddr, mode: crate::config::DnsMode) -> std::net::SocketAddr {
     use crate::dns::os::{OsDnsBackend, OsDnsManager, RealOsDnsOps, DEFAULT_RESOLV_CONF_PATH};
 

@@ -114,24 +114,21 @@ flowchart TD
 ### Symptom 1: Tunnel Interface (yip0) Fails to Appear / Permission Denied / EPERM
 
 #### Observed Indicators
-- `yipd` exits immediately during startup with:
+- `yipd` exits during startup. Without the rights to create the interface:
   ```text
-  failed to open TUN device /dev/net/tun: Permission denied (os error 13)
+  Error: Custom { kind: Other, error: Io(Os { code: 1, kind: PermissionDenied, message: "Operation not permitted" }) }
   ```
-  or:
+  When `/dev/net/tun` is missing:
   ```text
-  failed to open TUN device /dev/net/tun: No such file or directory (os error 2)
+  Error: Custom { kind: Other, error: Io(Os { code: 2, kind: NotFound, message: "No such file or directory" }) }
   ```
-- With AF_XDP or io_uring driver enabled:
-  ```text
-  Failed to allocate UMEM / io_uring ring: Cannot allocate memory (os error 12)
-  ```
+- With `driver=xdp`, a failed AF_XDP setup is a warning, not an exit: see [AF_XDP](#af_xdp-driverxdp).
 - Command `ip link show dev yip0` returns `Device "yip0" does not exist`.
 
 #### Root Causes
 1. **Missing or Misconfigured `/dev/net/tun` Device Node:** The character device `/dev/net/tun` (major 10, minor 200) does not exist in containerized environments or lacks read/write permissions for the daemon user.
 2. **Missing Linux Capabilities:** Running unprivileged without `CAP_NET_ADMIN` (required for TUN/TAP device creation and routing table manipulation) and `CAP_NET_RAW` (required for raw packet captures). BPF offloads need `CAP_BPF`, `CAP_NET_ADMIN`, and `CAP_IPC_LOCK` (as does the opt-in AF_XDP data path, `driver=xdp`, #537).
-3. **Restrictive systemd Security Sandboxing:** A systemd service file configured with `ProtectDevices=yes` or `ProtectDevices=strict` isolates `/dev/` and prevents the process from opening `/dev/net/tun`.
+3. **Restrictive systemd Security Sandboxing:** A systemd service file configured with `PrivateDevices=yes` isolates `/dev/` and prevents the process from opening `/dev/net/tun`.
 4. **`RLIMIT_MEMLOCK` Exhaustion:** The kernel enforces a ceiling on locked memory (`mlock`). io_uring buffers and AF_XDP UMEM pools (`driver=xdp`) require pinned physical pages that fail when `LimitMEMLOCK` is default (often 64 KiB).
 
 #### Step-by-Step Remediation
@@ -159,7 +156,7 @@ sudo chmod 0666 /dev/net/tun
 ##### Step 1.2: Grant Explicit Linux Ambient Capabilities
 If running `yipd` as a non-root dedicated service user (e.g., `yip`), assign capabilities directly to the binary using file capabilities (then run `yipctl` with `--server-user yip`, see [Control Socket Telemetry](#control-socket-telemetry-yipctl)):
 ```bash
-sudo setcap 'cap_net_admin,cap_net_raw,cap_ipc_lock,cap_bpf+ep' /usr/local/bin/yipd
+sudo setcap 'cap_net_admin,cap_net_raw,cap_ipc_lock,cap_bpf,cap_net_bind_service+ep' /usr/local/bin/yipd
 ```
 Verify assigned capabilities:
 ```bash
@@ -176,11 +173,12 @@ Insert the following configuration block:
 [Service]
 # Allow access to /dev/net/tun and network devices
 DeviceAllow=/dev/net/tun rw
-ProtectDevices=no
+PrivateDevices=no
 
-# Linux capabilities required for TUN management and AF_XDP
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_BPF CAP_IPC_LOCK
-AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_BPF CAP_IPC_LOCK
+# Capabilities for the TUN device, AF_XDP, ports below 1024 and (CAP_CHOWN)
+# handing the control socket to the yip group
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_BPF CAP_IPC_LOCK CAP_NET_BIND_SERVICE CAP_CHOWN
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_BPF CAP_IPC_LOCK CAP_NET_BIND_SERVICE
 
 # Unlock locked memory limit for AF_XDP UMEM registration & io_uring
 LimitMEMLOCK=infinity
@@ -233,9 +231,9 @@ yipctl status
 ```
 Verify that Host B's hex public key matches the entry in Host A's `/etc/yip/yipd.conf`:
 ```ini
-[[peer]]
-public_key = "<HOST_B_HEX_PUBLIC_KEY>"
-endpoint = "198.51.100.10:443"
+[peer]
+public_key=<HOST_B_HEX_PUBLIC_KEY>
+endpoint=198.51.100.10:443
 ```
 Verify the self-certifying IPv6 address derived from the public key:
 ```bash
@@ -295,7 +293,7 @@ If the certificate is expired or rejected, re-issue the certificate with `yip-ca
 yip-ca sign-cert \
   --member <MEMBER_PUBLIC_KEY> \
   --member-sign <MEMBER_SIGN_PUBLIC_KEY> \
-  --network <NETWORK_ID_16HEX> \
+  --network <NETWORK_ID_32HEX> \
   --days 365 \
   --ca-private <CA_PRIVATE_KEY> > /etc/yip/node.cert
 ```
@@ -641,7 +639,7 @@ With a membership directory the CA line reads `Enforced (CA-signed membership ce
 ### Network & Driver Inspection (`ip` / `ss`)
 
 #### AF_XDP (`driver=xdp`)
-`driver=xdp` (or `xdp=true`, `--xdp`) is opt-in (#537); in copy mode it is expected to be slower than the kernel socket. At startup `yipd` prints one line. When the data path is up:
+`driver=xdp` (or `xdp=true`, `--xdp`) is opt-in (#537); in copy mode it was 6–12% slower on EC2 than the kernel socket with the NIC's default queues and MTU. At startup `yipd` prints one line. When the data path is up:
 
 ```text
 yipd: driver=xdp (xdp_mode=<mode>): AF_XDP data path on <if>: <n> RX queues, <2048|4096>-byte chunks, sockets bound in <copy|zero-copy> mode (<multi-buffer|single-buffer>[, need-wakeup]), XDP program attached in <generic|native> mode (<frags-aware|single-buffer program[; frags-aware refused: <error>]>[; native refused: <error>]), <n> frames per TX kick[ (zero-copy bind refused: <error>)]; queues by shard: ...
