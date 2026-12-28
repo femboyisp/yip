@@ -430,7 +430,7 @@ All notable changes to this project are documented here, following
   - `yipctl reload CONFIG_FILE` warns that the file argument is deprecated and owner-only.
   - The control socket is checked to still be the socket yipd bound, without following symlinks, before it is chowned and chmodded.
   - Telemetry frames are written straight from the shared snapshot and peer list, with no per-subscriber copy.
-- `yipd` now looks up static IPv6 routes by prefix length and network, avoiding a scan of every route for each packet.
+- `yipd` now indexes large static IPv6 route tables by prefix length and network. Small and sparse tables keep the direct scan.
 - **Smaller Replay Windows per Session (`crates/yip-crypto`, #390).** Each of a session's 840 replay-window classes now keeps its 64-byte bitmap in place instead of in its own allocation. A session's replay state drops from 161,280 to 107,520 bytes plus 840 fewer allocations (at least 270 MB less across 5,000 single-epoch sessions), with every class still on its own cache lines and replay checks unchanged. `ReplayWindow::heap_bytes` and `SharedReplay::heap_bytes` report the size.
 - **Replay Windows Sized to the Peer's Shards (`crates/yip-crypto`, `crates/yip-transport`, `bin/yipd`, #390).**
   - `Capabilities` now carries the sender's shard count (1-15) in the high four bits of its flags byte. The frame stays three bytes: a version without the count ignores those bits and still reads the ratchet flags, and older versions drop the frame as before.
