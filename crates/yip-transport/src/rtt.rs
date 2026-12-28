@@ -19,9 +19,27 @@ const MAX_SAMPLE_MS: u64 = 4_000;
 /// lies in the current or previous window, so it can follow a route change.
 const MIN_WINDOW_MS: u64 = 10_000;
 
-/// Queueing allowance over the minimum before a path counts as loaded. Covers
+/// The same for the floor that a standing queue is told by. Much longer: a bulk
+/// transfer can keep a queue from ever draining, and the full queue must not
+/// become the measure. A route that gets longer counts as loaded until then.
+const FLOOR_WINDOW_MS: u64 = 300_000;
+
+/// Queueing allowance over the floor before a path counts as loaded. Covers
 /// the jitter of the peer's feedback timer.
 const HEADROOM_SLACK_MS: u64 = 25;
+
+/// The round trip above which a path with this floor counts as loaded.
+fn loaded_above(floor: u64) -> u64 {
+    floor.saturating_add(HEADROOM_SLACK_MS.max(floor / 4))
+}
+
+/// The smaller of two minimums, either of which may be missing.
+fn smaller(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
 
 /// Smoothed round-trip estimate (RFC 6298 gains) fed by counter feedback.
 #[derive(Debug, Clone)]
@@ -31,10 +49,16 @@ pub struct RttEstimator {
     last_high: Option<u64>,
     /// `(srtt, rttvar)` once a sample has been taken.
     estimate: Option<(f64, f64)>,
+    /// The newest sample.
+    last_sample: Option<u64>,
     /// Smallest sample in the current and previous windows.
     min_current: Option<u64>,
     min_previous: Option<u64>,
     window_start_ms: u64,
+    /// Smallest sample in the current and previous [`FLOOR_WINDOW_MS`].
+    floor_current: Option<u64>,
+    floor_previous: Option<u64>,
+    floor_start_ms: u64,
 }
 
 impl RttEstimator {
@@ -46,9 +70,13 @@ impl RttEstimator {
             send_times: VecDeque::new(),
             last_high: None,
             estimate: None,
+            last_sample: None,
             min_current: None,
             min_previous: None,
             window_start_ms: 0,
+            floor_current: None,
+            floor_previous: None,
+            floor_start_ms: 0,
         }
     }
 
@@ -100,7 +128,13 @@ impl RttEstimator {
             self.window_start_ms = now_ms;
             self.min_previous = self.min_current.take();
         }
+        self.last_sample = Some(sample);
         self.min_current = Some(self.min_current.map_or(sample, |m| m.min(sample)));
+        if now_ms.saturating_sub(self.floor_start_ms) >= FLOOR_WINDOW_MS {
+            self.floor_start_ms = now_ms;
+            self.floor_previous = self.floor_current.take();
+        }
+        self.floor_current = Some(self.floor_current.map_or(sample, |m| m.min(sample)));
         let sample = f64::from(u32::try_from(sample).unwrap_or(u32::MAX));
         self.estimate = Some(match self.estimate {
             None => (sample, sample / 2.0),
@@ -119,9 +153,13 @@ impl RttEstimator {
     pub fn for_new_counters(&self) -> Self {
         Self {
             estimate: self.estimate,
+            last_sample: self.last_sample,
             min_current: self.min_current,
             min_previous: self.min_previous,
             window_start_ms: self.window_start_ms,
+            floor_current: self.floor_current,
+            floor_previous: self.floor_previous,
+            floor_start_ms: self.floor_start_ms,
             ..Self::new()
         }
     }
@@ -137,19 +175,27 @@ impl RttEstimator {
 
     /// Smallest recent feedback round trip in milliseconds, if known.
     pub fn min_ms(&self) -> Option<u64> {
-        match (self.min_current, self.min_previous) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        smaller(self.min_current, self.min_previous)
     }
 
     /// Whether the path shows no sign of a standing queue. Extra load is only
     /// harmless while this holds.
     pub fn has_headroom(&self) -> bool {
-        match (self.srtt_ms(), self.min_ms()) {
-            (Some(srtt), Some(min)) => srtt <= min.saturating_add(HEADROOM_SLACK_MS.max(min / 4)),
+        match (
+            self.srtt_ms(),
+            smaller(self.floor_current, self.floor_previous),
+        ) {
+            (Some(srtt), Some(floor)) => srtt <= loaded_above(floor),
             _ => false,
         }
+    }
+
+    /// Whether packets lost now may be a full queue's own: the newest round
+    /// trip or the smoothed one is well above the path's floor. `false` while
+    /// the path is unknown.
+    pub fn queue_standing(&self) -> bool {
+        smaller(self.floor_current, self.floor_previous)
+            .is_some_and(|floor| self.srtt_ms().max(self.last_sample) > Some(loaded_above(floor)))
     }
 
     /// Time by which a round trip has almost certainly completed:
@@ -346,6 +392,61 @@ mod tests {
         assert_eq!(r.send_times, [(10, 5)]);
         r.on_send(11, 6);
         assert_eq!(r.send_times, [(10, 5), (11, 6)]);
+    }
+
+    /// A queue that never drains does not become the path's own round trip:
+    /// not within minutes, nor across a rekey. A longer route does in the end.
+    #[test]
+    fn a_queue_that_stays_is_not_taken_for_the_path() {
+        let mut r = RttEstimator::new();
+        let (mut c, mut now) = (0, 0);
+        let mut until = |r: &mut RttEstimator, rtt: u64, end: u64| {
+            while now < end {
+                c += 1;
+                sample(r, c, now, rtt);
+                now += rtt;
+            }
+        };
+        until(&mut r, 200, 5_000);
+        until(&mut r, 400, FLOOR_WINDOW_MS - 1_000);
+        assert_eq!(r.min_ms(), Some(400), "the short minimum has moved");
+        assert!(!r.has_headroom());
+        until(&mut r, 400, FLOOR_WINDOW_MS + 5_000);
+        assert!(!r.has_headroom(), "the floor lies in the window before");
+        // A rekey keeps both windows and when the newer one began.
+        let mut r = r.for_new_counters();
+        until(&mut r, 400, 2 * FLOOR_WINDOW_MS - 1_000);
+        assert!(!r.has_headroom());
+        until(&mut r, 400, 2 * FLOOR_WINDOW_MS + 2_000);
+        assert!(r.has_headroom(), "a longer route");
+    }
+
+    /// A queue stands as soon as one round trip is well over the floor, and
+    /// until the smoothed one is back; a new session of the path knows as much.
+    #[test]
+    fn a_standing_queue_shows_in_the_newest_or_the_smoothed_round_trip() {
+        let mut r = RttEstimator::new();
+        assert!(!r.queue_standing(), "unknown path");
+        for i in 0..20 {
+            sample(&mut r, 1 + i, i * 200, 200);
+        }
+        assert!(!r.queue_standing());
+        sample(&mut r, 30, 6_000, 250);
+        assert!(!r.queue_standing(), "within the allowance");
+        sample(&mut r, 31, 7_000, 251);
+        assert!(r.queue_standing(), "the newest alone");
+        assert!(r.has_headroom());
+        let next = r.for_new_counters();
+        assert!(next.queue_standing());
+        for i in 0..40 {
+            sample(&mut r, 40 + i, 8_000 + i * 400, 400);
+        }
+        sample(&mut r, 90, 30_000, 200);
+        assert!(r.queue_standing(), "the smoothed one alone");
+        for i in 0..40 {
+            sample(&mut r, 100 + i, 31_000 + i * 200, 200);
+        }
+        assert!(!r.queue_standing());
     }
 
     /// The queueing allowance is a quarter of a long path's round trip.

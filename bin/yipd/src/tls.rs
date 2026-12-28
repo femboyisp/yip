@@ -749,6 +749,9 @@ pub(crate) trait TlsDispatch {
     fn tick(&mut self, now_ms: u64) -> Vec<EgressDatagram>;
     fn drain_tun(&mut self, out: &mut Vec<Vec<u8>>);
     fn is_peer_established(&self, pubkey: &[u8; 32]) -> bool;
+    /// Milliseconds until the manager has egress due on time (a FEC copy,
+    /// #522), if sooner than the tick.
+    fn next_wait_ms(&self, now_ms: u64) -> Option<u64>;
     /// Like [`Dispatch::should_stop`].
     fn should_stop(&self) -> bool;
     /// The peer the last `on_udp` datagram came from, if it proved it: see
@@ -801,6 +804,10 @@ impl TlsDispatch for PeerManager {
 
     fn is_peer_established(&self, pubkey: &[u8; 32]) -> bool {
         self.is_peer_established(pubkey)
+    }
+
+    fn next_wait_ms(&self, now_ms: u64) -> Option<u64> {
+        Dispatch::next_timeout_ms(self, now_ms)
     }
 
     fn take_proven_sender(&mut self) -> Option<[u8; 32]> {
@@ -1353,8 +1360,12 @@ pub(crate) fn pump<M: TlsDispatch>(
             return Ok(());
         }
 
-        // 3. Epoll wait up to TICK_MS (10ms).
-        poller.wait_tokens(TICK_MS, &mut ready_tokens)?;
+        // 3. Epoll wait up to TICK_MS (10ms), less if egress falls due sooner.
+        let before_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let wait = manager.next_wait_ms(before_ms).map_or(TICK_MS, |d| {
+            TICK_MS.min(i32::try_from(d).unwrap_or(TICK_MS))
+        });
+        poller.wait_tokens(wait, &mut ready_tokens)?;
         let now = Instant::now();
         let now_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
@@ -2416,6 +2427,10 @@ mod tests {
 
             fn is_peer_established(&self, _pubkey: &[u8; 32]) -> bool {
                 true
+            }
+
+            fn next_wait_ms(&self, _now_ms: u64) -> Option<u64> {
+                None
             }
 
             fn should_stop(&self) -> bool {

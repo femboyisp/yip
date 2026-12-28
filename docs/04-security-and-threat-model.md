@@ -322,7 +322,7 @@ Epoch N:     [========= TX + RX ================][ RX only, 15 s ][retired]
 Epoch N+1:                                      [========= TX + RX ==========>
 ```
 
-1. **Rekey**: once an epoch that has carried data is 96–120 s old (`REKEY_INTERVAL_MS = 120_000`, shortened per session by `rekey_interval_for`), a rekey handshake runs in the background while traffic keeps flowing.
+1. **Rekey**: once an epoch that has carried data is 96–120 s old (`REKEY_INTERVAL_MS = 120_000`, shortened per session by `rekey_interval_for`), a rekey handshake runs in the background while traffic keeps flowing. One also starts when data has gone out for 15 s with nothing authentic coming back (a restarted peer has lost the session). If both sides start one at once, only that of the side with the smaller public key goes on.
 2. **Switch**: the initiator switches outbound to epoch $N+1$ when the handshake completes (`promote_from_rekey`); the responder switches when it first sees traffic under $N+1$ (`promote_next`).
 3. **Grace**: for the next 15 s the old epoch stays as receive-only `previous`, so datagrams sealed under $N$ that arrive late or reordered still open.
 4. **Retirement**: after the 15 s the old epoch is dropped and its keys are zeroized.
