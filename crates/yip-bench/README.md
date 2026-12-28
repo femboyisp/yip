@@ -556,7 +556,7 @@ cd crates/yip-bench/wan
 
 #### 3. Continuous Integration
 
-The `.github/workflows/wan-benchmark.yml` workflow automatically runs the WAN benchmark on pull requests and pushes to `main` (when AWS secrets are configured) or on manual `workflow_dispatch`, updating `RESULTS.md` and archiving run artifacts.
+The `.github/workflows/wan-benchmark.yml` workflow runs the WAN benchmark when a maintainer starts it (`workflow_dispatch`; the `wan-aws` environment needs an approval for each run). It never runs on pull requests or pushes. It archives the run's artifacts and opens a pull request with the new results.
 
 ---
 
@@ -611,6 +611,8 @@ encoder — see the throughput-pass finding below.
 ---
 
 ## Throughput pass (egress/ingress optimization)
+
+> Historical. The loss feedback this section calls missing landed right after it: see [Phase A](#feedback-loop--phase-a-the-clean-link-throughput-unlock) below.
 
 A measurement-driven pass on the data-plane hot path. What landed, and the honest verdict:
 

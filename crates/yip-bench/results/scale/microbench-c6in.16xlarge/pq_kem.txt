@@ -1,0 +1,48 @@
+pq_kem_primitives/keygen/mlkem512
+                        time:   [41.333 µs 41.339 µs 41.346 µs]
+Found 2 outliers among 100 measurements (2.00%)
+pq_kem_primitives/encapsulate_zero_alloc/mlkem512
+                        time:   [50.171 µs 50.178 µs 50.187 µs]
+Found 4 outliers among 100 measurements (4.00%)
+pq_kem_primitives/decapsulate_zero_alloc/mlkem512
+                        time:   [71.297 µs 71.306 µs 71.317 µs]
+Found 3 outliers among 100 measurements (3.00%)
+pq_kem_primitives/keygen/mlkem768
+                        time:   [67.536 µs 67.546 µs 67.557 µs]
+Found 2 outliers among 100 measurements (2.00%)
+pq_kem_primitives/encapsulate_zero_alloc/mlkem768
+                        time:   [78.863 µs 78.875 µs 78.890 µs]
+Found 8 outliers among 100 measurements (8.00%)
+pq_kem_primitives/decapsulate_zero_alloc/mlkem768
+                        time:   [108.07 µs 108.09 µs 108.10 µs]
+Found 7 outliers among 100 measurements (7.00%)
+pq_kem_primitives/keygen/mlkem1024
+                        time:   [102.51 µs 102.53 µs 102.55 µs]
+pq_kem_primitives/encapsulate_zero_alloc/mlkem1024
+                        time:   [115.14 µs 115.15 µs 115.17 µs]
+Found 5 outliers among 100 measurements (5.00%)
+pq_kem_primitives/decapsulate_zero_alloc/mlkem1024
+                        time:   [152.20 µs 152.22 µs 152.23 µs]
+Found 11 outliers among 100 measurements (11.00%)
+pqnoise_handshake/flight1_write/mlkem512
+                        time:   [189.78 µs 189.79 µs 189.81 µs]
+Found 12 outliers among 100 measurements (12.00%)
+pqnoise_handshake/flight2_resp_roundtrip/mlkem512
+                        time:   [312.62 µs 312.70 µs 312.80 µs]
+pqnoise_handshake/flight1_write/mlkem768
+                        time:   [219.60 µs 219.63 µs 219.65 µs]
+Found 14 outliers among 100 measurements (14.00%)
+pqnoise_handshake/flight2_resp_roundtrip/mlkem768
+                        time:   [350.42 µs 350.50 µs 350.61 µs]
+pqnoise_handshake/flight1_write/mlkem1024
+                        time:   [255.98 µs 256.00 µs 256.03 µs]
+Found 11 outliers among 100 measurements (11.00%)
+pqnoise_handshake/flight2_resp_roundtrip/mlkem1024
+                        time:   [395.00 µs 395.09 µs 395.19 µs]
+Found 1 outliers among 100 measurements (1.00%)
+wire_fragmentation/chunk_1664b_into_1400b_mtu
+                        time:   [188.68 ns 188.84 ns 189.02 ns]
+Found 1 outliers among 100 measurements (1.00%)
+wire_fragmentation/reassemble_2_chunks_into_1664b
+                        time:   [419.89 ns 420.08 ns 420.25 ns]
+Found 1 outliers among 100 measurements (1.00%)

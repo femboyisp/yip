@@ -1,0 +1,45 @@
+    16.29%  [.] ring_core_0_17_14__chacha20_poly1305_open_avx2
+     7.40%  [.] <siphasher::sip::Hasher<siphasher::sip::Sip13Rounds> as core::hash::Hasher>::write
+     4.23%  [.] 0x00000000001bc712
+            |--1.39%--0x7cecb20d3010
+            |--1.24%--0x7cecb1d21010
+            |--0.80%--0x7cecb21f5010
+             --0.76%--0x7cecb2256010
+     4.05%  [k] intel_idle
+             --4.04%--cpuidle_enter_state
+                        --4.03%--start_secondary
+     3.31%  [k] intel_idle_xstate
+             --3.31%--cpuidle_enter_state
+                        --3.25%--start_secondary
+     2.67%  [k] rep_movs_alternative
+            |--2.05%--simple_copy_to_iter
+            |           --2.01%--tcp_recvmsg_locked
+             --0.59%--copy_page_from_iter
+     2.63%  [.] 0x0000000000000a09
+               |--0.96%--<yip_io::af_xdp::path::XdpPath>::service
+               |--0.93%--yipd::sharding::run_sharded::{closure#8}
+               |           --0.63%--0
+                --0.68%--<yip_io::af_xdp::path::XdpPath>::tx_pending
+     2.37%  [k] memcpy_orig
+             --2.34%--__xsk_map_redirect
+                        --2.33%--common_interrupt
+     1.52%  [.] yip_io::af_xdp::frame::udp_checksum_ok
+     1.11%  [k] bpf_prog_41e978acc0db540d
+             --1.10%--bpf_dispatcher_xdp_func
+     1.09%  [k] kernel_init_pages
+             --1.08%--post_alloc_hook
+                        --1.06%--alloc_pages_noprof
+     0.88%  [.] <yip_transport::fec::ObjectTable>::find_slot
+     0.86%  [.] <yipd::peer_manager::PeerManager>::on_udp_dispatch
+     0.84%  [.] <yip_crypto::session::Session>::open_phased_in_place
+             --0.83%--<yip_crypto::session::Session>::open_phased_into
+     0.79%  [k] __xdp_return
+             --0.76%--xdp_return_buff
+                        --0.71%--__xsk_map_redirect
+                                   --0.71%--common_interrupt
+     0.78%  [.] yipd::sharding::run_sharded::{closure#8}
+             --0.61%--0
+     0.70%  [.] <yipd::peer_manager::PeerManager>::route_data
+     0.68%  [.] <yip_io::af_xdp::path::XdpPath>::recv_into
+     0.64%  [k] entry_SYSCALL_64
+             --0.61%--0x7cecb42b4892

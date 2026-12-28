@@ -13,7 +13,12 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg" alt="License: AGPL-3.0" /></a>
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/rust-1.89%2B-orange.svg" alt="Rust 1.89+" /></a>
   <a href="docs/01-getting-started.md"><img src="https://img.shields.io/badge/platform-linux-lightgrey.svg" alt="Platform: Linux" /></a>
-  <a href="bin/yipd/tests/run-multi-dpi-oracle.sh"><img src="https://img.shields.io/badge/dpi%20oracle-4%20engines%2C%20stock%20rules-brightgreen.svg" alt="DPI Oracle: 4 engines, stock rules" /></a>
+  <a href="bin/yipd/tests/run-multi-dpi-oracle.sh"><img src="https://img.shields.io/badge/dpi%20oracle-5%20engines%2C%20stock%20rules-brightgreen.svg" alt="DPI Oracle: 5 engines, stock rules" /></a>
+</p>
+
+<p align="center">
+  <a href="assets/yip-tour.mp4"><img src="assets/yip-tour.gif" width="100%" alt="A tour of yip 0.3.0 in 14 chapters: speed under loss, FEC and post-quantum keys, joining, NAT traversal, roaming, exit node, disguised traffic, padding, the split CA, line tests, AF_XDP, the dashboard and the everyday tools" /></a>
+  <br/><sub>The whole tour, from recordings of real runs, a little sped up. Click for the <a href="assets/yip-tour.mp4">video</a>; the clips at full length are under <a href="#see-it-run">See It Run</a>.</sub>
 </p>
 
 </div>
@@ -22,11 +27,11 @@
 
 ## What is yip?
 
-Standard VPNs collapse the moment a physical link drops packets. WireGuard delivers exceptional throughput on clean fiber, but on lossy Wi-Fi, cellular networks, or congested trans-oceanic routes, a few percent of packet loss forces TCP into backoff. In this repo's WAN runs (AWS us-east-1 to us-west-2, ~55 ms RTT, median of 24 runs), WireGuard's single TCP stream fell from 407.9 Mbit/s of goodput at 0% injected loss to 2.25 Mbit/s at 1%.
+Standard VPNs collapse the moment a physical link drops packets. WireGuard delivers exceptional throughput on clean fiber, but on lossy Wi-Fi, cellular networks, or congested trans-oceanic routes, a few percent of packet loss forces TCP into backoff. In this repo's 0.3.0 WAN run (AWS us-east-1 to us-west-2, ~55 ms RTT), WireGuard's single TCP stream fell from 1,243 Mbit/s at 0% injected loss to 2.4 Mbit/s at 1%. yip's went from 2,225 to 1,733.
 
-**yip fixes this at the root.** It is a high-performance peer-to-peer mesh VPN in Rust that bakes Reed-Solomon forward error correction (FEC) directly into the datapath. Missing packets are reconstructed from parity in-flight, so most drops never reach the kernel TCP stack.
+**yip fixes this at the root.** It is a high-performance peer-to-peer mesh VPN in Rust that bakes Reed-Solomon forward error correction (FEC) directly into the datapath. Missing packets are reconstructed from parity in-flight, and a repaired drop never reaches the TCP connections inside the tunnel.
 
-Under the hood, yip pairs proactive loss recovery with a **multi-core sharded data plane** (with an opt-in AF_XDP data path, `driver=xdp`), post-quantum **ML-KEM-768 handshakes** (with ML-KEM-1024 and ML-KEM-512 support), an online ***t*-of-*n* Decentralized Threshold CA** (RFC 9591 FROST), and **Chrome-like TLS mimicry** (the REALITY relay dial's ClientHello matches Chrome's JA4) for networks that block unknown protocols.
+Under the hood, yip pairs proactive loss recovery with a **threaded data plane** (one loop for mesh, relay and obfuscated nodes; opt-in: several worker shards with `shards=N`, and an AF_XDP data path with `driver=xdp`), post-quantum **ML-KEM-768 handshakes** (with ML-KEM-1024 and ML-KEM-512 support), an online ***t*-of-*n* Decentralized Threshold CA** (RFC 9591 FROST), and **Chrome-like TLS mimicry** (the REALITY relay dial's ClientHello matches Chrome's JA4) for networks that block unknown protocols.
 
 > [!TIP]
 > **Decentralized Threshold CA Hero Feature**:
@@ -60,7 +65,7 @@ The open internet is not a clean datacenter cross-connect. On cellular data, sat
 
 $$T \le \frac{MSS}{RTT} \times \frac{C}{\sqrt{p}}$$
 
-Because throughput is inversely proportional to the square root of loss probability ($p$), loss caps TCP far below the link's capacity. In the WAN runs above, WireGuard's single stream fell to a median 1.2 Mbit/s at 3% injected loss and 0.5 Mbit/s at 10%.
+Because throughput is inversely proportional to the square root of loss probability ($p$), loss caps TCP far below the link's capacity. In the WAN run above, WireGuard's single stream fell to 1.1 Mbit/s at 3% injected loss and 0.5 Mbit/s at 10%.
 
 **yip's answer is proactive in-flight repair.** Instead of waiting for timeout expirations and reactive retransmissions, yip computes Cauchy Reed-Solomon erasure coding over Galois Field $GF(2^8)$ directly in the datapath. For every block of packets, yip generates parity symbols in-flight. In the `fec_reassemble` microbenchmark, repairing one lost packet of a 3-packet block takes about 630 ns, with no heap allocation ([05. Benchmarks](docs/05-benchmarking-and-performance.md)).
 
@@ -72,16 +77,179 @@ yip is engineered as a modern, direct successor to WireGuard for Linux and Andro
 
 | Capability | Linux Kernel WireGuard | yip | Why It Matters |
 | :--- | :--- | :--- | :--- |
-| **Point-to-Point Simplicity** | 5-line static `wg0.conf` | 5-line static `yipd.conf` (Mode 1) | Drop-in operational parity; no complex CA or mesh required for simple tunnels |
-| **Clean-Path Throughput** | 401 Mbit/s TCP, 1 stream (WAN median); netns figure pending: re-run with committed output | 214.9 Mbit/s TCP, 1 stream (WAN median); netns figure pending: re-run with committed output | yip is slower than in-kernel WireGuard on clean paths; it spends the CPU on userspace crypto and FEC |
-| **Lossy Links (1%–10% Loss)** | 2.25 Mbit/s at 1%, 0.8 at 5%, 0.5 at 10% (WAN medians) | 128 Mbit/s at 1%, 68.7 at 5%, 41.8 at 10% (WAN medians; runs ranged widely) | Proactive Cauchy RS-FEC repairs most drops before TCP sees them |
+| **Point-to-Point Simplicity** | Short static `wg0.conf` | Short static `yipd.conf` (Mode 1) | No CA or mesh required for simple tunnels |
+| **Clean-Path Throughput** | 1.51 Gbit/s TCP, 1 stream (WAN); 2.45 Gbit/s, 4 streams on one computer | 2.25 Gbit/s TCP, 1 stream (WAN); 3.66 Gbit/s, 4 streams on one computer | yip was faster in both tests, and uses more CPU for it (23% of the sender against 5% in the WAN run) |
+| **Lossy Links (1%–10% Loss)** | 2.4 Mbit/s at 1%, 0.7 at 5%, 0.5 at 10% (WAN) | 1,733 Mbit/s at 1%, 586 at 5%, 651 at 10% (WAN) | Cauchy RS-FEC and fast retransmission repair drops before TCP sees them |
 | **Post-Quantum Cryptography** | Vulnerable (Classical Curve25519) | NIST FIPS 203 ML-KEM-768/1024/512 Hybrid | Immune to store-now-decrypt-later attacks against Curve25519 |
-| **Censorship & DPI Resistance** | None (Trivially fingerprinted & filtered) | 4 Anti-DPI Modes (TLS mimicry, QUIC, Obf, Blind Relays) | Tested against 4 DPI engines with stock rules; no external wrappers needed |
+| **Censorship & DPI Resistance** | None (Trivially fingerprinted & filtered) | 4 Anti-DPI Modes (TLS mimicry, QUIC, Obf, Blind Relays) | Tested against 5 DPI engines with stock rules; no external wrappers needed |
 | **NAT Traversal & Roaming** | Roaming only (Requires open ports) | Hole-punching through a `yip-rendezvous` server, blind relay fallback, authenticated roaming | Reaches peers behind NAT, falling back to a relay when punching fails |
 | **Zero-Trust Mesh & Certificate Renewal** | None (Static keys manually distributed) | Optional decentralized *t*-of-*n* threshold CA with automated renewal | Scales from 2 nodes to enterprise meshes without single point of failure |
 
 > [!NOTE]
-> **Platform Scope**: `yip` currently provides production-grade daemons for Linux infrastructure (servers, routers, edge gateways) and Android mobile (`yip-client`). Native graphical desktop clients for macOS and Windows are in active development. If migrating from existing WireGuard setups on Linux, see the [WireGuard Migration Guide](docs/migrating-from-wireguard.md).
+> **Platform Scope**: The `yipd` daemon runs on Linux (servers, routers, edge gateways, containers). Desktop and mobile apps are in development in [`yip-client`](https://github.com/femboyisp/yip-client); macOS and Windows support for `yipd` itself is on the [roadmap](ROADMAP.md). If migrating from existing WireGuard setups on Linux, see the [WireGuard Migration Guide](docs/migrating-from-wireguard.md).
+
+---
+
+## See It Run
+
+Every clip is a recording of a real run of 0.3.0: the commands do what they show, and each figure is from that one run. Repeated runs are under [benchmarks](#performance--benchmark-highlights). `scripts/record-demos.sh` records them all and `scripts/make-tour.py` makes the tour above; the first two need two real servers, the rest run on one Linux machine.
+
+**Virginia to Tokyo over the public internet, with 2% loss added:** one TCP stream without yip, then with it. Before that, a bit error rate test of the path.
+
+<p align="center">
+  <img src="assets/demo-wan.gif" width="100%" alt="ping, yipctl bert, iperf3 without and with yip between two servers in Virginia and Tokyo" />
+</p>
+
+### Speed and links
+
+<details>
+<summary><b>AF_XDP on a real network card</b></summary>
+
+The experimental `driver=xdp`, Tokyo to Virginia, in copy mode.
+
+<p align="center">
+  <img src="assets/demo-xdp.gif" width="100%" alt="iperf3 and yipctl xdp status with driver=xdp" />
+</p>
+
+</details>
+
+<details>
+<summary><b>Plain TCP, WireGuard and yip on a bad link</b></summary>
+
+5% loss each way, 100 ms round trip. Run it yourself: `sudo ./scripts/demo-loss.sh`.
+
+<p align="center">
+  <img src="assets/demo-loss.gif" width="70%" alt="goodput of plain TCP, WireGuard and yip over a link with 5% loss" />
+</p>
+
+</details>
+
+<details>
+<summary><b>Bit error rate test (BERT)</b></summary>
+
+Tells a link that damages bits from one that drops packets.
+
+<p align="center">
+  <img src="assets/demo-bert.gif" width="100%" alt="yipctl bert on a clean link, one that flips bits and one that drops packets" />
+</p>
+
+</details>
+
+<details>
+<summary><b>Changing networks</b></summary>
+
+A phone goes from Wi-Fi to mobile data in the middle of a ping.
+
+<p align="center">
+  <img src="assets/demo-roam.gif" width="100%" alt="a ping that continues while the phone changes networks" />
+</p>
+
+</details>
+
+### Getting connected
+
+<details>
+<summary><b>Join a mesh with one ticket</b></summary>
+
+`yip-ctrl` hands out a ticket; the laptop gets an address and knows its peers.
+
+<p align="center">
+  <img src="assets/demo-join.gif" width="100%" alt="a laptop joins a mesh with a yip-ctrl ticket" />
+</p>
+
+</details>
+
+<details>
+<summary><b>Through two NATs, no port forwarded</b></summary>
+
+The relay introduces the two; the traffic goes direct.
+
+<p align="center">
+  <img src="assets/demo-nat.gif" width="100%" alt="yipctl nat, trace and peers between two nodes behind NAT routers" />
+</p>
+
+</details>
+
+<details>
+<summary><b>Exit node</b></summary>
+
+All traffic leaves through home. The laptop's own routes stay as they are.
+
+<p align="center">
+  <img src="assets/demo-exit.gif" width="100%" alt="the visible address changes when all traffic goes through another node" />
+</p>
+
+</details>
+
+### Privacy and keys
+
+<details>
+<summary><b>What an inspector sees</b></summary>
+
+The same ping over WireGuard and three yip transports, named by Wireshark. More engines run in CI; none of this proves the traffic cannot be told apart.
+
+<p align="center">
+  <img src="assets/demo-hide.gif" width="70%" alt="Wireshark's name for WireGuard and for yip with obf_psk, quic and tls" />
+</p>
+
+</details>
+
+<details>
+<summary><b>Hiding packet sizes</b></summary>
+
+Padding and decoys (`yipctl daita`): what is left of four sizes of ping.
+
+<p align="center">
+  <img src="assets/demo-pad.gif" width="100%" alt="sizes of packets on the wire without and with padding" />
+</p>
+
+</details>
+
+<details>
+<summary><b>FEC and post-quantum keys</b></summary>
+
+What was repaired on a lossy link, the session's ML-KEM keys, and a change of keys on demand.
+
+<p align="center">
+  <img src="assets/demo-keys.gif" width="100%" alt="yipctl fec status, crypto status and crypto rekey" />
+</p>
+
+</details>
+
+<details>
+<summary><b>A certificate authority split in three</b></summary>
+
+Any two of three signers issue a certificate; here one is down.
+
+<p align="center">
+  <img src="assets/demo-ca.gif" width="100%" alt="yip-ca dealer-gen, and a certificate issued with one of three signers down" />
+</p>
+
+</details>
+
+### Day to day
+
+<details>
+<summary><b>Live dashboard</b></summary>
+
+`yipctl status` and `yipctl top` on a node with three peers, two of them behind lossy links.
+
+<p align="center">
+  <img src="assets/yipctl-top.gif" width="100%" alt="yipctl status and yipctl top" />
+</p>
+
+</details>
+
+<details>
+<summary><b>Map, routes, names, invitations</b></summary>
+
+`yipctl topology`, `routes`, `dns lookup`, `peers`, and a ticket as a QR code.
+
+<p align="center">
+  <img src="assets/demo-tools.gif" width="100%" alt="yipctl topology, routes, dns lookup, peers and ticket create" />
+</p>
+
+</details>
 
 ---
 
@@ -90,10 +258,10 @@ yip is engineered as a modern, direct successor to WireGuard for Linux and Andro
 Set up an encrypted, forward-error-corrected tunnel with post-quantum hybrid key exchange between two Linux nodes:
 
 ```bash
-# 1. Install binaries
-cargo install yipd yip-ca yip-ctrl
-# Or automated installer: curl -fsSL https://raw.githubusercontent.com/femboyisp/yip/main/install.sh | sh
-# Or pre-compiled binary: cargo binstall yipd yip-ca yip-ctrl
+# 1. Install the release binaries, yipctl and the yipd service
+curl -fsSL https://raw.githubusercontent.com/femboyisp/yip/main/install.sh | sh
+# Or a package for your distribution: docs/01-getting-started.md
+# Or the binaries only (no service, no yipctl link): cargo install yipd yip-ca yip-ctrl
 
 # 2. Generate identity keypair (prints private=, public=, local_pq_seed=, and pq_public=)
 #    and print the self-certifying overlay IPv6 address
@@ -104,22 +272,19 @@ yipd --addr $(grep '^public=' /etc/yip/node.key | cut -d= -f2)
 
 # 3. Install configuration (/etc/yip/yipd.conf)
 # yip defaults to NIST FIPS 203 ML-KEM-768 hybrid key exchange (kem=mlkem768).
-# Turnkey reference configs are in examples/point-to-point/ (yipd-host-a.conf / yipd-host-b.conf).
+# Reference configs are in examples/point-to-point/: yipd-host-a.conf here, yipd-host-b.conf on the other host.
 # Replace local_private, local_public, local_pq_seed, and each [peer]'s public_key,
 # pq_public_key (from the peer's `pq_public=` line), and endpoint with your hosts' values.
-sudo cp examples/point-to-point/yipd-host-a.conf /etc/yip/yipd.conf
+sudo curl -fsSLo /etc/yip/yipd.conf https://raw.githubusercontent.com/femboyisp/yip/main/examples/point-to-point/yipd-host-a.conf
 sudo chmod 0600 /etc/yip/yipd.conf
 
 # 4. Start the daemon (systemd service or direct configuration file invocation)
 sudo systemctl start yipd
 # Or run manually in foreground: sudo yipd /etc/yip/yipd.conf
 
-# 5. Bring up the TUN interface with your overlay IPv6 address (on both hosts)
-sudo ip link set yip0 up
-sudo ip -6 addr add <this-host-overlay-ip>/64 dev yip0
-
-# 6. Verify telemetry, post-quantum session status, and ping overlay peer
-yipctl status
+# 5. Check the session and ping the peer. yipd has brought yip0 up, given it this
+#    host's overlay address and added a route to the peer's (both from `yipd --addr`)
+sudo yipctl status
 ping -6 <peer-overlay-ip>
 ```
 
@@ -196,6 +361,7 @@ Eliminates single-point-of-compromise root keys. Online signers jointly issue an
 # /etc/yip/yipd.conf (Enrolled Node with Automated Renewal)
 local_private       = 2f2b5880cc15f29f826e876f5396c6f418e2366b73b415c5441f152b23c0334d
 local_public        = 4cbc48cf095389d829abf3c7d78747ca35c96483375bd73860b2ebba94c99d50
+local_pq_seed       = <128-hex-char local_pq_seed= from this node's yipd --genkey>
 kem                 = mlkem768
 listen              = 0.0.0.0:443
 device              = yip0
@@ -289,9 +455,9 @@ flowchart TD
 ```
 
 ### 3. Kernel-Bypass Performance
-- **AF_XDP (XSK), opt-in and experimental (#531)**: `driver=xdp` carries tunnel datagrams through AF_XDP rings, one socket per RX queue, with an XDP program that takes only datagrams for the listen address and port. In copy mode it is expected to be slower than the kernel socket; see [docs/02-configuration.md](docs/02-configuration.md#af_xdp-data-path-driverxdp).
+- **AF_XDP (XSK), opt-in and experimental (#531)**: `driver=xdp` carries tunnel datagrams through AF_XDP rings, one socket per RX queue, with an XDP program that takes only datagrams for the listen address and port. In copy mode it was 6–12% slower on EC2 than the kernel socket with the NIC's default queues and MTU; see [docs/02-configuration.md](docs/02-configuration.md#af_xdp-data-path-driverxdp).
 - **Asynchronous `io_uring`**: An `io_uring` driver (single shard; single-shot `recvmsg` receives, not multishot) as an alternative to the default `epoll` loop.
-- **Multi-Queue TUN Sharding & Outbound Crypto Pool**: `IFF_MULTI_QUEUE` worker isolation maps packet flows to dedicated CPU cores. An opt-in outbound crypto pool (`crypto_workers=N`, default 0, forced to 0 with more than one shard) spreads ChaCha20-Poly1305 sealing of one peer's traffic over worker threads in order; received packets are opened inline.
+- **Multi-Queue TUN Sharding (opt-in) & Outbound Crypto Pool**: with `shards=N`, `IFF_MULTI_QUEUE` worker isolation maps packet flows to dedicated CPU cores. The default is one shard, because a connection can run far slower with several on a lossy path ("yip (4 shards)" in the table below). An opt-in outbound crypto pool (`crypto_workers=N`, default 0, forced to 0 with more than one shard) spreads ChaCha20-Poly1305 sealing of one peer's traffic over worker threads in order; received packets are opened inline.
 - **Vectorized Socket I/O**: Batched `recvmmsg` and `sendmmsg` (tunable 32/64/128-packet bursts) with `UDP_SEGMENT` Generic Segmentation Offload (GSO) optimize standard POSIX network paths.
 - **Flat Open-Addressing Tables**: Replaces dynamic pointer maps with bounded flat slot tables using SplitMix64 fast hashing and backward-shift deletion with zero tombstones.
 
@@ -307,7 +473,16 @@ flowchart TD
 - **`tls` Emulation**: A real BoringSSL TLS 1.3 session with GREASE and a Chrome-like ALPN and group list. In CI, nDPI classifies it as TLS with the configured SNI and no VPN, obfuscation or entropy risk; its JA3/JA4 is printed but not compared with a browser. The REALITY relay dial uses a separate hand-built Chrome 150 ClientHello (`yip-utls`) whose JA4 matches a Chrome capture; its extension order is shuffled per connection, so its JA3 varies.
 - **`relay` (REALITY)**: Advanced certificate borrowing and transparent TCP splicing forward unauthorized probes to authentic upstream target servers.
 - **DAITA Cover Defense**: Discrete packet-length bucketing and randomized decoy traffic defeat statistical packet-size analysis and website fingerprinting.
-- **DPI Oracle**: CI runs nDPI (pinned commit, stock rules): raw obfuscated traffic (`obf_psk` set) must be Unknown, and `transport=quic` must classify as QUIC. CI also runs `bin/yipd/tests/run-multi-dpi-oracle.sh` (nDPI, tshark, Suricata, Zeek, and Snort 3) over the four modes. Accepted risk: raw obfuscated traffic trips nDPI's Suspicious Entropy risk, which CI does not gate.
+- **DPI Oracle**: CI captures real yip traffic in each mode and gives it to five inspection engines with their stock rules (`bin/yipd/tests/run-multi-dpi-oracle.sh`). A failed or skipped engine fails the job. Verdicts of [a run on main](https://github.com/femboyisp/yip/actions/runs/52164422305) (commit `27d8171`):
+
+  | Mode | nDPI | tshark | Suricata | Zeek | Snort 3 |
+  | :--- | :--- | :--- | :--- | :--- | :--- |
+  | `obf_psk` | Unknown | Data/UDP | 0 alerts | 0 notices | 0 alerts |
+  | `transport=quic` | QUIC | quic | 0 alerts | 0 notices, quic | 0 alerts |
+  | `transport=tls` | TLS + SNI | tls + SNI | 0 alerts, tls | 0 notices, ssl | 0 alerts, ssl |
+  | relay over TLS | TLS | tls + SNI | 0 alerts | 0 notices, ssl | 0 alerts, ssl |
+
+  Short captures and open-source engines: this is not a test against commercial or state equipment. Accepted risk: `obf_psk` traffic trips nDPI's Suspicious Entropy risk, which CI does not gate.
 
 ### 6. NAT Traversal & Blind Relays
 - **UDP Hole-Punching**: A `yip-rendezvous` server reports each peer's observed address to the other, and both send handshakes there; mesh members also learn their public address from peers (#527). There is no STUN client: yipd classifies its NAT against its relay with the relay's own probes (`yipctl nat`, #568). Port prediction helps only when the other side is behind a cone NAT that filters by port; two symmetric NATs use the relay.
@@ -319,21 +494,22 @@ flowchart TD
 
 ## Performance & Benchmark Highlights
 
-Every figure here comes from raw output committed under [`crates/yip-bench`](crates/yip-bench/RESULTS.md), produced by a committed harness. The WAN runs are two AWS EC2 `t3.small` hosts, `us-east-1` to `us-west-2` (~55 ms base RTT); figures are the median (and range) of the 24 committed runs, which span several commits.
+Every figure here comes from raw output committed under [`crates/yip-bench`](crates/yip-bench/RESULTS.md), produced by a committed harness. The WAN figures are from the 0.3.0 run: 17 set-ups, one at a time, between two AWS EC2 `c7i.2xlarge` hosts, `us-east-1` to `us-west-2` (~55 ms base RTT). Each TCP figure is the median of 3 connections, with the range in brackets. It is one run on one pair of servers.
 
 <p align="center">
-  <img src="assets/bench-throughput-loss.svg" width="49%" alt="TCP goodput under injected packet loss, median and range of the WAN runs" />
-  <img src="assets/bench-fec-recovery.svg" width="49%" alt="Effective packet loss under injected loss, median and range of the WAN runs" />
+  <img src="assets/bench-throughput-loss.svg" width="49%" alt="TCP goodput under injected packet loss for every tunnel in the 0.3.0 WAN run" />
+  <img src="assets/bench-fec-recovery.svg" width="49%" alt="Packet loss seen inside each tunnel under injected loss in the 0.3.0 WAN run" />
 </p>
 
-- **Under loss, yip keeps TCP moving where WireGuard and OpenVPN collapse**: at 5% injected loss, yip's single TCP stream had a median 68.65 Mbit/s (12.4 to 348.1 across runs) against WireGuard's 0.8 (0.7 to 1.2); at 10%, 41.8 Mbit/s (5.2 to 200.1) against 0.5 (0.4 to 0.6).
-- **Effective loss**: at 10% injected loss, ping loss through yip had a median of 1% (0 to 4%), against 11% (5 to 14%) through WireGuard.
-- **Clean paths cost throughput**: with no loss, yip's single stream had a median 214.9 Mbit/s against WireGuard's 401.15 Mbit/s on the same hosts. The local netns comparison (`run-netns-wireguard-comp.sh`) is pending: re-run with committed output: its RESULTS.md table was typed in from one run with no raw file.
-- **The runs vary a lot**: yip's goodput at 5% loss ranged from 12.4 to 348.1 Mbit/s across the 24 runs, so read single figures with care. Raw data: `crates/yip-bench/wan/results/*/wan.csv`; summary: `crates/yip-bench/wan/results/summary.csv` (`reduce_runs.py`).
+- **Under loss, yip keeps TCP moving where every other tunnel collapses**: at 1% loss in both directions, yip's single TCP stream ran at 1,733 Mbit/s (1,205 to 1,824) and no other tunnel passed 3. At 5% it was 586 Mbit/s (458 to 928) against WireGuard's 0.7, and at 10%, 651 (190 to 687) against 0.5. With 5% loss in bursts of 4 packets, 1,073 against 0.9.
+- **Effective loss**: at 10% injected loss, 1% of pings through yip were lost, against 19% through WireGuard.
+- **With no loss, yip was faster than WireGuard, but not the fastest**: one stream reached 2,250 Mbit/s through yip and 1,513 through WireGuard. Tailscale (4,214), AmneziaWG (3,898) and wireguard-go (2,639) were faster than yip. With almost no delay between two network namespaces on one computer, 4 streams reached a median 3.66 Gbit/s through yip (2.26 to 4.65) and 2.45 through WireGuard (2.38 to 2.53): [raw output](crates/yip-bench/results/netns-wireguard/README.md).
+- **What it costs**: at 5% loss yip sent 1.82 bytes for each byte delivered (WireGuard 1.22), and 1.31 with no loss.
+- **Older runs were much slower**: 24 runs of earlier versions on small `t3.small` servers had a median 214.9 Mbit/s for yip and 401.15 for WireGuard with no loss, and 68.65 against 0.8 at 5% loss. They used another way of dropping packets, so the two sets can't be compared directly. All raw data: `crates/yip-bench/wan/results/*/wan.csv`.
 
 ### Data Plane Drivers: You Do Not Need AF_XDP
 
-`yip` does not need `AF_XDP`, root eBPF or special NIC drivers. The default driver uses standard Linux sockets (`epoll` with GSO/GRO). `AF_XDP` is an optional, experimental data path (`driver=xdp`, #537), and in copy mode it is expected to be slower than the kernel socket:
+`yip` does not need `AF_XDP`, root eBPF or special NIC drivers. The default driver uses standard Linux sockets (`epoll` with GSO/GRO). `AF_XDP` is an optional, experimental data path (`driver=xdp`, #537), and in copy mode it was 6–12% slower on EC2 than the kernel socket with the NIC's default queues and MTU:
 
 | Driver | Technology | Kernel / Platform Support | Privileges Required |
 | :--- | :--- | :--- | :--- |
@@ -341,38 +517,58 @@ Every figure here comes from raw output committed under [`crates/yip-bench`](cra
 | **`io_uring`** | **`io_uring` (single shard, single-shot receives)** | Linux with `io_uring` | `CAP_NET_ADMIN` |
 | **Opt-in (#537)** | **`AF_XDP`** (`driver=xdp`) | Linux; copy mode on drivers without zero-copy | Root / `CAP_NET_ADMIN` and eBPF |
 
-No multi-core throughput figure is published for these drivers yet (#561).
+<p align="center">
+  <img src="assets/bench-scaling.svg" width="80%" alt="TCP throughput of yip's threaded, sharded and AF_XDP data paths by worker threads, with kernel WireGuard for comparison" />
+</p>
+
+Between two large servers in one data centre (EC2 `c6in.16xlarge`, 32 TCP streams, no loss), yip's default threaded data path reached 7.17 Gbit/s and kernel WireGuard 5.01. More than two worker threads did not help, and AF_XDP was slower than the default. [Raw data and method](crates/yip-bench/results/scale/README.md).
 
 ### Comparison With Other Tunnels
 
-Pending: measured in the 0.3.0 WAN run (17 contenders)
+<p align="center">
+  <img src="assets/bench-clean-matrix.svg" width="80%" alt="TCP throughput of every tunnel with no injected loss, one and four streams" />
+</p>
 
-The WAN runs so far measured yip, WireGuard (kernel) and OpenVPN against a no-tunnel baseline:
+The 0.3.0 WAN run measured yip in five set-ups, 11 other tunnels, and the path with no tunnel. No TCP run through OpenZiti finished under loss.
 
 <details>
-<summary><b>Click to expand multi-region cloud WAN netem benchmark data (AWS us-east-1 to us-west-2)</b></summary>
+<summary><b>Click to expand the full table (AWS us-east-1 to us-west-2)</b></summary>
 
 <!-- BENCHMARK-TABLE-START -->
 
-<!-- generated by crates/yip-bench/wan/collect.sh from results/summary.csv -->
-*`EC2 us-east-1 (t3.small)` to `EC2 us-west-2 (t3.small)`. Median (min-max) of 24 runs, the latest at commit `882b61a`. TCP is one iperf3 stream; loss is `tc netem` on the outer path.*
+<!-- generated by crates/yip-bench/wan/collect.sh; full results in crates/yip-bench/RESULTS.md -->
+*EC2 us-east-1 (c7i.2xlarge) ↔ EC2 us-west-2 (c7i.2xlarge), 54.925 ms RTT, measured 2026-12-28 at yip `fc0fee1`.*
 
-| tunnel | TCP clean (Mbit/s) | TCP at 0% loss (Mbit/s) | TCP at 1% loss (Mbit/s) | TCP at 3% loss (Mbit/s) | TCP at 5% loss (Mbit/s) | TCP at 10% loss (Mbit/s) | Effective loss at 10% injected |
-| :--- | --: | --: | --: | --: | --: | --: | --: |
-| `baseline` | 362.3 (216.3-428.3) | 362 (153.1-497.9) | 3.75 (2.7-36.4) | 1.8 (1.6-3.7) | 1.3 (0.8-1.6) | 0.7 (0.4-1) | 11% (3-17) |
-| `yip` | 214.9 (92.3-312.9) | 189.6 (65.1-412) | 128.05 (11.3-349.3) | 124.2 (11.6-372.3) | 68.65 (12.4-348.1) | 41.8 (5.2-200.1) | 1% (0-4) |
-| `wireguard` | 401.15 (311.9-453.1) | 407.9 (258.5-455.6) | 2.25 (1.6-3.5) | 1.2 (0.9-1.6) | 0.8 (0.7-1.2) | 0.5 (0.4-0.6) | 11% (5-14) |
-| `openvpn` | 25.4 (16.6-42.7) | 22.45 (16.9-40.9) | 2.65 (1.9-3.8) | 1.2 (0.8-1.9) | 0.85 (0.7-1.3) | 0.5 (0.4-0.7) | 10% (3-21) |
+| tunnel | TCP 1 stream | TCP 4 streams | TCP @1% random loss (both directions) | TCP @5% random loss (both directions) | TCP @5% burst loss (both directions) | wire bytes per delivered byte @5% random (both directions) |
+|---|--:|--:|--:|--:|--:|--:|
+| yip | 2249.5 Mbit/s (2166.5–2269.9) | 2857.2 Mbit/s (1933.8–2905.6) | 1733.29 (1205.01–1823.81) | 585.60 (457.68–927.91) | 1073.13 (961.50–1128.30) | 1.816 |
+| yip (4 shards) | 3115.3 Mbit/s (2031.5–3381.8) | 2933.5 Mbit/s (2854.0–3185.3) | 76.86 (21.91–1102.39) | 64.17 (4.93–444.91) | 380.08 (287.89–477.19) | 1.584 |
+| yip (obfuscated) | 1016.1 Mbit/s (1012.1–1032.5) | 1085.1 Mbit/s (1009.1–1096.5) | 791.63 (787.55–867.62) | 391.88 (357.24–411.01) | 412.30 (383.31–420.58) | 2.049 |
+| yip (QUIC transport) | 877.3 Mbit/s (875.0–981.8) | 1102.0 Mbit/s (1032.3–1106.1) | 727.11 (702.07–740.55) | 352.00 (303.53–518.45) | 308.82 (36.61–561.64) | 2.094 |
+| yip (io_uring) | 1530.8 Mbit/s (1472.8–1696.6) | 1899.6 Mbit/s (1827.8–1902.2) | 1104.77 (1027.39–1172.49) | 623.51 (474.23–812.23) | 848.66 (576.49–904.29) | 1.814 |
+| WireGuard (kernel) | 1513.1 Mbit/s (1423.8–1611.8) | 768.0 Mbit/s (446.8–1285.5) | 2.43 (2.26–2.52) | 0.70 (0.61–1.04) | 0.87 (0.43–1.13) | 1.222 |
+| wireguard-go | 2639.4 Mbit/s (2243.2–3294.0) | 3196.3 Mbit/s (2507.0–4303.5) | 1.91 (1.83–2.26) | 0.78 (0.61–1.04) | 0.78 (0.40–1.65) | 1.158 |
+| AmneziaWG | 3897.6 Mbit/s (3679.4–3914.6) | 4293.6 Mbit/s (4185.9–4354.5) | 2.17 (2.09–3.39) | 0.70 (0.52–1.04) | 0.96 (0.52–0.96) | 1.156 |
+| Tailscale | 4214.3 Mbit/s (3667.4–4268.4) | 3491.5 Mbit/s (3371.6–3617.1) | 2.09 (1.91–3.04) | 0.61 (0.52–0.70) | 1.39 (0.61–4.69) | 1.236 |
+| NetBird | 979.9 Mbit/s (614.0–1228.8) | 375.2 Mbit/s (258.7–391.6) | 2.00 (1.91–2.09) | 0.61 (0.60–0.87) | 1.65 (1.22–1.74) | 1.264 |
+| Nebula | 692.7 Mbit/s (642.6–831.6) | 801.3 Mbit/s (658.5–827.2) | 2.00 (1.91–2.96) | 0.70 (0.43–0.87) | 0.87 (0.64–0.96) | 1.293 |
+| ZeroTier | 1999.8 Mbit/s (1815.4–2293.6) | 2402.8 Mbit/s (1929.3–2652.8) | 2.52 (2.43–2.78) | 0.96 (0.87–1.30) | 0.70 (0.69–0.87) | 1.222 |
+| n2n | 479.4 Mbit/s (451.7–485.0) | 612.4 Mbit/s (584.2–651.7) | 2.96 (2.09–3.74) | 0.87 (0.70–0.95) | 1.39 (1.13–1.39) | 1.273 |
+| OpenZiti | 246.1 Mbit/s (225.5–706.3) | 939.7 Mbit/s (912.7–957.2) | failed | failed | failed | failed |
+| Netmaker | 815.8 Mbit/s (759.3–872.6) | 400.4 Mbit/s (297.7–692.2) | 2.35 (1.74–3.04) | 0.78 (0.70–0.78) | 0.68 (0.03–1.70) | 1.205 |
+| OpenVPN | 618.8 Mbit/s (589.7–651.1) | 449.8 Mbit/s (331.2–574.6) | 2.70 (2.09–2.78) | 0.61 (0.61–0.70) | 1.22 (0.52–1.57) | 1.281 |
+
+Mbit/s unless marked; each TCP figure is the median of 3 repeats within one run (ranges in RESULTS.md). — = not measured; "void" = the step failed a check of the injected loss; "failed" = no TCP run completed. Loss is injected in both directions on each receiver's ingress, with receive offloads (GRO, LRO) off. *Random loss* drops packets independently, the easiest case for FEC; *burst loss* drops them in runs (Gilbert-Elliott, mean run 4 packets), closer to Wi-Fi, cellular and congested links. FEC's repair data costs bandwidth: the last column is the bytes sent per byte delivered. Full tables: [RESULTS.md](crates/yip-bench/RESULTS.md).
 
 <!-- BENCHMARK-TABLE-END -->
 
 > **Methodology notes:**
-> - **Hosts:** two AWS EC2 `t3.small` instances, `us-east-1` and `us-west-2`, ~55 ms base RTT. Runs span 2026-10-18 to 2026-11-25 and several commits.
-> - **Overlay MTU:** 1380 bytes for every tunnel; the underlay MTU was not recorded.
-> - **Loss injection:** `tc netem` loss on host A's outer egress, filtered to the tunnel's UDP port.
-> - **From the next run on:** the harness drops single packets on each receiver's ingress (an ifb, receive offloads off), in both directions, and checks the injected loss at every step; a step that fails the check is shown as void. Those runs are summarised apart from the runs above, which are not comparable with them. Method: [05. Benchmarks & Performance](docs/05-benchmarking-and-performance.md).
-> - **TCP:** the hosts' default congestion control, one `iperf3` stream.
-> - **Variance:** large. yip's single-stream goodput with no loss ranged from 92.3 to 312.9 Mbit/s across the runs.
+> - **Hosts:** two AWS EC2 `c7i.2xlarge` instances (8 vCPUs), `us-east-1` and `us-west-2`, ~55 ms base RTT, 2026-12-28. The build was commit `fc0fee1` on `main`, before the version number changed to 0.3.0.
+> - **Overlay MTU:** 1380 bytes for the tunnels whose MTU the harness sets; the others keep their own ([versions and MTUs](crates/yip-bench/RESULTS.md)).
+> - **Loss injection:** `tc netem` on each receiver's ingress, in both directions, one packet at a time (receive offloads off). The injected loss was checked at every step. Method: [05. Benchmarks & Performance](docs/05-benchmarking-and-performance.md).
+> - **TCP:** the hosts' default congestion control, 12 s per connection, 3 connections per figure.
+> - **yip (4 shards):** the opt-in `shards=4`, not the default. Its results under loss are poor and vary widely.
+> - **Time limit:** the job hit its 260-minute limit while finishing, after the last measurement had been written. No set-up is missing.
 
 </details>
 
@@ -390,7 +586,7 @@ Full methodology and reproducible test harnesses are documented in [`crates/yip-
 ├───────────────────────────────────────┼───────────────────────────────────────┤
 │ [+] Payload Confidentiality & Integrity│ [-] Physical Peer IP Concealment       │
 │   ChaCha20-Poly1305 with post-quantum │   Peers authenticate directly and     │
-│   hybrid ML-KEM-768 forward secrecy   │   exchange traffic peer-to-peer       │
+│   hybrid X25519 + ML-KEM-768 keys     │   exchange traffic peer-to-peer       │
 ├───────────────────────────────────────┼───────────────────────────────────────┤
 │ [+] Single-Point-of-Failure CA Defense │ [-] Mix-Net Anonymity                  │
 │   t-of-n FROST quorum ensures master  │   yip is not Tor; it does not route   │
@@ -422,7 +618,7 @@ Explore the full documentation curriculum organized by role and interest:
 | [`02. Configuration Reference`](docs/02-configuration.md) | **Operator / Admin** | Comprehensive parameter reference, deployment recipes, and `yipctl` command guide |
 | [`03. Architecture & Internals`](docs/03-architecture.md) | **Developer / Architect** | Control vs data plane, sharded socket I/O (opt-in AF_XDP), Cauchy RS-FEC, and FROST threshold CA |
 | [`04. Security & Threat Model`](docs/04-security-and-threat-model.md) | **Security Reviewer** | Post-quantum hybrid handshake, adversary model, anti-DPI verification, and crypto ledger |
-| [`05. Benchmarks & Performance`](docs/05-benchmarking-and-performance.md) | **Researcher / Tester** | Real-world WAN test data, multi-core scaling charts, loss-recovery mathematical proofs |
+| [`05. Benchmarks & Performance`](docs/05-benchmarking-and-performance.md) | **Researcher / Tester** | Real-world WAN test data, multi-core scaling charts, FEC microbenchmarks |
 | [`06. Troubleshooting Runbook`](docs/06-troubleshooting.md) | **Operator / SRE** | Diagnostic flowcharts, MTU discovery issues, NAT traversal debugging, and telemetry inspection |
 | [`Motivation & Philosophy`](docs/motivation.md) | **Everyone** | Design philosophy, anti-censorship regulatory context, and the problem with traditional VPNs |
 | [`Turnkey Threshold CA Tutorial`](examples/threshold-ca/README.md) | **Operator** | Step-by-step setup of a 2-of-3 threshold CA quorum with systemd units |
@@ -435,7 +631,7 @@ The `yip` workspace publishes a unified facade crate [`yip-mesh`](crates/yip-mes
 
 ```toml
 [dependencies]
-yip-mesh = { version = "0.2", features = ["full"] }
+yip-mesh = { version = "0.3", features = ["full"] }
 ```
 
 ### Modular Feature Flags
@@ -447,7 +643,7 @@ yip-mesh = { version = "0.2", features = ["full"] }
 - **`device`**: TUN/TAP virtual network device abstractions across Linux.
 - **`io`**: High-throughput I/O engines supporting Linux `epoll` and `io_uring` with ring buffer pools.
 - **`rendezvous`**: Rendezvous and relay protocol (node ids, message codec, server state machine) used for hole-punching and relay fallback.
-- **`obf`**: Steganographic wire framing, padding transforms, and timing-jitter obfuscation.
+- **`obf`**: Obfuscation envelope, padding, and timing jitter.
 - **`utls`**: TLS 1.3 browser mimicry and REALITY camouflage transport.
 - **`ca`**: RFC 9591 FROST threshold certificate authority signer and coordinator protocols.
 - **`full`**: Enables all modules above.

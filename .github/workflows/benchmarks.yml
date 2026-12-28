@@ -133,9 +133,9 @@ jobs:
             streams: 8
             shards: "auto"
             cc: "bbr"
-          - name: "multi-shard-auto"
+          - name: "multi-shard-4"
             streams: 1
-            shards: "auto"
+            shards: 4
             cc: "cubic"
     steps:
       - uses: actions/checkout@v4

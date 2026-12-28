@@ -230,6 +230,7 @@ local_public=${pub}
 local_pq_seed=${pqseed}
 listen=${ip}:${PORT}
 device=${TUN_DEV}
+shards=${YIP_TEST_SHARDS:-auto}
 device_kind=tun
 ca_public=${CA_PUB}
 member_sign_private=${signpriv}

@@ -1,0 +1,33 @@
+================================================================================
+================================================================================
+CPU Feature Detection:
+--------------------------------------------------------------------------------
+### 1. Vector Row Multiplication (Payload: 1500 B, Iterations: 50,000)
+| SIMD Tier              | Supported |   Latency (ns) | Throughput (Gbps) | Speedup Factor |
+|------------------------|-----------|----------------|-------------------|----------------|
+| Scalar (Pure-Rust)     | Yes       |      1099.3 ns |        10.92 Gbps |          1.00x |
+| SSSE3 (128-bit)        | Yes       |        96.5 ns |       124.37 Gbps |         11.39x |
+| AVX2 (256-bit)         | Yes       |        61.9 ns |       193.86 Gbps |         17.76x |
+| AVX-512BW (512-bit)    | Yes       |        51.5 ns |       232.87 Gbps |         21.33x |
+| GFNI (Bit-Matrix)      | Yes       |        51.5 ns |       232.84 Gbps |         21.33x |
+| NEON (ARM64)           | No        |              - |                 - |              - |
+| Tiered (mul_add_row)   | Yes       |        50.9 ns |       235.77 Gbps |         21.60x |
+### 2. Systematic Cauchy Reed-Solomon (K=10, M=4) Block Encoding (Payload: 1500 B)
+| SIMD Tier              | Supported | Block Time (µs) | Per-Pkt FEC (ns) | Throughput (Gbps) | Speedup Factor |
+|------------------------|-----------|----------------|------------------|-------------------|----------------|
+| Scalar (Pure-Rust)     | Yes       |       44.49 µs |        3177.7 ns |         2.70 Gbps |          1.00x |
+| SSSE3 (128-bit)        | Yes       |        4.21 µs |         300.4 ns |        28.53 Gbps |         10.58x |
+| AVX2 (256-bit)         | Yes       |        2.77 µs |         198.0 ns |        43.30 Gbps |         16.05x |
+| AVX-512BW (512-bit)    | Yes       |        2.63 µs |         187.6 ns |        45.68 Gbps |         16.94x |
+| GFNI (Bit-Matrix)      | Yes       |        2.66 µs |         189.7 ns |        45.18 Gbps |         16.75x |
+| NEON (ARM64)           | No        |              - |                - |                 - |              - |
+| Tiered (mul_add_row)   | Yes       |        2.68 µs |         191.6 ns |        44.74 Gbps |         16.59x |
+### 3. Production Datapath Multi-Size Scaling (mul_add_row)
+| Packet Size (B) | Scalar (ns/pkt) | SIMD Datapath (ns) | Speedup Ratio | Datapath Throughput |
+|-----------------|-----------------|--------------------|---------------|---------------------|
+|              64 |         49.0 ns |             7.7 ns |         6.33x |          66.07 Gbps |
+|             512 |        373.6 ns |            14.8 ns |        25.21x |         276.41 Gbps |
+|            1280 |        938.3 ns |            42.3 ns |        22.20x |         242.27 Gbps |
+|            1400 |       1022.9 ns |           105.1 ns |         9.74x |         106.60 Gbps |
+|            1500 |       1093.6 ns |            87.5 ns |        12.50x |         137.14 Gbps |
+================================================================================

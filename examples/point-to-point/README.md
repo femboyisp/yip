@@ -71,15 +71,15 @@ sudo systemctl restart yipd
 
 ### Step 3: Configure Overlay IP Addresses
 
+`yipd` brings `yip0` up and gives it the host's self-certifying address (`yipd --addr <public key>`) itself. The `fc00::` addresses below are extra ones.
+
 On Host A:
 ```sh
-sudo ip link set yip0 up
 sudo ip -6 addr add fc00::1/64 dev yip0
 ```
 
 On Host B:
 ```sh
-sudo ip link set yip0 up
 sudo ip -6 addr add fc00::2/64 dev yip0
 ```
 

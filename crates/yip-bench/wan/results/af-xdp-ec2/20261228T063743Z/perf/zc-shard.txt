@@ -1,0 +1,28 @@
+    29.77%  [.] ring_core_0_17_14__chacha20_poly1305_seal_avx2
+    14.22%  [.] <siphasher::sip::Hasher<siphasher::sip::Sip13Rounds> as core::hash::Hasher>::write
+             --13.82%--0xd9393634fd336ea5
+     6.17%  [.] yip_io::af_xdp::frame::build_udp_frame
+     5.28%  [k] rep_movs_alternative
+             --5.26%--simple_copy_to_iter
+                       |--1.95%--0x4d0a1451ae8c0000
+                       |--1.78%--0x4d0a1451ae9a0000
+                       |--0.78%--0x4d0a1451aea20000
+                        --0.76%--0x4d0a1451aeaa0000
+     5.18%  [k] __iowrite64_copy
+     4.13%  [.] yip_io::tun_offload::split_gro
+     3.76%  [.] <yip_transport::retxbuf::RetxBuffer>::put_inner
+     2.73%  [.] <yipd::dataplane::SentLog>::insert
+     1.64%  [.] <yipd::peer_manager::PeerManager>::on_tun_dispatch_into
+     0.98%  [.] <yip_io::af_xdp::path::XdpPath>::send
+     0.93%  [k] ena_xmit_common
+             --0.72%--__napi_poll
+     0.81%  [.] <yip_wire::Codec>::frame_in_place
+     0.76%  [.] 0x0000000000000a09
+                --0.58%--<yip_io::af_xdp::path::XdpPath>::send
+     0.72%  [k] ena_af_xdp_io_poll
+     0.71%  [.] yip_wire::header_mask
+             --0.68%--0xdef0f6644c8700f
+     0.71%  [.] yipd::dataplane::frame_symbols_with_class_into
+     0.60%  [.] <hashbrown::map::HashMap<yip_transport::classify::FlowKey, yip_transport::flow::FlowStat, rustc_hash::FxBuildHasher>>::get_mut::<yip_transport::classify::FlowKey>
+     0.58%  [.] ring::aead::chacha20_poly1305::seal
+     0.53%  [.] yipd::sharding::run_sharded::{closure#8}

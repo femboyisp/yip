@@ -166,6 +166,29 @@ fn ipv6_in_cidr(addr: std::net::Ipv6Addr, net: std::net::Ipv6Addr, prefix: u8) -
     (u128::from(addr) & mask) == (u128::from(net) & mask)
 }
 
+/// The most worker shards a node runs. A peer keeps the replay windows of up to
+/// 8 sending shards apart ([`yip_crypto::SharedReplay`]); with more, two shards
+/// share a window, and the slower one's packets are refused as too old.
+const MAX_SHARDS: usize = 8;
+
+fn too_many_shards(shards: usize) -> bool {
+    shards > MAX_SHARDS
+}
+
+/// What `shards=auto` means, whatever the CPUs and peers. With several shards
+/// a TCP connection through the tunnel can run many times slower on a long or
+/// lossy path than with one, so more than one is only used when asked for.
+pub const AUTO_SHARDS: usize = 1;
+
+/// `shards`, or [`MAX_SHARDS`] with a warning if it is more.
+fn cap_shards(shards: usize) -> usize {
+    if too_many_shards(shards) {
+        eprintln!("yipd: warning: shards={shards} is more than {MAX_SHARDS}; using {MAX_SHARDS}");
+        return MAX_SHARDS;
+    }
+    shards
+}
+
 fn auto_pipeline_workers_for(cpus: usize) -> usize {
     cpus.saturating_sub(4).clamp(1, 4)
 }
@@ -602,7 +625,7 @@ pub struct Config {
     /// to [`DEFAULT_TLS_SNI`] when absent. Ignored for other transports.
     pub tls_sni: String,
     /// Number of worker shards for multi-core throughput scaling (`shards=N` or `threads=N`).
-    /// Defaults to 1 (single-threaded).
+    /// Defaults to [`AUTO_SHARDS`].
     pub shards: usize,
     /// First CPU core worker shards are pinned to (`shard_cpu_offset=N`):
     /// shard `k` runs on core `(N + k) % cores`. Defaults to 0. Lets two
@@ -755,13 +778,17 @@ impl CliOverrides {
         if let Some(addr) = self.metrics_listen {
             config.metrics_listen = Some(addr);
         }
-        if let Some(shards) = self.shards {
+        if let Some(shards) = self.shards.map(cap_shards) {
             config.shards = shards;
             config.shards_set = Some(shards);
         }
         if let Some(workers) = self.crypto_workers {
             config.crypto_workers = workers;
             config.crypto_workers_set = Some(workers);
+        }
+        // As the file's own `shards=N`: several shards seal inline.
+        if config.shards > 1 {
+            config.crypto_workers = 0;
         }
         if let Some(driver) = &self.driver {
             config.driver = Some(driver.clone());
@@ -2389,9 +2416,7 @@ impl Config {
                 "tls_sni" => tls_sni = Some(val.to_owned()),
                 "shards" | "threads" => {
                     if val.eq_ignore_ascii_case("auto") {
-                        // Leave `None` so finalization applies the same rule as
-                        // omitting `shards`: 1 for single-peer configs (enabling
-                        // `pipeline = auto`), `min(CPUs, 8)` for multi-peer/mesh.
+                        // `None`, as if `shards` were left out: `AUTO_SHARDS`.
                         shards = None;
                     } else {
                         let parsed = val.parse::<usize>().map_err(|e| {
@@ -2406,7 +2431,7 @@ impl Config {
                                 "shards must be at least 1",
                             ));
                         }
-                        shards = Some(parsed);
+                        shards = Some(cap_shards(parsed));
                     }
                 }
                 "shard_cpu_offset" => {
@@ -3166,13 +3191,7 @@ impl Config {
             None
         };
 
-        let resolved_shards = shards.unwrap_or_else(|| {
-            if peers.len() > 1 || cert.is_some() {
-                available_cpus().min(8)
-            } else {
-                1
-            }
-        });
+        let resolved_shards = shards.unwrap_or(AUTO_SHARDS);
         let resolved_crypto_workers = if resolved_shards > 1 {
             0
         } else {
@@ -3548,20 +3567,34 @@ mod tests {
         let c2 = Config::parse(&text_threads).unwrap();
         assert_eq!(c2.shards, 8);
 
+        // More than a peer can tell apart is capped, in the file and on the command line.
+        assert!(!too_many_shards(8) && too_many_shards(9));
+        let mut c3 = Config::parse(&format!("{base}shards=16\n")).unwrap();
+        assert_eq!((c3.shards, c3.shards_set), (8, Some(8)));
+        let cli = CliOverrides {
+            shards: Some(9),
+            ..Default::default()
+        };
+        cli.apply_to(&mut c3);
+        assert_eq!((c3.shards, c3.shards_set), (8, Some(8)));
+
         let text_zero = format!("{base}shards=0\n");
         assert!(Config::parse(&text_zero).is_err());
 
         let text_auto = format!("{base}shards=auto\n");
         let c_auto = Config::parse(&text_auto).unwrap();
-        assert!(c_auto.shards >= 1 && c_auto.shards <= 8);
+        assert_eq!((c_auto.shards, c_auto.shards_set), (1, None));
 
         let text_threads_auto = format!("{base}threads=auto\n");
         let c_threads_auto = Config::parse(&text_threads_auto).unwrap();
-        assert!(c_threads_auto.shards >= 1 && c_threads_auto.shards <= 8);
+        assert_eq!(
+            (c_threads_auto.shards, c_threads_auto.shards_set),
+            (1, None)
+        );
     }
 
     #[test]
-    fn multi_peer_defaults_shards_auto_and_zeroes_crypto_workers() {
+    fn shards_auto_is_one_for_any_number_of_peers() {
         let base = "device=yip0\nlisten=0.0.0.0:443\n\
                     local_private=00000000000000000000000000000000000000000000000000000000000000ff\n\
                     local_public=00000000000000000000000000000000000000000000000000000000000000aa\n";
@@ -3577,20 +3610,29 @@ mod tests {
 
         let c_multi = Config::parse(&format!("{base}crypto_workers=2\n{peer1}{peer2}")).unwrap();
         assert_eq!(c_multi.peers.len(), 2);
-        let expected_auto = std::thread::available_parallelism()
-            .map(|p| p.get().min(8))
-            .unwrap_or(1);
-        assert_eq!(c_multi.shards, expected_auto);
-        if c_multi.shards > 1 {
-            assert_eq!(c_multi.crypto_workers, 0);
+        assert_eq!(c_multi.shards, 1);
+        assert_eq!(c_multi.crypto_workers, 2);
+
+        // Several shards seal inline, so asking for them drops the workers.
+        let c_sharded =
+            Config::parse(&format!("{base}crypto_workers=2\nshards=4\n{peer1}{peer2}")).unwrap();
+        assert_eq!((c_sharded.shards, c_sharded.crypto_workers), (4, 0));
+        let mut c_flag = c_multi;
+        CliOverrides::default().apply_to(&mut c_flag);
+        assert_eq!((c_flag.shards, c_flag.crypto_workers), (1, 2));
+        CliOverrides {
+            shards: Some(4),
+            ..Default::default()
         }
+        .apply_to(&mut c_flag);
+        assert_eq!((c_flag.shards, c_flag.crypto_workers), (4, 0));
 
         // Explicit `shards=auto` must match omitted `shards` for both single-peer and multi-peer.
         let c_single_explicit = Config::parse(&format!("{base}shards=auto\n{peer1}")).unwrap();
         assert_eq!(c_single_explicit.shards, 1);
         let c_multi_explicit =
             Config::parse(&format!("{base}shards=auto\n{peer1}{peer2}")).unwrap();
-        assert_eq!(c_multi_explicit.shards, expected_auto);
+        assert_eq!(c_multi_explicit.shards, 1);
     }
 
     #[test]
