@@ -339,7 +339,7 @@ Because reconstruction completes in sub-microsecond time, the repair overhead is
 
 ### Clean Performance & The Real-World Loss Dynamic
 
-With no loss, one TCP stream over the EC2 WAN path of the 0.3.0 run reached 2,250 Mbit/s through yip and 1,513 through kernel WireGuard. Tailscale, AmneziaWG and wireguard-go were faster than yip; with 4 streams between two network namespaces on one computer, the medians of five runs were 3.66 Gbit/s for yip (2.26 to 4.65) and 2.45 for WireGuard. An AF_XDP data path is opt-in (`driver=xdp`, #537); in copy mode it was 6–12% slower than the kernel socket on EC2.
+With no loss, one TCP stream over the EC2 WAN path of the 0.3.0 run reached 2,250 Mbit/s through yip and 1,513 through kernel WireGuard. Tailscale, AmneziaWG and wireguard-go were faster than yip; with 4 streams between two network namespaces on one computer, the medians of five runs were 3.66 Gbit/s for yip (2.26 to 4.65) and 2.45 for WireGuard. An AF_XDP data path is opt-in (`driver=xdp`, #537); in copy mode it was 6–12% slower on EC2 than the kernel socket with the NIC's default queues and MTU.
 
 On cellular data, satellite, crowded Wi-Fi, and cross-continental WAN transit, packet loss is common. Once loss appears, **the gap between WireGuard and yip becomes very large**.
 
@@ -435,7 +435,7 @@ If your goal is contributing to the codebase, extending driver backends, or audi
    - Understand the three driver tiers:
      - Tier 1: Standard POSIX vectorized sockets (`sendmmsg` / `recvmmsg` with GSO/GRO).
      - Tier 2: Linux `io_uring` asynchronous rings (single-shot `recvmsg` receives).
-     - Tier 3 (opt-in, #537): Linux `AF_XDP` (XSK) driver with dedicated UMEM frame rings (`driver=xdp`). In copy mode it was 6–12% slower than the kernel socket on EC2.
+     - Tier 3 (opt-in, #537): Linux `AF_XDP` (XSK) driver with dedicated UMEM frame rings (`driver=xdp`). In copy mode it was 6–12% slower on EC2 than the kernel socket with the NIC's default queues and MTU.
 
 ### Pathway 3: For Network Researchers and Academics
 

@@ -660,7 +660,7 @@ Harness: `sudo ./bin/yipd/tests/run-netns-wireguard-comp.sh ./target/release/yip
 
 Regime F delivers:
 1. **Rateless RLNC (Random Linear Network Coding):** Streaming fountain coding over $GF(2^8)$ with SIMD-accelerated incremental Gaussian elimination and back-substitution.
-2. **Dual-Stack Outer IPv4/IPv6 eBPF Hardware Steering:** Verifier-checked dual-stack packet filter redirecting matched UDP tunnel flows to core-pinned AF_XDP rings via `bpf_redirect_map`. (`driver=xdp`, opt-in since #537, attaches it; in copy mode the AF_XDP path was 6–12% slower than the kernel socket on EC2.)
+2. **Dual-Stack Outer IPv4/IPv6 eBPF Hardware Steering:** Verifier-checked dual-stack packet filter redirecting matched UDP tunnel flows to core-pinned AF_XDP rings via `bpf_redirect_map`. (`driver=xdp`, opt-in since #537, attaches it; in copy mode the AF_XDP path was 6–12% slower on EC2 than the kernel socket with the NIC's default queues and MTU.)
 3. **TUN GSO/GRO Super-Packet Offload:** 64 KB super-packet slicing and coalescing using `virtio_net_hdr` (`TUNSETVNETHDRSZ`): one TUN read or write for up to about 40 packets of 1500 bytes.
 4. **Deterministic Cross-Shard ARQ Loss Recovery Routing:** Automatic routing of `Control::LossFeedback` frames to the originating encoder shard (`shard_for_fec_control`) over lock-free SPSC channels.
 
@@ -925,13 +925,13 @@ Codec and handshake microbenchmarks from the same kind of server: [`results/scal
 
 ## Universal Kernel Compatibility: Demystifying Driver Tiers
 
-`yip` does not require `AF_XDP`. `AF_XDP` is an opt-in Tier 3 data path (`driver=xdp`, #537); in copy mode it was 6–12% slower than the kernel socket on EC2:
+`yip` does not require `AF_XDP`. `AF_XDP` is an opt-in Tier 3 data path (`driver=xdp`, #537); in copy mode it was 6–12% slower on EC2 than the kernel socket with the NIC's default queues and MTU:
 
 | Driver Tier | Implementation | Kernel / Hardware Requirements | Measured Throughput | Privileges Required |
 | :--- | :--- | :--- | :---: | :--- |
 | **Tier 1 (Default)** | **Vectorized `epoll` + GSO/GRO** | Any Linux kernel 5.x+, commodity VPS | See the netns parity and WAN tables | `CAP_NET_ADMIN` (TUN) |
 | **Tier 2** | **`io_uring` Rings** (single-shot `recvmsg`, single-shard) | Linux kernel 6.x+, standard systems | 1.76 Gbit/s (table above) | `CAP_NET_ADMIN` (TUN) |
-| **Tier 3 (Opt-in, #537)** | **`AF_XDP`** | `driver=xdp`, Linux 5.4+; copy mode 6–12% slower than the kernel socket on EC2; zero-copy needs a driver with it (on EC2, Amazon's out-of-tree ENA driver) | 3.4 Gbit/s copy, 3.7 zero-copy (4 streams, 1 shard, EC2) | Requires root / CAP_NET_ADMIN & eBPF |
+| **Tier 3 (Opt-in, #537)** | **`AF_XDP`** | `driver=xdp`, Linux 5.4+; copy mode 6–12% slower on EC2 than the kernel socket with the NIC's default queues and MTU; zero-copy needs a driver with it (on EC2, Amazon's out-of-tree ENA driver) | 3.4 Gbit/s copy, 3.7 zero-copy (4 streams, 1 shard, EC2) | Requires root / CAP_NET_ADMIN & eBPF |
 
 ---
 

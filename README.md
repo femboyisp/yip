@@ -31,7 +31,7 @@ Standard VPNs collapse the moment a physical link drops packets. WireGuard deliv
 
 **yip fixes this at the root.** It is a high-performance peer-to-peer mesh VPN in Rust that bakes Reed-Solomon forward error correction (FEC) directly into the datapath. Missing packets are reconstructed from parity in-flight, and a repaired drop never reaches the TCP connections inside the tunnel.
 
-Under the hood, yip pairs proactive loss recovery with a **multi-core sharded data plane** (with an opt-in AF_XDP data path, `driver=xdp`), post-quantum **ML-KEM-768 handshakes** (with ML-KEM-1024 and ML-KEM-512 support), an online ***t*-of-*n* Decentralized Threshold CA** (RFC 9591 FROST), and **Chrome-like TLS mimicry** (the REALITY relay dial's ClientHello matches Chrome's JA4) for networks that block unknown protocols.
+Under the hood, yip pairs proactive loss recovery with a **threaded data plane** (opt-in: several worker shards with `shards=N`, and an AF_XDP data path with `driver=xdp`), post-quantum **ML-KEM-768 handshakes** (with ML-KEM-1024 and ML-KEM-512 support), an online ***t*-of-*n* Decentralized Threshold CA** (RFC 9591 FROST), and **Chrome-like TLS mimicry** (the REALITY relay dial's ClientHello matches Chrome's JA4) for networks that block unknown protocols.
 
 > [!TIP]
 > **Decentralized Threshold CA Hero Feature**:
@@ -455,9 +455,9 @@ flowchart TD
 ```
 
 ### 3. Kernel-Bypass Performance
-- **AF_XDP (XSK), opt-in and experimental (#531)**: `driver=xdp` carries tunnel datagrams through AF_XDP rings, one socket per RX queue, with an XDP program that takes only datagrams for the listen address and port. In copy mode it was 6–12% slower than the kernel socket on EC2; see [docs/02-configuration.md](docs/02-configuration.md#af_xdp-data-path-driverxdp).
+- **AF_XDP (XSK), opt-in and experimental (#531)**: `driver=xdp` carries tunnel datagrams through AF_XDP rings, one socket per RX queue, with an XDP program that takes only datagrams for the listen address and port. In copy mode it was 6–12% slower on EC2 than the kernel socket with the NIC's default queues and MTU; see [docs/02-configuration.md](docs/02-configuration.md#af_xdp-data-path-driverxdp).
 - **Asynchronous `io_uring`**: An `io_uring` driver (single shard; single-shot `recvmsg` receives, not multishot) as an alternative to the default `epoll` loop.
-- **Multi-Queue TUN Sharding & Outbound Crypto Pool**: `IFF_MULTI_QUEUE` worker isolation maps packet flows to dedicated CPU cores. An opt-in outbound crypto pool (`crypto_workers=N`, default 0, forced to 0 with more than one shard) spreads ChaCha20-Poly1305 sealing of one peer's traffic over worker threads in order; received packets are opened inline.
+- **Multi-Queue TUN Sharding (opt-in) & Outbound Crypto Pool**: with `shards=N`, `IFF_MULTI_QUEUE` worker isolation maps packet flows to dedicated CPU cores. The default is one shard, because a connection can run far slower with several on a lossy path ("yip (4 shards)" in the table below). An opt-in outbound crypto pool (`crypto_workers=N`, default 0, forced to 0 with more than one shard) spreads ChaCha20-Poly1305 sealing of one peer's traffic over worker threads in order; received packets are opened inline.
 - **Vectorized Socket I/O**: Batched `recvmmsg` and `sendmmsg` (tunable 32/64/128-packet bursts) with `UDP_SEGMENT` Generic Segmentation Offload (GSO) optimize standard POSIX network paths.
 - **Flat Open-Addressing Tables**: Replaces dynamic pointer maps with bounded flat slot tables using SplitMix64 fast hashing and backward-shift deletion with zero tombstones.
 
@@ -509,7 +509,7 @@ Every figure here comes from raw output committed under [`crates/yip-bench`](cra
 
 ### Data Plane Drivers: You Do Not Need AF_XDP
 
-`yip` does not need `AF_XDP`, root eBPF or special NIC drivers. The default driver uses standard Linux sockets (`epoll` with GSO/GRO). `AF_XDP` is an optional, experimental data path (`driver=xdp`, #537), and in copy mode it was 6–12% slower than the kernel socket on EC2:
+`yip` does not need `AF_XDP`, root eBPF or special NIC drivers. The default driver uses standard Linux sockets (`epoll` with GSO/GRO). `AF_XDP` is an optional, experimental data path (`driver=xdp`, #537), and in copy mode it was 6–12% slower on EC2 than the kernel socket with the NIC's default queues and MTU:
 
 | Driver | Technology | Kernel / Platform Support | Privileges Required |
 | :--- | :--- | :--- | :--- |
@@ -567,6 +567,7 @@ Mbit/s unless marked; each TCP figure is the median of 3 repeats within one run 
 > - **Overlay MTU:** 1380 bytes for the tunnels whose MTU the harness sets; the others keep their own ([versions and MTUs](crates/yip-bench/RESULTS.md)).
 > - **Loss injection:** `tc netem` on each receiver's ingress, in both directions, one packet at a time (receive offloads off). The injected loss was checked at every step. Method: [05. Benchmarks & Performance](docs/05-benchmarking-and-performance.md).
 > - **TCP:** the hosts' default congestion control, 12 s per connection, 3 connections per figure.
+> - **yip (4 shards):** the opt-in `shards=4`, not the default. Its results under loss are poor and vary widely.
 > - **Time limit:** the job hit its 260-minute limit while finishing, after the last measurement had been written. No set-up is missing.
 
 </details>

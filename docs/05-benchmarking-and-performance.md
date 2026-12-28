@@ -47,7 +47,7 @@ For cryptographic threat modeling and anti-DPI verification, see [04-security-an
 
 > [!IMPORTANT]
 > **Dispel the Myth: yip is NOT an AF_XDP-Only Dataplane**
-> `yip` does not require `AF_XDP`, eBPF or special NICs. The `AF_XDP` data path is opt-in (`driver=xdp`, #537); in copy mode it was 6–12% slower than the kernel socket on EC2. The **Tier 1 Default Driver** uses standard Linux sockets (`epoll` + GSO/GRO + `recvmmsg`/`sendmmsg`). With one TCP stream over the 0.3.0 WAN run's clean path, yip reached 2,250 Mbit/s and WireGuard 1,513. With 4 streams between two network namespaces on one computer, yip had the higher median (Testbed 3).
+> `yip` does not require `AF_XDP`, eBPF or special NICs. The `AF_XDP` data path is opt-in (`driver=xdp`, #537); in copy mode it was 6–12% slower on EC2 than the kernel socket with the NIC's default queues and MTU. The **Tier 1 Default Driver** uses standard Linux sockets (`epoll` + GSO/GRO + `recvmmsg`/`sendmmsg`). With one TCP stream over the 0.3.0 WAN run's clean path, yip reached 2,250 Mbit/s and WireGuard 1,513. With 4 streams between two network namespaces on one computer, yip had the higher median (Testbed 3).
 
 Evaluating a transport-layer overlay tunnel like `yip` requires a fundamentally different mental model than evaluating traditional point-to-point tunnels (such as kernel WireGuard or OpenVPN). Traditional tunnels treat the underlying IP transit network as a reliable, lossless pipe, delegating error recovery entirely to upper-layer protocols (primarily TCP). When transit links degrade, this delegation causes catastrophic performance collapse.
 
@@ -197,13 +197,13 @@ Median, with min–max in brackets, of the 24 committed EC2 runs (AWS `t3.small`
 
 ### Universal Kernel Compatibility: Demystifying Driver Tiers
 
-`yip` does not require `AF_XDP`. `AF_XDP` is an opt-in Tier 3 data path (`driver=xdp`, #537); in copy mode it was 6–12% slower than the kernel socket on EC2:
+`yip` does not require `AF_XDP`. `AF_XDP` is an opt-in Tier 3 data path (`driver=xdp`, #537); in copy mode it was 6–12% slower on EC2 than the kernel socket with the NIC's default queues and MTU:
 
 | Driver Tier | Implementation | Kernel / Hardware Requirements | Measured Throughput | Privileges Required |
 | :--- | :--- | :--- | :---: | :--- |
 | **Tier 1 (Default)** | **Vectorized `epoll` + GSO/GRO** | Any Linux kernel 5.x+, commodity VPS | Up to 7.17 Gbit/s ([below](#throughput-by-worker-threads-ec2)) | `CAP_NET_ADMIN` (TUN) |
 | **Tier 2** | **`io_uring` Rings** (single-shot `recvmsg`, single-shard) | Linux kernel 6.x+, standard systems | 1.76 Gbit/s ([below](#throughput-by-worker-threads-ec2)) | `CAP_NET_ADMIN` (TUN) |
-| **Tier 3 (Opt-in, #537)** | **`AF_XDP`** | `driver=xdp`, Linux 5.4+; copy mode 6–12% slower than the kernel socket on EC2; zero-copy needs a driver with it (on EC2, Amazon's out-of-tree ENA driver) | 3.4 Gbit/s copy, 3.7 zero-copy (4 streams, 1 shard, EC2) | Requires root / CAP_NET_ADMIN & eBPF |
+| **Tier 3 (Opt-in, #537)** | **`AF_XDP`** | `driver=xdp`, Linux 5.4+; copy mode 6–12% slower on EC2 than the kernel socket with the NIC's default queues and MTU; zero-copy needs a driver with it (on EC2, Amazon's out-of-tree ENA driver) | 3.4 Gbit/s copy, 3.7 zero-copy (4 streams, 1 shard, EC2) | Requires root / CAP_NET_ADMIN & eBPF |
 
 ---
 
@@ -403,8 +403,8 @@ each tunnel:
   netem drops anything) per byte iperf3 delivered. It shows what FEC parity, retransmissions and
   encapsulation cost in bandwidth.
 
-`yip` runs twice: with its defaults for one peer (`shards = 1`, threaded pipeline) and with
-`shards = 4` (the sharded multi-core data plane), both at the 1380-byte overlay MTU the other
+`yip` runs twice: with its defaults (`shards = 1`, threaded pipeline) and with the opt-in
+`shards = 4` (the sharded multi-core data plane, far slower than one shard under loss), both at the 1380-byte overlay MTU the other
 point-to-point tunnels use. The facts file of each run records every tunnel's version, MTU and
 path (direct or relayed). A tunnel that ended up relayed never sees the injected loss, so its loss
 rows are left out rather than shown as loss-immune. OpenZiti carries no ICMP, so its ping rows are
@@ -723,7 +723,7 @@ driver = epoll
 
 ### AF_XDP Driver & UMEM Memory Alignment
 
-`driver=xdp` (or `xdp=true`, `--xdp`) is opt-in (#537); in copy mode it was 6–12% slower than the kernel socket on EC2. Each RX queue of `xdp_ifname` gets an AF_XDP socket with a 16 MiB UMEM (4096 chunks of 4 KiB), so match the queue count (`ethtool -L`) to `shards`. See [02-configuration.md](02-configuration.md#af_xdp-data-path-driverxdp) for what it bypasses and [06-troubleshooting.md](06-troubleshooting.md) for checking it.
+`driver=xdp` (or `xdp=true`, `--xdp`) is opt-in (#537); in copy mode it was 6–12% slower on EC2 than the kernel socket with the NIC's default queues and MTU. Each RX queue of `xdp_ifname` gets an AF_XDP socket with a 16 MiB UMEM (4096 chunks of 4 KiB), so match the queue count (`ethtool -L`) to `shards`. See [02-configuration.md](02-configuration.md#af_xdp-data-path-driverxdp) for what it bypasses and [06-troubleshooting.md](06-troubleshooting.md) for checking it.
 
 ### CPU Core Pinning, NUMA Node Binding & IRQ Affinity
 

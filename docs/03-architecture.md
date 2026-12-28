@@ -365,7 +365,7 @@ This gives each peer one shard of its own (`shard_for_pubkey`). Packets read fro
 
 `yip` uses the Linux kernel's multi-queue TUN subsystem (`IFF_MULTI_QUEUE`) implemented in [`crates/yip-device`](../crates/yip-device).
 
-Instead of funneling all virtual interface traffic through a single file descriptor and contending on a kernel spinlock, `yipd` creates $N$ independent queues matching the number of worker shards ($N$ = `shards`: by default 1 with a single static peer, else the number of CPUs, at most 8). Each worker core thread opens and services its own exclusive TUN file descriptor.
+Instead of funneling all virtual interface traffic through a single file descriptor and contending on a kernel spinlock, `yipd` creates $N$ independent queues matching the number of worker shards ($N$ = `shards`: 1 by default, at most 8). Each worker core thread opens and services its own exclusive TUN file descriptor.
 
 ```
 +-------------------------------------------------------------------------------+
@@ -516,7 +516,7 @@ yipd /etc/yip/yipd.conf --crypto-workers 4
 
 > [!IMPORTANT]
 > **Universal Compatibility First: You Do NOT Need AF_XDP**
-> `yip` does not require `AF_XDP`, eBPF or special NICs. The `AF_XDP` data path is opt-in (`driver=xdp`, #537); in copy mode it was 6–12% slower than the kernel socket on EC2. The **Tier 1 Default Driver** uses standard Linux sockets (`epoll` + GSO/GRO + `recvmmsg`/`sendmmsg`). With one TCP stream over the 0.3.0 WAN run's clean path, yip reached 2,250 Mbit/s and WireGuard 1,513 (`crates/yip-bench/wan/results/20261228T021603Z`); between two network namespaces on one computer, 4 streams reached a median 3.66 Gbit/s through yip (2.26 to 4.65) and 2.45 through WireGuard (`crates/yip-bench/results/netns-wireguard`).
+> `yip` does not require `AF_XDP`, eBPF or special NICs. The `AF_XDP` data path is opt-in (`driver=xdp`, #537); in copy mode it was 6–12% slower on EC2 than the kernel socket with the NIC's default queues and MTU. The **Tier 1 Default Driver** uses standard Linux sockets (`epoll` + GSO/GRO + `recvmmsg`/`sendmmsg`). With one TCP stream over the 0.3.0 WAN run's clean path, yip reached 2,250 Mbit/s and WireGuard 1,513 (`crates/yip-bench/wan/results/20261228T021603Z`); between two network namespaces on one computer, 4 streams reached a median 3.66 Gbit/s through yip (2.26 to 4.65) and 2.45 through WireGuard (`crates/yip-bench/results/netns-wireguard`).
 
 `yip` supports three interchangeable datapath driver backends within [`crates/yip-io`](../crates/yip-io). The protocol logic remains identical across all backends.
 
@@ -564,7 +564,7 @@ The `io_uring` engine ([`crates/yip-io/src/uring.rs`](../crates/yip-io/src/uring
 ### Engine 3: AF_XDP (XSK) Zero-Copy Engine
 
 > [!WARNING]
-> **Opt-in (`driver=xdp`, #537).** In copy mode it was 6–12% slower than the kernel socket on EC2. The `yipd` data path ([`crates/yip-io/src/af_xdp/path.rs`](../crates/yip-io/src/af_xdp/path.rs)) gives each socket a pre-faulted, unlocked UMEM of 4,096 chunks of 4 KiB (16 MiB) and copies each received datagram out of its chunk. The `UmemSlab`, lazy-paging and `mlock` options described below are library primitives used by the `af_xdp_scale` microbenchmark, not by `yipd`.
+> **Opt-in (`driver=xdp`, #537).** In copy mode it was 6–12% slower on EC2 than the kernel socket with the NIC's default queues and MTU. The `yipd` data path ([`crates/yip-io/src/af_xdp/path.rs`](../crates/yip-io/src/af_xdp/path.rs)) gives each socket a pre-faulted, unlocked UMEM of 4,096 chunks of 4 KiB (16 MiB) and copies each received datagram out of its chunk. The `UmemSlab`, lazy-paging and `mlock` options described below are library primitives used by the `af_xdp_scale` microbenchmark, not by `yipd`.
 
 The AF_XDP engine ([`crates/yip-io/src/af_xdp.rs`](../crates/yip-io/src/af_xdp.rs)) bypasses the entire Linux network stack (including `sk_buff` allocation, netfilter, connection tracking, and routing lookup), steering raw Ethernet frames directly into userspace shared memory.
 

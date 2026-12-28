@@ -367,7 +367,7 @@ jobs:
         run: |
           BIN="$(pwd)/target/ci-bins/tunnel_netns"
           echo "running netns tunnel tests (poll) under sudo: $BIN"
-          for t in ping_across_yipd_tunnel ping_across_yipd_tunnel_under_loss arq_recovers_bulk_loss l2_tap_ping_or_arp_across_tunnel triangle_full_mesh_ping triangle_mesh_ipv4_ping relay_path_ping hole_punch_ping discovery_dynamic_ping admission_rejects_uncertified discovery_survives_root_outage obfuscated_ping obfuscated_ping_with_cover obf_psk_mismatch_no_connection relay_path_ping_obfuscated hole_punch_ping_obfuscated discovery_dynamic_ping_obfuscated nat_address_learning_ping flowshape_not_obviously_constant sighup_reloads_a_running_yipd sighup_reloads_a_sharded_yipd; do
+          for t in ping_across_yipd_tunnel ping_across_yipd_tunnel_under_loss arq_recovers_bulk_loss l2_tap_ping_or_arp_across_tunnel triangle_full_mesh_ping triangle_mesh_ipv4_ping relay_path_ping hole_punch_ping discovery_dynamic_ping admission_rejects_uncertified discovery_survives_root_outage obfuscated_ping obfuscated_ping_with_cover obf_psk_mismatch_no_connection relay_path_ping_obfuscated hole_punch_ping_obfuscated discovery_dynamic_ping_obfuscated nat_address_learning_ping flowshape_not_obviously_constant sighup_reloads_a_running_yipd sighup_reloads_a_sharded_yipd triangle_full_mesh_ping_sharded triangle_mesh_ipv4_ping_sharded discovery_dynamic_ping_sharded; do
             LOG="/tmp/netns-poll-$t.log"
             echo "running $t with default driver (PollDriver)"
             sudo -E "$BIN" "$t" --exact --nocapture --test-threads=1 2>&1 | tee "$LOG"
@@ -536,27 +536,31 @@ jobs:
 
       - name: Run the DNS stub test under sudo
         # run-netns-dns-stub-rfc.sh: two nodes; every record type, EDNS and
-        # error case with dig.
+        # error case with dig. With one shard (auto) and with four.
         if: ${{ !cancelled() && steps.tools.outcome == 'success' && matrix.group == 'core-dns' && steps.dnssetup.outcome == 'success' }}
         run: |
-          sudo bash bin/yipd/tests/run-netns-dns-stub-rfc.sh \
-            "$(pwd)/target/release/yipd" "$(pwd)/target/debug/yip-ca" | tee /tmp/dns-stub.log
-          grep -q '^\[PASS\] run-netns-dns-stub-rfc completed successfully$' /tmp/dns-stub.log || {
-            echo "::error::DNS stub test skipped or failed: expected root, dig and python3 in this job"
-            exit 1
-          }
+          for shards in auto 4; do
+            sudo env YIP_TEST_SHARDS="$shards" bash bin/yipd/tests/run-netns-dns-stub-rfc.sh \
+              "$(pwd)/target/release/yipd" "$(pwd)/target/debug/yip-ca" | tee /tmp/dns-stub.log
+            grep -q '^\[PASS\] run-netns-dns-stub-rfc completed successfully$' /tmp/dns-stub.log || {
+              echo "::error::DNS stub test skipped or failed: expected root, dig and python3 in this job"
+              exit 1
+            }
+          done
 
       - name: Run the mDNS reflector test under sudo
         # run-netns-mdns-reflector.sh: services and names across two LANs,
-        # and the goodbye on a stop.
+        # and the goodbye on a stop. With one shard (auto) and with four.
         if: ${{ !cancelled() && steps.tools.outcome == 'success' && matrix.group == 'core-dns' && steps.dnssetup.outcome == 'success' }}
         run: |
-          sudo bash bin/yipd/tests/run-netns-mdns-reflector.sh \
-            "$(pwd)/target/ci-bins/yipd-mdns" "$(pwd)/target/debug/yip-ca" | tee /tmp/mdns.log
-          grep -q '^\[PASS\] run-netns-mdns-reflector completed successfully$' /tmp/mdns.log || {
-            echo "::error::mDNS reflector test skipped or failed: expected root, dig and python3 in this job"
-            exit 1
-          }
+          for shards in auto 4; do
+            sudo env YIP_TEST_SHARDS="$shards" bash bin/yipd/tests/run-netns-mdns-reflector.sh \
+              "$(pwd)/target/ci-bins/yipd-mdns" "$(pwd)/target/debug/yip-ca" | tee /tmp/mdns.log
+            grep -q '^\[PASS\] run-netns-mdns-reflector completed successfully$' /tmp/mdns.log || {
+              echo "::error::mDNS reflector test skipped or failed: expected root, dig and python3 in this job"
+              exit 1
+            }
+          done
 
       - name: Run the host DNS test under sudo
         # run-netns-dns-os-adapters.sh: what yipd changes in resolv.conf,
@@ -927,7 +931,7 @@ jobs:
         # peer's cert from the gossip-populated directory, not static
         # config). The script sets YIP_CERT_SKEW_SECS low so the cert
         # expires in seconds rather than waiting out membership.rs's 300s
-        # production grace, so the whole run is ~90s.
+        # production grace, so each run (one shard and four) is ~90s.
         #
         # POLL DRIVER ONLY: like its fork source run-netns-discovery.sh
         # (also poll-only), gossip discovery convergence is flaky under the
@@ -937,18 +941,20 @@ jobs:
         # Uses the release yipd and debug yip-ca/yip-rendezvous already
         # built above in this job.
         run: |
-          sudo bash bin/yipd/tests/run-netns-cert-revocation.sh \
-            "$(pwd)/target/release/yipd" \
-            "$(pwd)/target/debug/yip-ca" \
-            "$(pwd)/target/debug/yip-rendezvous" | tee /tmp/cert-revocation-poll.log
-          if grep -q "^SKIP run-netns-cert-revocation" /tmp/cert-revocation-poll.log; then
-            echo "::error::hardening.41 cert-revocation money test (poll) skipped — expected root in this job"
-            exit 1
-          fi
-          if grep -q "\[FAIL\]" /tmp/cert-revocation-poll.log; then
-            echo "::error::hardening.41 cert-revocation money test (poll) failed — a revoked peer's session was not dropped, or it was allowed to re-establish"
-            exit 1
-          fi
+          for shards in auto 4; do
+            sudo env YIP_TEST_SHARDS="$shards" bash bin/yipd/tests/run-netns-cert-revocation.sh \
+              "$(pwd)/target/release/yipd" \
+              "$(pwd)/target/debug/yip-ca" \
+              "$(pwd)/target/debug/yip-rendezvous" | tee /tmp/cert-revocation-poll.log
+            if grep -q "^SKIP run-netns-cert-revocation" /tmp/cert-revocation-poll.log; then
+              echo "::error::hardening.41 cert-revocation money test (poll) skipped — expected root in this job"
+              exit 1
+            fi
+            if grep -q "\[FAIL\]" /tmp/cert-revocation-poll.log; then
+              echo "::error::hardening.41 cert-revocation money test (poll) failed — a revoked peer's session was not dropped, or it was allowed to re-establish"
+              exit 1
+            fi
+          done
 
       - name: Run the rdv.37 registration-hijack money test under sudo (poll driver)
         if: ${{ !cancelled() && steps.tools.outcome == 'success' && matrix.group == 'nat-security' }}
