@@ -1810,12 +1810,13 @@ pub(crate) fn op_compute_sync_deltas(
         }]);
     }
 
+    // A current viewer still needs to see a visibility read error.
+    let (allow_all, allowed_set) = load_visibility(conn, mesh_id, viewer_node_id)?;
     if since_rev >= current_rev {
         return Ok(Vec::new());
     }
 
     // Incremental delta projection for revisions in (since_rev, current_rev].
-    let (allow_all, allowed_set) = load_visibility(conn, mesh_id, viewer_node_id)?;
     let is_visible = |target_id: &str| -> bool {
         target_id != viewer_node_id && (allow_all || allowed_set.contains(target_id))
     };
@@ -2218,6 +2219,22 @@ mod tests {
         assert!(matches!(
             op_build_presence_delta(&c, &presence, "missing", "a", "b", 7),
             Err(StoreError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn invalid_visibility_is_reported_for_presence_and_current_sync() {
+        let c = restricted_mesh();
+        c.execute("UPDATE meshes SET allow_all = 'invalid' WHERE id = 'm'", [])
+            .expect("simulate a corrupt visibility setting");
+        let presence = PresenceHub::new();
+        assert!(matches!(
+            op_build_presence_delta(&c, &presence, "m", "viewer", "a", 2),
+            Err(StoreError::Internal(_))
+        ));
+        assert!(matches!(
+            op_compute_sync_deltas(&c, &presence, "m", "viewer", 2),
+            Err(StoreError::Internal(_))
         ));
     }
 
@@ -2637,7 +2654,17 @@ mod tests {
         let empty = op_compute_sync_deltas(&c, &presence, "m", "b", 0)
             .expect("viewer with no outgoing edges");
         assert!(empty[0].upsert_peers.is_empty(), "no peers are visible");
-        let admin = op_list_nodes(&c, &presence, "m", None).expect("admin list");
+        let (reply, mut rx) = oneshot::channel();
+        dispatch_cmd(
+            &c,
+            &presence,
+            &RelayHub::new(),
+            StoreCmd::ListNodes {
+                mesh_id: "m".into(),
+                reply,
+            },
+        );
+        let admin = rx.try_recv().expect("admin reply").expect("admin list");
         assert_eq!(admin.len(), 5);
     }
 
