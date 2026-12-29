@@ -2304,8 +2304,8 @@ impl DataPlane {
         true
     }
 
-    /// Whether repairs to the peer go out as RLNC (#570): both sides said
-    /// they support it, the counters' stride fits a repair header, and the
+    /// Whether repairs to the peer go out as RLNC (#570). The peer has
+    /// confirmed our offer, the counters' stride fits a repair header, and the
     /// peer hands each repair to the shard that holds its members. That is
     /// the case when it has one shard, or when it steers packets by counter
     /// (`SteeredData`); otherwise it picks the shard from the header, which
@@ -2313,7 +2313,7 @@ impl DataPlane {
     fn rlnc_send_ok(&self, now_ms: u64) -> bool {
         rlnc_glue::send_allowed(
             self.fec_offer != FecCodec::Rs,
-            self.caps.codec == self.fec_offer,
+            self.transport.fec_codec() == self.fec_offer,
             self.session.stride(),
             self.caps.shards,
             self.peer_shards.map(|(c, _)| c),
@@ -3273,9 +3273,7 @@ impl DataPlane {
                     yip_transport::CODEC_RLC_V1 => {
                         // The peer may have received our announcement even
                         // when its own announcement was lost.
-                        if self.transport.fec_codec() != FecCodec::Hybrid
-                            || class != FlowClass::Default
-                        {
+                        if self.fec_offer != FecCodec::Hybrid || class != FlowClass::Default {
                             return Outcome::None;
                         }
                         return self.on_rlnc_repair(&sym, wire_counter, now_ms);
@@ -3829,7 +3827,7 @@ impl DataPlane {
             }
 
             ControlFrame::RlcV1 => {
-                if self.transport.fec_codec() == FecCodec::Hybrid {
+                if self.fec_offer == FecCodec::Hybrid && self.rlnc_negotiated() {
                     self.caps.rlc = true;
                 }
                 Outcome::None
@@ -3855,10 +3853,16 @@ impl DataPlane {
                 if codec != FecCodec::Rs && self.caps.codec == FecCodec::Rs {
                     self.caps.codec = codec;
                     if self.fec_offer == codec {
-                        self.transport.set_fec_codec(codec);
-                        // The peer may start sending repairs at once.
+                        // Receive immediately. The peer may get our reply
+                        // before its acknowledgement reaches us.
                         self.rlnc_rx.mark_active(now_ms);
                     }
+                }
+                // Wait to replace ordinary copies until the peer explicitly
+                // acknowledges this epoch's offer in a matching frame. The
+                // ratchet alone can be inferred from a stepped packet.
+                if seen && codec == self.caps.codec && self.rlnc_negotiated() {
+                    self.transport.set_fec_codec(codec);
                 }
                 if self.ratchet_supported && ratchet {
                     // Say we heard theirs when the peer has not heard ours,
@@ -4112,7 +4116,12 @@ impl DataPlane {
             self.caps_reply_due = false;
             let caps = ControlFrame::Capabilities {
                 ratchet: true,
-                seen: self.caps.ratchets,
+                // A stepped packet alone carries neither codec nor shard
+                // count. Ask for the actual offer before confirming it.
+                seen: self.caps.ratchets
+                    && (self.fec_offer == FecCodec::Rs
+                        || self.caps.codec != FecCodec::Rs
+                        || self.caps.shards.is_some()),
                 // The stride the counters really step by.
                 shards: u8::try_from(self.session.stride()).ok(),
                 codec: self.fec_offer,
@@ -6410,17 +6419,17 @@ mod tests {
         );
         // RLNC in use, but the packet is not kept: still a plain copy.
         a.fec_offer = FecCodec::Rlnc;
-        a.caps.codec = FecCodec::Rlnc;
+        a.transport.set_fec_codec(FecCodec::Rlnc);
         assert_eq!(feed_report(&mut a, &mut b, 0, vec![0], 0), 0, "not kept");
         a.rlnc_tx.mark_active(0);
         let _ = a.rlnc_tx.keep(0, false, 1, &[0xA5; 1000], true, 0);
-        a.caps.codec = FecCodec::Rs;
+        a.transport.set_fec_codec(FecCodec::Rs);
         assert_eq!(
             feed_report(&mut a, &mut b, 0, vec![0], 0),
             0,
             "peer without RLNC"
         );
-        a.caps.codec = FecCodec::Rlnc;
+        a.transport.set_fec_codec(FecCodec::Rlnc);
         assert!(a.copy_line.is_pending(0));
         assert_eq!(
             feed_report(&mut a, &mut b, 0, vec![0], 0),
@@ -6436,7 +6445,7 @@ mod tests {
         let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
         stock_retx(&mut a, 1, 0);
         a.fec_offer = FecCodec::Rlnc;
-        a.caps.codec = FecCodec::Rlnc;
+        a.transport.set_fec_codec(FecCodec::Rlnc);
         a.rlnc_tx.mark_active(0);
         let _ = a.rlnc_tx.keep(0, false, 1, &[0xA5; 1000], true, 0);
         let _ = a.copy_line.schedule(0, 1, true, 0);

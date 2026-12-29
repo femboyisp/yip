@@ -698,7 +698,7 @@ The classifier honors policy and DSCP first. For example, EF selects Realtime im
 
 All three codecs share one repair budget. The original packet leaves immediately. When a proactive copy falls due, the sender uses only packets already available. A repair replaces one copy of the same size. A window with only one member keeps its RS copy. `fec_preset=off` disables proactive repairs.
 
-The `rlnc` and `hybrid` offers have distinct capability bits. A peer without the matching offer, or a path without the required shard steering, keeps RS. Once both peers agree on `hybrid`, each sender waits for an authenticated RLC announcement from its peer before using RLC. If that announcement never arrives, the sender keeps using RLNC for Default traffic. No extra setting is required.
+The `rlnc` and `hybrid` offers have distinct capability bits. A peer without the matching offer, or a path without the required shard steering, keeps RS. Each sender keeps sending RS copies until it receives the matching offer with an acknowledgement for the current epoch. A receiver can already decode sliding repairs as soon as the offers match. In `hybrid` mode each sender also waits for an authenticated RLC announcement from its peer before using RLC. If that announcement never arrives, the sender keeps using RLNC for Default traffic. No extra setting is required.
 
 RLC uses the dense GF(256) coding algorithm from [RFC 8681](https://www.rfc-editor.org/rfc/rfc8681.html#section-3.6) in yip data frames. The wire format is specific to yip. Both sliding codecs feed a shared decoder, so an RLC repair can help finish a pending RLNC recovery.
 

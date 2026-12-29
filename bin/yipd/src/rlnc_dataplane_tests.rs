@@ -320,6 +320,80 @@ fn both_offering_negotiates_rlnc() {
     assert!(a.rlnc_send_ok(100) && b.rlnc_send_ok(100));
 }
 
+/// Drop A's capability. B can still open an RS copy but cannot use
+/// sliding repairs until it learns A's offer. Both offers are epoch-local.
+#[test]
+fn lost_startup_offer_keeps_copies_decodable_until_confirmed() {
+    for codec in [FecCodec::Hybrid, FecCodec::Rlnc] {
+        let (mut a, mut b) = test_dataplane_pair(TunnelMode::L3Tun, false);
+        a.fec_offer = codec;
+        b.fec_offer = codec;
+        assert_eq!(a.tick(10).unwrap().len(), 1);
+        tick_into(&mut b, &mut a, 10);
+        assert_eq!(a.caps.codec, codec);
+        assert_eq!(b.caps.codec, FecCodec::Rs);
+
+        // Lose the first packet, whose copy could otherwise code both.
+        let (sent, copies) = capture(&mut a, 2, 20);
+        assert_eq!(late(&mut b, &sent[1], false, 21), BTreeSet::from([2]));
+        let recovered: Vec<_> = copies
+            .iter()
+            .flat_map(|dg| delivered(b.on_udp_datagram(&dg.bytes, 1_020)))
+            .collect();
+        assert_eq!(recovered.as_slice(), std::slice::from_ref(&sent[0].inner));
+        assert_eq!(a.transport.fec_codec(), FecCodec::Rs);
+        assert_eq!(a.transport.rlnc_repairs_built(), 0);
+        assert!(!a.rlnc_send_ok(1_020));
+
+        // A's reply proves receipt to B. A can already decode B's repairs
+        // while A still waits to hear that B received its own offer.
+        tick_into(&mut a, &mut b, 1_030);
+        assert!(b.rlnc_send_ok(1_030));
+        assert!(!a.rlnc_send_ok(1_030));
+        let (sent, repairs) = capture(&mut b, 2, 1_040);
+        assert_eq!(b.transport.rlnc_repairs_built(), 1);
+        assert_eq!(late(&mut a, &sent[1], false, 1_041), BTreeSet::from([2]));
+        let recovered: Vec<_> = repairs
+            .iter()
+            .flat_map(|dg| delivered(a.on_udp_datagram(&dg.bytes, 2_040)))
+            .collect();
+        assert_eq!(recovered.as_slice(), std::slice::from_ref(&sent[0].inner));
+        tick_into(&mut b, &mut a, 2_050);
+        assert!(a.rlnc_send_ok(2_050));
+        assert_eq!(a.transport.fec_codec(), codec);
+    }
+}
+
+/// A synthetic, ratchet-only notification and an unrelated codec offer
+/// cannot confirm the matching offer even when both carry the seen bit.
+#[test]
+fn confirmation_requires_the_same_codec_in_the_same_frame() {
+    let (mut a, mut b) = test_dataplane_pair(TunnelMode::L3Tun, false);
+    a.fec_offer = FecCodec::Hybrid;
+    b.fec_offer = FecCodec::Hybrid;
+    let caps = |codec, seen| {
+        ControlFrame::Capabilities {
+            ratchet: true,
+            seen,
+            shards: None,
+            codec,
+        }
+        .encode()
+    };
+    let _ = a.on_shared_control(0, &caps(FecCodec::Rs, true), 1);
+    assert!(a.peer_acked());
+    tick_into(&mut a, &mut b, 2);
+    assert!(!b.rlnc_send_ok(2));
+    let _ = a.on_shared_control(1, &caps(FecCodec::Hybrid, false), 3);
+    let _ = a.on_shared_control(2, &caps(FecCodec::Rs, true), 4);
+    let _ = a.on_shared_control(3, &caps(FecCodec::Rlnc, true), 5);
+    assert!(!a.rlnc_send_ok(5));
+    let _ = a.on_shared_control(4, &caps(FecCodec::Hybrid, true), 6);
+    assert!(a.rlnc_send_ok(6));
+    let _ = a.on_shared_control(5, &caps(FecCodec::Hybrid, false), 7);
+    assert!(a.rlnc_send_ok(7));
+}
+
 #[test]
 fn one_side_offering_falls_back_to_rs() {
     for (a_offers, b_offers) in [(true, false), (false, true), (false, false)] {
