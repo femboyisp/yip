@@ -14530,6 +14530,19 @@ fn rekey_version(pm: &mut PeerManager, now_ms: u64) -> Vec<u8> {
         .expect("rekey Init")
 }
 
+fn rekey_cookie_echo(rebuilt: &[EgressDatagram]) -> Vec<u8> {
+    let mut fragments = yip_wire::fragment::HandshakeReassembler::new();
+    let cookie = rebuilt
+        .iter()
+        .find_map(|d| fragments.process_datagram(&d.bytes).unwrap())
+        .expect("cookie-bearing Init");
+    assert_eq!(
+        cookie[0],
+        yip_wire::cookie::PACKET_TYPE_HANDSHAKE_INIT_COOKIE
+    );
+    cookie
+}
+
 /// #605: the growing refresh gaps run from the latest version, including
 /// one made for a cookie. The attempt still expires at its original deadline.
 #[test]
@@ -14544,15 +14557,7 @@ fn rekey_rebuild_waits_after_a_cookie_and_keeps_the_round() {
     let challenge = udp_of(b.on_udp(ep_a, &first, 4_500));
     assert_eq!(challenge.len(), 1);
     let rebuilt = udp_of(a.on_udp(ep_b, &challenge[0].bytes, 4_500));
-    let mut fragments = yip_wire::fragment::HandshakeReassembler::new();
-    let cookie = rebuilt
-        .iter()
-        .find_map(|d| fragments.process_datagram(&d.bytes).unwrap())
-        .expect("cookie-bearing Init");
-    assert_eq!(
-        cookie[0],
-        yip_wire::cookie::PACKET_TYPE_HANDSHAKE_INIT_COOKIE
-    );
+    let cookie = rekey_cookie_echo(&rebuilt);
     assert!(
         rekey_version(&mut a, 5_500) == cookie,
         "too early to rebuild"
@@ -14650,5 +14655,39 @@ fn rekey_rebuild_after_confirmation_cannot_start_another_round() {
         assert!(matches!(b.on_udp(ep_a, &late, 17_004), DispatchOut::None));
         assert!(matches!(b.on_udp(ep_a, &fresh, 17_005), DispatchOut::None));
         assert_eq!(b.peers[0].last_accepted_init_ts, watermark);
+    }
+}
+
+/// #605: a delayed copy of a confirmed rekey must leave a later challenge
+/// usable when the initiator still needs a cookie for its clock skew.
+#[test]
+fn confirmed_rekey_duplicate_does_not_spend_the_next_challenge() {
+    let (mut a, mut b, ep_a, ep_b, ..) = established_pm_pair(1_000_000);
+    let ahead = (0..3600).fold(crate::handshake::now_tai64n(), |t, _| newer_ts(t));
+    b.peers[0].last_accepted_init_ts = Some(ahead);
+    let mut duplicate = None;
+    for now in [1_000, 7_000] {
+        let PeerSessionState::Established(epochs) = &mut a.peers[0].state else {
+            panic!("established");
+        };
+        epochs.trigger_rekey();
+        let first = rekey_version(&mut a, now);
+        let challenge = udp_of(b.on_udp(ep_a, &first, now + 1));
+        assert_eq!(challenge.len(), 1);
+        let rebuilt = udp_of(a.on_udp(ep_b, &challenge[0].bytes, now + 2));
+        let retry = rekey_cookie_echo(&rebuilt);
+
+        if let Some(old) = duplicate.as_deref() {
+            assert!(matches!(b.on_udp(ep_a, old, now + 3), DispatchOut::None));
+        }
+        let resp = resp_bytes(&b.on_udp(ep_a, &retry, now + 4));
+        assert_eq!(resp.len(), 1, "each challenge works on its first echo");
+        let next = next_conn_tag(&b);
+        for d in udp_of(a.on_udp(ep_b, &resp[0], now + 5)) {
+            let _ = b.on_udp(ep_a, &d.bytes, now + 6);
+        }
+        assert_eq!(established_tag(&b, 0), Some(next));
+        assert_eq!(b.peers[0].last_accepted_init_ts, Some(ahead));
+        duplicate = Some(retry);
     }
 }
