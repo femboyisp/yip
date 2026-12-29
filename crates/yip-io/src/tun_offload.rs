@@ -735,6 +735,24 @@ fn complete_partial_csum(pkt: &mut [u8], csum_start: usize, csum_offset: usize) 
     pkt[field..field + 2].copy_from_slice(&ck.to_be_bytes());
 }
 
+impl VirtioNetHdr {
+    pub(crate) fn is_single(self) -> bool {
+        self.gso_type == GSO_NONE || self.gso_size == 0
+    }
+
+    /// A partial checksum must be completed before encryption. The receiving
+    /// TUN writes a plain packet and expects its L4 checksum to be valid.
+    pub(crate) fn finish_checksum(self, body: &mut [u8]) {
+        if self.flags & F_NEEDS_CSUM != 0 {
+            complete_partial_csum(
+                body,
+                usize::from(self.csum_start),
+                usize::from(self.csum_offset),
+            );
+        }
+    }
+}
+
 pub fn split_gro(frame: &[u8], out: &mut Vec<u8>, offsets: &mut Vec<(usize, usize)>) -> bool {
     out.clear();
     offsets.clear();
@@ -742,27 +760,10 @@ pub fn split_gro(frame: &[u8], out: &mut Vec<u8>, offsets: &mut Vec<(usize, usiz
         return false;
     };
     let body = &frame[VNET_HDR_LEN..];
-    if h.gso_type == GSO_NONE || h.gso_size == 0 {
-        let start = out.len();
+    if h.is_single() {
         out.extend_from_slice(body);
-        // A vnet_hdr read with F_NEEDS_CSUM carries an *incomplete* L4 checksum
-        // (the kernel offloaded it): the 16-bit field at csum_start+csum_offset
-        // holds the pseudo-header partial. We complete it here, because this
-        // packet is about to be encrypted and shipped over the wire — the far
-        // end writes it back to its TUN as a plain (F_NEEDS_CSUM=0) frame and its
-        // kernel/apps expect a valid checksum. Without this, large offloaded
-        // packets (e.g. bulk transfers) arrive with a bad checksum and are
-        // silently dropped, while tiny packets the kernel checksums in full
-        // (e.g. pings) pass — the classic vnet_hdr read-side gotcha.
-        if (h.flags & F_NEEDS_CSUM) != 0 {
-            let len = out.len() - start;
-            complete_partial_csum(
-                &mut out[start..start + len],
-                usize::from(h.csum_start),
-                usize::from(h.csum_offset),
-            );
-        }
-        offsets.push((start, body.len()));
+        h.finish_checksum(out);
+        offsets.push((0, body.len()));
         return true;
     }
     if h.gso_type == GSO_TCPV4 {
