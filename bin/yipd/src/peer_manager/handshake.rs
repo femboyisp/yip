@@ -192,6 +192,7 @@ impl PeerManager {
         // need a different (RelaySend) envelope and is out of scope here.
         if emit_junk && !via_relay && self.obf_key.is_some() {
             let jc = self.junk_rng.gen_range(JUNK_BURST_MIN, JUNK_BURST_MAX);
+            #[expect(clippy::expect_used, reason = "JUNK_BURST_MAX is a small constant")]
             let jc = usize::try_from(jc).expect("JUNK_BURST_MAX fits usize");
             let mut dgs = Vec::with_capacity(jc + dgs_init.len());
             for _ in 0..jc {
@@ -545,7 +546,9 @@ impl PeerManager {
         let (hs, init_pkt, last_sent_ms) = match &mut self.peers[idx].state {
             PeerSessionState::Handshaking(h) => (&mut h.hs, &mut h.init_pkt, &mut h.last_sent_ms),
             PeerSessionState::Established(e) => {
-                let rk = e.rekey.as_mut().expect("matched a rekey in flight above");
+                let Some(rk) = e.rekey.as_mut() else {
+                    return DispatchOut::None;
+                };
                 (&mut rk.hs, &mut rk.init_pkt, &mut rk.last_sent_ms)
             }
             PeerSessionState::Idle => unreachable!("matched a handshake in flight above"),
@@ -1087,9 +1090,9 @@ impl PeerManager {
             // Fail-closed drop instead, mirroring the guard in
             // `relayed_handshake_init`; `current` stays untouched.
             PeerSessionState::Established(_) if !self.peers[idx].relay => {
-                let init_eph = crate::handshake::init_ephemeral(dg).expect(
-                    "start_responder already parsed dg's msg1; its leading 32 bytes are `e`",
-                );
+                let Some(init_eph) = crate::handshake::init_ephemeral(dg) else {
+                    return DispatchOut::None;
+                };
                 // #41: a mid-session rekey Init must carry a currently-valid cert
                 // (mesh mode). A revoked/expired member presenting a stale cert
                 // loses its session within a rekey interval instead of at process

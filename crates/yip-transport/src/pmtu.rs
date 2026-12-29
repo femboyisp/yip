@@ -16,6 +16,10 @@ pub fn update_csum_16(old_csum: u16, old_val: u16, new_val: u16) -> u16 {
     // 0xFFFD + 2 = 0xFFFF, strictly fitting in 16 bits with no second carry.
     let sum = u32::from(!old_csum) + u32::from(!old_val) + u32::from(new_val);
     let folded = (sum & 0xffff) + (sum >> 16);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "one's-complement sum is folded into 16 bits before truncation"
+    )]
     let mut new_csum = !(folded as u16);
     if new_csum == 0 {
         new_csum = 0xffff;

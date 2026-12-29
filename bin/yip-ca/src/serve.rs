@@ -574,7 +574,7 @@ pub async fn run_coordinator(
                     rand::rngs::OsRng.fill_bytes(&mut challenge_nonce);
                     let expires_at_unix = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
-                        .unwrap()
+                        .unwrap_or_default()
                         .as_secs()
                         + 300;
 
@@ -692,7 +692,13 @@ pub async fn run_coordinator(
                         }
 
                         if let Some(sig) = final_sig {
-                            let sig_bytes = sig.serialize().unwrap();
+                            let Ok(sig_bytes) = sig.serialize() else {
+                                let rej = CaWireMessage::ClientResp(ClientRpcResponse::Rejected {
+                                    reason: "failed to serialize threshold signature".into(),
+                                });
+                                let _ = write_untrusted(&mut socket, &rej).await;
+                                return;
+                            };
                             let mut sig_arr = [0u8; 64];
                             sig_arr.copy_from_slice(&sig_bytes);
 
@@ -712,7 +718,14 @@ pub async fn run_coordinator(
 
                             let root_vk = {
                                 let s = state.lock().await;
-                                let vk_b = s.pubkey_package.verifying_key().serialize().unwrap();
+                                let Ok(vk_b) = s.pubkey_package.verifying_key().serialize() else {
+                                    let rej =
+                                        CaWireMessage::ClientResp(ClientRpcResponse::Rejected {
+                                            reason: "failed to serialize CA verifying key".into(),
+                                        });
+                                    let _ = write_untrusted(&mut socket, &rej).await;
+                                    return;
+                                };
                                 let mut arr = [0u8; 32];
                                 arr.copy_from_slice(&vk_b);
                                 arr
@@ -838,7 +851,10 @@ async fn serve_signer(coord_addr: SocketAddr, signer: Arc<SignerState>) -> std::
 
     // Preprocess initial batch of 16 commitments
     let (boot_epoch_id, commitments) = {
-        let mut vault = signer.vault.lock().unwrap();
+        let mut vault = signer
+            .vault
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let batch = vault
             .preprocess_batch(signer.key_package.signing_share(), 16)
             .map_err(std::io::Error::other)?;

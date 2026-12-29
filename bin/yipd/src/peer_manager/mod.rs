@@ -5727,7 +5727,7 @@ impl PeerManager {
         let sess_obf = self.session_obf_key_for(&established.hp_key);
         let peer_ep = endpoint
             .or(self.peers[idx].endpoint)
-            .unwrap_or_else(|| "0.0.0.0:0".parse().unwrap());
+            .unwrap_or_else(|| SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)));
         // #568: a direct `next` for a peer on the relay: the peer stays on
         // the relay until it uses that epoch directly.
         let defer = !confirmed
@@ -8542,43 +8542,40 @@ impl PeerManager {
         // session within a rekey interval rather than at process restart. Throttled
         // to once per rekey interval (verify_cert is not free). No-op when membership
         // is disabled (pure 2a/2b).
-        if self.membership.is_some()
-            && now_ms.saturating_sub(self.last_cert_sweep_ms) >= self.rekey_interval_ms
-        {
-            self.last_cert_sweep_ms = now_ms;
-            let now_s = now_secs();
-            let m = self.membership.as_ref().expect("checked is_some above");
-            let stale: Vec<usize> = self
-                .peers
-                .iter()
-                .enumerate()
-                .filter(|(_, p)| {
-                    matches!(p.state, PeerSessionState::Established(_))
-                        && !m.member_or_admitted_cert_valid(
-                            &p.pubkey,
-                            p.admitted_cert_not_after,
-                            now_s,
-                        )
-                })
-                .map(|(i, _)| i)
-                .collect();
-            for i in stale {
-                self.revoke_session(i, now_ms);
+        if now_ms.saturating_sub(self.last_cert_sweep_ms) >= self.rekey_interval_ms {
+            if let Some(m) = self.membership.as_ref() {
+                self.last_cert_sweep_ms = now_ms;
+                let now_s = now_secs();
+                let stale: Vec<usize> = self
+                    .peers
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| {
+                        matches!(p.state, PeerSessionState::Established(_))
+                            && !m.member_or_admitted_cert_valid(
+                                &p.pubkey,
+                                p.admitted_cert_not_after,
+                                now_s,
+                            )
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                for i in stale {
+                    self.revoke_session(i, now_ms);
+                }
+                if let Some(m) = self.membership.as_mut() {
+                    let _ = m.sweep_expired(now_s);
+                }
+                // A controller-supplied cert names its peer only while valid.
+                let known = self.ctrl_cert_names.len();
+                self.ctrl_cert_names.retain(|_, c| {
+                    now_s
+                        <= c.not_after
+                            .saturating_add(crate::membership::clock_skew_secs())
+                });
+                self.names_dirty |= self.ctrl_cert_names.len() != known;
+                self.refresh_names();
             }
-            let _ = self
-                .membership
-                .as_mut()
-                .expect("checked is_some above")
-                .sweep_expired(now_s);
-            // A controller-supplied cert names its peer only while valid.
-            let known = self.ctrl_cert_names.len();
-            self.ctrl_cert_names.retain(|_, c| {
-                now_s
-                    <= c.not_after
-                        .saturating_add(crate::membership::clock_skew_secs())
-            });
-            self.names_dirty |= self.ctrl_cert_names.len() != known;
-            self.refresh_names();
         }
 
         // ── threshold CA certificate auto-renewal (70% TTL), off-thread ───────
@@ -8797,6 +8794,7 @@ fn epoch_msg(
 
 /// A uniformly-random padding length in `0..=max`, drawn from the OS RNG.
 /// `max == 0` ⇒ `0` (no `getrandom` call). No numeric `as` casts.
+#[expect(clippy::expect_used, reason = "OS RNG failure is unrecoverable")]
 fn random_pad(max: usize) -> usize {
     if max == 0 {
         return 0;
@@ -8823,6 +8821,7 @@ fn random_pad(max: usize) -> usize {
 /// `base < 4` ⇒ `base` exactly (no `getrandom` call) since `base / 4 == 0`
 /// leaves nothing to jitter; not reached by any of the three cadences this
 /// is applied to (1_000 / 20_000 / 5_000 ms). No numeric `as` casts.
+#[expect(clippy::expect_used, reason = "OS RNG failure is unrecoverable")]
 pub(crate) fn jitter_ms(base: u64) -> u64 {
     let spread = base / 4;
     if spread == 0 {

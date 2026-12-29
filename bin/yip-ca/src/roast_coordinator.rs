@@ -99,7 +99,7 @@ impl RoastCoordinator {
         }
 
         let session_id = self.next_session_id;
-        self.next_session_id = self.next_session_id.checked_add(1).unwrap();
+        self.next_session_id = self.next_session_id.checked_add(1)?;
 
         let mut commitments_map = BTreeMap::new();
         let mut slot_map = BTreeMap::new();
@@ -111,9 +111,7 @@ impl RoastCoordinator {
             let (slot_id, comm) = self
                 .commitment_queues
                 .get_mut(&id)
-                .expect("queue exists")
-                .pop_front()
-                .expect("queue not empty");
+                .and_then(|q| q.pop_front())?;
             commitments_map.insert(id, comm);
             slot_map.insert(id, slot_id);
             participants.insert(id);

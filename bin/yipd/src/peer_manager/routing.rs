@@ -910,8 +910,7 @@ impl PeerManager {
     /// another peer behind the same NAT, and the caller tries their sessions.
     pub(super) fn route_data(&self, src: SocketAddr, dg: &[u8]) -> Option<usize> {
         if dg.len() >= 9 && dg[0] == PacketType::Data as u8 {
-            let tag_bytes: [u8; 8] = dg[1..9].try_into().expect("checked len >= 9 above");
-            let tag = u64::from_be_bytes(tag_bytes);
+            let tag = u64::from_be_bytes([dg[1], dg[2], dg[3], dg[4], dg[5], dg[6], dg[7], dg[8]]);
             if let Some(&idx) = self.by_tag.get(&tag) {
                 if matches!(self.peers[idx].state, PeerSessionState::Established(_)) {
                     return Some(idx);

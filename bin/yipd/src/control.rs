@@ -1585,8 +1585,11 @@ pub fn dispatch_cmd(
             let pk = match crate::config::hex_to_32(&public_key) {
                 Ok(k) => k,
                 Err(_) => {
-                    if let Some(idx) = pm.find_peer_by_alias(&public_key) {
-                        pm.peer_pubkey(idx).expect("peer exists")
+                    if let Some(pk) = pm
+                        .find_peer_by_alias(&public_key)
+                        .and_then(|idx| pm.peer_pubkey(idx))
+                    {
+                        pk
                     } else {
                         return ControlResponse::err(
                             "invalid public_key hex or unknown peer alias",

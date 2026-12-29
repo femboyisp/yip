@@ -330,6 +330,10 @@ impl UringDriver {
             .map(|_| UdpRecvSlot::zeroed())
             .collect::<Vec<_>>()
             .into_boxed_slice();
+        #[expect(
+            clippy::expect_used,
+            reason = "size_of::<sockaddr_storage>() fits socklen_t"
+        )]
         let namelen = libc::socklen_t::try_from(std::mem::size_of::<libc::sockaddr_storage>())
             .expect("size_of::<sockaddr_storage>() fits socklen_t");
         for slot in udp_recv_slots.iter_mut() {
@@ -373,6 +377,10 @@ impl UringDriver {
             in_flight_used: 0,
             queuing_tick: false,
             recv_scratch: Vec::with_capacity(MAX_WIRE_DATAGRAM),
+            #[expect(
+                clippy::expect_used,
+                reason = "RING_ENTRIES is a small constant fitting usize"
+            )]
             cqe_buf: Vec::with_capacity(
                 usize::try_from(RING_ENTRIES).expect("RING_ENTRIES fits usize"),
             ),
@@ -463,6 +471,10 @@ impl UringDriver {
     /// socket seam — at the cost of one submission per completion instead of
     /// one submission serving an unbounded burst. Acceptable: io_uring is
     /// opt-in and correctness (recovering `src`) comes first (see #33).
+    #[expect(
+        clippy::expect_used,
+        reason = "size_of::<sockaddr_storage>() fits socklen_t and slot index fits u64"
+    )]
     fn arm_udp_recv_slot(&mut self, idx: usize) -> io::Result<()> {
         // Restore `msg_namelen` to the full `sockaddr_storage` capacity before
         // re-submitting: `recvmsg` writes back the *actual* source address size
@@ -470,6 +482,10 @@ impl UringDriver {
         // a slot that last received a v4 datagram would offer only 16 bytes of
         // name capacity to the next `recvmsg`, truncating a v6 source address
         // to a wrong value on a dual-stack underlay.
+        #[expect(
+            clippy::expect_used,
+            reason = "size_of::<sockaddr_storage>() fits socklen_t"
+        )]
         let namelen = libc::socklen_t::try_from(std::mem::size_of::<libc::sockaddr_storage>())
             .expect("size_of::<sockaddr_storage>() fits socklen_t");
         self.udp_recv_slots[idx].msg.msg_namelen = namelen;
@@ -698,8 +714,16 @@ impl UringDriver {
         };
         let ctx = self.gso_ctx[slot_id].get_or_insert_with(GsoSendContext::new);
         ctx.prepare_plain(payload_ptr, payload_len, dg.dst);
+        #[expect(
+            clippy::expect_used,
+            reason = "slot_id fits u64 and MSG_NOSIGNAL is a non-negative constant fitting u32"
+        )]
         let tag = TAG_SEND_SLOT | u64::try_from(slot_id).expect("slot id fits u64");
         let msg_ptr = std::ptr::from_ref(&ctx.msg);
+        #[expect(
+            clippy::expect_used,
+            reason = "MSG_NOSIGNAL is a non-negative constant fitting u32"
+        )]
         let entry = opcode::SendMsg::new(types::Fd(self.udp_fd), msg_ptr)
             .flags(u32::try_from(libc::MSG_NOSIGNAL).expect("MSG_NOSIGNAL fits u32"))
             .build()
@@ -758,6 +782,7 @@ impl UringDriver {
         Ok(())
     }
 
+    #[expect(clippy::expect_used, reason = "slot_id fits u64")]
     fn submit_tun_write(&mut self, buf: Vec<u8>) -> io::Result<()> {
         let slot_id = self.alloc_in_flight_slot(buf, MAX_WIRE_DATAGRAM)?;
         self.send_kind[slot_id] = Some(SendKind::Tun);
@@ -950,8 +975,16 @@ impl UringDriver {
             dst,
             retry,
         });
+        #[expect(
+            clippy::expect_used,
+            reason = "slot_id fits u64 and MSG_NOSIGNAL is a non-negative constant fitting u32"
+        )]
         let tag = TAG_SEND_SLOT | u64::try_from(slot_id).expect("slot id fits u64");
         let msg_ptr = std::ptr::from_ref(&ctx.msg);
+        #[expect(
+            clippy::expect_used,
+            reason = "MSG_NOSIGNAL is a non-negative constant fitting u32"
+        )]
         let entry = opcode::SendMsg::new(types::Fd(self.udp_fd), msg_ptr)
             .flags(u32::try_from(libc::MSG_NOSIGNAL).expect("MSG_NOSIGNAL fits u32"))
             .build()
@@ -979,6 +1012,10 @@ impl UringDriver {
 
     /// The datagrams of a GSO send past its first `bytes_sent` bytes (all of
     /// them for a failed send, the rest for a partial completion).
+    #[expect(
+        clippy::expect_used,
+        reason = "GSO datagram_count * segment_size <= MAX_GSO_PAYLOAD cannot overflow usize"
+    )]
     fn recover_gso_unsent_datagrams(
         &self,
         slot_id: usize,
@@ -1216,6 +1253,10 @@ impl UringDriver {
             let kind = user_data & TAG_KIND_MASK;
             if kind == TAG_SEND_SLOT {
                 let slot_id_u64 = user_data & TAG_PAYLOAD_MASK;
+                #[expect(
+                    clippy::expect_used,
+                    reason = "slot_id was encoded from usize and fits usize"
+                )]
                 let slot_id =
                     usize::try_from(slot_id_u64).expect("send slot id user_data fits usize");
                 if result < 0 {
@@ -1316,11 +1357,16 @@ impl UringDriver {
                         }
                     }
                 } else if let Some(meta) = self.gso_meta.get(slot_id).and_then(|entry| *entry) {
-                    let bytes_sent =
-                        usize::try_from(result).expect("non-negative send result fits usize");
-                    let expected_len = usize::from(meta.segment_size)
-                        .checked_mul(meta.datagram_count)
-                        .expect("GSO expected payload length should not overflow");
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "non-negative CQE result and GSO payload size fit usize without overflow"
+                    )]
+                    let (bytes_sent, expected_len) = (
+                        usize::try_from(result).expect("non-negative send result fits usize"),
+                        usize::from(meta.segment_size)
+                            .checked_mul(meta.datagram_count)
+                            .expect("GSO expected payload length should not overflow"),
+                    );
                     if bytes_sent < expected_len {
                         let unsent = self.recover_gso_unsent_datagrams(slot_id, bytes_sent);
                         self.release_in_flight_slot(slot_id);
@@ -1352,6 +1398,10 @@ impl UringDriver {
 
             if kind == TAG_UDP_RECV {
                 let slot_idx_u64 = user_data & TAG_PAYLOAD_MASK;
+                #[expect(
+                    clippy::expect_used,
+                    reason = "udp recv slot_idx was encoded from usize and fits usize"
+                )]
                 let slot_idx =
                     usize::try_from(slot_idx_u64).expect("udp recv slot index fits usize");
                 if slot_idx >= self.udp_recv_slots.len() {
@@ -1377,6 +1427,10 @@ impl UringDriver {
                     )));
                 }
                 self.recv_errors.received();
+                #[expect(
+                    clippy::expect_used,
+                    reason = "non-negative CQE result always fits usize"
+                )]
                 let n = usize::try_from(result).expect("non-negative CQE result fits usize");
                 if n > MAX_WIRE_DATAGRAM {
                     self.arm_udp_recv_slot(slot_idx)?;
@@ -1455,6 +1509,10 @@ impl UringDriver {
             if idx >= RING_BUFS {
                 return Err(io::Error::other("kernel returned buffer id out of range"));
             }
+            #[expect(
+                clippy::expect_used,
+                reason = "non-negative CQE result always fits usize"
+            )]
             let n = usize::try_from(result).expect("non-negative CQE result fits usize");
             if n > MAX_WIRE_DATAGRAM {
                 self.reprovide_buffer(bid)?;

@@ -200,7 +200,7 @@ impl ReplayWindow {
 
     #[inline]
     fn bit_mask(counter: u64) -> u64 {
-        1u64 << (counter % 64)
+        crate::replay_math::bit_mask(counter)
     }
 
     /// Whether `counter`, at most `latest`, is in a word the ring has reused. The
@@ -208,7 +208,7 @@ impl ReplayWindow {
     /// `bits` behind.
     #[inline]
     fn is_too_old(&self, counter: u64) -> bool {
-        self.latest / 64 - counter / 64 >= self.bitmap.len() as u64
+        crate::replay_math::is_too_old(self.latest, counter, self.bitmap.len() as u64)
     }
 
     /// Would `counter` be accepted right now? Read-only - does not mutate state.

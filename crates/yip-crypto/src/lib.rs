@@ -9,6 +9,7 @@
 
 pub mod cookie;
 pub mod handshake;
+pub mod replay_math;
 pub mod session;
 pub mod symmetric;
 

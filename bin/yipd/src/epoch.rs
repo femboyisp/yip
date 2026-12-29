@@ -438,15 +438,9 @@ impl EpochSet {
         if !matches!(out, EpochInboundInto::None) {
             return out;
         }
-        if self.next.is_some() {
-            let out = Self::own(
-                self.next
-                    .as_mut()
-                    .expect("checked is_some")
-                    .dp
-                    .on_udp_datagram(dg, now_ms),
-            );
-            let opened = self.next.as_ref().is_some_and(|n| n.dp.last_opened());
+        if let Some(next) = self.next.as_mut() {
+            let out = Self::own(next.dp.on_udp_datagram(dg, now_ms));
+            let opened = next.dp.last_opened();
             self.unproven &= !opened;
             if !matches!(out, EpochInbound::None) {
                 if !opened {
@@ -475,15 +469,9 @@ impl EpochSet {
             return out;
         }
         // next (responder-side unconfirmed new epoch)
-        if self.next.is_some() {
-            let out = Self::own(
-                self.next
-                    .as_mut()
-                    .expect("checked is_some")
-                    .dp
-                    .on_udp_datagram(dg, now_ms),
-            );
-            let opened = self.next.as_ref().is_some_and(|n| n.dp.last_opened());
+        if let Some(next) = self.next.as_mut() {
+            let out = Self::own(next.dp.on_udp_datagram(dg, now_ms));
+            let opened = next.dp.last_opened();
             self.unproven &= !opened;
             if !matches!(out, EpochInbound::None) {
                 if !opened {
@@ -590,8 +578,14 @@ impl EpochSet {
         match (ready.len(), send) {
             (0, None) => EpochInbound::None,
             (0, Some(s)) => EpochInbound::Send(s),
-            (1, None) => EpochInbound::Tun(ready.pop().expect("one")),
-            (1, Some(s)) => EpochInbound::TunThenSend(ready.pop().expect("one"), s),
+            (1, None) => match ready.pop() {
+                Some(p) => EpochInbound::Tun(p),
+                None => EpochInbound::None,
+            },
+            (1, Some(s)) => match ready.pop() {
+                Some(p) => EpochInbound::TunThenSend(p, s),
+                None => EpochInbound::Send(s),
+            },
             (_, None) => EpochInbound::TunBatch(ready),
             (_, Some(s)) => EpochInbound::TunBatchThenSend(ready, s),
         }
@@ -701,12 +695,8 @@ impl EpochSet {
         }
 
         // next (responder unconfirmed new epoch)
-        if self.next.is_some() {
-            let next_res = Self::open_control(
-                &mut self.next.as_mut().expect("checked is_some").dp,
-                dg,
-                now_ms,
-            );
+        if let Some(next) = self.next.as_mut() {
+            let next_res = Self::open_control(&mut next.dp, dg, now_ms);
             if next_res.is_ok() {
                 // Confirmed: promote next -> current, old current -> previous
                 self.promote_next(now_ms);

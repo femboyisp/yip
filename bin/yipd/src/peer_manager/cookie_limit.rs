@@ -95,6 +95,7 @@ struct RateTable {
 impl RateTable {
     fn new(burst: u32, refill_ms: u64) -> Self {
         let mut key = [0u8; 32];
+        #[expect(clippy::expect_used, reason = "OS RNG failure is unrecoverable")]
         getrandom::fill(&mut key).expect("OS RNG for a handshake rate table");
         Self {
             key,
@@ -108,9 +109,13 @@ impl RateTable {
     fn allow(&mut self, id: &[u8], now_ms: u64) -> bool {
         let out = blake3::keyed_hash(&self.key, id);
         let bytes = out.as_bytes();
-        let at = u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes"));
-        let tag = u64::from_le_bytes(bytes[8..16].try_into().expect("8 bytes")) | 1;
-        let i = usize::try_from(at % SLOTS as u64).expect("slot index fits usize");
+        let at = u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        let tag = u64::from_le_bytes([
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ]) | 1;
+        let i = (at as usize) % SLOTS;
         let (burst, refill_ms) = (self.burst, self.refill_ms);
         let slot = &mut self.slots[i];
         if slot.tag != tag {
