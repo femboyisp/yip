@@ -1,6 +1,11 @@
 //! Cold-start Noise-IK handshake: initiator begin, responder Init/Resp handling, freshness gate, session drop.
 use super::*;
 
+/// Initial backoff after a failed `begin_handshake` start (#608).
+const HANDSHAKE_START_BACKOFF_MIN_MS: u64 = 1_000;
+/// Maximum backoff after repeated `begin_handshake` start failures (#608).
+const HANDSHAKE_START_BACKOFF_MAX_MS: u64 = 60_000;
+
 /// The cookie an Init echoed (#566), and its issue time if it is valid for
 /// the Init's source address and ephemeral key.
 #[derive(Clone, Copy)]
@@ -85,20 +90,7 @@ impl PeerManager {
         emit_junk: bool,
         now_ms: u64,
     ) -> Option<Vec<EgressDatagram>> {
-        self.wake_peer(idx);
         let pubkey = self.peers[idx].pubkey;
-        // Present our CA-signed membership cert as msg1's Noise payload so the
-        // responder can admit us by cert (2c). Empty when membership is None —
-        // byte-identical to 2a/2b.
-        let cert = self
-            .membership
-            .as_ref()
-            .map(Membership::own_cert_bytes)
-            .unwrap_or_default();
-        // #34: frame the msg1 payload as [ts || cert] so the responder can
-        // reject stale replays (Task 3 adds the freshness gate; this task
-        // only establishes the wire format).
-        let payload = crate::handshake::frame_init_payload(&cert);
         let kem = self.peers[idx].kem;
         let remote_pq_ek = self.peers[idx]
             .pq_public_key
@@ -107,7 +99,7 @@ impl PeerManager {
         #[cfg(test)]
         let test_ek_holder;
         #[cfg(test)]
-        let remote_pq_ek = if remote_pq_ek.is_none() {
+        let remote_pq_ek = if remote_pq_ek.is_none() && !self.disable_test_pq_fallback {
             if let Some(&(privkey, _)) = testutil::peer_test_key_registry()
                 .lock()
                 .unwrap()
@@ -129,20 +121,81 @@ impl PeerManager {
         } else {
             remote_pq_ek
         };
-        let (hs, init_pkt) = match HandshakeState::start_initiator_with_kem_and_pq_ek(
+        let Some(remote_pq_ek) = remote_pq_ek else {
+            if !self.peers[idx].missing_pq_key_logged {
+                self.peers[idx].missing_pq_key_logged = true;
+                #[cfg(test)]
+                {
+                    self.missing_pq_key_log_count += 1;
+                }
+                let prefix = crate::config::hex_encode(&pubkey[..4]);
+                let hint = if self.is_root(pubkey) {
+                    "add its ML-KEM key to the root set (yip-ca sign-roots)"
+                } else {
+                    "add its ML-KEM key to the peer config or wait for its directory record"
+                };
+                eprintln!(
+                    "peer_manager: skipping handshake to {prefix}: ML-KEM public key is unknown ({hint})"
+                );
+            }
+            return None;
+        };
+        if self.peers[idx]
+            .handshake_fail_backoff_until_ms
+            .is_some_and(|until| now_ms < until)
+        {
+            return None;
+        }
+        // Present our CA-signed membership cert as msg1's Noise payload so the
+        // responder can admit us by cert (2c). Empty when membership is None —
+        // byte-identical to 2a/2b.
+        let cert = self
+            .membership
+            .as_ref()
+            .map(Membership::own_cert_bytes)
+            .unwrap_or_default();
+        // #34: frame the msg1 payload as [ts || cert] so the responder can
+        // reject stale replays (Task 3 adds the freshness gate; this task
+        // only establishes the wire format).
+        let payload = crate::handshake::frame_init_payload(&cert);
+        let start_res = HandshakeState::start_initiator_with_kem_and_pq_ek(
             &self.local_priv,
             &pubkey,
             &payload,
             kem,
-            remote_pq_ek,
-        ) {
+            Some(remote_pq_ek),
+        );
+        #[cfg(test)]
+        {
+            self.handshake_start_attempts += 1;
+        }
+        let (hs, init_pkt) = match start_res {
             Ok(t) => t,
             Err(e) => {
-                eprintln!("peer_manager: failed to start handshake: {e}");
+                let streak = self.peers[idx].handshake_fail_streak.saturating_add(1);
+                self.peers[idx].handshake_fail_streak = streak;
+                let shift = streak.saturating_sub(1).min(6);
+                let delay = HANDSHAKE_START_BACKOFF_MIN_MS
+                    .saturating_mul(1u64 << shift)
+                    .min(HANDSHAKE_START_BACKOFF_MAX_MS);
+                self.peers[idx].handshake_fail_backoff_until_ms =
+                    Some(now_ms.saturating_add(delay));
+                #[cfg(test)]
+                {
+                    self.handshake_start_fail_log_count += 1;
+                }
+                let prefix = crate::config::hex_encode(&pubkey[..4]);
+                eprintln!(
+                    "peer_manager: failed to start handshake to {prefix}: {e} (retrying in {delay}ms)"
+                );
                 self.metrics.record_handshake_failure();
                 return None;
             }
         };
+        self.wake_peer(idx);
+        self.peers[idx].missing_pq_key_logged = false;
+        self.peers[idx].handshake_fail_streak = 0;
+        self.peers[idx].handshake_fail_backoff_until_ms = None;
         let frag_len = handshake_frag_len_for(self.max_egress_len);
         let pkts = handshake_packets(&init_pkt, frag_len, &mut self.junk_rng);
         let mut dgs_init = Vec::with_capacity(pkts.len());
@@ -159,6 +212,9 @@ impl PeerManager {
                     df_clear: true,
                 });
             }
+        }
+        if dgs_init.is_empty() {
+            return None;
         }
         if via_relay {
             self.peers[idx].relay = true;
@@ -2930,5 +2986,278 @@ mod tests {
             PeerSessionState::Established(_)
         ));
         let (_est_a, _resp_payload) = hs_ok.read_response(&resp_bytes).unwrap();
+    }
+
+    #[test]
+    fn missing_pq_key_root_skips_handshake_and_logs_once_over_ticks() {
+        let ca = SigningKey::from_bytes(&[101u8; 32]);
+        let local = generate_keypair();
+        let root = generate_keypair();
+        let root_ep: SocketAddr = "198.51.100.1:51820".parse().unwrap();
+
+        let roots = RootSet {
+            pq_keys: Default::default(),
+            roots: vec![(root.public, root_ep)],
+            version: 1,
+            ca_sig: [0u8; 64],
+        };
+        let own_sign = SigningKey::from_bytes(&[102u8; 32]);
+        let own_cert = mk_cert(&ca, local.public, own_sign.verifying_key().to_bytes());
+        let membership = Membership::new(
+            vec![ca.verifying_key().to_bytes()],
+            TEST_NET,
+            own_cert,
+            own_sign.to_bytes(),
+            roots,
+            vec!["10.0.0.1:51820".parse().unwrap()],
+        );
+        let mut pm = PeerManager::new(
+            local.private,
+            local.public,
+            &[],
+            TunnelMode::L3Tun,
+            None,
+            Some(membership),
+            false,
+        );
+        pm.disable_test_pq_fallback = true;
+
+        // Tick every 10ms for 5 seconds (500 ticks).
+        for step in 0..500u64 {
+            let out = pm.tick(step * 10);
+            assert!(
+                out.is_none(),
+                "must not emit handshake datagrams for root without ML-KEM key"
+            );
+        }
+        assert_eq!(pm.handshake_start_attempts, 0);
+        assert_eq!(pm.missing_pq_key_log_count, 1);
+        assert_eq!(pm.metrics.snapshot(&[]).crypto.handshake_failures, 0);
+        assert!(matches!(pm.peers[0].state, PeerSessionState::Idle));
+    }
+
+    #[test]
+    fn missing_pq_key_root_does_not_block_healthy_second_root() {
+        let ca = SigningKey::from_bytes(&[103u8; 32]);
+        let local = generate_keypair();
+        let root1 = generate_keypair();
+        let root2 = generate_keypair();
+        let root1_ep: SocketAddr = "198.51.100.1:51820".parse().unwrap();
+        let root2_ep: SocketAddr = "198.51.100.2:51820".parse().unwrap();
+        let (root2_ek, _) =
+            yip_crypto::derive_pq_keypair(&root2.private, yip_crypto::PqKemAlgorithm::MlKem768);
+
+        let mut pq_keys = std::collections::BTreeMap::new();
+        pq_keys.insert(root2.public, root2_ek.as_bytes().to_vec());
+        let roots = RootSet {
+            pq_keys,
+            roots: vec![(root1.public, root1_ep), (root2.public, root2_ep)],
+            version: 1,
+            ca_sig: [0u8; 64],
+        };
+        let own_sign = SigningKey::from_bytes(&[104u8; 32]);
+        let own_cert = mk_cert(&ca, local.public, own_sign.verifying_key().to_bytes());
+        let membership = Membership::new(
+            vec![ca.verifying_key().to_bytes()],
+            TEST_NET,
+            own_cert,
+            own_sign.to_bytes(),
+            roots,
+            vec!["10.0.0.1:51820".parse().unwrap()],
+        );
+        let mut pm = PeerManager::new(
+            local.private,
+            local.public,
+            &[],
+            TunnelMode::L3Tun,
+            None,
+            Some(membership),
+            false,
+        );
+        pm.disable_test_pq_fallback = true;
+
+        let out = pm.tick(0).expect("should bootstrap healthy second root");
+        assert!(out.iter().all(|dg| dg.dst == root2_ep));
+        assert_eq!(pm.missing_pq_key_log_count, 1);
+        assert_eq!(pm.handshake_start_attempts, 1);
+        assert!(matches!(pm.peers[0].state, PeerSessionState::Idle));
+        assert!(matches!(
+            pm.peers[1].state,
+            PeerSessionState::Handshaking(_)
+        ));
+    }
+
+    #[test]
+    fn failed_handshake_start_backs_off_in_gossip_with_cap_and_reset() {
+        let ca = SigningKey::from_bytes(&[105u8; 32]);
+        let local = generate_keypair();
+        let root = generate_keypair();
+        let root_ep: SocketAddr = "198.51.100.3:51820".parse().unwrap();
+
+        // Malformed ML-KEM key (wrong length) causes start_initiator to fail.
+        let mut pq_keys = std::collections::BTreeMap::new();
+        pq_keys.insert(root.public, vec![0xFF; 16]);
+        let roots = RootSet {
+            pq_keys,
+            roots: vec![(root.public, root_ep)],
+            version: 1,
+            ca_sig: [0u8; 64],
+        };
+        let own_sign = SigningKey::from_bytes(&[106u8; 32]);
+        let own_cert = mk_cert(&ca, local.public, own_sign.verifying_key().to_bytes());
+        let membership = Membership::new(
+            vec![ca.verifying_key().to_bytes()],
+            TEST_NET,
+            own_cert,
+            own_sign.to_bytes(),
+            roots,
+            vec!["10.0.0.1:51820".parse().unwrap()],
+        );
+        let mut pm = PeerManager::new(
+            local.private,
+            local.public,
+            &[],
+            TunnelMode::L3Tun,
+            None,
+            Some(membership),
+            false,
+        );
+
+        // Exact exponential backoff boundaries: 1s, 2s, 4s, 8s, 16s, 32s, 60s, 60s.
+        let expected_delays = [
+            1_000u64, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000,
+        ];
+        let mut now = 0u64;
+        for (i, &delay) in expected_delays.iter().enumerate() {
+            let _ = pm.tick(now);
+            assert_eq!(pm.handshake_start_attempts, i + 1, "attempt at t={now}");
+            assert_eq!(pm.handshake_start_fail_log_count, i + 1);
+            assert_eq!(
+                pm.metrics.snapshot(&[]).crypto.handshake_failures,
+                (i + 1) as u64
+            );
+            // 1 ms before expiry must NOT retry (kills `<` -> `<=` and delay arithmetic).
+            let _ = pm.tick(now + delay - 1);
+            assert_eq!(
+                pm.handshake_start_attempts,
+                i + 1,
+                "must stay backed off at t={}",
+                now + delay - 1
+            );
+            now += delay;
+        }
+
+        // Supply a valid key and let backoff expire: start succeeds and resets streak & logged flags.
+        let (root_ek, _) =
+            yip_crypto::derive_pq_keypair(&root.private, yip_crypto::PqKemAlgorithm::MlKem768);
+        pm.peers[0].pq_public_key = Some(root_ek.as_bytes().to_vec());
+        pm.peers[0].missing_pq_key_logged = true;
+        let out = pm.tick(now).expect("valid key starts handshake");
+        assert!(!out.is_empty());
+        assert!(!pm.peers[0].missing_pq_key_logged);
+        assert_eq!(pm.peers[0].handshake_fail_streak, 0);
+        assert_eq!(pm.peers[0].handshake_fail_backoff_until_ms, None);
+    }
+
+    #[test]
+    fn tick_reflexive_skips_missing_pq_key_root_and_dials_second() {
+        let ca = SigningKey::from_bytes(&[107u8; 32]);
+        let local = generate_keypair();
+        let root1 = generate_keypair();
+        let root2 = generate_keypair();
+        let root1_ep: SocketAddr = "198.51.100.11:51820".parse().unwrap();
+        let root2_ep: SocketAddr = "198.51.100.12:51820".parse().unwrap();
+        let (root2_ek, _) =
+            yip_crypto::derive_pq_keypair(&root2.private, yip_crypto::PqKemAlgorithm::MlKem768);
+
+        let mut pq_keys = std::collections::BTreeMap::new();
+        pq_keys.insert(root2.public, root2_ek.as_bytes().to_vec());
+        let roots = RootSet {
+            pq_keys,
+            roots: vec![(root1.public, root1_ep), (root2.public, root2_ep)],
+            version: 1,
+            ca_sig: [0u8; 64],
+        };
+        let own_sign = SigningKey::from_bytes(&[108u8; 32]);
+        let own_cert = mk_cert(&ca, local.public, own_sign.verifying_key().to_bytes());
+        // Empty published endpoints so `tick_reflexive` wants a root to report our address.
+        let membership = Membership::new(
+            vec![ca.verifying_key().to_bytes()],
+            TEST_NET,
+            own_cert,
+            own_sign.to_bytes(),
+            roots,
+            vec![],
+        );
+        let mut pm = PeerManager::new(
+            local.private,
+            local.public,
+            &[],
+            TunnelMode::L3Tun,
+            None,
+            Some(membership),
+            false,
+        );
+        pm.disable_test_pq_fallback = true;
+        pm.set_learn_address(true);
+
+        // Call tick_reflexive directly with have_established=true: root1 (missing PQ key)
+        // must be skipped without setting learn_dial_ms, and root2 must be dialed.
+        pm.tick_reflexive(true, 10_000);
+        assert_eq!(pm.learn_dial_ms, Some(10_000));
+        assert_eq!(pm.missing_pq_key_log_count, 1);
+        assert!(matches!(pm.peers[0].state, PeerSessionState::Idle));
+        assert!(matches!(
+            pm.peers[1].state,
+            PeerSessionState::Handshaking(_)
+        ));
+    }
+
+    #[test]
+    fn drive_path_idle_relay_preserves_server_budget_when_handshake_cannot_start() {
+        let local = generate_keypair();
+        let peer = generate_keypair();
+        let mut cfg = PeerConfig::new(peer.public, None);
+        cfg.pq_public_key = None;
+
+        let (mut pm, _server) = pm_with_mock_rdv(&local, &[cfg]);
+        pm.disable_test_pq_fallback = true;
+        pm.peers[0].path.skip_to_relay(0);
+
+        // Over 5s of 10ms passes: missing ML-KEM key must skip without
+        // consuming any server send budget, and log only once.
+        for step in 0..500u64 {
+            pm.drive_path_idle(0, step * 10);
+        }
+        assert_eq!(pm.lookups_in_window, 0, "server budget must be untouched");
+        assert_eq!(pm.handshake_start_attempts, 0);
+        assert_eq!(pm.missing_pq_key_log_count, 1);
+        assert!(pm.tick_egress.is_empty());
+
+        // Malformed ML-KEM key: backs off and still leaves server budget untouched.
+        pm.peers[0].pq_public_key = Some(vec![0xAA; 16]);
+        for step in 500..1000u64 {
+            pm.drive_path_idle(0, step * 10);
+        }
+        assert_eq!(
+            pm.lookups_in_window, 0,
+            "failed handshake start must not consume server budget"
+        );
+        assert_eq!(pm.handshake_start_attempts, 3);
+        assert_eq!(pm.handshake_start_fail_log_count, 3);
+        assert!(pm.tick_egress.is_empty());
+
+        // Once a valid ML-KEM key is supplied and backoff expires, the relayed
+        // handshake starts and charges exactly 1 unit of server budget.
+        let (peer_ek, _) =
+            yip_crypto::derive_pq_keypair(&peer.private, yip_crypto::PqKemAlgorithm::MlKem768);
+        pm.peers[0].pq_public_key = Some(peer_ek.as_bytes().to_vec());
+        pm.drive_path_idle(0, 20_000);
+        assert_eq!(pm.lookups_in_window, 1);
+        assert!(!pm.tick_egress.is_empty());
+        assert!(matches!(
+            pm.peers[0].state,
+            PeerSessionState::Handshaking(_)
+        ));
     }
 }
