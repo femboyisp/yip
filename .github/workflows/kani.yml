@@ -18,8 +18,16 @@ on:
       - 'crates/yip-transport/src/rs_simd.rs'
       - 'crates/yip-transport/src/rs_simd_kani.rs'
       - 'crates/yip-transport/src/gf256.rs'
+      - 'crates/yip-transport/src/fec.rs'
       - 'crates/yip-transport/src/lib.rs'
       - 'crates/yip-transport/Cargo.toml'
+      - 'crates/yip-crypto/src/session.rs'
+      - 'crates/yip-crypto/Cargo.toml'
+      - 'crates/yip-io/src/spsc.rs'
+      - 'crates/yip-io/src/af_xdp/frame.rs'
+      - 'crates/yip-io/Cargo.toml'
+      - 'crates/yip-wire/src/lib.rs'
+      - 'crates/yip-wire/Cargo.toml'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/kani.yml'
@@ -54,7 +62,7 @@ jobs:
           simd=true
           if [ "${{ github.event_name }}" = pull_request ] &&
              files="$(git diff --name-only --no-renames "origin/${{ github.base_ref }}...HEAD")" &&
-             ! grep -qE '^(crates/yip-transport/src/(rs_simd|rs_simd_kani|gf256|lib)\.rs|crates/yip-transport/Cargo\.toml|Cargo\.toml|Cargo\.lock|\.github/workflows/kani\.yml)$' <<<"$files"; then
+             ! grep -qE '^(crates/yip-transport/src/(rs_simd|rs_simd_kani|gf256|fec|lib)\.rs|crates/yip-crypto/src/session\.rs|crates/yip-io/src/(spsc|af_xdp/frame)\.rs|crates/yip-wire/src/lib\.rs|crates/(yip-transport|yip-crypto|yip-io|yip-wire)/Cargo\.toml|Cargo\.toml|Cargo\.lock|\.github/workflows/kani\.yml)$' <<<"$files"; then
             simd=false
           fi
           echo "simd=$simd" | tee -a "$GITHUB_OUTPUT"
@@ -114,50 +122,58 @@ jobs:
       # which the workspace's `macro_use_extern_crate = "deny"` would reject.
       # RUSTFLAGS come after the [lints] flags, so this allows it for the Kani
       # build only; the normal build keeps the deny.
-      - name: Verify rs_simd_kani harnesses
+      - name: Verify Kani harnesses across crates
         shell: bash
         env:
           RUSTFLAGS: -A macro_use_extern_crate
         run: |
-          src=crates/yip-transport/src/rs_simd_kani.rs
-          mapfile -t harnesses < <(grep -A4 '#\[kani::proof\]' "$src" | grep -oP 'pub fn \K\w+')
-          # Every `#[kani::proof]` must have been picked up by name, and there
-          # must be at least as many as this PR added.
-          declared=$(grep -c '#\[kani::proof\]' "$src")
-          min=12
-          if [ "${#harnesses[@]}" -ne "$declared" ] || [ "$declared" -lt "$min" ]; then
-            echo "::error::$src declares $declared #[kani::proof] harnesses, found ${#harnesses[@]} by name, expected at least $min"
-            exit 1
-          fi
           ulimit -v 12582912
           failed=0
-          for h in "${harnesses[@]}"; do
-            log=$(mktemp)
-            start=$(date +%s)
-            rc=0
-            timeout 900 cargo kani -p yip-transport --exact \
-              --harness "rs_simd_kani::kani_proofs::$h" >"$log" 2>&1 || rc=$?
-            secs=$(( $(date +%s) - start ))
-            ok=true
-            if [ "$rc" -ne 0 ] || ! grep -q '^VERIFICATION:- SUCCESSFUL' "$log"; then
-              ok=false
-            fi
-            case "$h" in
-              broken_*)
-                # Must fail on its own assertion, not on an unwinding bound or an
-                # unsupported construct.
-                grep -q 'encountered one or more panics as expected' "$log" || ok=false
-                grep -q '^Failed Checks: assertion failed' "$log" || ok=false
-                if grep -E '^Failed Checks:' "$log" | grep -vq 'assertion failed'; then ok=false; fi ;;
-              *)
-                covers=$(sed -nE 's/^ \*\* ([0-9]+) of ([0-9]+) cover properties satisfied.*/\1 \2/p' "$log")
-                if [ -z "$covers" ] || [ "${covers% *}" != "${covers#* }" ]; then ok=false; fi ;;
-            esac
-            echo "$h: rc=$rc ${secs}s ok=$ok"
-            if [ "$ok" != true ]; then
-              cat "$log"
-              echo "::error::Kani harness $h failed (rc=$rc after ${secs}s)"
+          run_suite() {
+            local pkg="$1" src="$2" prefix="$3" min="$4"
+            mapfile -t harnesses < <(grep -A4 '#\[kani::proof\]' "$src" | grep -oP 'pub fn \K\w+')
+            local declared
+            declared=$(grep -c '#\[kani::proof\]' "$src")
+            if [ "${#harnesses[@]}" -ne "$declared" ] || [ "$declared" -lt "$min" ]; then
+              echo "::error::$src declares $declared #[kani::proof] harnesses, found ${#harnesses[@]} by name, expected at least $min"
               failed=1
+              return
             fi
-          done
+            for h in "${harnesses[@]}"; do
+              local log start rc secs ok covers
+              log=$(mktemp)
+              start=$(date +%s)
+              rc=0
+              timeout 900 cargo kani -p "$pkg" --exact \
+                --harness "${prefix}::${h}" >"$log" 2>&1 || rc=$?
+              secs=$(( $(date +%s) - start ))
+              ok=true
+              if [ "$rc" -ne 0 ] || ! grep -q '^VERIFICATION:- SUCCESSFUL' "$log"; then
+                ok=false
+              fi
+              case "$h" in
+                broken_*)
+                  grep -q 'encountered one or more panics as expected' "$log" || ok=false
+                  grep -q '^Failed Checks: assertion failed' "$log" || ok=false
+                  if grep -E '^Failed Checks:' "$log" | grep -vq 'assertion failed'; then ok=false; fi ;;
+                *)
+                  covers=$(sed -nE 's/^ \*\* ([0-9]+) of ([0-9]+) cover properties satisfied.*/\1 \2/p' "$log")
+                  if [ -z "$covers" ] || [ "${covers% *}" != "${covers#* }" ]; then ok=false; fi ;;
+              esac
+              echo "[$pkg] $h: rc=$rc ${secs}s ok=$ok"
+              if [ "$ok" != true ]; then
+                cat "$log"
+                echo "::error::Kani harness $pkg::${prefix}::$h failed (rc=$rc after ${secs}s)"
+                failed=1
+              fi
+              rm -f "$log"
+            done
+          }
+
+          run_suite yip-transport crates/yip-transport/src/rs_simd_kani.rs rs_simd_kani::kani_proofs 12
+          run_suite yip-transport crates/yip-transport/src/fec.rs fec::kani_proofs 2
+          run_suite yip-crypto crates/yip-crypto/src/session.rs session::kani_proofs 2
+          run_suite yip-io crates/yip-io/src/spsc.rs spsc::kani_proofs 1
+          run_suite yip-io crates/yip-io/src/af_xdp/frame.rs af_xdp::frame::kani_proofs 1
+          run_suite yip-wire crates/yip-wire/src/lib.rs kani_proofs 2
           exit "$failed"

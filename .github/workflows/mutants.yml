@@ -7,6 +7,7 @@ on:
       - 'bin/**'
       - '.github/workflows/mutants.yml'
       - '.cargo/mutants.toml'
+      - '.config/nextest.toml'
   schedule:
     - cron: "0 3 * * *"
   workflow_dispatch:

@@ -139,7 +139,7 @@ progress "$priv/log"
 if [ "$rc" -ne 0 ]; then
     echo "fuzz target $target failed: $(category "$priv/log") (exit $rc). Its output and any crash input are withheld from this public log."
     echo "Reproduce locally at commit ${GITHUB_SHA:-$(git rev-parse HEAD 2>/dev/null || echo '?')} with $(rustc +nightly --version 2>/dev/null || echo 'rustc nightly (version unknown)'):"
-    echo "  cargo +nightly fuzz run $target fuzz/corpus/$target -- -seed=$seed -timeout=10"
+    echo "  cargo +nightly fuzz run $target fuzz/corpus/$target -- -seed=$seed -timeout=10 -rss_limit_mb=2048"
     echo "(CI also started from the cached nightly corpus, so the same seed may take a different path; keep it running until it crashes.)"
 fi
 exit "$rc"

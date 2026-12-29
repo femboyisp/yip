@@ -3,6 +3,14 @@
 //! milestone establishes the public surface later crates depend on.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap
+    )
+)]
 
 pub mod cookie;
 pub mod fragment;
@@ -612,5 +620,41 @@ mod tests {
         assert_eq!(deframed.payload_id, frame_ref.payload_id);
         assert_eq!(deframed.flags, frame_ref.flags);
         assert_eq!(deframed.payload, payload);
+    }
+}
+
+#[cfg(kani)]
+#[allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+pub mod kani_proofs {
+    use super::{read_header, write_header_fields, Codec, WireError, MIN_FRAME};
+
+    #[kani::proof]
+    pub fn verify_wire_header_roundtrip() {
+        let conn_tag: u64 = kani::any();
+        let object_id: u16 = kani::any();
+        let payload_id: [u8; 4] = kani::any();
+        let flags: u8 = kani::any();
+
+        let encoded = write_header_fields(conn_tag, object_id, payload_id, flags);
+        let (ct, oid, pid, fl) = read_header(&encoded);
+        kani::cover!(conn_tag != 0 && object_id != 0, "non-zero header fields");
+        assert_eq!(ct, conn_tag);
+        assert_eq!(oid, object_id);
+        assert_eq!(pid, payload_id);
+        assert_eq!(fl, flags);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(35)]
+    pub fn verify_wire_short_datagram_rejected() {
+        let buf: [u8; MIN_FRAME] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len < MIN_FRAME);
+
+        let codec = Codec::new([0x11; 16], [0x22; 16]);
+        let res = codec.deframe_ref(&buf[..len]);
+        kani::cover!(len == 0, "empty datagram");
+        kani::cover!(len == MIN_FRAME - 1, "one byte short of MIN_FRAME");
+        assert_eq!(res, Err(WireError::Malformed));
     }
 }

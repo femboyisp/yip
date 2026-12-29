@@ -308,3 +308,43 @@ impl<T, const CAP: usize> Drop for SpscConsumer<T, CAP> {
         while self.pop().is_some() {}
     }
 }
+
+#[cfg(kani)]
+#[allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+pub mod kani_proofs {
+    #[kani::proof]
+    #[kani::unwind(10)]
+    pub fn verify_spsc_ring_index_arithmetic() {
+        const CAP: usize = 8;
+        let head: usize = kani::any();
+        let tail: usize = kani::any();
+        let count = head.wrapping_sub(tail);
+        kani::assume(count <= CAP);
+
+        kani::cover!(head < tail, "head wrapped past usize::MAX");
+        kani::cover!(count == 0, "empty ring");
+        kani::cover!(count == CAP, "full ring");
+        kani::cover!(count > 0 && count < CAP, "partially filled ring");
+
+        let push_idx = head & (CAP - 1);
+        let pop_idx = tail & (CAP - 1);
+        assert!(push_idx < CAP);
+        assert!(pop_idx < CAP);
+
+        if count < CAP {
+            // The push slot must not collide with any currently occupied slot.
+            for i in 0..count {
+                let occupied = tail.wrapping_add(i) & (CAP - 1);
+                assert!(occupied < CAP);
+                assert_ne!(push_idx, occupied);
+            }
+            let next_head = head.wrapping_add(1);
+            assert_eq!(next_head.wrapping_sub(tail), count + 1);
+        }
+
+        if count > 0 {
+            let next_tail = tail.wrapping_add(1);
+            assert_eq!(head.wrapping_sub(next_tail), count - 1);
+        }
+    }
+}

@@ -3188,3 +3188,44 @@ mod tests {
         );
     }
 }
+
+#[cfg(kani)]
+#[allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+pub mod kani_proofs {
+    use super::{is_seen, mark_seen};
+
+    #[kani::proof]
+    pub fn verify_seen_mask_bounds_and_distinctness() {
+        let mut mask = [0u64; 4];
+        let idx1: u16 = kani::any();
+        let idx2: u16 = kani::any();
+
+        assert!(!is_seen(&mask, idx1));
+        mark_seen(&mut mask, idx1);
+        assert_eq!(is_seen(&mask, idx1), idx1 < 256);
+
+        kani::cover!(idx1 < 64, "word 0");
+        kani::cover!(idx1 >= 64 && idx1 < 256, "words 1..3");
+        kani::cover!(idx1 >= 256, "out-of-range index ignored");
+
+        if idx1 != idx2 {
+            assert!(
+                !is_seen(&mask, idx2),
+                "marking idx1 must not set distinct idx2"
+            );
+        }
+    }
+
+    #[kani::proof]
+    pub fn verify_seen_mask_idempotent() {
+        let mut mask: [u64; 4] = kani::any();
+        let idx: u16 = kani::any();
+
+        mark_seen(&mut mask, idx);
+        let after_first = mask;
+        mark_seen(&mut mask, idx);
+        kani::cover!(idx < 256, "in-range idempotent mark");
+        kani::cover!(idx >= 256, "out-of-range no-op");
+        assert_eq!(mask, after_first);
+    }
+}
