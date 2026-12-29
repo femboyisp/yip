@@ -716,7 +716,12 @@ pub fn apply_manifest_page(
                     applied.obf_removed.push(id);
                 }
             } else if let Some(id) = crate::obf_keys::obf_network_id_from_file_name(name_str) {
-                if !listed.contains(&id) {
+                if listed.contains(&id) {
+                    let canonical = format!("{}{OBF_PSK_SUFFIX}", hex16(&id));
+                    if accepted.contains(&id) && name_str != canonical.as_str() {
+                        remove_if_present(&dirent.path())?;
+                    }
+                } else {
                     remove_if_present(&dirent.path())?;
                     if !applied.obf_removed.contains(&id) {
                         applied.obf_removed.push(id);

@@ -1103,7 +1103,12 @@ fn apply_roots_diff(
         );
     }
     for (network_id, keys) in &diff.obf_upsert {
-        if refused.contains(network_id) || srv.network_roots(network_id).is_none() {
+        if refused.contains(network_id) {
+            continue;
+        }
+        if srv.network_roots(network_id).is_none() {
+            // Keep pending in RootsDir until the corresponding .roots file loads.
+            refused.insert(*network_id);
             continue;
         }
         let existed = obf_keys.network_keys(network_id).is_some();
@@ -1408,7 +1413,6 @@ async fn run_udp(
                 // - Packets from an already-registered source are already bound to
                 //   `known_net` above; double-check under `server.lock()` below before
                 //   calling `handle_on` or caching `src`.
-                let mut reg_net = None;
                 let key_ok = {
                     let ring = obf_keys
                         .lock()
@@ -1416,12 +1420,10 @@ async fn run_udp(
                     match &msg {
                         Message::RegisterSigned { record } => {
                             let net = record.cert.network_id;
-                            reg_net = Some(net);
                             ring.key_allowed_for_network(&net, used_key.as_ref())
                         }
                         Message::RegisterSignedV2 { record, .. } => {
                             let net = record.cert.network_id;
-                            reg_net = Some(net);
                             ring.key_allowed_for_network(&net, used_key.as_ref())
                         }
                         Message::Register { .. } => used_key == ring.global_key(),
@@ -1450,15 +1452,16 @@ async fn run_udp(
                             }
                         }
                         let out = s.handle_on(src, local, msg, now, now_secs());
-                        // Cache `src`'s obfuscation key only after the message
-                        // has been authorized for `src`'s network.
+                        // Cache `src`'s obfuscation key strictly from the
+                        // server's verified registration table AFTER `handle_on`
+                        // succeeds, so rejected/replayed registrations cannot
+                        // fill `src_cache`.
                         if let Some(k) = used_key {
-                            let cache_net = reg_net.or_else(|| s.network_for_addr(src, now));
-                            if let Some(net_id) = cache_net {
+                            if let Some(net_id) = s.network_for_addr(src, now) {
                                 if ring.key_allowed_for_network(&net_id, Some(&k)) {
                                     ring.remember_src(src, k, Some(net_id), now);
                                 }
-                            } else if ring.global_key() == Some(k) {
+                            } else if !s.is_rooted() && ring.global_key() == Some(k) {
                                 ring.remember_src(src, k, None, now);
                             }
                         }

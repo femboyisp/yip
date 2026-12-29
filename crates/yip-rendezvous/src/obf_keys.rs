@@ -140,6 +140,12 @@ pub fn read_obf_psk_file(path: &Path) -> Result<Vec<[u8; 16]>, String> {
         .take(MAX_OBF_PSK_FILE_BYTES + 1)
         .read_to_end(&mut buf)
         .map_err(|e| format!("read: {e}"))?;
+    if buf.len() as u64 > MAX_OBF_PSK_FILE_BYTES {
+        buf.zeroize();
+        return Err(format!(
+            "exceeds {MAX_OBF_PSK_FILE_BYTES} bytes (refusing oversized key file)"
+        ));
+    }
     let res = match std::str::from_utf8(&buf) {
         Ok(s) => parse_obf_psk_file(s),
         Err(_) => Err("not valid UTF-8".to_string()),

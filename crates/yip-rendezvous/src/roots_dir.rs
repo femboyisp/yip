@@ -412,6 +412,8 @@ impl RootsDir {
         for network_id in &diff.remove {
             self.applied.remove(network_id);
             self.refresh_status(*network_id);
+            self.applied_obf.remove(network_id);
+            self.refresh_obf_status(*network_id);
         }
         for (network_id, keys) in &diff.obf_upsert {
             if !refused.contains(network_id) {
@@ -737,6 +739,37 @@ mod tests {
                 vec![([0xaa; 16], vec![yip_obf::derive_key(&[0x11; 32])])]
             );
         }
+
+        // Removing .roots while .obf-psk remains clears applied_obf so a
+        // later re-add of .roots re-emits obf_upsert (#628).
+        std::fs::remove_file(dir.join(format!("{A}.roots"))).unwrap();
+        let (d7, _) = scan_commit(&mut rd);
+        assert_eq!(d7.remove, vec![[0xaa; 16]]);
+        std::fs::write(dir.join(format!("{A}.roots")), "01").unwrap();
+        let (d8, _) = scan_commit(&mut rd);
+        assert_eq!(d8.upsert.len(), 1);
+        assert_eq!(
+            d8.obf_upsert,
+            vec![([0xaa; 16], vec![yip_obf::derive_key(&[0x11; 32])])]
+        );
+
+        // If obf_upsert is refused (e.g. .obf-psk arrived before .roots),
+        // it stays pending until the next scan commits it.
+        let obf_b = dir.join(format!("{B}.obf-psk"));
+        std::fs::write(&obf_b, format!("{k2}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&obf_b, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let (d9, _) = rd.scan_with(fake_parse).unwrap();
+        assert_eq!(d9.obf_upsert.len(), 1);
+        assert_eq!(d9.obf_upsert[0].0, [0xbb; 16]);
+        let refused_b = HashSet::from([[0xbb; 16]]);
+        rd.commit(&d9, &refused_b);
+        let (d10, _) = rd.scan_with(fake_parse).unwrap();
+        assert_eq!(d10.obf_upsert.len(), 1);
+        assert_eq!(d10.obf_upsert[0].0, [0xbb; 16]);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
