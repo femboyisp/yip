@@ -2741,7 +2741,6 @@ mod tests {
         }
     }
 
-    // (f) verify_cert accepts own cert, rejects wrong-CA.
     #[test]
     fn delegated_revocations_reach_gossip_peers_and_survive_restart() {
         use yip_membership::revocation::{Delegation, Revocation};
@@ -2750,6 +2749,8 @@ mod tests {
         let (mut connected, _) = fresh_membership(&ca, net, 10);
         let (mut offline, _) = fresh_membership(&ca, net, 20);
         let (victim, _) = fresh_membership(&ca, net, 30);
+        let (unrelated, _) = fresh_membership(&ca, net, 40);
+        let retained = own_record(&unrelated);
         let record = own_record(&victim);
         let member = record.cert.member_pubkey;
         let signer = record.cert.member_sign_pubkey;
@@ -2759,6 +2760,7 @@ mod tests {
         offline.load_revocations(&path).unwrap();
         for m in [&mut connected, &mut offline] {
             assert!(m.ingest_record(record.clone(), 500));
+            assert!(m.ingest_record(retained.clone(), 500));
             assert!(m.verify_cert(&record.cert, &member, 500));
         }
         let alias = make_cert(&ca, [31; 32], signer, net, 0, 1000);
@@ -2800,6 +2802,7 @@ mod tests {
         assert_eq!(offline.take_revoked_peers(), [member].into_iter().collect());
         for m in [&mut connected, &mut offline] {
             assert!(m.record_for(&member).is_none());
+            assert_eq!(m.record_for(&retained.cert.member_pubkey), Some(&retained));
             assert!(!m.ingest_record(record.clone(), 501));
             assert!(!m.verify_cert(&record.cert, &member, 501));
             let later = make_cert(&ca, member, signer, net, 501, 1000);
@@ -2865,6 +2868,7 @@ mod tests {
         }
     }
 
+    // (f) verify_cert accepts own cert, rejects wrong-CA.
     #[test]
     fn verify_cert_accepts_own_rejects_wrong_ca() {
         let ca = ca_key(1);
