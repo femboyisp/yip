@@ -11,8 +11,8 @@ All notable changes to this project are documented here, following
 - **Faster configuration loading (`bin/yipd`, #623).** Checking peer aliases for duplicates now takes one pass over the peers.
 
 ### Fixed
-- **Packet delivery during rekey (`bin/yipd`).** The parallel receive pipeline now delivers data queued behind a rekey reply while the previous session is still valid. Duplicate packets and results from retired sessions are discarded.
 - **Missing ML-KEM Key Retry Flood (`bin/yipd`, #608).** `yipd` no longer retries handshakes on every tick for a peer or root whose ML-KEM public key is unknown: it skips the attempt, logs once per peer with the key prefix and remediation hint, applies exponential backoff (`1s`–`60s`) after any failed handshake start, and only charges the per-second relay send budget when a handshake datagram is actually emitted.
+- **Packet delivery during rekey (`bin/yipd`, #653).** The parallel receive pipeline now delivers data queued behind a rekey reply while the previous session is still valid. Duplicate packets and results from retired sessions are discarded.
 - **Container Images of 0.3.0 (`packaging`, `.github/workflows`).** The release run built and tested the images but could not push them: the skopeo image it pins had been deleted from quay.io. The pin is now one that stays, pull requests read every image archive with it, and the new `publish-images.yml` pushes the archives of a finished release run. The signature of the 0.3.0 images names that workflow; `docs/01-getting-started.md` has the command to verify them, and the one for later releases.
 
 ## [0.3.0] - 2026-12-28
