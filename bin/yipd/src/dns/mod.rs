@@ -900,7 +900,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpStream, UdpSocket};
+    use tokio::net::{TcpStream, UdpSocket};
     use yip_dns::wire::{
         encode_response, parse_query, DnsResponse, QType, RData, Rcode, ResourceRecord,
     };
@@ -1102,9 +1102,10 @@ mod tests {
     #[tokio::test]
     async fn loopback_udp_and_tcp_stub_server_local_and_tc_retry_forwarding() {
         // Bind a mock upstream on 127.0.0.2:0 (distinct from stub's 127.0.0.1 so loop guard keeps it).
-        let mock_udp = UdpSocket::bind("127.0.0.2:0").await.unwrap();
-        let mock_addr = mock_udp.local_addr().unwrap();
-        let mock_tcp = TcpListener::bind(mock_addr).await.unwrap();
+        let mock = server::bind_dns_sockets("127.0.0.2:0".parse().unwrap()).await;
+        let mock_addr = mock.bound_addr.unwrap();
+        let mock_udp = mock.udp.unwrap();
+        let mock_tcp = mock.tcp.unwrap();
 
         // Mock UDP upstream: answers `plain.corp.example` directly, sets TC=1 for `big.corp.example`.
         let udp_task = tokio::spawn(async move {
