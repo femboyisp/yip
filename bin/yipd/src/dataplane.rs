@@ -3030,6 +3030,8 @@ impl DataPlane {
                 let frac_bulk = compute_frac(missing_bulk, sent_bulk);
                 let frac_default = compute_frac(missing_default, sent_default);
 
+                // Loss on this shard still informs every traffic class.
+                // A sparse class may have sent nothing in this window.
                 if sent_rt > 0 || missing_rt > 0 || channel_loss > 0.0 {
                     self.transport
                         .observe_loss(FlowClass::Realtime, frac_rt.max(channel_loss));
@@ -5701,6 +5703,29 @@ mod tests {
         feed_report(&mut a, &mut b, 141, gaps, 215);
         assert_eq!(a.overflow_until_ms, 2_215);
         assert_eq!(a.reported_missing.len(), 33);
+    }
+
+    #[test]
+    fn queue_pressure_allows_the_first_nack_even_at_time_zero() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        stock_retx(&mut a, 2, 0);
+        assert_eq!(feed_report(&mut a, &mut b, 1, vec![0], 0), 1);
+    }
+
+    #[test]
+    fn queue_pressure_keeps_channel_loss_across_classes_on_the_same_shard() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.set_shard(1, 4);
+        b.set_shard(0, 2);
+        a.sent_log.insert(5, FlowClass::Bulk, 1000);
+        a.sent_log.insert(9, FlowClass::Realtime, 200);
+        a.sent_log.insert(13, FlowClass::Default, 600);
+        feed_report(&mut a, &mut b, 5, vec![], 100);
+        let ratio = a.bulk_repair_ratio();
+        // The missing packet is local, and no Bulk packet was sent in this window.
+        feed_report(&mut a, &mut b, 13, vec![9], 110);
+        assert!(a.bulk_repair_ratio() > ratio);
+        assert_eq!(a.overflow_until_ms, 0);
     }
 
     #[test]
