@@ -480,7 +480,7 @@ impl RouteTableV6 {
         }
         let mut index = Vec::with_capacity(lengths);
         for group in groups() {
-            let mut owners = FxHashMap::default();
+            let mut owners = FxHashMap::with_capacity_and_hasher(group.len(), Default::default());
             for entry in group {
                 // Equal prefixes are sorted by key, so the first owner wins.
                 owners.entry(entry.net).or_insert(entry.pubkey);
@@ -494,6 +494,9 @@ impl RouteTableV6 {
     }
 
     pub(super) fn set_static_routes(&mut self, map: HashMap<[u8; 32], Vec<(Ipv6Addr, u8)>>) {
+        if self.static_routes == map {
+            return;
+        }
         self.static_routes = map;
         self.compiled_static = Self::compile_map(&self.static_routes);
     }

@@ -5,6 +5,9 @@ All notable changes to this project are documented here, following
 
 ## [Unreleased]
 
+### Changed
+- **Indexed large static IPv6 route tables (`bin/yipd`, #624).** `yipd` now indexes large static IPv6 route tables by prefix length and network. Small and sparse tables keep the direct scan.
+
 ### Fixed
 - **Container Images of 0.3.0 (`packaging`, `.github/workflows`).** The release run built and tested the images but could not push them: the skopeo image it pins had been deleted from quay.io. The pin is now one that stays, pull requests read every image archive with it, and the new `publish-images.yml` pushes the archives of a finished release run. The signature of the 0.3.0 images names that workflow; `docs/01-getting-started.md` has the command to verify them, and the one for later releases.
 
@@ -479,7 +482,6 @@ All notable changes to this project are documented here, following
   - `yipctl reload CONFIG_FILE` warns that the file argument is deprecated and owner-only.
   - The control socket is checked to still be the socket yipd bound, without following symlinks, before it is chowned and chmodded.
   - Telemetry frames are written straight from the shared snapshot and peer list, with no per-subscriber copy.
-- `yipd` now indexes large static IPv6 route tables by prefix length and network. Small and sparse tables keep the direct scan.
 - **Smaller Replay Windows per Session (`crates/yip-crypto`, #390).** Each of a session's 840 replay-window classes now keeps its 64-byte bitmap in place instead of in its own allocation. A session's replay state drops from 161,280 to 107,520 bytes plus 840 fewer allocations (at least 270 MB less across 5,000 single-epoch sessions), with every class still on its own cache lines and replay checks unchanged. `ReplayWindow::heap_bytes` and `SharedReplay::heap_bytes` report the size.
 - **Replay Windows Sized to the Peer's Shards (`crates/yip-crypto`, `crates/yip-transport`, `bin/yipd`, #390).**
   - `Capabilities` now carries the sender's shard count (1-15) in the high four bits of its flags byte. The frame stays three bytes: a version without the count ignores those bits and still reads the ratchet flags, and older versions drop the frame as before.
