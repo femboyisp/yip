@@ -469,6 +469,9 @@ pub struct SentLog {
     capacity: usize,
     map: yip_transport::counter_map::CounterMap<(FlowClass, u16)>,
     order: VecDeque<(u64, FlowClass, u16)>,
+    /// Whole-map counts for repeated reports and other shards' watermarks.
+    /// Keep Ack separate from Default, as the original map scan did.
+    class_totals: [usize; 4],
     /// Counters sent without parity, ascending, bounded like `order`.
     bare: VecDeque<u64>,
 }
@@ -482,6 +485,7 @@ impl SentLog {
             capacity,
             map: yip_transport::counter_map::counter_map_with_capacity(0),
             order: VecDeque::new(),
+            class_totals: [0; 4],
             bare: VecDeque::new(),
         }
     }
@@ -494,10 +498,15 @@ impl SentLog {
         }
         if self.map.len() >= self.capacity {
             if let Some((oldest, _, _)) = self.order.pop_front() {
-                self.map.remove(&oldest);
+                if let Some((removed, _)) = self.map.remove(&oldest) {
+                    self.class_totals[usize::from(wire_glue::class_to_flags(removed))] -= 1;
+                }
             }
         }
-        self.map.insert(counter, (class, len));
+        if let Some((previous, _)) = self.map.insert(counter, (class, len)) {
+            self.class_totals[usize::from(wire_glue::class_to_flags(previous))] -= 1;
+        }
+        self.class_totals[usize::from(wire_glue::class_to_flags(class))] += 1;
         self.order.push_back((counter, class, len));
     }
 
@@ -536,7 +545,8 @@ impl SentLog {
 
     /// Number of entries in the log whose `FlowClass` matches `class`.
     pub fn count_class(&self, class: FlowClass) -> u32 {
-        u32::try_from(self.map.values().filter(|&&(c, _)| c == class).count()).unwrap_or(u32::MAX)
+        u32::try_from(self.class_totals[usize::from(wire_glue::class_to_flags(class))])
+            .unwrap_or(u32::MAX)
     }
 
     pub fn count_classes_in_range(&self, start: u64, end: u64) -> ClassCounts {
@@ -6025,6 +6035,48 @@ mod tests {
             !b.is_active(IDLE_KEEPALIVE_MS),
             "receiving one is not activity either"
         );
+    }
+
+    #[test]
+    fn sent_log_class_totals_match_live_entries_after_replacements_and_evictions() {
+        let classes = [
+            FlowClass::Realtime,
+            FlowClass::Bulk,
+            FlowClass::Default,
+            FlowClass::Ack,
+        ];
+        for capacity in [1, 3, 16] {
+            let mut log = SentLog::new(capacity);
+            for i in 0..256_u16 {
+                // Counters from shard 2 of 4. Repeat some with a new class
+                // so an eviction must use the value actually removed.
+                let n = if i % 7 == 3 { i - 1 } else { i };
+                let counter = 2 + 4 * u64::from(n);
+                log.insert(counter, classes[usize::from(i % 4)], i);
+                for class in classes {
+                    let scan = log.map.values().filter(|&&(c, _)| c == class).count();
+                    assert_eq!(log.count_class(class), u32::try_from(scan).unwrap());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sent_log_repeated_or_other_shard_counts_keep_ack_separate() {
+        let mut log = SentLog::new(8);
+        log.insert(1, FlowClass::Realtime, 100);
+        log.insert(5, FlowClass::Default, 200);
+        log.insert(9, FlowClass::Ack, 60);
+        log.insert(13, FlowClass::Bulk, 1_200);
+        // Advancing own-shard reports fold Ack into the range's Default.
+        assert_eq!(log.count_classes_in_range(1, 13).default, 2);
+        for _ in 0..3 {
+            // Other shards and repeated high counters take whole-map counts.
+            assert_eq!(log.count_class(FlowClass::Default), 1);
+            assert_eq!(log.count_class(FlowClass::Ack), 1);
+            assert_eq!(log.count_class(FlowClass::Realtime), 1);
+            assert_eq!(log.count_class(FlowClass::Bulk), 1);
+        }
     }
 
     #[test]

@@ -13,8 +13,9 @@
 //! needs it: AEAD is deterministic, so the reseal is the ciphertext that went
 //! on the wire. The first reseal replaces the plaintext.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 
+use yip_transport::counter_map::CounterMap;
 use zeroize::Zeroize;
 
 /// Objects kept, at most. A copy waits up to `copy_line::MAX_DEPTH` (128)
@@ -186,7 +187,9 @@ impl Entry {
 /// Recent one-symbol objects by plain counter, oldest dropped first.
 #[derive(Debug, Default)]
 pub(crate) struct SourceRing {
-    map: HashMap<u64, Entry>,
+    // Only sent or authenticated source counters enter the ring. A repair
+    // can probe the same window several times, always by the full counter.
+    map: CounterMap<Entry>,
     order: VecDeque<u64>,
     pool: Vec<Vec<u8>>,
     active_until_ms: u64,
@@ -314,6 +317,29 @@ mod tests {
         // A second keep of the same counter changes nothing.
         r.keep(10, true, 2, &[0; 3], true, 0);
         assert_eq!(r.get(10).unwrap().bytes, vec![10u8; 8]);
+    }
+
+    #[test]
+    fn strided_sources_retain_their_full_counter_and_phase() {
+        use yip_transport::rlnc_window::MAX_STRIDE;
+        let mut ring = SourceRing::default();
+        let first = (1_u64 << 52) + 3;
+        let cap = u64::try_from(RING_CAP).unwrap();
+        for offset in 0..=cap {
+            let counter = first + offset * MAX_STRIDE;
+            let phase = offset >= cap / 2;
+            ring.keep(counter, phase, 1, &counter.to_le_bytes(), true, 0);
+        }
+        assert_eq!(ring.len(), RING_CAP);
+        assert!(ring.get(first).is_none());
+        for offset in 1..=cap {
+            let counter = first + offset * MAX_STRIDE;
+            let entry = ring.get(counter).unwrap();
+            assert_eq!(entry.bytes, counter.to_le_bytes());
+            assert_eq!(entry.phase, offset >= cap / 2);
+            assert!(ring.get(counter - 1).is_none());
+            assert!(ring.get(counter - (1_u64 << 52)).is_none());
+        }
     }
 
     #[test]
