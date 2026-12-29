@@ -763,6 +763,9 @@ impl PeerManager {
             self.record_mdns_evicted_peer(peer_node);
         }
         self.reflexive.session_dropped(&pubkey, now_ms);
+        if let Some(m) = self.membership.as_mut() {
+            m.forget_admission(&pubkey);
+        }
         self.peers[idx].admitted_cert_not_after = None;
         self.peer_stats_dirty = true;
         if self.num_shards > 1 && self.shard_id == 0 {

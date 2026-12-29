@@ -320,6 +320,38 @@ async fn ensure_signed_policy(
     let valid_until_unix = now.saturating_add(POLICY_LIFETIME_SECS);
     let msg = policy_signing_bytes(max_ttl_secs, valid_until_unix);
 
+    let Some(signature) = sign_statement(state, msg, |session_id, slot_id, signing_package| {
+        QuorumRpcMessage::SignPolicyRequest(Box::new(SignPolicyRequestPayload {
+            session_id,
+            slot_id,
+            signing_package,
+            max_ttl_secs,
+            valid_until_unix,
+        }))
+    })
+    .await
+    else {
+        state.lock().await.policy_retry_after = Some(Instant::now() + POLICY_RETRY_COOLDOWN);
+        return fallback;
+    };
+    let signed = SignedPolicy {
+        max_ttl_secs,
+        valid_until_unix,
+        signature,
+    };
+    let mut s = state.lock().await;
+    s.cached_policy = Some(signed.clone());
+    s.policy_retry_after = None;
+    Some(signed)
+}
+
+/// Share the existing quorum session lifecycle between the two bounded
+/// statements. The signers independently reconstruct each statement.
+async fn sign_statement(
+    state: &Arc<Mutex<CoordinatorState>>,
+    msg: Vec<u8>,
+    request: impl Fn(u128, NonceSlotId, frost::SigningPackage) -> QuorumRpcMessage,
+) -> Option<[u8; 64]> {
     let mut session_info = None;
     let mut signers_to_dispatch = Vec::new();
     for _ in 0..40 {
@@ -329,13 +361,7 @@ async fn ensure_signed_policy(
             session_info = Some(session_id);
             for (id, slot) in slot_map {
                 if let Some(tx) = s.signer_txs.get(&id) {
-                    let req = SignPolicyRequestPayload {
-                        session_id,
-                        slot_id: slot,
-                        signing_package: pkg.clone(),
-                        max_ttl_secs,
-                        valid_until_unix,
-                    };
+                    let req = request(session_id, slot, pkg.clone());
                     signers_to_dispatch.push((tx.clone(), req));
                 }
             }
@@ -345,14 +371,9 @@ async fn ensure_signed_policy(
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 
-    let Some(session_id) = session_info else {
-        state.lock().await.policy_retry_after = Some(Instant::now() + POLICY_RETRY_COOLDOWN);
-        return fallback;
-    };
+    let session_id = session_info?;
     for (tx, req) in signers_to_dispatch {
-        let _ = tx
-            .send(QuorumRpcMessage::SignPolicyRequest(Box::new(req)))
-            .await;
+        let _ = tx.send(req).await;
     }
 
     let mut final_sig = None;
@@ -377,29 +398,44 @@ async fn ensure_signed_policy(
     }
     state.lock().await.roast.end_session(session_id);
 
-    let Some(sig) = final_sig else {
-        state.lock().await.policy_retry_after = Some(Instant::now() + POLICY_RETRY_COOLDOWN);
-        return fallback;
-    };
-    let Ok(sig_bytes) = sig.serialize() else {
-        state.lock().await.policy_retry_after = Some(Instant::now() + POLICY_RETRY_COOLDOWN);
-        return fallback;
-    };
-    let mut signature = [0u8; 64];
-    if sig_bytes.len() != 64 {
-        state.lock().await.policy_retry_after = Some(Instant::now() + POLICY_RETRY_COOLDOWN);
-        return fallback;
+    final_sig?.serialize().ok()?.try_into().ok()
+}
+
+async fn renew_delegation(
+    coordinator: std::sync::Weak<Mutex<CoordinatorState>>,
+    policy: crate::revocation::RevocationPolicy,
+    ca: [u8; 32],
+) {
+    use crate::revocation::REFRESH_SECS;
+    while let Some(state) = coordinator.upgrade() {
+        let valid_from = now_unix();
+        let mut grant = policy.grant(valid_from);
+        let signed = sign_statement(&state, grant.signing_bytes(), |session_id, slot_id, pkg| {
+            QuorumRpcMessage::SignDelegation {
+                session_id,
+                slot_id,
+                signing_package: Box::new(pkg),
+                valid_from,
+            }
+        })
+        .await;
+        drop(state);
+        let mut wait = 5;
+        if let Some(signature) = signed {
+            grant.signature = signature;
+            if grant.verify(&[ca], &policy.network, now_unix()) {
+                let tmp = policy.directory.join("delegation.tmp");
+                let path = policy.directory.join("delegation.bin");
+                match std::fs::write(&tmp, grant.encode())
+                    .and_then(|()| std::fs::rename(&tmp, path))
+                {
+                    Ok(()) => wait = REFRESH_SECS,
+                    Err(e) => eprintln!("cannot publish revocation delegation: {e}"),
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(wait)).await;
     }
-    signature.copy_from_slice(&sig_bytes);
-    let signed = SignedPolicy {
-        max_ttl_secs,
-        valid_until_unix,
-        signature,
-    };
-    let mut s = state.lock().await;
-    s.cached_policy = Some(signed.clone());
-    s.policy_retry_after = None;
-    Some(signed)
 }
 
 /// Challenges a connection that says it is a signer. Returns the signer it
@@ -458,6 +494,13 @@ pub async fn run_coordinator(
     let group = Arc::new(pubkey_package.clone());
     let state = Arc::new(Mutex::new(CoordinatorState::new(threshold, pubkey_package)));
     let policy_lock = Arc::new(Mutex::new(()));
+    if let Some(revocations) = policy.revocations.clone() {
+        tokio::spawn(renew_delegation(
+            Arc::downgrade(&state),
+            revocations,
+            enrollment_policy.ca_pubkey,
+        ));
+    }
 
     let places = Places::new();
 
@@ -480,6 +523,7 @@ pub async fn run_coordinator(
         let state = Arc::clone(&state);
         let policy_lock = Arc::clone(&policy_lock);
         let enrollment_policy = Arc::clone(&enrollment_policy);
+        let revocations = policy.revocations.clone();
 
         tokio::spawn(async move {
             let permit = permit;
@@ -611,7 +655,19 @@ pub async fn run_coordinator(
                         challenge_nonce: &challenge_nonce,
                         pop_signature: &payload.pop_signature,
                     };
-                    if let Err(reason) = authorize(&enrollment_policy, &request, now_unix()) {
+                    let now = now_unix();
+                    let approved = authorize(&enrollment_policy, &request, now).and_then(|()| {
+                        if let Some(policy) = &revocations {
+                            policy.check(
+                                enrollment_policy.ca_pubkey,
+                                request.csr_tbs,
+                                request.credential,
+                                now,
+                            )?;
+                        }
+                        Ok(())
+                    });
+                    if let Err(reason) = approved {
                         let rej = CaWireMessage::ClientResp(ClientRpcResponse::Rejected { reason });
                         let _ = write_untrusted(&mut socket, &rej).await;
                         return;
@@ -870,6 +926,16 @@ async fn serve_signer(coord_addr: SocketAddr, signer: Arc<SignerState>) -> std::
         match msg {
             CaWireMessage::Quorum(QuorumRpcMessage::SignCertRequest(req)) => {
                 let resp = signer.handle_sign_request(&req);
+                write_framed(&mut stream, &CaWireMessage::Quorum(resp)).await?;
+            }
+            CaWireMessage::Quorum(QuorumRpcMessage::SignDelegation {
+                session_id,
+                slot_id,
+                signing_package,
+                valid_from,
+            }) => {
+                let resp =
+                    signer.sign_delegation(session_id, &slot_id, &signing_package, valid_from);
                 write_framed(&mut stream, &CaWireMessage::Quorum(resp)).await?;
             }
             CaWireMessage::Quorum(QuorumRpcMessage::SignPolicyRequest(req)) => {

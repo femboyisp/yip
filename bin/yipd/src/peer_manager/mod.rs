@@ -4199,6 +4199,16 @@ impl PeerManager {
         &mut self,
         delta: &yip_proto::ctrl::NetmapDelta,
     ) -> yip_proto::ctrl::NetmapDelta {
+        if !delta.revocations.is_empty() {
+            if let Some(m) = self.membership.as_mut() {
+                let notices = delta.revocations.iter().filter_map(|hex| {
+                    let bytes = crate::ctrl_client::decode_hex(hex).ok()?;
+                    yip_membership::revocation::Revocation::decode(&bytes)
+                });
+                m.accept_revocations(notices, now_secs());
+                self.drop_revoked_peers(self.last_tick_ms);
+            }
+        }
         self.release_ctrl_roots();
         let mut cut = HashMap::new();
         let vetted = self.vet(delta, &mut cut);
@@ -4305,6 +4315,7 @@ impl PeerManager {
         use crate::ctrl_policy::{cert_grants_v4, filter_v4, filter_v6, RouteLimits};
         let mut out = yip_proto::ctrl::NetmapDelta {
             rev: delta.rev,
+            revocations: delta.revocations.clone(),
             full_snapshot: delta.full_snapshot,
             self_ipv4: delta.self_ipv4.clone(),
             self_ipv6: delta.self_ipv6.clone(),

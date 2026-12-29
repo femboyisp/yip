@@ -1718,6 +1718,7 @@ fn ctrl_delta(
 ) -> yip_proto::ctrl::NetmapDelta {
     yip_proto::ctrl::NetmapDelta {
         rev: 1,
+        revocations: Vec::new(),
         full_snapshot: full,
         self_ipv4: None,
         self_ipv6: None,

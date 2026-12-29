@@ -32,6 +32,31 @@ use yip_proto::ctrl::{
 
 const ADMIN_TOKEN: &str = "test-admin-secret-token";
 
+#[test]
+fn controller_requires_the_complete_revocation_configuration() {
+    let cli = || std::process::Command::new(env!("CARGO_BIN_EXE_yip-ctrl"));
+    let help = cli().arg("--help").output().unwrap();
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stderr).contains("--revocation-mesh"));
+    for args in [
+        vec!["--revocation-key", "key"],
+        vec!["--revocations", "state"],
+        vec![
+            "--revocations",
+            "state",
+            "--revocation-key",
+            "key",
+            "--revocation-ca",
+            "ca",
+            "--revocation-mesh",
+        ],
+    ] {
+        let output = cli().arg("serve").args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--revocations"));
+    }
+}
+
 fn hex_encode(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -214,6 +239,18 @@ async fn read_first_sync_delta(
     since_rev: u64,
     nonce: &str,
 ) -> NetmapDelta {
+    let mut reader = open_sync(addr, mesh_id, node_id, sk, since_rev, nonce).await;
+    read_signed_delta(&mut reader, mesh_id, node_id, since_rev, nonce, 0).await
+}
+
+async fn open_sync(
+    addr: SocketAddr,
+    mesh_id: &str,
+    node_id: &str,
+    sk: &SigningKey,
+    since_rev: u64,
+    nonce: &str,
+) -> BufReader<TcpStream> {
     let target = format!("/v1/meshes/{mesh_id}/sync?since={since_rev}");
     let auth = sign_node_auth(node_id, sk, "GET", &target, nonce, b"");
     let mut stream = TcpStream::connect(addr).await.unwrap();
@@ -235,7 +272,18 @@ async fn read_first_sync_delta(
             break;
         }
     }
-    // Read one chunked NDJSON frame: `<hex-len>\r\n<json>\n\r\n`
+    reader
+}
+
+async fn read_signed_delta(
+    reader: &mut BufReader<TcpStream>,
+    mesh_id: &str,
+    node_id: &str,
+    since_rev: u64,
+    nonce: &str,
+    seq: u64,
+) -> NetmapDelta {
+    // Read one chunked NDJSON frame, including its trailing CRLF.
     let mut size_line = String::new();
     tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut size_line))
         .await
@@ -244,10 +292,11 @@ async fn read_first_sync_delta(
     let chunk_len = usize::from_str_radix(size_line.trim(), 16).unwrap();
     let mut chunk_buf = vec![0u8; chunk_len];
     reader.read_exact(&mut chunk_buf).await.unwrap();
-    // The first frame of the stream, built on `since`, signed for this
-    // node and this request (#464).
+    let mut crlf = [0; 2];
+    reader.read_exact(&mut crlf).await.unwrap();
+    assert_eq!(&crlf, b"\r\n");
     let frame: NetmapFrame = serde_json::from_slice(&chunk_buf).unwrap();
-    assert_eq!((frame.seq, frame.base_rev), (0, since_rev));
+    assert_eq!((frame.seq, frame.base_rev), (seq, since_rev));
     let sig: [u8; 64] = hex_decode(frame.sig.as_deref().expect("signed frame"))
         .try_into()
         .unwrap();
@@ -595,28 +644,12 @@ async fn yip_ca_handoff_verifies_cert_without_ctrl_holding_ca_key() {
         .try_into()
         .unwrap();
     let admin_sk = SigningKey::from_bytes(&[0x55; 32]);
-    let policy = SignerPolicy {
-        admin_provisioning_pubkey: Some(admin_sk.verifying_key()),
-        ..SignerPolicy::default()
-    };
+    let dir = db_dir("delegated");
+    let db = dir.join("ctrl.sqlite");
+    let setup = start_ctrl_with(&db, Opts::default()).await;
+    let ctrl_addr = setup.addr;
     let ca_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ca_addr = ca_listener.local_addr().unwrap();
-    let coord_pk = pubkey_pkg.clone();
-    let coord_pol = policy.clone();
-    tokio::spawn(async move {
-        let _ = run_coordinator(ca_listener, 2, coord_pk, coord_pol).await;
-    });
-    for kp in key_pkgs.values().take(2).cloned() {
-        let spk = pubkey_pkg.clone();
-        let spol = policy.clone();
-        tokio::spawn(async move {
-            let _ = run_signer(ca_addr, kp, spk, spol).await;
-        });
-    }
-    tokio::time::sleep(Duration::from_millis(150)).await;
-
-    // 2. Start yip-ctrl (it ONLY receives `ca_pub` — NEVER the CA signing shares!).
-    let (ctrl_addr, shutdown) = start_ctrl(std::path::Path::new(":memory:")).await;
     let bearer = format!("Bearer {ADMIN_TOKEN}");
     let (st, body) = http_json(
         ctrl_addr,
@@ -642,6 +675,62 @@ async fn yip_ca_handoff_verifies_cert_without_ctrl_holding_ca_key() {
         .try_into()
         .unwrap();
 
+    setup.shutdown.send(true).unwrap();
+    setup.server.await.unwrap();
+    // The coordinator and both signers independently authorize this mesh.
+    let delegate_path = dir.join("delegate.key");
+    let delegate =
+        yip_ctrl::relay_http::load_or_create_signing_key(&delegate_path, "revocation").unwrap();
+    std::fs::write(dir.join("revoked.bin"), []).unwrap();
+    let policy = SignerPolicy {
+        revocations: Some(yip_ca::revocation::RevocationPolicy {
+            directory: dir.0.clone(),
+            network: net_id,
+            delegate: delegate.verifying_key().to_bytes(),
+        }),
+        admin_provisioning_pubkey: Some(admin_sk.verifying_key()),
+        ..SignerPolicy::default()
+    };
+    let coord_pk = pubkey_pkg.clone();
+    let coord_pol = policy.clone();
+    tokio::spawn(async move {
+        let _ = run_coordinator(ca_listener, 2, coord_pk, coord_pol).await;
+    });
+    for kp in key_pkgs.values().take(2).cloned() {
+        let spk = pubkey_pkg.clone();
+        let spol = policy.clone();
+        tokio::spawn(async move {
+            let _ = run_signer(ca_addr, kp, spk, spol).await;
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !dir.join("delegation.bin").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("quorum must issue the controller delegation");
+    let mut map = NetmapSigner::new(netmap_signing_key(), None).unwrap();
+    let authority = yip_ctrl::revocation::Authority::open(
+        mesh.mesh_id.clone(),
+        dir.0.clone(),
+        &delegate_path,
+        &hex_encode(&ca_pub),
+    )
+    .unwrap();
+    map.revocations = Some(Arc::new(authority));
+    let ctrl = start_ctrl_with(
+        &db,
+        Opts {
+            netmap: Some(Arc::new(map)),
+            ..Opts::default()
+        },
+    )
+    .await;
+    let ctrl_addr = ctrl.addr;
+    let shutdown = ctrl.shutdown;
     // 3. Issue a yip-ca bootstrap token and attach it to a yip-ctrl ticket.
     let node_sk = SigningKey::from_bytes(&[0x77; 32]);
     let node_pk = [0x88; 32];
@@ -666,7 +755,7 @@ async fn yip_ca_handoff_verifies_cert_without_ctrl_holding_ca_key() {
         &format!("/v1/admin/meshes/{}/tickets", mesh.mesh_id),
         Some(&bearer),
         &serde_json::to_string(&CreateTicketRequest {
-            max_uses: 1,
+            max_uses: 2,
             ttl_secs: 600,
             bootstrap_token_hex: Some(bs_hex),
         })
@@ -684,7 +773,7 @@ async fn yip_ca_handoff_verifies_cert_without_ctrl_holding_ca_key() {
         None,
         &serde_json::to_string(&CtrlEnrollRequest {
             listen_port: None,
-            ticket: ticket.ticket,
+            ticket: ticket.ticket.clone(),
             public_key: hex_encode(&node_pk),
             sign_pubkey: hex_encode(&node_sk.verifying_key().to_bytes()),
             pq_public_key: None,
@@ -767,6 +856,84 @@ async fn yip_ca_handoff_verifies_cert_without_ctrl_holding_ca_key() {
     );
     let (st_bad, _) = http_json(ctrl_addr, "POST", &target, Some(&bad_auth), &bad_body).await;
     assert_eq!(st_bad, 401, "forged cert must be rejected");
+
+    let viewer = enroll_raw(ctrl_addr, &ticket.ticket, 43, None, None).await;
+    let viewer_sk = SigningKey::from_bytes(&[43; 32]);
+    let mut stream = open_sync(
+        ctrl_addr,
+        &mesh.mesh_id,
+        &viewer.node_id,
+        &viewer_sk,
+        0,
+        "watch",
+    )
+    .await;
+    let first = read_signed_delta(&mut stream, &mesh.mesh_id, &viewer.node_id, 0, "watch", 0).await;
+    assert!(first.revocations.is_empty());
+    // The controller removes the node and distributes both identity cutoffs.
+    let url = format!(
+        "/v1/admin/meshes/{}/nodes/{}/revoke",
+        mesh.mesh_id, enrolled.node_id
+    );
+    let (status, _) = http_json(ctrl_addr, "POST", &url, None, "").await;
+    assert_eq!(status, 401);
+    let started = std::time::Instant::now();
+    let (status, reply) = http_json(ctrl_addr, "POST", &url, Some(&bearer), "").await;
+    assert_eq!(status, 200, "{reply}");
+    let mut seq = 1;
+    let change = loop {
+        let delta = read_signed_delta(
+            &mut stream,
+            &mesh.mesh_id,
+            &viewer.node_id,
+            first.rev,
+            "watch",
+            seq,
+        )
+        .await;
+        if delta.rev > first.rev {
+            break delta;
+        }
+        seq += 1;
+        assert!(seq < 8, "expected removal after presence updates");
+    };
+    eprintln!(
+        "signed revocation reached connected viewer after {:?}",
+        started.elapsed()
+    );
+    assert_eq!(change.revocations.len(), 1);
+    assert!(change.remove_peers.contains(&hex_encode(&node_pk)));
+    let notice =
+        yip_membership::revocation::Revocation::decode(&hex_decode(&change.revocations[0]))
+            .unwrap();
+    assert!(notice.verify(&[ca_pub], &net_id, now_unix()));
+    assert_eq!(notice.member, node_pk);
+    assert_eq!(notice.signing, node_sk.verifying_key().to_bytes());
+    let full = read_first_sync_delta(
+        ctrl_addr,
+        &mesh.mesh_id,
+        &viewer.node_id,
+        &viewer_sk,
+        0,
+        "restart",
+    )
+    .await;
+    assert_eq!(full.revocations, change.revocations);
+    let journal = std::fs::read(dir.join("revoked.bin")).unwrap();
+    let entries =
+        yip_membership::revocation::Revocations::restore(&journal, &[ca_pub], &net_id, now_unix())
+            .unwrap();
+    assert!(entries.denies_cert(&cert));
+    let renewal = enroll_node_for_ca(
+        ca_addr,
+        &node_sk,
+        CertRequest::renewal_of(&cert),
+        EnrollAuth::Renewal(cert),
+        &[ca_pub],
+    )
+    .await
+    .unwrap_err();
+    assert!(renewal.contains("revoked"), "{renewal}");
 
     let _ = shutdown.send(true);
 }

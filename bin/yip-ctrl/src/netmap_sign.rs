@@ -21,6 +21,7 @@ use crate::store::{hex_encode, StoreHandle};
 /// The controller's network map key, and the statement handing over from
 /// the previous key, if there is one.
 pub struct NetmapSigner {
+    pub revocations: Option<Arc<crate::revocation::Authority>>,
     key: SigningKey,
     rotation: Option<CtrlKeyRotation>,
     /// While a rotation is served, which nodes were sent the hand-over
@@ -76,6 +77,7 @@ impl NetmapSigner {
         };
         let progress = rotation.is_some().then(Mutex::default);
         Ok(Self {
+            revocations: None,
             key,
             rotation,
             progress,
@@ -405,6 +407,13 @@ impl<'a> StreamSigner<'a> {
             rotate: None,
         };
         if let Some(s) = self.signer {
+            if !f.delta.keepalive
+                && (self.seq == 0 || f.delta.full_snapshot || !f.delta.remove_peers.is_empty())
+            {
+                if let Some(authority) = &s.revocations {
+                    f.delta.revocations = authority.notices(&self.mesh_id);
+                }
+            }
             if self.seq == 0 {
                 f.rotate = s.rotation.clone();
             }
@@ -425,6 +434,7 @@ mod tests {
     fn delta(rev: u64, full: bool) -> NetmapDelta {
         NetmapDelta {
             rev,
+            revocations: Vec::new(),
             full_snapshot: full,
             self_ipv4: None,
             self_ipv6: None,
@@ -447,6 +457,68 @@ mod tests {
     fn verifies(pk: &VerifyingKey, msg: &[u8], sig_hex: &str) -> bool {
         pk.verify_strict(msg, &Signature::from_bytes(&unhex::<64>(sig_hex)))
             .is_ok()
+    }
+
+    #[test]
+    fn notices_follow_snapshots_removals_and_new_delegations() {
+        use crate::revocation::Authority;
+        use crate::store::now_unix;
+        use yip_membership::revocation::{Delegation, Revocation, Revocations};
+        let dir = test_dir("revocations");
+        let path = dir.join("delegate");
+        let key = load_or_create_signing_key(&path, "delegate").unwrap();
+        let ca = SigningKey::from_bytes(&[32; 32]);
+        let pin = ca.verifying_key().to_bytes();
+        let now = now_unix();
+        let network = [3; 16];
+        let publish = |start, end| {
+            let mut grant = Delegation {
+                network,
+                delegate: key.verifying_key().to_bytes(),
+                valid_from: start,
+                valid_until: end,
+                signature: [0; 64],
+            };
+            grant.signature = ca.sign(&grant.signing_bytes()).to_bytes();
+            std::fs::write(dir.join("delegation.bin"), grant.encode()).unwrap();
+            grant
+        };
+        let grant = publish(now - 120, now + 300);
+        let entry = Revocation::issue(grant, &key, [1; 32], [2; 32], now - 60, now).unwrap();
+        let mut set = Revocations::default();
+        assert!(set.apply(entry.clone(), &[pin], &network, now).unwrap());
+        std::fs::write(dir.join("revoked.bin"), set.journal()).unwrap();
+        let open = |mesh: &str, pin: &[u8]| {
+            Authority::open(mesh.to_owned(), dir.clone(), &path, &hex_encode(pin))
+        };
+        assert!(open("", &pin).is_err());
+        assert!(open("mesh", &key.verifying_key().to_bytes()).is_err());
+        let wrong = dir.join("other");
+        load_or_create_signing_key(&wrong, "other").unwrap();
+        assert!(Authority::open("mesh".into(), dir.clone(), &wrong, &hex_encode(&pin)).is_err());
+        let authority = open("mesh", &pin).unwrap();
+        assert!(authority.notices("other").is_empty());
+        let expected = vec![hex_encode(&entry.encode())];
+        publish(now - 100, now + 300);
+        assert_eq!(authority.notices("mesh"), expected);
+        let mut signer = NetmapSigner::new(SigningKey::from_bytes(&[15; 32]), None).unwrap();
+        signer.revocations = Some(Arc::new(authority));
+        let mut stream = StreamSigner::new(Some(&signer), "mesh", "node", "nonce", 0);
+        assert_eq!(stream.frame(delta(1, false)).delta.revocations, expected);
+        assert!(stream.frame(delta(2, false)).delta.revocations.is_empty());
+        let mut idle = delta(2, true);
+        idle.keepalive = true;
+        assert!(stream.frame(idle).delta.revocations.is_empty());
+        let mut remove = delta(3, false);
+        remove.remove_peers.push("peer".into());
+        assert_eq!(stream.frame(remove).delta.revocations, expected);
+        let latest = publish(now, now + 600);
+        let fresh = stream.frame(delta(4, true)).delta.revocations;
+        let notice = Revocation::decode(&crate::store::decode_hex(&fresh[0]).unwrap()).unwrap();
+        assert!(notice.verify(&[pin], &network, now));
+        assert_eq!(notice.grant, latest);
+        assert_eq!(notice.cutoff, entry.cutoff);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

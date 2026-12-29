@@ -1128,6 +1128,7 @@ fn vet_relays_with(
 fn relays_only(rev: u64, relays: Vec<yip_proto::ctrl::RelayEndpoint>) -> NetmapDelta {
     NetmapDelta {
         rev,
+        revocations: Vec::new(),
         full_snapshot: false,
         self_ipv4: None,
         self_ipv6: None,
@@ -1299,6 +1300,7 @@ mod tests {
         let mut cache = NetmapCache::default();
         let mut d = NetmapDelta {
             rev: 41,
+            revocations: Vec::new(),
             full_snapshot: true,
             self_ipv4: None,
             self_ipv6: None,
@@ -1422,6 +1424,7 @@ mod tests {
     fn delta(rev: u64, full: bool) -> NetmapDelta {
         NetmapDelta {
             rev,
+            revocations: Vec::new(),
             full_snapshot: full,
             self_ipv4: None,
             self_ipv6: None,
@@ -1750,6 +1753,7 @@ mod tests {
     fn chunked_ndjson_handles_proxy_split_and_coalesced_chunks() {
         let d1 = NetmapDelta {
             rev: 1,
+            revocations: Vec::new(),
             full_snapshot: true,
             self_ipv4: None,
             self_ipv6: None,
@@ -1761,6 +1765,7 @@ mod tests {
         };
         let d2 = NetmapDelta {
             rev: 2,
+            revocations: Vec::new(),
             full_snapshot: false,
             self_ipv4: None,
             self_ipv6: None,

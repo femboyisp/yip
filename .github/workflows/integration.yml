@@ -921,6 +921,12 @@ jobs:
             exit 1
           fi
 
+      - name: Check delegated revocation on connected and gossip-only peers
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' && matrix.group == 'nat-security' }}
+        run: |
+          sudo unshare -n bash bin/yipd/tests/run-netns-delegated-revocation.sh \
+            "$(pwd)/target/release/yipd" "$(pwd)/target/debug/yip-ca" "$(pwd)/target/debug/yip-ctrl"
+
       - name: Run the hardening.41 cert-revocation money test under sudo (poll driver)
         if: ${{ !cancelled() && steps.tools.outcome == 'success' && matrix.group == 'nat-security' }}
         # run-netns-cert-revocation.sh: proves the #41 fix -- a revoked

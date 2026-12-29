@@ -139,6 +139,7 @@ enum StoreCmd {
     DeleteNode {
         mesh_id: String,
         node_id: String,
+        revoke: Option<Arc<crate::revocation::Authority>>,
         reply: oneshot::Sender<Result<u64, StoreError>>,
     },
     UpdateRoutes {
@@ -474,9 +475,19 @@ impl StoreHandle {
     }
 
     pub async fn delete_node(&self, mesh_id: String, node_id: String) -> Result<u64, StoreError> {
+        self.remove_node(mesh_id, node_id, None).await
+    }
+
+    pub(crate) async fn remove_node(
+        &self,
+        mesh_id: String,
+        node_id: String,
+        revoke: Option<Arc<crate::revocation::Authority>>,
+    ) -> Result<u64, StoreError> {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(StoreCmd::DeleteNode {
+                revoke,
                 mesh_id: mesh_id.clone(),
                 node_id: node_id.clone(),
                 reply,
@@ -973,9 +984,10 @@ fn dispatch_cmd(conn: &Connection, presence: &PresenceHub, relay_hub: &RelayHub,
         StoreCmd::DeleteNode {
             mesh_id,
             node_id,
+            revoke,
             reply,
         } => {
-            let _ = reply.send(op_delete_node(conn, &mesh_id, &node_id));
+            let _ = reply.send(op_delete_node(conn, &mesh_id, &node_id, revoke.as_deref()));
         }
         StoreCmd::UpdateRoutes {
             mesh_id,
@@ -1738,6 +1750,7 @@ fn op_build_presence_delta(
     };
     Ok(Some(NetmapDelta {
         rev,
+        revocations: Vec::new(),
         full_snapshot: false,
         self_ipv4: None,
         self_ipv6: None,
@@ -1799,6 +1812,7 @@ pub(crate) fn op_compute_sync_deltas(
         let visible = op_list_nodes(conn, presence, mesh_id, Some(viewer_node_id))?;
         return Ok(vec![NetmapDelta {
             rev: current_rev,
+            revocations: Vec::new(),
             full_snapshot: true,
             self_ipv4,
             self_ipv6: Some(self_ipv6),
@@ -1877,6 +1891,7 @@ pub(crate) fn op_compute_sync_deltas(
 
     Ok(vec![NetmapDelta {
         rev: current_rev,
+        revocations: Vec::new(),
         full_snapshot: false,
         self_ipv4: None,
         self_ipv6: None,
@@ -1898,7 +1913,12 @@ pub(crate) fn op_compute_sync_deltas(
     }])
 }
 
-fn op_delete_node(conn: &Connection, mesh_id: &str, node_id: &str) -> Result<u64, StoreError> {
+fn op_delete_node(
+    conn: &Connection,
+    mesh_id: &str,
+    node_id: &str,
+    revoke: Option<&crate::revocation::Authority>,
+) -> Result<u64, StoreError> {
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| StoreError::Internal(e.to_string()))?;
@@ -1913,6 +1933,20 @@ fn op_delete_node(conn: &Connection, mesh_id: &str, node_id: &str) -> Result<u64
     let Some(pubkey_hex) = pk_hex else {
         return Err(StoreError::NotFound("node not found".into()));
     };
+    if let Some(authority) = revoke {
+        let cert: Option<String> = tx
+            .query_row(
+                "SELECT cert_hex FROM nodes WHERE mesh_id = ?1 AND node_id = ?2",
+                params![mesh_id, node_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        authority.revoke(
+            mesh_id,
+            cert.as_deref()
+                .ok_or_else(|| StoreError::BadRequest("node has no uploaded certificate".into()))?,
+        )?;
+    }
     tx.execute(
         "DELETE FROM ip_leases WHERE mesh_id = ?1 AND node_id = ?2",
         params![mesh_id, node_id],

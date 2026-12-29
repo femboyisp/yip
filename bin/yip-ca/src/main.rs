@@ -56,6 +56,7 @@ fn usage() -> String {
      yip-ca dealer-gen --threshold <T> --signers <N> --out-dir <DIR>\n\
      yip-ca serve --role coordinator --bind <ADDR> --threshold <T> --pubkey <FILE> [--admin-pubkey <hex32>] [--max-ttl <SECS>]\n\
      yip-ca serve --role signer --coordinator <ADDR> --key <FILE> --pubkey <FILE> [--admin-pubkey <hex32>] [--max-ttl <SECS>] [--allow-unlocked-memory true]\n\
+     On the coordinator and each signer, optionally add --revocations <DIR> --network <hex16> --revocation-delegate <hex32>\n\
      yip-ca issue-token --network <hex16> --node <hex32> --node-sign <hex32> [--node-ipv4 <ip/cidr>] [--valid-secs <N>] [--admin-private <hex>]\n\
      yip-ca enroll --server <ADDR> --client-key <hex32> --member <hex32> --network <hex16> (--token <hex> [--pq-key <hex>] [--days <N> | --secs <N>] | --renew <CERT_FILE>) [--out <FILE>]\n\
      yip-ca network-id --ca-public <hex32>\n\
@@ -408,7 +409,25 @@ fn parse_serve_policy(
             ))
         }
     };
+    let revocations = match (flags.get("revocations"), flags.get("revocation-delegate")) {
+        (None, None) => None,
+        (Some(dir), Some(key)) => {
+            let network = fixed16(&hex_decode(require(flags, "network")?)?, "network")?;
+            let delegate = fixed32(&hex_decode(key)?, "revocation-delegate")?;
+            let config = yip_ca::revocation::RevocationPolicy {
+                directory: dir.into(),
+                network,
+                delegate,
+            };
+            if !config.grant(0).valid_at(0) {
+                return Err("invalid revocation delegate".into());
+            }
+            Some(config)
+        }
+        _ => return Err("--revocations and --revocation-delegate must be set together".into()),
+    };
     Ok(yip_ca::signer_daemon::SignerPolicy {
+        revocations,
         max_ttl_secs,
         admin_provisioning_pubkey,
         allow_unlocked_memory,
@@ -1033,6 +1052,23 @@ mod tests {
         let err = cmd_network_id(&args("ab".repeat(31))).unwrap_err();
         assert!(err.contains("--ca-public"), "{err}");
         assert!(cmd_network_id(&[]).unwrap_err().contains("--ca-public"));
+    }
+
+    #[test]
+    fn serve_policy_requires_complete_delegation_flags() {
+        let key = SigningKey::from_bytes(&[30; 32]);
+        let delegate = hex_encode(&key.verifying_key().to_bytes());
+        let network = hex_encode(&[4; 16]);
+        let mut args = flags(&[("revocations", "/tmp/mesh")]);
+        assert!(parse_serve_policy(&args).is_err());
+        args.insert("revocation-delegate".into(), delegate);
+        assert!(parse_serve_policy(&args).is_err());
+        args.insert("network".into(), network);
+        let policy = parse_serve_policy(&args).unwrap().revocations.unwrap();
+        assert_eq!(policy.network, [4; 16]);
+        assert_eq!(policy.delegate, key.verifying_key().to_bytes());
+        args.insert("revocation-delegate".into(), hex_encode(&[0; 32]));
+        assert!(parse_serve_policy(&args).is_err());
     }
 
     #[test]

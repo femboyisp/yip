@@ -194,6 +194,7 @@ impl PeerManager {
             None => return DispatchOut::None,
         };
         if changed {
+            self.drop_revoked_peers(now_ms);
             self.reconcile_v4_owners();
             self.refresh_names();
         }
@@ -293,6 +294,7 @@ impl PeerManager {
             None => return DispatchOut::None,
         };
         if changed {
+            self.drop_revoked_peers(now_ms);
             self.reconcile_v4_owners();
             self.refresh_names();
         }
@@ -358,6 +360,19 @@ impl PeerManager {
         out
     }
 
+    pub(super) fn drop_revoked_peers(&mut self, now_ms: u64) {
+        let Some(m) = self.membership.as_mut() else {
+            return;
+        };
+        for key in m.take_revoked_peers() {
+            if !self.is_root(key) {
+                if let Some(idx) = self.index_of_pubkey(&key) {
+                    self.revoke_session(idx, now_ms);
+                }
+            }
+        }
+    }
+
     /// Periodic gossip from `tick` (membership only): emit a debounced digest to
     /// a bounded set of partners (a sample of Established peers) and, if
     /// no live session exists yet, bootstrap by handshaking to a root so gossip
@@ -373,7 +388,7 @@ impl PeerManager {
         // directory exceeds `MAX_GOSSIP_DIGEST_ENTRIES` — send each chunk to
         // every gossip target exactly as a single digest was sent before.
         let obf_on = self.obf_key.is_some();
-        let digests: Vec<GossipMsg> = self
+        let mut digests: Vec<GossipMsg> = self
             .membership
             .as_mut()
             .map(|m| m.tick_digest(now_ms, obf_on))
@@ -386,6 +401,9 @@ impl PeerManager {
                 m.sweep(now_secs());
             }
             self.reconcile_v4_owners();
+        }
+        if let Some(m) = self.membership.as_mut() {
+            m.push_revocations(now_ms, &mut digests);
         }
         let target_bucket = self.control_bucket();
         let targets = self.gossip_targets();

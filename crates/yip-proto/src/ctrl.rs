@@ -149,6 +149,10 @@ pub struct CtrlDnsConfig {
 pub struct NetmapDelta {
     /// Monotonic mesh revision represented by this delta.
     pub rev: u64,
+    /// Complete set of CA-delegated revocation notices, as hex. Empty on
+    /// legacy maps and on incremental frames without a change to the set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revocations: Vec<String>,
     /// When `true`, `upsert_peers` is the complete visible peer set and the
     /// client should replace any peers not present in `upsert_peers`.
     #[serde(default)]
@@ -275,6 +279,7 @@ pub fn netmap_signing_bytes(
     } = frame;
     let NetmapDelta {
         rev,
+        revocations,
         full_snapshot,
         self_ipv4,
         self_ipv6,
@@ -285,7 +290,12 @@ pub fn netmap_signing_bytes(
         dns,
     } = delta;
     let mut out = Vec::new();
-    out.extend_from_slice(NETMAP_FRAME_CONTEXT);
+    if revocations.is_empty() {
+        out.extend_from_slice(NETMAP_FRAME_CONTEXT);
+    } else {
+        out.extend_from_slice(b"yip-ctrl netmap frame with revocations v1\0");
+        put_list(&mut out, revocations);
+    }
     put_str(&mut out, mesh_id);
     put_str(&mut out, node_id);
     put_str(&mut out, stream_nonce);
@@ -904,6 +914,7 @@ mod tests {
     fn netmap_delta_json_roundtrip() {
         let delta = NetmapDelta {
             rev: 7,
+            revocations: Vec::new(),
             full_snapshot: false,
             self_ipv4: Some("10.42.0.2/16".into()),
             self_ipv6: Some("fd00::1/128".into()),
@@ -935,6 +946,7 @@ mod tests {
     fn netmap_delta_without_relays_round_trips_and_omits_the_field() {
         let d = NetmapDelta {
             rev: 3,
+            revocations: Vec::new(),
             full_snapshot: true,
             self_ipv4: None,
             self_ipv6: None,
@@ -981,6 +993,7 @@ mod tests {
         NetmapFrame {
             delta: NetmapDelta {
                 rev: 7,
+                revocations: Vec::new(),
                 full_snapshot: false,
                 self_ipv4: Some("a".into()),
                 self_ipv6: Some("b".into()),
@@ -1070,6 +1083,7 @@ mod tests {
         let empty = NetmapFrame {
             delta: NetmapDelta {
                 rev: 0,
+                revocations: Vec::new(),
                 full_snapshot: false,
                 self_ipv4: None,
                 self_ipv6: None,
@@ -1100,6 +1114,7 @@ mod tests {
             |f| f.seq += 1,
             |f| f.base_rev += 1,
             |f| f.delta.rev += 1,
+            |f| f.delta.revocations.push("signed".into()),
             |f| f.delta.full_snapshot = true,
             |f| f.delta.keepalive = true,
             |f| f.delta.self_ipv4 = None,

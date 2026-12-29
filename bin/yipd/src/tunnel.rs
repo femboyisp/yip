@@ -755,10 +755,9 @@ pub fn run(mut config: Config) -> io::Result<()> {
     }
 }
 
-/// Builds the mesh membership directory (2c) only when the full mesh config is
-/// present (a trusted CA set, our cert, the signed root set, our record-
-/// signing key, and the network id). Absent any of these, membership is
-/// `None` and `PeerManager` is pure-2a/2b. `own_endpoints` seeds our own
+/// A CA-enrolled controller peer can bootstrap from its network map without
+/// any seed roots. Standalone meshes still require a signed root set.
+/// `own_endpoints` seeds our own
 /// gossip record with `config.listen`, so call this after binding. Both the
 /// single-shard path ([`run`]) and the sharded path
 /// (`sharding::create_peer_manager`) call this, so `advertise=` pins the
@@ -766,9 +765,20 @@ pub fn run(mut config: Config) -> io::Result<()> {
 pub(crate) fn build_membership(
     config: &Config,
 ) -> io::Result<Option<crate::membership::Membership>> {
+    let roots = config.roots.clone().or_else(|| {
+        config
+            .control_mesh_id
+            .as_ref()
+            .map(|_| yip_membership::RootSet {
+                roots: Vec::new(),
+                pq_keys: Default::default(),
+                version: 0,
+                ca_sig: [0; 64],
+            })
+    });
     match (
         &config.cert,
-        &config.roots,
+        roots,
         config.member_sign_private,
         config.network_id,
     ) {
@@ -784,12 +794,15 @@ pub(crate) fn build_membership(
                 network_id,
                 cert.clone(),
                 sign_priv,
-                roots.clone(),
+                roots,
                 crate::membership::own_endpoints(config.listen, cert, &config.advertise),
                 Some(resolved_name),
             );
             // `advertise=` overrides any address learned from peers (#527).
             m.set_endpoints_fixed(!config.advertise.is_empty());
+            if let Some(path) = &config.cert_path {
+                m.load_revocations(path)?;
+            }
             Ok(Some(m))
         }
         _ => Ok(None),
@@ -1610,6 +1623,15 @@ device=yip0
             ca_sig: [0u8; 64],
         });
         assert!(should_install_mesh_prefix(&with_cert));
+        with_cert.ca_public = vec![[5; 32]];
+        with_cert.network_id = Some([0; 16]);
+        with_cert.member_sign_private = Some([9; 32]);
+        assert!(build_membership(&with_cert).unwrap().is_none());
+        with_cert.control_mesh_id = Some("mesh".into());
+        let member = build_membership(&with_cert)
+            .unwrap()
+            .expect("controller supplies peers");
+        assert!(member.roots().is_empty());
     }
 
     #[test]
