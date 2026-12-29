@@ -162,14 +162,19 @@ impl PeerManager {
             return None;
         }
         // Present our CA-signed membership cert as msg1's Noise payload so the
-        // responder can admit us by cert (2c). Empty when membership is None —
-        // byte-identical to 2a/2b.
+        // responder can admit us by cert (2c). A root may have no cert.
         let cert = self
             .membership
             .as_ref()
             .map(Membership::own_cert_bytes)
             .unwrap_or_default();
-        let payload = crate::handshake::member_payload(kem, &cert, None).ok()?;
+        let payload = crate::handshake::member_payload(
+            kem,
+            &cert,
+            None,
+            self.peers[idx].admitted_cert_not_after.is_some(),
+        )
+        .ok()?;
         let init_len = 1 + kem.flight_1_base_len() + payload.len() + yip_wire::cookie::MAC1_LEN;
         let packets = handshake_packet_count(init_len, frag_len)?;
         if via_relay && !self.has_server_budget(idx, now_ms, false, packets) {
@@ -2193,15 +2198,17 @@ mod tests {
                 Some(membership_for(&ca, local.public)),
                 false,
             );
-            let (_hs, init_pkt) = HandshakeState::start_initiator(
-                &stranger.private,
-                &local.public,
-                &crate::handshake::frame_init_payload(&[]),
-            )
-            .unwrap();
-            assert!(matches!(pm.on_udp(src, &init_pkt, 0), DispatchOut::None));
-            assert!(pm.peers.is_empty(), "no cert ⇒ no admission");
-            assert!(pm.by_tag.is_empty());
+            for payload in [
+                crate::handshake::frame_init_payload(&[]),
+                crate::handshake::frame_padded_init_payload(pm.default_kem, &[], None),
+            ] {
+                let (_hs, init_pkt) =
+                    HandshakeState::start_initiator(&stranger.private, &local.public, &payload)
+                        .unwrap();
+                assert!(matches!(pm.on_udp(src, &init_pkt, 0), DispatchOut::None));
+                assert!(pm.peers.is_empty(), "no cert ⇒ no admission");
+                assert!(pm.by_tag.is_empty());
+            }
         }
 
         // ── cert from an untrusted CA → dropped, no peer ──
@@ -2440,6 +2447,103 @@ mod tests {
             pm.by_tag.is_empty(),
             "no conn_tag was installed for the rejected re-init"
         );
+    }
+
+    /// A bare root cannot predict a member's certificate size. A short
+    /// first request stays unanswered, the timed refresh makes room for the
+    /// reply, then the known member must be able to answer a rekey at once.
+    #[test]
+    fn bare_root_reaches_a_tagged_member_directly_and_through_a_relay() {
+        use ed25519_dalek::Signer;
+        use yip_membership::cert::cert_signing_body;
+
+        fn forward(
+            from: SocketAddr,
+            to: &mut PeerManager,
+            packets: &[EgressDatagram],
+            now: u64,
+        ) -> Vec<EgressDatagram> {
+            let mut out = Vec::new();
+            for d in packets {
+                let reply = if d.dst == mock_server() {
+                    let Some(yip_rendezvous::Message::RelaySend { src, payload, .. }) =
+                        yip_rendezvous::decode(&d.bytes)
+                    else {
+                        continue;
+                    };
+                    let deliver =
+                        rdv_bytes(&yip_rendezvous::Message::RelayDeliver { src, payload });
+                    to.on_udp(mock_server(), &deliver, now)
+                } else {
+                    to.on_udp(from, &d.bytes, now)
+                };
+                out.extend(own_dispatch(reply).2);
+            }
+            out
+        }
+
+        let ca = test_ca();
+        let root = generate_keypair();
+        let local = generate_keypair();
+        let root_ep = "198.51.100.1:51820".parse().unwrap();
+        let member_ep = "198.51.100.2:51820".parse().unwrap();
+        let (ek, _) =
+            yip_crypto::derive_pq_keypair(&local.private, yip_crypto::PqKemAlgorithm::MlKem768);
+        let key = SigningKey::from_bytes(&[200; 32]);
+        let mut cert = mk_cert(&ca, local.public, key.verifying_key().to_bytes());
+        cert.tags
+            .push((yip_membership::TAG_PQ_ENCAPS_KEY, ek.as_bytes().to_vec()));
+        cert.ca_sig = ca.sign(&cert_signing_body(&cert)).to_bytes();
+
+        for relay in [false, true] {
+            let membership = Membership::new(
+                vec![ca.verifying_key().to_bytes()],
+                TEST_NET,
+                cert.clone(),
+                key.to_bytes(),
+                RootSet {
+                    roots: vec![(root.public, root_ep)],
+                    ..empty_roots()
+                },
+                vec![member_ep],
+            );
+            let (mut member, _) = pm_with_mock_rdv_and_membership(&local, &[], membership);
+            let mut peer = PeerConfig::new(local.public, Some(member_ep));
+            peer.pq_public_key = Some(ek.as_bytes().to_vec());
+            let (mut dial, _) = pm_with_mock_rdv(&root, &[peer]);
+            dial.relay_only = relay;
+            let first = dial.begin_handshake(0, member_ep, relay, 0).unwrap();
+            assert_eq!(first.len(), 2);
+            assert!(forward(root_ep, &mut member, &first, 1).is_empty());
+            assert!(established_tag(&member, 0).is_none());
+
+            let start = INIT_REFRESH_FIRST_GAP_MS;
+            let retry = dial.tick(start).unwrap();
+            let reply = forward(root_ep, &mut member, retry, start + 1);
+            assert!(
+                reply.len() >= 2,
+                "member must return the tagged certificate"
+            );
+            let _ = forward(member_ep, &mut dial, &reply, start + 2);
+            let old = established_tag(&dial, 0).expect("completed cold start");
+            assert_eq!(established_tag(&member, 0), Some(old));
+            assert_eq!(dial.peers[0].admitted_cert_not_after, Some(cert.not_after));
+
+            let PeerSessionState::Established(epochs) = &mut dial.peers[0].state else {
+                panic!("established");
+            };
+            epochs.trigger_rekey();
+            let at = start + 10_000;
+            let rekey = dial.tick(at).unwrap();
+            let reply = forward(root_ep, &mut member, rekey, at + 1);
+            let confirm = forward(member_ep, &mut dial, &reply, at + 2);
+            let new = established_tag(&dial, 0).expect("completed rekey");
+            assert_ne!(old, new);
+            let _ = forward(root_ep, &mut member, &confirm, at + 3);
+            assert_eq!(established_tag(&member, 0), Some(new));
+            assert_eq!(dial.peers[0].relay, relay);
+            assert_eq!(member.peers[0].relay, relay);
+        }
     }
 
     /// The `is_root` exemption: a peer whose pubkey IS in the signed root set

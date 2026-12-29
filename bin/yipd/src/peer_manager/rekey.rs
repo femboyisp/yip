@@ -143,6 +143,7 @@ impl PeerManager {
                 &cert,
                 kem,
                 remote_pq_ek,
+                self.peers[idx].admitted_cert_not_after.is_some(),
             ) {
                 Ok(t) => t,
                 Err(e) => {
@@ -302,6 +303,7 @@ impl PeerManager {
             &cert,
             kem,
             remote_pq_ek,
+            self.peers[idx].admitted_cert_not_after.is_some(),
         ) {
             Ok(t) => t,
             Err(e) => {
@@ -422,6 +424,7 @@ impl PeerManager {
             &cert,
             kem,
             remote_pq_ek,
+            self.peers[idx].admitted_cert_not_after.is_some(),
         )
         .map_err(|e| format!("failed to start rekey handshake: {e}"))?;
 

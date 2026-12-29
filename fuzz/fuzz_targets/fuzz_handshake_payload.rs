@@ -9,7 +9,7 @@
 use libfuzzer_sys::fuzz_target;
 use yip_crypto::{cookie::Cookie, PqKemAlgorithm};
 use yipd::handshake::{
-    frame_init_payload_with_cookie, frame_member_init_payload, frame_resp_payload,
+    frame_init_payload_with_cookie, frame_padded_init_payload, frame_resp_payload,
     parse_init_payload, parse_init_payload_with_cookie, parse_resp_payload, INIT_FORM_COOKIE,
     INIT_FORM_PADDED, INIT_FORM_PADDED_COOKIE, INIT_FORM_PLAIN, MAX_INIT_CERT_LEN, TAI64N_LEN,
 };
@@ -19,7 +19,7 @@ const AFTER_TS: usize = 1 + TAI64N_LEN;
 // Each algorithm has its own minimum padding. A cert larger than the
 // minimum can have the same encoding at multiple KEM sizes.
 fn check_member(data: &[u8], cert: &[u8], cookie: Option<&Cookie>) {
-    assert!((1..=MAX_INIT_CERT_LEN).contains(&cert.len()));
+    assert!(cert.len() <= MAX_INIT_CERT_LEN);
 
     assert!([
         PqKemAlgorithm::MlKem512,
@@ -28,7 +28,7 @@ fn check_member(data: &[u8], cert: &[u8], cookie: Option<&Cookie>) {
     ]
     .into_iter()
     .any(|kem| {
-        let frame = frame_member_init_payload(kem, cert, cookie);
+        let frame = frame_padded_init_payload(kem, cert, cookie);
         frame[0] == data[0] && frame[AFTER_TS..] == data[AFTER_TS..]
     }));
 }

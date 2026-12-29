@@ -548,8 +548,10 @@ fn only_verbatim_retries_complete_a_partial_init() {
     let smaller = handshake_packets(&init, 1300);
     assert_eq!(initial.len(), 2);
     assert_eq!(initial, retry);
+    assert_eq!(smaller.len(), 2);
+    // The timed refresh also reserves space for a member response.
+    assert_eq!(changed.len(), 3);
     for other in [&changed, &smaller] {
-        assert_eq!(other.len(), 2);
         assert_ne!(initial[0][2..6], other[0][2..6]);
     }
 
@@ -563,8 +565,9 @@ fn only_verbatim_retries_complete_a_partial_init() {
             r.process_datagram(&retry[last]).unwrap(),
             Some(init.clone())
         );
+        assert_eq!(r.process_datagram(&changed[first]).unwrap(), None);
         assert_eq!(
-            r.process_datagram(&changed[first]).unwrap(),
+            r.process_datagram(&changed[2]).unwrap(),
             Some(rebuilt.clone())
         );
         assert_eq!(

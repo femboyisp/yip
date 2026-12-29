@@ -198,7 +198,9 @@ The base lengths in [`yip-crypto`](../crates/yip-crypto/src/handshake.rs) includ
 
 A `HandshakeInitCookie` retry (type 11) adds 48 bytes. The 24-byte cookie appears immediately after the packet type and again inside the encrypted payload after the timestamp. The responder may append a 9-byte IPv4 or 21-byte IPv6 observed-address field to its certificate.
 
-The encrypted form byte distinguishes plain Inits (0 or 2) from cookie retries (1 or 3). Forms 0 and 1 carry any certificate directly after the timestamp or echoed cookie. The peer manager uses forms 2 and 3 for membership Inits with a certificate. A two-byte big-endian certificate length precedes the certificate, followed by zero padding. This allows a short certificate to request a reply carrying a longer one.
+The encrypted form byte distinguishes plain Inits (0 or 2) from cookie retries (1 or 3). Forms 0 and 1 carry any certificate directly after the timestamp or echoed cookie. Forms 2 and 3 carry a two-byte big-endian certificate length, the certificate and zero padding. A length of zero means the whole field is padding. The receiver checks its exact width for the configured parameter set. The same certificate and root admission rules apply to every form.
+
+A root without a certificate starts with a compact Init when it has no record of the peer’s certificate. If the member’s full reply would exceed the request budget, the member stays silent. The existing timed refresh (normally after four seconds) reserves space for a full reply by sending form 2 or 3 with a certificate length of zero. A subsequent cookie challenge retains that space. Rekeys to a known member reserve it from the first request, both directly and over a relay.
 
 | Parameter set | Minimum certificate plus padding (bytes) | Minimum Init with a padded certificate, no cookie (bytes) |
 | --- | ---: | ---: |
