@@ -228,6 +228,23 @@ impl RepairHeader {
     }
 }
 
+/// A Realtime repair ends at the target. A 20 ms voice stream rarely has
+/// another packet ready when the copy timer fires, so look back up to seven
+/// strides instead of delaying the original or waiting for future packets.
+/// The resulting mask plus the target names at most eight members.
+pub fn realtime_mask(target: u64, stride: u64, mut is_member: impl FnMut(u64) -> bool) -> u32 {
+    let mut mask = 0;
+    let mut counter = target;
+    for bit in 0..7 {
+        let Some(previous) = counter.checked_sub(stride) else {
+            break;
+        };
+        counter = previous;
+        mask |= u32::from(is_member(previous)) << bit;
+    }
+    mask
+}
+
 /// The members a repair for `target` covers: `target` and the counters after
 /// it, one stride apart, that `is_member` accepts, at most [`MAX_WINDOW`] in
 /// all and at most [`MASK_SLOTS`] strides from the first. Returns the header
@@ -691,6 +708,33 @@ mod tests {
             .unwrap();
             assert!(h.coefficients().iter().all(|&c| c != 0));
         }
+    }
+
+    #[test]
+    fn realtime_looks_back_at_most_seven_strides() {
+        for (target, stride, expected) in [
+            (0, 1, 0),
+            (1, 1, 1),
+            (4, 2, 3),
+            (6, 1, 63),
+            (7, 1, 127),
+            (u64::MAX, 16, 127),
+        ] {
+            let mut seen = Vec::new();
+            let mask = realtime_mask(target, stride, |c| {
+                seen.push(c);
+                true
+            });
+            assert_eq!(mask, expected);
+            let h = RepairHeader::new(target, mask, stride, 0).unwrap();
+            let mut members = [0; MAX_WINDOW];
+            let n = h.members(&mut members);
+            seen.reverse();
+            seen.push(target);
+            assert!(n <= 8);
+            assert_eq!(&members[..n], seen);
+        }
+        assert_eq!(realtime_mask(32, 4, |c| c % 8 == 0), 0b010_1010);
     }
 
     #[test]

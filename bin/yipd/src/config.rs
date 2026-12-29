@@ -641,10 +641,8 @@ pub struct Config {
     pub crypto_workers_set: Option<usize>,
     /// Threaded data plane (`pipeline=off|on|auto`). Defaults to `auto`.
     pub pipeline: PipelineMode,
-    /// Codec for the copies of one-symbol objects (`fec_codec=rs|rlnc`,
-    /// #570). `rlnc` says so to each peer and codes copies as sliding-window
-    /// RLNC repairs for a peer that says so too; any other peer gets
-    /// Reed-Solomon copies. Defaults to `rs`.
+    /// Codec for eligible one-symbol copies (`fec_codec=rs|rlnc|hybrid`).
+    /// Only matching offers enable sliding repairs. Defaults to `rs`.
     pub fec_codec: yip_transport::FecCodec,
     /// Pipeline worker threads (`pipeline_workers=1..64|auto`); auto is
     /// `available_parallelism - 4` clamped to 1..=4.
@@ -1864,13 +1862,6 @@ fn key_at(key_lines: &HashMap<String, usize>, names: &[&str]) -> String {
 // ── Config::parse ─────────────────────────────────────────────────────────────
 
 impl Config {
-    /// Whether this node offers RLNC-v1 repairs to its peers
-    /// (`fec_codec = rlnc`, #570).
-    #[must_use]
-    pub fn offers_rlnc(&self) -> bool {
-        self.fec_codec == yip_transport::FecCodec::Rlnc
-    }
-
     /// Derive this node's static ML-KEM keypair for `algo`.
     ///
     /// Uses the independent `local_pq_seed` when configured; otherwise falls back to the legacy
@@ -2489,10 +2480,11 @@ impl Config {
                     fec_codec = match val.to_ascii_lowercase().as_str() {
                         "rs" => yip_transport::FecCodec::Rs,
                         "rlnc" => yip_transport::FecCodec::Rlnc,
+                        "hybrid" => yip_transport::FecCodec::Hybrid,
                         other => {
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
-                                format!("invalid fec_codec value {other:?} (want rs|rlnc)"),
+                                format!("invalid fec_codec value {other:?} (want rs|rlnc|hybrid)"),
                             ));
                         }
                     };
@@ -3426,10 +3418,10 @@ mod tests {
     fn fec_codec_defaults_to_rs_and_parses() {
         let c = parse_min_config("");
         assert_eq!(c.fec_codec, yip_transport::FecCodec::Rs);
-        assert!(!c.offers_rlnc());
         let c = parse_min_config("fec_codec = rlnc\n");
         assert_eq!(c.fec_codec, yip_transport::FecCodec::Rlnc);
-        assert!(c.offers_rlnc());
+        let c = parse_min_config("fec_codec = HyBrId\n");
+        assert_eq!(c.fec_codec, yip_transport::FecCodec::Hybrid);
         let c = parse_min_config("fec_codec = RS\n");
         assert_eq!(c.fec_codec, yip_transport::FecCodec::Rs);
         assert!(parse_min_config_err("fec_codec = raptorq\n").contains("fec_codec"));

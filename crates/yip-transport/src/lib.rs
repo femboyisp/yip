@@ -88,6 +88,21 @@ pub enum FecCodec {
     /// one-symbol objects ([`crate::rlnc_window`]). Only when both peers say
     /// they support it.
     Rlnc,
+    /// Per-class dispatch (#491). Realtime uses short sliding windows,
+    /// Default keeps RLNC-v1, and Bulk and Ack use RS-v1 throughout.
+    Hybrid,
+}
+
+impl FecCodec {
+    /// Whether this mode uses sliding repairs for eligible copies in `class`.
+    #[must_use]
+    pub fn codes_copies(self, class: FlowClass) -> bool {
+        match self {
+            Self::Rs => false,
+            Self::Rlnc => matches!(class, FlowClass::Bulk | FlowClass::Default),
+            Self::Hybrid => matches!(class, FlowClass::Realtime | FlowClass::Default),
+        }
+    }
 }
 
 /// Latency/reliability class assigned to a flow by the classifier.
@@ -248,8 +263,7 @@ impl Transport {
     }
 
     /// Code the copies of one-symbol objects with `codec` from now on. The
-    /// caller picks it per peer: [`FecCodec::Rlnc`] only when both sides
-    /// support it.
+    /// caller picks it per peer after matching the two offers.
     pub fn set_fec_codec(&mut self, codec: FecCodec) {
         self.fec_codec = codec;
     }
@@ -386,10 +400,9 @@ impl Transport {
     /// Repair symbols for the next object of `class`, raised for a TCP
     /// handshake segment (see [`HANDSHAKE_REPAIRS`]).
     ///
-    /// With [`Self::set_defer_copies`] on, the repair of a one-symbol `Bulk` or
-    /// `Default` object (which is a copy of it) is not returned but owed: see
-    /// [`Self::take_deferred_copies`]. A TCP handshake segment keeps its
-    /// copies inline.
+    /// With [`Self::set_defer_copies`] on, the caller schedules eligible
+    /// one-symbol copies via [`Self::take_deferred_copies`]. A TCP handshake
+    /// segment keeps its copies inline.
     fn next_repairs(&mut self, class: FlowClass, source: u32) -> u32 {
         let controller = &mut self.controllers[class_index(class)];
         let repair = controller.next_repair_count(source, self.now_ms);
@@ -409,7 +422,10 @@ impl Transport {
         self.repair_symbols_planned = self
             .repair_symbols_planned
             .saturating_add(u64::from(repair));
-        let deferrable = matches!(class, FlowClass::Bulk | FlowClass::Default);
+        // Hybrid uses the same copy timer for Realtime repairs. The
+        // original is always immediate. Handshake and Ack stay inline.
+        let deferrable = matches!(class, FlowClass::Bulk | FlowClass::Default)
+            || (class == FlowClass::Realtime && self.fec_codec == FecCodec::Hybrid);
         if self.defer_copies && source == 1 && !handshake && deferrable {
             self.deferred_copies = repair;
             return 0;
@@ -418,8 +434,8 @@ impl Transport {
         repair
     }
 
-    /// Have the caller send the copies of one-symbol `Bulk` and `Default`
-    /// objects itself, spaced from the object (#522).
+    /// Let the caller schedule the copies of one-symbol `Bulk` and `Default`
+    /// objects separately (#522). Hybrid also schedules `Realtime` copies.
     ///
     /// A copy sent right behind its packet shares its fate under burst loss:
     /// with Gilbert-Elliott runs of 4 the next packet is lost too three times
@@ -859,11 +875,66 @@ mod tests {
         p
     }
 
-    /// A TCP connection's first packets are as costly to lose as its SYN: with
-    /// nothing sent after them the tunnel cannot see the gap, and the inner
-    /// TCP's retransmission timeout leaves it crawling (#312). While the link
-    /// shows loss they go out three times; later packets and clean links are
-    /// unaffected.
+    #[test]
+    fn hybrid_defers_only_eligible_copies_and_respects_fec_off() {
+        use FlowClass::{Ack, Bulk, Default, Realtime};
+        for (mode, coded, deferred) in [
+            (FecCodec::Rs, [false; 4], [false, true, true, false]),
+            (
+                FecCodec::Rlnc,
+                [false, true, true, false],
+                [false, true, true, false],
+            ),
+            (
+                FecCodec::Hybrid,
+                [true, false, true, false],
+                [true, true, true, false],
+            ),
+        ] {
+            let mut tx = Transport::new(vec![], 1120);
+            tx.set_fec_codec(mode);
+            tx.set_defer_copies(true);
+            for (i, class) in [Realtime, Bulk, Default, Ack].into_iter().enumerate() {
+                assert_eq!(mode.codes_copies(class), coded[i]);
+                tx.set_fec_repair_ratio(1.0);
+                let (owed, symbols) = tx.encode_scratch_deferring(&[1; 200], class);
+                assert_eq!(owed, u32::from(deferred[i]));
+                assert_eq!(symbols.len(), if deferred[i] { 1 } else { 2 });
+                tx.set_fec_off();
+                let (owed, symbols) = tx.encode_scratch_deferring(&[1; 200], class);
+                assert_eq!((owed, symbols.len()), (0, 1));
+            }
+        }
+    }
+
+    #[test]
+    fn hybrid_keeps_systematic_cauchy_for_bulk_at_k16() {
+        let mut tx = Transport::new(vec![], 1120);
+        tx.set_fec_codec(FecCodec::Hybrid);
+        tx.set_defer_copies(true);
+        let data: Vec<u8> = (0u8..=255).cycle().take(16 * 1120 - 7).collect();
+        for r in 2u8..=4 {
+            tx.set_fec_repair_ratio(f32::from(r) / 16.0);
+            let (owed, symbols) = tx.encode_scratch_deferring(&data, FlowClass::Bulk);
+            assert_eq!(owed, 0);
+            let r = usize::from(r);
+            assert_eq!(symbols.len(), 16 + r);
+            assert!(symbols.iter().all(|s| s.payload_id[3] == rs::SCHEME_CAUCHY));
+            for (symbol, chunk) in symbols.iter().zip(data.chunks(1120)) {
+                assert!(!symbol.is_repair());
+                assert_eq!(symbol.data, chunk);
+            }
+            // Discard R sources. The ordinary RS receiver needs no hybrid mode.
+            let mut rx = FecReassembler::new(1120, 256);
+            let recovered = symbols[r..].iter().find_map(|sym| rx.push(1, sym, 1, 500));
+            assert_eq!(recovered.as_deref(), Some(data.as_slice()));
+        }
+        // Smaller objects retain their natural geometry.
+        tx.set_fec_repair_ratio(1.0);
+        let (owed, symbols) = tx.encode_scratch_deferring(&data[..1000], FlowClass::Bulk);
+        assert_eq!((owed, symbols.len()), (1, 1));
+    }
+
     #[test]
     fn decode_zero_copy_borrows_k1_and_dedupes() {
         let mut tx = Transport::new(vec![], 1200);
@@ -881,6 +952,11 @@ mod tests {
             .is_none());
     }
 
+    /// A TCP connection's first packets are as costly to lose as its SYN: with
+    /// nothing sent after them the tunnel cannot see the gap, and the inner
+    /// TCP's retransmission timeout leaves it crawling (#312). While the link
+    /// shows loss they go out three times; later packets and clean links are
+    /// unaffected.
     #[test]
     fn young_tcp_connections_get_copies_while_the_link_is_lossy() {
         let data = tcp_with_flags(0x18, 37);

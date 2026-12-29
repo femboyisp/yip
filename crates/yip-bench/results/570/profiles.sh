@@ -22,7 +22,7 @@ case "$series" in
         export IPERF_DURATION=6
         ;;
     matched|final)
-        [[ $# == 3 && -x "$2" && ($3 == rs || $3 == rlnc) ]] || exit 2
+        [[ $# == 3 && -x "$2" && ($3 == rs || $3 == rlnc || $3 == hybrid) ]] || exit 2
         variants=("$3")
         candidate=$2
         export NETEM_SEED=57011

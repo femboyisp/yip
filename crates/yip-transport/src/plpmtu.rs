@@ -4,7 +4,7 @@
 //! the 4-tier discrete search ladder state machine (`PlpmtuController`).
 #![forbid(unsafe_code)]
 
-use crate::LossReport;
+use crate::{FecCodec, LossReport};
 
 /// Magic 2-byte header identifying an MTU probe frame ("FP" = 0xFF50).
 pub const MAGIC_MTU_PROBE: [u8; 2] = [0xFF, 0x50];
@@ -25,6 +25,33 @@ const CAP_SEEN: u8 = 0b10;
 /// [`ControlFrame::Capabilities`] flag: the sender decodes RLNC-v1 repairs and
 /// sends them to a peer that says it does too (#570).
 const CAP_RLNC: u8 = 0b100;
+/// Independent of CAP_RLNC so an RLNC-v1-only peer cannot select Hybrid.
+const CAP_HYBRID: u8 = 0b1000;
+/// Bits 2 and 3 together encode the offer. The value 0b1100 is reserved.
+const CAP_CODEC_MASK: u8 = 0b1100;
+
+impl FecCodec {
+    /// Capability flags for this offer. RS-v1 is always available.
+    #[must_use]
+    pub const fn offer_flags(self) -> u8 {
+        match self {
+            Self::Rs => 0,
+            Self::Rlnc => CAP_RLNC,
+            Self::Hybrid => CAP_HYBRID,
+        }
+    }
+
+    /// Decode only the codec field. An absent or ambiguous offer selects RS.
+    #[must_use]
+    pub fn from_offer_flags(flags: u8) -> Self {
+        match flags & CAP_CODEC_MASK {
+            CAP_RLNC => Self::Rlnc,
+            CAP_HYBRID => Self::Hybrid,
+            _ => Self::Rs,
+        }
+    }
+}
+
 /// [`ControlFrame::Capabilities`]: the flags' high four bits hold the sender's
 /// shard count, 0 for not said. A version that does not know them ignores them,
 /// as it does any flag it does not know.
@@ -80,11 +107,9 @@ pub enum ControlFrame {
         /// are split by; `None` from a version that does not say. Only 1-15
         /// can be said: any other count is sent as `None`.
         shards: Option<u8>,
-        /// The sender decodes sliding-window RLNC repairs
-        /// ([`crate::rlnc_window`]) and codes copies with RLNC for a peer
-        /// that says so too. A version without it ignores the flag and is
-        /// sent Reed-Solomon copies, as before.
-        rlnc: bool,
+        /// The offered FEC mode. Only matching offers enable sliding
+        /// repairs. An older peer ignores a mode it does not know.
+        codec: FecCodec,
     },
 }
 
@@ -147,18 +172,15 @@ impl ControlFrame {
                 ratchet,
                 seen,
                 shards,
-                rlnc,
+                codec,
             } => {
                 let mut bytes = MAGIC_CAPABILITIES.to_vec();
-                let mut flags = 0;
+                let mut flags = codec.offer_flags();
                 if *ratchet {
                     flags |= CAP_RATCHET;
                 }
                 if *seen {
                     flags |= CAP_SEEN;
-                }
-                if *rlnc {
-                    flags |= CAP_RLNC;
                 }
                 if let Some(count @ 1..=15) = *shards {
                     flags |= count << CAP_SHARDS_SHIFT;
@@ -202,7 +224,7 @@ impl ControlFrame {
                 ratchet: bytes[2] & CAP_RATCHET != 0,
                 seen: bytes[2] & CAP_SEEN != 0,
                 shards: (shards != 0).then_some(shards),
-                rlnc: bytes[2] & CAP_RLNC != 0,
+                codec: FecCodec::from_offer_flags(bytes[2]),
             })
         } else {
             LossReport::decode(bytes).map(Self::Feedback)
@@ -507,7 +529,7 @@ mod tests {
                 ratchet,
                 seen,
                 shards: None,
-                rlnc: false,
+                codec: FecCodec::Rs,
             };
             let encoded = frame.encode();
             assert_eq!(encoded, [0xFF, 0x43, flags]);
@@ -517,7 +539,7 @@ mod tests {
                     ratchet,
                     seen,
                     shards: Some(count),
-                    rlnc: false,
+                    codec: FecCodec::Rs,
                 };
                 let encoded = frame.encode();
                 assert_eq!(encoded, [0xFF, 0x43, flags | count << 4]);
@@ -529,7 +551,7 @@ mod tests {
                     ratchet,
                     seen,
                     shards: Some(count),
-                    rlnc: false,
+                    codec: FecCodec::Rs,
                 };
                 assert_eq!(frame.encode(), [0xFF, 0x43, flags]);
             }
@@ -541,25 +563,27 @@ mod tests {
     }
 
     #[test]
-    fn unknown_flags_bits_are_ignored() {
-        assert_eq!(
-            ControlFrame::decode(&[0xFF, 0x43, 0b0000_1001]),
-            Some(ControlFrame::Capabilities {
-                ratchet: true,
-                seen: false,
-                shards: None,
-                rlnc: false,
-            })
-        );
-        assert_eq!(
-            ControlFrame::decode(&[0xFF, 0x43, 0b0011_1000]),
-            Some(ControlFrame::Capabilities {
-                ratchet: false,
-                seen: false,
-                shards: Some(3),
-                rlnc: false,
-            })
-        );
+    fn hybrid_is_distinct_from_rlnc_and_preserves_the_other_flags() {
+        for flags in u8::MIN..=u8::MAX {
+            let codec = match flags & 0x0c {
+                4 => FecCodec::Rlnc,
+                8 => FecCodec::Hybrid,
+                _ => FecCodec::Rs,
+            };
+            let count = flags >> 4;
+            let frame = ControlFrame::Capabilities {
+                ratchet: flags & 1 != 0,
+                seen: flags & 2 != 0,
+                shards: (count != 0).then_some(count),
+                codec,
+            };
+            assert_eq!(
+                ControlFrame::decode(&[0xff, 0x43, flags]),
+                Some(frame.clone())
+            );
+            let canonical = if flags & 12 == 12 { flags & !12 } else { flags };
+            assert_eq!(frame.encode(), [0xff, 0x43, canonical]);
+        }
     }
 
     /// The RLNC flag is bit 2 (#570): it round-trips beside the others, and a
@@ -572,7 +596,7 @@ mod tests {
                     ratchet,
                     seen,
                     shards,
-                    rlnc: true,
+                    codec: FecCodec::Rlnc,
                 };
                 let encoded = frame.encode();
                 assert_eq!(encoded[2] & CAP_RLNC, CAP_RLNC);
@@ -582,7 +606,7 @@ mod tests {
                     ratchet,
                     seen,
                     shards,
-                    rlnc: false,
+                    codec: FecCodec::Rs,
                 };
                 assert_eq!(without.encode()[2], older);
                 assert_eq!(
@@ -597,7 +621,7 @@ mod tests {
                 ratchet: true,
                 seen: false,
                 shards: None,
-                rlnc: true,
+                codec: FecCodec::Rlnc,
             })
         );
     }
@@ -617,7 +641,7 @@ mod tests {
                     ratchet,
                     seen,
                     shards: Some(count),
-                    rlnc: false,
+                    codec: FecCodec::Rs,
                 };
                 assert_eq!(older(&frame.encode()), Some((ratchet, seen)));
             }

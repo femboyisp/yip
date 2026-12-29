@@ -32,9 +32,21 @@ fn packet_id(p: &[u8]) -> u32 {
 /// A pair past the `Capabilities` exchange, `a` and `b` offering RLNC as
 /// given. The exchange runs through real control packets.
 fn pair(a_offers: bool, b_offers: bool) -> (DataPlane, DataPlane) {
+    pair_offers(offer(a_offers), offer(b_offers))
+}
+
+fn offer(enabled: bool) -> FecCodec {
+    if enabled {
+        FecCodec::Rlnc
+    } else {
+        FecCodec::Rs
+    }
+}
+
+fn pair_offers(a_offer: FecCodec, b_offer: FecCodec) -> (DataPlane, DataPlane) {
     let (mut a, mut b) = test_dataplane_pair(TunnelMode::L3Tun, false);
-    a.rlnc_offered = a_offers;
-    b.rlnc_offered = b_offers;
+    a.fec_offer = a_offer;
+    b.fec_offer = b_offer;
     a.set_created_ms(0);
     b.set_created_ms(0);
     for t in [1u64, 2] {
@@ -274,7 +286,10 @@ fn every_fifth(i: u32) -> bool {
 #[test]
 fn both_offering_negotiates_rlnc() {
     let (a, b) = pair(true, true);
-    assert!(a.caps.rlnc && b.caps.rlnc);
+    assert_eq!(
+        (a.caps.codec, b.caps.codec),
+        (FecCodec::Rlnc, FecCodec::Rlnc)
+    );
     assert_eq!(a.transport.fec_codec(), yip_transport::FecCodec::Rlnc);
     assert_eq!(b.transport.fec_codec(), yip_transport::FecCodec::Rlnc);
     assert!(a.rlnc_send_ok(100) && b.rlnc_send_ok(100));
@@ -284,11 +299,12 @@ fn both_offering_negotiates_rlnc() {
 fn one_side_offering_falls_back_to_rs() {
     for (a_offers, b_offers) in [(true, false), (false, true), (false, false)] {
         let (a, b) = pair(a_offers, b_offers);
-        assert_eq!(a.caps.rlnc, b_offers, "a learns what b says");
-        assert_eq!(b.caps.rlnc, a_offers, "b learns what a says");
+        assert_eq!(a.caps.codec, offer(b_offers), "a learns what b says");
+        assert_eq!(b.caps.codec, offer(a_offers), "b learns what a says");
         assert_eq!(a.transport.fec_codec(), yip_transport::FecCodec::Rs);
         assert_eq!(b.transport.fec_codec(), yip_transport::FecCodec::Rs);
         assert!(!a.rlnc_send_ok(100) && !b.rlnc_send_ok(100));
+        assert!(!a.rlnc_rx.is_active(100) && !b.rlnc_rx.is_active(100));
     }
 }
 
@@ -296,7 +312,7 @@ fn one_side_offering_falls_back_to_rs() {
 #[test]
 fn a_peer_without_capabilities_gets_rs() {
     let (mut a, mut b) = test_dataplane_pair(TunnelMode::L3Tun, false);
-    a.rlnc_offered = true;
+    a.fec_offer = FecCodec::Rlnc;
     b.set_ratchet_supported(false);
     for t in [10u64, 20, 30] {
         let sent = b.tick(t).map(<[_]>::to_vec).unwrap_or_default();
@@ -304,7 +320,7 @@ fn a_peer_without_capabilities_gets_rs() {
             let _ = a.on_udp_datagram(&dg.bytes, t);
         }
     }
-    assert!(!a.caps.rlnc);
+    assert_eq!(a.caps.codec, FecCodec::Rs);
     assert!(!a.rlnc_send_ok(100));
 }
 
@@ -317,10 +333,10 @@ fn a_shared_capabilities_does_not_turn_rlnc_off() {
         ratchet: true,
         seen: true,
         shards: None,
-        rlnc: false,
+        codec: FecCodec::Rs,
     };
     let _ = a.on_shared_control(1, &caps.encode(), 200);
-    assert!(a.caps.rlnc);
+    assert_eq!(a.caps.codec, FecCodec::Rlnc);
     assert!(a.rlnc_send_ok(200));
 }
 
@@ -505,7 +521,7 @@ fn a_repair_to_a_node_that_did_not_offer_is_dropped() {
     assert!(a.transport.rlnc_repairs_built() > 0);
     // `c` shares no keys with `a`: its frames fail to deframe. Turning `b`'s
     // offer off stands in for a node that never offered.
-    b.rlnc_offered = false;
+    b.fec_offer = FecCodec::Rs;
     for dg in &repairs {
         assert!(delivered(b.on_udp_datagram(&dg.bytes, 2_000)).is_empty());
         assert!(delivered(c.on_udp_datagram(&dg.bytes, 2_000)).is_empty());
@@ -531,18 +547,18 @@ fn a_clean_link_keeps_nothing() {
 
 #[test]
 fn the_process_wide_offer_is_set_and_read() {
-    set_rlnc_offered(true);
-    assert!(rlnc_offered_now());
-    set_rlnc_offered(false);
-    assert!(!rlnc_offered_now());
+    for codec in [FecCodec::Rlnc, FecCodec::Hybrid, FecCodec::Rs] {
+        set_fec_offer(codec);
+        assert_eq!(fec_offer_now(), codec);
+    }
 }
 
 #[test]
 fn rlnc_is_negotiated_only_when_both_offer() {
     let (mut a, _b) = pair(true, true);
     for (offered, peer) in [(true, true), (true, false), (false, true), (false, false)] {
-        a.rlnc_offered = offered;
-        a.caps.rlnc = peer;
+        a.fec_offer = offer(offered);
+        a.caps.codec = offer(peer);
         assert_eq!(a.rlnc_negotiated(), offered && peer, "{offered} {peer}");
     }
 }
@@ -576,7 +592,7 @@ fn a_received_source_is_kept_only_when_it_can_be_a_member() {
         MAX_CODED_LEN - 15,
         false
     ));
-    b.caps.rlnc = false;
+    b.caps.codec = FecCodec::Rs;
     assert!(!keep(&mut b, 6, FlowClass::Default, 100, true));
 }
 
@@ -863,7 +879,7 @@ fn only_a_recent_repair_wakes_the_receive_ring() {
 fn a_packet_an_rs_copy_delivers_is_kept() {
     let (mut a, mut b) = pair(true, true);
     // `a` sends plain copies; `b` still takes RLNC repairs.
-    a.rlnc_offered = false;
+    a.fec_offer = FecCodec::Rs;
     let (sent, copies) = capture(&mut a, 24, 1_000);
     assert_eq!(a.transport.rlnc_repairs_built(), 0);
     b.rlnc_rx.mark_active(1_010);
@@ -945,6 +961,7 @@ fn only_eligible_copies_enter_an_active_send_window() {
     for (counter, class, owed, len, _) in packets {
         rlnc_keep_into(
             &mut ring,
+            FecCodec::Rlnc,
             counter,
             false,
             class,
@@ -1060,5 +1077,196 @@ fn a_complete_window_refreshes_the_ring_only_for_a_valid_recent_repair() {
             refreshed,
             "len {len}, latest {latest}"
         );
+    }
+}
+
+#[test]
+fn hybrid_matches_each_codec_on_its_class_at_the_same_cost() {
+    for bulk in [true, false] {
+        for burst in [false, true] {
+            let loss = Loss {
+                seed: 57011,
+                pct: 10,
+                burst,
+            };
+            let ((rlnc, _), (rs, _)) = compare(400, 0.25, bulk, loss);
+            let (mut a, mut b) = pair_offers(FecCodec::Hybrid, FecCodec::Hybrid);
+            let mixed = random_loss_run(&mut a, &mut b, 400, 0.25, bulk, loss);
+            let expected = if bulk { &rs } else { &rlnc };
+            assert_eq!(mixed.lost, expected.lost);
+            assert_eq!(mixed.got, expected.got);
+            assert_eq!(mixed.rlnc_repairs, expected.rlnc_repairs);
+            assert_eq!(mixed.rs_copies, expected.rs_copies);
+            assert_eq!(mixed.extra_bytes, rs.extra_bytes);
+            assert_eq!(
+                mixed.rs_copies + usize::try_from(mixed.rlnc_repairs).unwrap(),
+                rs.rs_copies
+            );
+            assert!(rlnc.rlnc_repairs > 0 && rs.rs_copies > 0);
+        }
+    }
+}
+
+#[test]
+fn hybrid_combines_both_codecs_in_one_session_without_extra_copies() {
+    for remote in [FecCodec::Hybrid, FecCodec::Rs, FecCodec::Rlnc] {
+        let (mut a, mut b) = pair_offers(FecCodec::Hybrid, remote);
+        let matched = remote == FecCodec::Hybrid;
+        let expected = if matched {
+            FecCodec::Hybrid
+        } else {
+            FecCodec::Rs
+        };
+        assert_eq!(a.transport.fec_codec(), expected);
+        assert_eq!(b.transport.fec_codec(), expected);
+        assert_eq!(a.rlnc_negotiated(), matched);
+        assert_eq!(b.rlnc_negotiated(), matched);
+        let planned = a.transport.repair_symbols_planned();
+        let tx = a.transport.total_symbols_tx();
+        a.set_df_clear(true);
+        a.transport.set_fec_repair_ratio(1.0);
+        let mut delivered_ids = BTreeSet::new();
+        let mut originals = Vec::new();
+        let mut repairs = Vec::new();
+        for i in 1..=48 {
+            let t = 1000 + u64::from(i / 8);
+            let mut p = if i % 2 == 0 {
+                packet(i, 1100)
+            } else {
+                packet(i, 200)
+            };
+            if i % 2 == 0 {
+                // TCP data above the Bulk threshold, with no DSCP hint.
+                p[9] = 6;
+                p[32] = 0x50;
+                p[33] = 0x18;
+            } else {
+                p[1] = 46 << 2; // EF voice
+            }
+            let counter = a.session.send_counter();
+            let group = a.on_tun_packet(&p, t).to_vec();
+            let class = a.sent_log.map.get(&counter).unwrap().0;
+            assert_eq!(
+                class,
+                if i % 2 == 0 {
+                    FlowClass::Bulk
+                } else {
+                    FlowClass::Realtime
+                }
+            );
+            originals.push(group[0].bytes.len());
+            repairs.extend_from_slice(&group[1..]);
+            if i % 5 != 0 {
+                delivered_ids.extend(
+                    delivered(b.on_udp_datagram(&group[0].bytes, t))
+                        .iter()
+                        .map(|q| packet_id(q)),
+                );
+            }
+        }
+        a.take_copies(2_000, &mut repairs);
+        assert_eq!(repairs.len(), originals.len());
+        assert_eq!(a.transport.repair_symbols_planned() - planned, 48);
+        assert_eq!(a.transport.total_symbols_tx() - tx, 96);
+        assert_eq!(
+            repairs.iter().map(|dg| dg.bytes.len()).sum::<usize>(),
+            originals.iter().sum::<usize>()
+        );
+        assert!(repairs
+            .iter()
+            .all(|dg| dg.df_clear && dg.bytes.len() <= *originals.iter().max().unwrap()));
+        let rlnc = a.transport.rlnc_repairs_built();
+        if matched {
+            assert_eq!(rlnc, 23);
+        } else {
+            assert_eq!(rlnc, 0);
+        }
+        for dg in &repairs {
+            delivered_ids.extend(
+                delivered(b.on_udp_datagram(&dg.bytes, 1_020))
+                    .iter()
+                    .map(|q| packet_id(q)),
+            );
+        }
+        assert_eq!(delivered_ids, (1..=48).collect::<BTreeSet<_>>());
+    }
+}
+
+/// Real voice and game cadences leave the forward window empty at the
+/// copy deadline. A hybrid peer can still repair them using recent packets.
+#[test]
+fn hybrid_repairs_voice_and_interactive_packets_before_the_next_packet() {
+    for (len, spacing, dscp) in [(200, 20, 46), (200, 20, 0), (96, 10, 0)] {
+        let (mut a, mut b) = pair_offers(FecCodec::Hybrid, FecCodec::Hybrid);
+        a.transport.set_fec_repair_ratio(1.0);
+        let mut got = BTreeSet::new();
+        let mut realtime = 0;
+        for i in 1..=24u32 {
+            let t = 1000 + u64::from(i) * spacing;
+            let mut p = packet(i, len);
+            p[1] = dscp << 2;
+            p[20..22].copy_from_slice(&50_000u16.to_be_bytes());
+            let counter = a.session.send_counter();
+            let before = a.transport.rlnc_repairs_built();
+            let group = a.on_tun_packet(&p, t).to_vec();
+            assert_eq!(group.len(), 1, "the original leaves immediately");
+            let class = a.sent_log.map.get(&counter).unwrap().0;
+            let rt = i >= 4 || dscp == 46;
+            assert_eq!(
+                class,
+                if rt {
+                    FlowClass::Realtime
+                } else {
+                    FlowClass::Default
+                }
+            );
+            if rt {
+                realtime += 1;
+            }
+            if i % 5 != 0 {
+                got.extend(
+                    delivered(b.on_udp_datagram(&group[0].bytes, t))
+                        .iter()
+                        .map(|q| packet_id(q)),
+                );
+            }
+            let mut copies = Vec::new();
+            a.take_copies(t + 3, &mut copies);
+            assert_eq!(copies.len(), 1);
+            assert!(copies[0].bytes.len() <= group[0].bytes.len());
+            // One prior Realtime packet suffices. Before that, keep the
+            // ordinary RS copy even if Default traffic is already in memory.
+            assert_eq!(
+                a.transport.rlnc_repairs_built() - before,
+                u64::from(realtime > 1)
+            );
+            got.extend(
+                delivered(b.on_udp_datagram(&copies[0].bytes, t + 3))
+                    .iter()
+                    .map(|q| packet_id(q)),
+            );
+            assert!(got.contains(&i), "missing packet {i}, spacing {spacing}");
+        }
+        assert_eq!(got.len(), 24);
+        assert_eq!(b.transport.fec_recovered_count(), 4);
+    }
+}
+
+#[test]
+fn hybrid_latches_the_first_offer_without_reactivating_an_idle_ring() {
+    let (mut a, _) = pair_offers(FecCodec::Hybrid, FecCodec::Hybrid);
+    let later = 10_000;
+    assert!(!a.rlnc_rx.is_active(later));
+    for codec in [FecCodec::Hybrid, FecCodec::Rlnc, FecCodec::Rs] {
+        let caps = ControlFrame::Capabilities {
+            ratchet: true,
+            seen: true,
+            shards: None,
+            codec,
+        };
+        let _ = a.on_shared_control(1, &caps.encode(), later);
+        assert_eq!(a.caps.codec, FecCodec::Hybrid);
+        assert_eq!(a.transport.fec_codec(), FecCodec::Hybrid);
+        assert!(!a.rlnc_rx.is_active(later));
     }
 }

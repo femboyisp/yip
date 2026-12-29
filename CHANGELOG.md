@@ -6,7 +6,7 @@ All notable changes to this project are documented here, following
 ## [Unreleased]
 
 ### Added
-- **Optional sliding-window RLNC repairs (#570).** Set `fec_codec=rlnc` on both peers to protect up to 16 one-symbol packets with an existing proactive copy. The sender keeps Reed-Solomon for other peers, retransmissions, and multi-symbol objects. The default remains `rs`. The `yip_rlnc_repairs_sent_total` and `yip_rlnc_recovered_total` counters report use and recovery.
+- **Optional sliding-window RLNC repairs (#570).** Set `fec_codec=rlnc` on both peers to protect up to 16 one-symbol packets with an existing proactive copy. The sender keeps Reed-Solomon for other peers, retransmissions, and multi-symbol objects. With `fec_codec=hybrid` on both peers, Realtime uses up to eight members, Default uses up to 16, and Bulk stays on systematic Cauchy RS (#491). Both modes spend the existing copy budget. The default remains `rs`. The `yip_rlnc_repairs_sent_total` and `yip_rlnc_recovered_total` counters report use and recovery.
 
 ### Changed
 - **Faster sync in restricted meshes (`bin/yip-ctrl`, #622).** Full snapshots read only visible peers. A presence update checks visibility for the affected peer alone.

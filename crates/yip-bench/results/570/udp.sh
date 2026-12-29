@@ -2,7 +2,7 @@
 # From the repository root in a temporary Linux network namespace.
 # Arguments: yipd path, codec, offered packets per second, loss %, seed.
 set -euo pipefail
-[[ $# == 5 && ($2 == rs || $2 == rlnc) ]] || exit 2
+[[ $# == 5 && ($2 == rs || $2 == rlnc || $2 == hybrid) ]] || exit 2
 YIPD=$1
 YIP_EXTRA_CONFIG="fec_codec=$2"
 YIP_CONTROL_SOCKETS=true
@@ -33,7 +33,7 @@ recovered="$("$YIPD" metrics --control "$YIP_CTL_A" | awk '$1=="yip_rlnc_recover
 read -r received _ <"$TMPDIR_TEST/udp.txt"
 printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$2" "$3" "$4" "$5" "$NETEM_CELL_LOSS" "${received#received=}" "$sent" "$recovered" "$NETEM_CELL_WHY"
 [[ "$NETEM_CELL_VALID" == true && "$sent" =~ ^[0-9]+$ && "$recovered" =~ ^[0-9]+$ ]]
-if [[ $2 == rlnc ]]; then
+if [[ $2 != rs ]]; then
     ((sent > 0 && recovered > 0))
 else
     ((sent == 0 && recovered == 0))
