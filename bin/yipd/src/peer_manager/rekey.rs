@@ -1432,11 +1432,15 @@ mod tests {
 
         // Complete the rekey on A: this drives `rekey_resp_core`'s
         // prime-emit over the 2 queued `pending_tun` packets.
+        let before_bytes = pm_a.peers[0].tx_bytes;
+        let before_packets = pm_a.peers[0].tx_packets;
         let out = pm_a.on_udp(ep_b, &resp[0], 100);
         let primed: Vec<EgressDatagram> = match out {
             DispatchOut::Udp(e) => e.to_vec(),
             _ => panic!("expected Udp egress (the primed new-epoch frames)"),
         };
+        assert_eq!(pm_a.peers[0].tx_bytes - before_bytes, 80);
+        assert_eq!(pm_a.peers[0].tx_packets - before_packets, 2);
         assert!(
             primed.len() >= 2,
             "2 distinct pending_tun packets must prime at least 2 egress datagrams, got {}",

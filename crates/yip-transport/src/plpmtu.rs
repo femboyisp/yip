@@ -644,9 +644,22 @@ mod tests {
     }
 
     #[test]
+    fn idle_probes_finish_the_current_round_then_wait_for_new_data() {
+        let mut ctrl = PlpmtuController::new();
+        assert!(!ctrl.probe_pending(0));
+        assert!(ctrl.probe_pending(1), "data arrived before the first tick");
+        let (id, size, _) = ctrl.on_tick(1000).unwrap();
+        assert!(ctrl.probe_pending(1), "a retry is still due");
+        assert_eq!(ctrl.on_ack(id, size), Some(size));
+        assert!(!ctrl.probe_pending(1000), "no data since the first probe");
+        assert!(ctrl.probe_pending(1001));
+    }
+
+    #[test]
     fn local_ceiling_limits_retries_and_can_rise_to_jumbo() {
         let mut ctrl = PlpmtuController::new();
         ctrl.set_probe_ceiling(1408);
+        assert!(!ctrl.at_local_ceiling());
         let (first, size, _) = ctrl.on_tick(1000).unwrap();
         assert_eq!(size, 1320);
         assert_eq!(ctrl.on_ack(first, probe_len(size)), Some(size));
@@ -664,10 +677,16 @@ mod tests {
         }
         assert_eq!(ctrl.on_tick(6000), None);
         assert!(ctrl.is_converged());
+        assert!(
+            !ctrl.at_local_ceiling(),
+            "the path timed out below the limit"
+        );
         let (id, target, _) = ctrl.on_tick(6000 + REPROBE_INTERVAL_MS).unwrap();
         assert_eq!(target, 1397);
         assert_eq!(ctrl.on_ack(id, probe_len(target)), Some(target));
         assert!(ctrl.is_converged());
+        assert!(ctrl.at_local_ceiling());
+        assert!(!ctrl.probe_pending(60_000));
         assert_eq!(ctrl.on_tick(60_000), None);
 
         ctrl.set_probe_ceiling(9000);
@@ -677,6 +696,8 @@ mod tests {
             assert_eq!(ctrl.on_ack(id, probe_len(size)), Some(size));
         }
         assert!(ctrl.is_converged());
+        ctrl.set_probe_ceiling(1530);
+        assert!(!ctrl.at_local_ceiling(), "the ladder ends here anyway");
     }
 
     #[test]
@@ -684,6 +705,7 @@ mod tests {
         let mut ctrl = PlpmtuController::new();
         ctrl.set_probe_ceiling(1036);
         assert!(ctrl.is_converged());
+        assert!(ctrl.at_local_ceiling());
         assert_eq!(ctrl.on_tick(1000), None);
         assert_eq!(ctrl.on_tick(30_000), None);
         ctrl.set_probe_ceiling(u16::MAX);

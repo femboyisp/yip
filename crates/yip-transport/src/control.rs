@@ -815,6 +815,9 @@ mod tests {
             );
         }
         let now = u64::from(PROBE_INTERVAL) + 1;
+        c.observe_loss(0.0);
+        c.observe_unprotected(0, 1);
+        assert_eq!(c.next_repair_count_for(1, now, true), 1, "clean feedback");
         c.set_queue_standing(true);
         c.observe_loss(0.05);
         c.observe_unprotected(5, 100);
@@ -822,6 +825,9 @@ mod tests {
         assert_eq!(c.next_repair_count_for(1, now, true), 1);
         c.observe_unprotected(1, 100);
         assert_eq!(c.next_repair_count_for(1, now, true), 2);
+        c.set_queue_standing(true);
+        assert_eq!(c.next_repair_count_for(1, now, true), 1, "queue formed");
+        c.set_queue_standing(false);
         c.reset();
         assert_eq!(c.next_repair_count_for(1, now, true), 1, "new path");
         c.observe_loss(0.01);

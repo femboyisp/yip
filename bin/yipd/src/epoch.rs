@@ -1495,8 +1495,12 @@ mod tests {
         );
         assert!(set.previous.is_some(), "the new epoch was promoted");
 
-        // The repair arrives late, under the old keys.
+        // A second rekey is pending when the repair arrives. It still
+        // belongs to the previous epoch and cannot confirm the next one.
+        set.install_next(epoch_pair().1, [0x32; 32], vec![], None, 4);
         assert_eq!(deliver(&mut set, &lost, 4), vec![1100, 1200, 1300]);
+        assert_eq!(set.epoch(), 2);
+        assert!(set.next.is_some());
     }
 
     /// The initiator's switch (`promote_from_rekey`) keeps the same order.

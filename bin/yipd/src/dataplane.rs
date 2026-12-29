@@ -8274,6 +8274,12 @@ mod tests {
         a.check_local_mtu(2 * interval + 1, &mut budget);
         assert_eq!(budget, 0);
         assert_eq!(a.plpmtu.candidate_symbol_size(), Some(1416));
+
+        // The new tier still needs a probe, so a refresh would waste a slot.
+        let mut budget = 1;
+        a.last_traffic_ms = 3 * interval + 1;
+        a.check_local_mtu(a.last_traffic_ms, &mut budget);
+        assert_eq!(budget, 1);
     }
 
     /// A local interface narrower than the data (a 1450-byte Docker bridge,

@@ -5196,7 +5196,8 @@ fn local_mtu_refreshes_are_bounded_and_reach_every_active_peer() {
         );
         pm.set_num_shards(2);
         pm.set_shard_id(shard);
-        let now = 2 * yip_transport::plpmtu::REPROBE_INTERVAL_MS;
+        let first_read = 1;
+        let now = first_read + yip_transport::plpmtu::REPROBE_INTERVAL_MS;
         for (i, peer) in pm.peers.iter_mut().enumerate() {
             let mut dp = fake_established_dataplane(
                 u64::try_from(i + 1).unwrap(),
@@ -5206,7 +5207,7 @@ fn local_mtu_refreshes_are_bounded_and_reach_every_active_peer() {
                 READS.fetch_add(1, Ordering::Relaxed);
                 Ok(1100) // below the first probe tier, immediately at the ceiling
             });
-            let _ = dp.tick(1);
+            let _ = dp.tick(first_read);
             let _ = dp.on_tun_packet(&dummy_tun_pkt(), now);
             peer.state = PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(
                 Box::new(dp),
