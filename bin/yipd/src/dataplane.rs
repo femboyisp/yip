@@ -946,6 +946,7 @@ fn rlnc_keep_into(
     bytes: &[u8],
     sealed: bool,
     eligible: bool,
+    fallback_oid: Option<u16>,
     symbol_size: u16,
     now_ms: u64,
 ) {
@@ -958,7 +959,9 @@ fn rlnc_keep_into(
     }
     let class_idx = wire_glue::class_to_flags(class) & 0x03;
     ring.mark_active(now_ms);
-    ring.keep(counter, phase, class_idx, bytes, sealed, 0);
+    if let Some(source) = ring.keep(counter, phase, class_idx, bytes, sealed, 0) {
+        source.copy_layout = fallback_oid.map(|oid| (oid, symbol_size));
+    }
 }
 
 /// Write a source or repair into its final datagram buffer.
@@ -1011,7 +1014,7 @@ fn frame_symbols_with_class_into(
     df_clear: bool,
     now_ms: u64,
     out: &mut Vec<yip_io::poll::EgressDatagram>,
-) -> u32 {
+) -> (u32, Option<u16>) {
     // Everything but the frame itself keeps the plain counter.
     let (counter, _) = split_wire_counter(wire_counter);
     let sent_symbol_size = transport.params_for(class).symbol_size;
@@ -1057,7 +1060,8 @@ fn frame_symbols_with_class_into(
         let _ = &wire_payload_scratch;
         out.push(dg);
     }
-    // A deferred copy is built from this buffer, whatever the class.
+    // The source ring also keeps a scheduled Default copy when retry
+    // history has no spare slot.
     let timely = transport.retain_sliding_default();
     if class.params().arq || deferred > 0 || timely {
         if let Some(oid) = first_oid {
@@ -1081,7 +1085,7 @@ fn frame_symbols_with_class_into(
         }
     }
 
-    deferred
+    (deferred, first_oid.filter(|_| deferred > 0))
 }
 
 #[expect(
@@ -1106,9 +1110,9 @@ fn frame_symbols_into(
     df_clear: bool,
     now_ms: u64,
     out: &mut Vec<yip_io::poll::EgressDatagram>,
-) -> (FlowClass, u32) {
+) -> (FlowClass, u32, Option<u16>) {
     let class = transport.classify(effective_inner, l2, now_ms);
-    let deferred = frame_symbols_with_class_into(
+    let (deferred, copy_oid) = frame_symbols_with_class_into(
         transport,
         sent_log,
         retx,
@@ -1126,7 +1130,7 @@ fn frame_symbols_into(
         now_ms,
         out,
     );
-    (class, deferred)
+    (class, deferred, copy_oid)
 }
 
 impl DataPlane {
@@ -2217,8 +2221,8 @@ impl DataPlane {
         }
     }
 
-    /// Build `copy` from the packet kept for it. A packet the retransmit
-    /// buffer no longer holds gets no copy.
+    /// Build `copy` from the retransmit buffer or, for a proactive
+    /// Default copy, the same bounded window already kept for coding.
     ///
     /// With RLNC in use (#570), a proactive copy goes out as an RLNC repair
     /// over the packet and the shorter one-symbol packets sent after it
@@ -2227,13 +2231,32 @@ impl DataPlane {
         if !copy.retransmit && self.emit_rlnc_repair(copy.counter, now_ms) {
             return;
         }
-        let Some((ct, class, oid)) = self.sealed_for_resend(copy.counter, now_ms) else {
-            return;
-        };
-        let size = self
-            .retx
-            .symbol_size(copy.counter)
-            .unwrap_or_else(|| self.transport.params_for(class).symbol_size);
+        let (ct, class, oid, size) =
+            if let Some((ct, class, oid)) = self.sealed_for_resend(copy.counter, now_ms) {
+                let size = self
+                    .retx
+                    .symbol_size(copy.counter)
+                    .unwrap_or_else(|| self.transport.params_for(class).symbol_size);
+                (ct, class, oid, size)
+            } else {
+                // Ordinary ARQ owns its slots even when this source owes a
+                // repair. The last packet in a burst has no following member
+                // to code with. Use its original RS layout from the window.
+                if copy.retransmit {
+                    return;
+                }
+                let Some(source) = self.rlnc_tx.get(copy.counter) else {
+                    return;
+                };
+                let Some((oid, size)) = source.copy_layout else {
+                    return;
+                };
+                let mut ct = rlnc_glue::copy_with_tag_room(&source.bytes);
+                if !source.sealed && !self.seal_sent_plaintext(copy.counter, &mut ct) {
+                    return;
+                }
+                (ct, FlowClass::Default, oid, size)
+            };
         let Some(sym) = self
             .transport
             .copy_symbol_at(&ct, class, oid, copy.index, size)
@@ -2346,15 +2369,15 @@ impl DataPlane {
     }
 
     /// Keep an eligible one-symbol packet just sent for RLNC
-    /// repairs over it, while repairs flow (`owed` copies mark that). `bytes`
-    /// is its ciphertext, or its plaintext when `!sealed`.
+    /// repairs over it. A deferred copy carries its original object id.
+    /// `bytes` is its ciphertext, or its plaintext when `!sealed`.
     fn rlnc_keep_sent(
         &mut self,
         counter: u64,
         class: FlowClass,
         bytes: &[u8],
         sealed: bool,
-        owed: u32,
+        copy_oid: Option<u16>,
         now_ms: u64,
     ) {
         if !self.rlnc_send_ok(now_ms) {
@@ -2370,7 +2393,9 @@ impl DataPlane {
             class,
             bytes,
             sealed,
-            owed > 0 || (class == FlowClass::Default && self.transport.default_sliding_source()),
+            copy_oid.is_some()
+                || (class == FlowClass::Default && self.transport.default_sliding_source()),
+            copy_oid.filter(|_| self.transport.retain_sliding_default()),
             symbol_size,
             now_ms,
         );
@@ -2583,7 +2608,8 @@ impl DataPlane {
         // connections at 10-48 Mbit/s).
         const CLEAN_RETX_WARMUP_PACKETS: u64 = 1024;
         const CLEAN_RETX_COOLDOWN_MS: u64 = 10_000;
-        // A deferred copy is built from this buffer, whatever the class.
+        // The source ring also keeps a scheduled Default copy when retry
+        // history has no spare slot.
         let timely = self.transport.retain_sliding_default();
         let buffer_retx = deferred > 0
             || timely
@@ -2621,7 +2647,14 @@ impl DataPlane {
         self.earn_retx(sym_count, u32::from(self.transport.fast_sliding_default()));
         // The worker seals it; kept as plaintext (one symbol only, which
         // `rlnc_keep_into` checks), sealed again only if a repair covers it.
-        self.rlnc_keep_sent(counter, class, effective_inner, false, deferred, now_ms);
+        self.rlnc_keep_sent(
+            counter,
+            class,
+            effective_inner,
+            false,
+            (deferred > 0).then_some(object_id),
+            now_ms,
+        );
         self.object_sent(counter, deferred, now_ms);
 
         Some(crate::pipeline_work::OutboundWorkItem {
@@ -2702,6 +2735,7 @@ impl DataPlane {
                 conn_tag: self.conn_tag,
                 cipher: Arc::clone(&self.send_cipher),
                 class,
+                protection: self.transport.take_packet_protection(),
                 len: inner_len,
                 payload: [0u8; MAX_OUTBOUND_LEN],
             };
@@ -2728,7 +2762,7 @@ impl DataPlane {
         self.rtt.on_send(counter, now_ms);
         let wire_counter = self.session.wire_counter(counter);
         let start = out.len();
-        let (class, deferred) = frame_symbols_into(
+        let (class, deferred, copy_oid) = frame_symbols_into(
             &mut self.transport,
             &mut self.sent_log,
             &mut self.retx,
@@ -2749,7 +2783,7 @@ impl DataPlane {
         );
         if self.fec_offer != FecCodec::Rs {
             let sealed = std::mem::take(&mut self.seal_buf);
-            self.rlnc_keep_sent(counter, class, &sealed, true, deferred, now_ms);
+            self.rlnc_keep_sent(counter, class, &sealed, true, copy_oid, now_ms);
             self.seal_buf = sealed;
         }
         self.object_sent(counter, deferred, now_ms);
@@ -2779,7 +2813,8 @@ impl DataPlane {
         let mut sent = std::mem::take(&mut self.sealed_sent);
         let rlnc_tx = &mut self.rlnc_tx;
         pool.drain_completed(|dg| {
-            let deferred = frame_symbols_with_class_into(
+            transport.restore_packet_protection(dg.protection, now_ms);
+            let (deferred, copy_oid) = frame_symbols_with_class_into(
                 transport,
                 sent_log,
                 retx,
@@ -2812,6 +2847,7 @@ impl DataPlane {
                     true,
                     deferred > 0
                         || (dg.class == FlowClass::Default && transport.default_sliding_source()),
+                    copy_oid.filter(|_| transport.retain_sliding_default()),
                     symbol_size,
                     now_ms,
                 );
@@ -3712,16 +3748,25 @@ impl DataPlane {
                     self.last_loss_seen_ms = Some(now_ms);
                 }
                 if sent_rt > 0 || missing_rt > 0 || channel_loss > 0.0 {
-                    self.transport
-                        .observe_loss(FlowClass::Realtime, frac_rt.max(channel_loss));
+                    self.transport.observe_loss_at(
+                        FlowClass::Realtime,
+                        frac_rt.max(channel_loss),
+                        now_ms,
+                    );
                 }
                 if sent_bulk > 0 || missing_bulk > 0 || channel_loss > 0.0 {
-                    self.transport
-                        .observe_loss(FlowClass::Bulk, frac_bulk.max(channel_loss));
+                    self.transport.observe_loss_at(
+                        FlowClass::Bulk,
+                        frac_bulk.max(channel_loss),
+                        now_ms,
+                    );
                 }
                 if sent_default > 0 || missing_default > 0 || channel_loss > 0.0 {
-                    self.transport
-                        .observe_loss(FlowClass::Default, frac_default.max(channel_loss));
+                    self.transport.observe_loss_at(
+                        FlowClass::Default,
+                        frac_default.max(channel_loss),
+                        now_ms,
+                    );
                 }
 
                 // A window may name losses from earlier ones; carry what

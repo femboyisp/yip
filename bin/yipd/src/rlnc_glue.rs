@@ -175,6 +175,9 @@ pub(crate) struct Entry {
     pub sealed: bool,
     /// The key step it was received under, for a receiver's reseal.
     pub step: u64,
+    /// Original (object id, symbol size) for a scheduled Default copy.
+    /// Its source may have no slot in the optional retry history.
+    pub copy_layout: Option<(u16, u16)>,
 }
 
 impl Entry {
@@ -238,6 +241,7 @@ impl SourceRing {
             bytes: buf,
             sealed,
             step,
+            copy_layout: None,
         }))
     }
 

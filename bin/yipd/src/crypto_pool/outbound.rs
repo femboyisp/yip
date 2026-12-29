@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::thread::{Builder, JoinHandle};
 use yip_crypto::session::ChaCha20Poly1305Cipher;
 use yip_io::spsc::{spsc_pair, SpscConsumer, SpscProducer};
-use yip_transport::FlowClass;
+use yip_transport::{FlowClass, PacketProtection};
 
 pub const QUEUE_CAP: usize = 512;
 pub const ROB_CAP: usize = 2048;
@@ -32,6 +32,7 @@ pub struct EncryptTask {
     pub conn_tag: u64,
     pub cipher: Arc<ChaCha20Poly1305Cipher>,
     pub class: FlowClass,
+    pub protection: PacketProtection,
     pub len: usize,
     pub payload: [u8; MAX_PACKET_LEN],
 }
@@ -43,6 +44,7 @@ pub struct CompletedDatagram {
     pub dst: SocketAddr,
     pub counter: u64,
     pub class: FlowClass,
+    pub protection: PacketProtection,
     pub len: usize,
     pub bytes: [u8; MAX_PACKET_LEN],
 }
@@ -65,6 +67,8 @@ pub struct OutboundCryptoPool {
     next_seq: u64,
     shutdown_flag: Arc<AtomicBool>,
     rx_batch_scratch: Vec<CompletedDatagram>,
+    #[cfg(test)]
+    pub(crate) hold_completions: bool,
 }
 
 impl OutboundCryptoPool {
@@ -121,6 +125,7 @@ impl OutboundCryptoPool {
                                                 dst: task.dst,
                                                 counter: task.counter,
                                                 class: task.class,
+                                                protection: task.protection,
                                                 len: sealed_len,
                                                 bytes: task.payload,
                                             };
@@ -158,6 +163,8 @@ impl OutboundCryptoPool {
             next_seq: 0,
             shutdown_flag,
             rx_batch_scratch: Vec::with_capacity(64),
+            #[cfg(test)]
+            hold_completions: false,
         }
     }
 
@@ -194,6 +201,10 @@ impl OutboundCryptoPool {
 
     /// Drain completed datagrams in strict monotonic sequence.
     pub fn drain_completed<F: FnMut(CompletedDatagram)>(&mut self, mut f: F) -> usize {
+        #[cfg(test)]
+        if self.hold_completions {
+            return 0;
+        }
         for rx in &self.worker_rx {
             self.rx_batch_scratch.clear();
             let count = rx.drain_batch(&mut self.rx_batch_scratch, 32);

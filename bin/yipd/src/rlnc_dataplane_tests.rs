@@ -993,6 +993,7 @@ fn only_eligible_copies_enter_an_active_send_window() {
             &vec![1; len],
             true,
             owed > 0,
+            None,
             1_200,
             100,
         );
@@ -1638,6 +1639,31 @@ fn request_gap(
 }
 
 #[test]
+fn hybrid_adaptive_default_ages_loss_from_feedback_arrival() {
+    let (mut a, mut b) = pair_offers(FecCodec::Hybrid, FecCodec::Hybrid);
+    a.transport.clear_fec_repair_floor();
+    // Model a long path. The short handshake samples would otherwise
+    // turn the first 550 ms RTT into intentional queue backoff.
+    a.rtt.reset();
+    let first = a.session.send_counter();
+    for id in 0..100 {
+        let _ = a.on_tun_packet(&adaptive_packet(id, 300), 100);
+    }
+    // The originals have expired. The loss estimate is new, even though
+    // two steps of the repair decay clock have passed since the last send.
+    let _ = request_gap(&mut a, &mut b, first + 99, vec![first + 80], 650);
+    assert_eq!(a.rtt.srtt_ms(), Some(550));
+    assert!(!a.rtt.queue_standing());
+    for id in 100..356 {
+        let _ = a.on_tun_packet(&adaptive_packet(id, 300), 651);
+    }
+    assert!(a.transport.default_sliding_source());
+    let mut extra = Vec::new();
+    a.take_copies(654, &mut extra);
+    assert!(a.transport.rlc_repairs_built() > 0);
+}
+
+#[test]
 fn hybrid_adaptive_default_retries_are_timely_single_symbol_and_authenticated() {
     for pipeline in [false, true] {
         let (mut a, mut b) = pair_offers(FecCodec::Hybrid, FecCodec::Hybrid);
@@ -1845,6 +1871,48 @@ fn hybrid_adaptive_default_low_rate_never_spends_startup_history() {
 }
 
 #[test]
+fn hybrid_adaptive_default_keeps_syn_copies_on_the_right_worker_packet() {
+    let mut syn = packet(0, 40);
+    syn[9] = 6;
+    syn[24..].fill(0);
+    syn[32] = 5 << 4;
+    syn[33] = 0x02;
+    let udp = adaptive_packet(50, 300);
+    for batch in [[(&syn, 3), (&udp, 1)], [(&udp, 1), (&syn, 3)]] {
+        let (mut a, b) = pair_offers(FecCodec::Hybrid, FecCodec::Hybrid);
+        a.transport.clear_fec_repair_floor();
+        // The next eligible Default packet starts the fast sliding plan.
+        for id in 0..50 {
+            let _ = a.on_tun_packet(&adaptive_packet(id, 300), 100);
+        }
+        a.set_crypto_workers(1);
+        // Both packets must be classified before either is framed, even
+        // when the worker finishes sealing the first one immediately.
+        a.outbound_pool.as_mut().unwrap().hold_completions = true;
+        let mut out = Vec::new();
+        let expected = batch.map(|(inner, count)| {
+            let counter = a.session.send_counter();
+            a.on_tun_into(inner, 100, &mut out);
+            (counter, count)
+        });
+        let pool = a.outbound_pool.as_mut().unwrap();
+        assert_eq!(pool.in_flight(), 2);
+        pool.hold_completions = false;
+        a.finish_tun(100, &mut out);
+
+        let counters: Vec<_> = out
+            .iter()
+            .map(|dg| split_wire_counter(repair_parts(&b, dg).1).0)
+            .collect();
+        for (counter, count) in expected {
+            assert_eq!(counters.iter().filter(|&&c| c == counter).count(), count);
+            // Only UDP can borrow the fast Default retry history.
+            assert_eq!(a.retx.get(counter, 100).is_some(), count == 1);
+        }
+    }
+}
+
+#[test]
 fn hybrid_adaptive_default_credits_worker_completions_once() {
     let (mut a, _) = pair_offers(FecCodec::Hybrid, FecCodec::Hybrid);
     a.transport.clear_fec_repair_floor();
@@ -1879,4 +1947,56 @@ fn hybrid_adaptive_default_reserve_survives_saturation() {
     a.earn_retx(200, 200);
     assert_eq!(a.retx_budget, RETX_BUDGET_MAX);
     assert_eq!(a.retx_reserved, RETX_BUDGET_MAX);
+}
+
+#[test]
+fn hybrid_adaptive_default_last_copy_survives_a_full_bulk_history() {
+    for pipeline in [false, true] {
+        let (mut a, mut b) = pair_offers(FecCodec::Hybrid, FecCodec::Hybrid);
+        a.transport.clear_fec_repair_floor();
+        a.retx = RetxBuffer::new(1, RETX_BUFFER_TTL_MS);
+        let bulk_counter = a.session.send_counter();
+        let mut bulk = adaptive_packet(0, 300);
+        bulk[1] = 8 << 2;
+        a.on_tun_packet(&bulk, 100);
+        assert_eq!(a.retx.get(bulk_counter, 100).unwrap().1, FlowClass::Bulk);
+
+        // Exhaust the ordinary token bucket on a clean path. At the maximum
+        // adaptive rate (5/16), the fourth equal-length source owes a copy.
+        for id in 1..=50 {
+            a.on_tun_packet(&adaptive_packet(id, 300), 100);
+        }
+        a.transport.observe_loss(FlowClass::Default, 0.5);
+        let mut last_oid = 0;
+        for id in 51..=54 {
+            let packet = adaptive_packet(id, 300);
+            last_oid = if pipeline {
+                a.prepare_outbound_item(&packet, 0, 100).unwrap().object_id
+            } else {
+                a.on_tun_packet(&packet, 100)[0].fate
+            };
+        }
+        let last = a.session.send_counter() - 1;
+        assert!(a.copy_line.is_pending(last));
+        assert!(a.retx.get(last, 100).is_none());
+        let reserved = a.retx_reserved;
+        let built = a.transport.total_symbols_tx();
+
+        // No following source. The scheduled repair must be the same
+        // object's RS copy, even when the ring holds deferred plaintext.
+        let mut copies = Vec::new();
+        a.take_copies(100 + ONE_COPY, &mut copies);
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].fate, last_oid);
+        assert_eq!(a.transport.total_symbols_tx(), built + 1);
+        assert_eq!(a.retx_reserved, reserved);
+        assert_eq!(a.retx.len(), 1);
+        assert_eq!(a.retx.get(bulk_counter, 104).unwrap().1, FlowClass::Bulk);
+        assert_eq!(
+            delivered(b.on_udp_datagram(&copies[0].bytes, 104)),
+            [adaptive_packet(54, 300)]
+        );
+        assert!(delivered(b.on_udp_datagram(&copies[0].bytes, 105)).is_empty());
+        assert!(a.sealed_for_resend(last, 105).is_none());
+    }
 }
