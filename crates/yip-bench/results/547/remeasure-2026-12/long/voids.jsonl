@@ -1,0 +1,6 @@
+{"time": "21:28:31", "kind": "deep", "rtt_ms": 200, "round": 6, "try": 0, "label": "pr", "reasons": ["load reached 4.38"]}
+{"time": "21:31:48", "kind": "deep", "rtt_ms": 200, "round": 6, "try": 1, "label": "pr", "reasons": ["load reached 4.93"]}
+{"time": "21:31:48", "kind": "deep", "rtt_ms": 200, "round": 6, "try": 1, "label": "base", "reasons": ["load reached 4.79"]}
+{"time": "21:38:22", "kind": "deep", "rtt_ms": 200, "round": 7, "try": 0, "label": "base", "reasons": ["load reached 4.27"]}
+{"time": "21:44:56", "kind": "deep", "rtt_ms": 200, "round": 8, "try": 0, "label": "pr", "reasons": ["load reached 5.24"]}
+{"time": "21:48:12", "kind": "deep", "rtt_ms": 200, "round": 8, "try": 1, "label": "pr", "reasons": ["load reached 4.41"]}

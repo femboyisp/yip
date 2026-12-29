@@ -7,9 +7,12 @@
 //! - SSSE3 (128-bit nibble shuffle, 16 bytes per iteration)
 //! - ARM64 NEON (128-bit table lookup `vqtbl1q_u8`, 16 bytes per iteration)
 //! - Pure-Rust scalar fallback
+//!
+//! This is the only module in `yip-transport` allowed to contain `unsafe` (#569):
+//! the crate root is `#![deny(unsafe_code)]` and every other module either inherits
+//! that or is `#![forbid(unsafe_code)]`. `tests/unsafe_confinement_test.rs` fails if
+//! `unsafe` or an `unsafe_code` lint override appears in any other source file.
 #![allow(unsafe_code)]
-
-use std::sync::OnceLock;
 
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
@@ -22,7 +25,10 @@ struct SimdTables {
     gfni: [u64; 256],
 }
 
-static TABLES: OnceLock<SimdTables> = OnceLock::new();
+/// The kernels' lookup tables, computed by the compiler from `gf256::mul` (#569),
+/// so the kernels read them with no lazy-initialisation check and the Kani proofs
+/// in `rs_simd_kani.rs` see their values instead of unrolling the builder.
+static TABLES: SimdTables = build_tables();
 
 /// Computes the 8x8 Galois field bit-matrix $A$ representing multiplication by `coeff`
 /// in $GF(2^8)$ under polynomial $x^8 + x^4 + x^3 + x^2 + 1$ (0x11d).
@@ -30,38 +36,60 @@ static TABLES: OnceLock<SimdTables> = OnceLock::new();
 /// In GFNI `GF2P8AFFINEQB`, bit `i` of the output byte is computed as the parity of
 /// `src AND byte[7-i]` of the 64-bit matrix operand. Therefore, byte `7-i` has bit `k`
 /// equal to bit `i` of `coeff * (1 << k)`.
-pub fn gfni_matrix(coeff: u8) -> u64 {
+pub const fn gfni_matrix(coeff: u8) -> u64 {
     let mut matrix_bytes = [0u8; 8];
-    for k in 0..8 {
+    let mut k = 0;
+    while k < 8 {
         let c_k = crate::gf256::mul(coeff, 1 << k);
-        for i in 0..8 {
+        let mut i = 0;
+        while i < 8 {
             if (c_k & (1 << i)) != 0 {
                 matrix_bytes[7 - i] |= 1 << k;
             }
+            i += 1;
         }
+        k += 1;
     }
     u64::from_le_bytes(matrix_bytes)
 }
 
-fn tables() -> &'static SimdTables {
-    TABLES.get_or_init(|| {
-        let mut lo = [[0u8; 32]; 256];
-        let mut hi = [[0u8; 32]; 256];
-        let mut gfni = [0u64; 256];
-        for coeff in 0..=255u8 {
-            let c = coeff as usize;
-            for b in 0..16u8 {
-                let v_lo = crate::gf256::mul(coeff, b);
-                let v_hi = crate::gf256::mul(coeff, b << 4);
-                lo[c][b as usize] = v_lo;
-                lo[c][b as usize + 16] = v_lo;
-                hi[c][b as usize] = v_hi;
-                hi[c][b as usize + 16] = v_hi;
-            }
-            gfni[c] = gfni_matrix(coeff);
+// `as` below: a `const fn` cannot call `From`, and every cast is a lossless `u8` ->
+// `usize` or a `usize` < 256 -> `u8`.
+const fn build_tables() -> SimdTables {
+    let mut lo = [[0u8; 32]; 256];
+    let mut hi = [[0u8; 32]; 256];
+    let mut gfni = [0u64; 256];
+    let mut c = 0usize;
+    while c < 256 {
+        let coeff = c as u8;
+        let mut b = 0usize;
+        while b < 16 {
+            let v_lo = crate::gf256::mul(coeff, b as u8);
+            let v_hi = crate::gf256::mul(coeff, (b as u8) << 4);
+            lo[c][b] = v_lo;
+            lo[c][b + 16] = v_lo;
+            hi[c][b] = v_hi;
+            hi[c][b + 16] = v_hi;
+            b += 1;
         }
-        SimdTables { lo, hi, gfni }
-    })
+        gfni[c] = gfni_matrix(coeff);
+        c += 1;
+    }
+    SimdTables { lo, hi, gfni }
+}
+
+#[inline]
+fn tables() -> &'static SimdTables {
+    &TABLES
+}
+
+/// The 32-byte low/high nibble rows and the GFNI matrix the kernels load for
+/// `coeff`, for the proofs and tests in `rs_simd_kani.rs`.
+#[cfg(any(test, kani))]
+pub(crate) fn kernel_tables(coeff: u8) -> (&'static [u8; 32], &'static [u8; 32], u64) {
+    let t = tables();
+    let c = usize::from(coeff);
+    (&t.lo[c], &t.hi[c], t.gfni[c])
 }
 
 /// Returns the 16-entry low and high nibble multiplication tables for `coeff`.
@@ -70,10 +98,14 @@ fn tables() -> &'static SimdTables {
 /// - `hi[b] = mul(coeff, b << 4)` for `b ∈ 0..16`.
 pub fn nibble_tables(coeff: u8) -> ([u8; 16], [u8; 16]) {
     let t = tables();
-    let mut lo = [0u8; 16];
-    let mut hi = [0u8; 16];
-    lo.copy_from_slice(&t.lo[coeff as usize][..16]);
-    hi.copy_from_slice(&t.hi[coeff as usize][..16]);
+    let c = usize::from(coeff);
+    // Element by element rather than a 16-byte block copy: Kani 0.68 mis-models
+    // block copies out of this static (both `copy_from_slice` and `*first_chunk()`
+    // gave it a nonzero `lo[0] ^ hi[0]` for coeff 16, which is 0 at run time), so
+    // the nibble proofs failed on correct values. Only the NEON and WASM kernels
+    // call this, once per row.
+    let lo = core::array::from_fn(|b| t.lo[c][b]);
+    let hi = core::array::from_fn(|b| t.hi[c][b]);
     (lo, hi)
 }
 
@@ -640,6 +672,76 @@ pub unsafe fn mul_add_wasm128(coeff: u8, src: &[u8], dst: &mut [u8]) {
     crate::gf256::mul_slice_into(dst, src, coeff);
 }
 
+/// Safe tiered dispatch behind [`crate::rs::mul_add_row`]: the widest SIMD kernel the
+/// CPU reports (GFNI -> AVX-512BW -> AVX2 -> SSSE3 -> ARM64 NEON -> WASM SIMD128),
+/// else the scalar `gf256::mul_slice_into`.
+///
+/// This is the only place outside this module's own tests that calls the `unsafe`
+/// kernels, so `rs.rs` and the rest of the crate stay free of `unsafe`. Every kernel
+/// asserts `src.len() == dst.len()` itself, so this function is sound for any input;
+/// `mul_add_row` checks the lengths (and the `coeff` 0/1 shortcuts) before calling it.
+///
+/// `#[inline]` keeps the code where it was before #569 moved it here from
+/// `rs::mul_add_row`: inlined into that function's codegen unit.
+#[inline]
+pub(crate) fn mul_add_dispatch(coeff: u8, src: &[u8], dst: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if gfni_supported() {
+            // SAFETY: gfni_supported() confirmed CPU supports GFNI; the kernel asserts `src.len() == dst.len()` itself.
+            unsafe {
+                mul_add_gfni(coeff, src, dst);
+            }
+            return;
+        }
+        if avx512bw_supported() {
+            // SAFETY: avx512bw_supported() confirmed CPU supports AVX-512BW; the kernel asserts `src.len() == dst.len()` itself.
+            unsafe {
+                mul_add_avx512(coeff, src, dst);
+            }
+            return;
+        }
+        if avx2_supported() {
+            // SAFETY: avx2_supported() confirmed CPU supports AVX2; the kernel asserts `src.len() == dst.len()` itself.
+            unsafe {
+                mul_add_avx2(coeff, src, dst);
+            }
+            return;
+        }
+        if ssse3_supported() {
+            // SAFETY: ssse3_supported() confirmed CPU supports SSSE3; the kernel asserts `src.len() == dst.len()` itself.
+            unsafe {
+                mul_add_ssse3(coeff, src, dst);
+            }
+            return;
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        if neon_supported() {
+            // SAFETY: neon_supported() confirmed CPU supports ARM64 NEON; the kernel asserts `src.len() == dst.len()` itself.
+            unsafe {
+                mul_add_neon(coeff, src, dst);
+            }
+            return;
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        if wasm_simd_supported() {
+            // SAFETY: wasm_simd_supported() confirmed target is wasm32; the kernel asserts `src.len() == dst.len()` itself.
+            unsafe {
+                mul_add_wasm128(coeff, src, dst);
+            }
+            return;
+        }
+    }
+
+    crate::gf256::mul_slice_into(dst, src, coeff);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -796,6 +898,171 @@ mod tests {
         }
     }
 
+    /// `mul_add_gfni` runs only its widest variant on a given CPU, so call each GFNI
+    /// width directly: on an AVX-512 machine the 256- and 128-bit variants would
+    /// otherwise never run in any test.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_mul_add_gfni_every_width_matches_scalar() {
+        if !gfni_supported() {
+            return;
+        }
+        let mut src = [0u8; 256];
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(29).wrapping_add(5);
+        }
+        let has_512 = std::is_x86_feature_detected!("avx512f");
+        let has_256 = std::is_x86_feature_detected!("avx2");
+        for coeff in [2u8, 0x1d, 0x57, 0xff] {
+            let mat = tables().gfni[coeff as usize];
+            for len in [0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 128, 200, 256] {
+                let mut want = vec![0x3c; len];
+                crate::gf256::mul_slice_into(&mut want, &src[..len], coeff);
+
+                if has_512 {
+                    let mut got = vec![0x3c; len];
+                    // SAFETY: GFNI and AVX-512F detected above; slice lengths match.
+                    unsafe { mul_add_gfni_512(mat, coeff, &src[..len], &mut got) };
+                    assert_eq!(got, want, "gfni_512 coeff={coeff} len={len}");
+                }
+                if has_256 {
+                    let mut got = vec![0x3c; len];
+                    // SAFETY: GFNI and AVX2 detected above; slice lengths match.
+                    unsafe { mul_add_gfni_256(mat, coeff, &src[..len], &mut got) };
+                    assert_eq!(got, want, "gfni_256 coeff={coeff} len={len}");
+                }
+                let mut got = vec![0x3c; len];
+                // SAFETY: GFNI detected above; slice lengths match.
+                unsafe { mul_add_gfni_128(mat, coeff, &src[..len], &mut got) };
+                assert_eq!(got, want, "gfni_128 coeff={coeff} len={len}");
+            }
+        }
+    }
+
+    /// Every kernel this CPU supports (and the dispatch), at unaligned `src` and
+    /// `dst` starts and every length 0 to 130 — the 16/32/64-byte vector bodies and
+    /// every tail — against scalar. Guard bytes after `dst` must stay untouched.
+    #[test]
+    fn test_every_kernel_at_unaligned_offsets_matches_scalar() {
+        type Kernel = unsafe fn(u8, &[u8], &mut [u8]);
+        let mut kernels: Vec<(&str, Kernel)> = vec![("dispatch", mul_add_dispatch)];
+        #[cfg(target_arch = "x86_64")]
+        {
+            if ssse3_supported() {
+                kernels.push(("ssse3", mul_add_ssse3));
+            }
+            if avx2_supported() {
+                kernels.push(("avx2", mul_add_avx2));
+            }
+            if avx512bw_supported() {
+                kernels.push(("avx512bw", mul_add_avx512));
+            }
+            if gfni_supported() {
+                kernels.push(("gfni", mul_add_gfni));
+                if std::is_x86_feature_detected!("avx512f") {
+                    kernels.push(("gfni_512", gfni_512_row));
+                }
+                if std::is_x86_feature_detected!("avx2") {
+                    kernels.push(("gfni_256", gfni_256_row));
+                }
+                kernels.push(("gfni_128", gfni_128_row));
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if neon_supported() {
+                kernels.push(("neon", mul_add_neon));
+            }
+        }
+
+        let pattern: Vec<u8> = (0..200u8)
+            .map(|i| i.wrapping_mul(37).wrapping_add(11))
+            .collect();
+        let offsets = [0usize, 1, 3, 7, 13, 31];
+        for &(name, kernel) in &kernels {
+            for coeff in [2u8, 0x1d, 0x8e, 0xff] {
+                for src_off in offsets {
+                    for dst_off in offsets {
+                        for len in 0..=130 {
+                            let src = &pattern[src_off..src_off + len];
+                            let mut got = vec![0x5a; dst_off + len + 8];
+                            let mut want = got.clone();
+                            crate::gf256::mul_slice_into(
+                                &mut want[dst_off..dst_off + len],
+                                src,
+                                coeff,
+                            );
+                            // SAFETY: `kernel` was added above only after its CPU
+                            // feature was detected, and the slice lengths match.
+                            unsafe { kernel(coeff, src, &mut got[dst_off..dst_off + len]) };
+                            assert_eq!(
+                                got, want,
+                                "{name}: coeff={coeff} src_off={src_off} dst_off={dst_off} len={len}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// # Safety
+    /// The CPU must support GFNI and AVX-512F; `src.len() == dst.len()`.
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn gfni_512_row(coeff: u8, src: &[u8], dst: &mut [u8]) {
+        let mat = tables().gfni[usize::from(coeff)];
+        // SAFETY: forwarded from this function's own contract.
+        unsafe { mul_add_gfni_512(mat, coeff, src, dst) }
+    }
+
+    /// # Safety
+    /// The CPU must support GFNI and AVX2; `src.len() == dst.len()`.
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn gfni_256_row(coeff: u8, src: &[u8], dst: &mut [u8]) {
+        let mat = tables().gfni[usize::from(coeff)];
+        // SAFETY: forwarded from this function's own contract.
+        unsafe { mul_add_gfni_256(mat, coeff, src, dst) }
+    }
+
+    /// # Safety
+    /// The CPU must support GFNI; `src.len() == dst.len()`.
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn gfni_128_row(coeff: u8, src: &[u8], dst: &mut [u8]) {
+        let mat = tables().gfni[usize::from(coeff)];
+        // SAFETY: forwarded from this function's own contract.
+        unsafe { mul_add_gfni_128(mat, coeff, src, dst) }
+    }
+
+    /// NEON is mandatory on aarch64 Linux, so on the arm CI runner this test must
+    /// run the NEON kernel rather than skip.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn test_mul_add_neon_matches_scalar() {
+        assert!(
+            neon_supported(),
+            "aarch64 without NEON: the NEON kernel would go untested"
+        );
+        let mut src = [0u8; 128];
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(7).wrapping_add(13);
+        }
+        for coeff in [0u8, 1, 2, 0x1d, 0x57, 0xff] {
+            for len in [0, 1, 15, 16, 17, 31, 32, 33, 64, 100, 128] {
+                let mut dst_simd = vec![0xaa; len];
+                let mut dst_scalar = vec![0xaa; len];
+                // SAFETY: neon_supported() is asserted above; slice lengths match.
+                unsafe { mul_add_neon(coeff, &src[..len], &mut dst_simd) };
+                crate::gf256::mul_slice_into(&mut dst_scalar, &src[..len], coeff);
+                assert_eq!(
+                    dst_simd, dst_scalar,
+                    "mismatch for coeff={coeff}, len={len}"
+                );
+            }
+        }
+    }
+
+    /// Off wasm32 (that is, in every CI run) this calls the scalar fallback
+    /// `mul_add_wasm128`, not the SIMD128 kernel: CI never runs the WASM kernel.
     #[test]
     fn test_mul_add_wasm128_matches_scalar() {
         let mut src = [0u8; 128];

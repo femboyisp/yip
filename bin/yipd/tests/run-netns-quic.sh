@@ -9,8 +9,8 @@
 #
 # Unlike run-netns-tunnel.sh, this is a TWO-layer bring-up: a real QUIC
 # handshake (connection role decided by static-key order — see
-# quic.rs::connection_role, NOT the legacy `initiate=` key, which is parsed
-# but ignored) must complete before the inner yip Noise-IK handshake even
+# quic.rs::connection_role; the old `initiate=` key is gone and now refused)
+# must complete before the inner yip Noise-IK handshake even
 # starts, since the inner handshake rides QUIC DATAGRAM frames. That's two
 # sequential handshakes before any tunnel traffic can flow, so the ping step
 # below is deliberately as generous as the discovery money test
@@ -58,9 +58,11 @@ GENKEY_A="$("$YIPD" --genkey)"
 GENKEY_B="$("$YIPD" --genkey)"
 
 PRIV_A="$(echo "$GENKEY_A" | grep '^private=' | cut -d= -f2)"
+PQ_SEED_A="$(echo "$GENKEY_A" | grep '^local_pq_seed=' | cut -d= -f2)"
 PUB_A="$(echo "$GENKEY_A" | grep '^public=' | cut -d= -f2)"
 PQ_PUB_A="$(echo "$GENKEY_A" | grep '^pq_public=' | cut -d= -f2)"
 PRIV_B="$(echo "$GENKEY_B" | grep '^private=' | cut -d= -f2)"
+PQ_SEED_B="$(echo "$GENKEY_B" | grep '^local_pq_seed=' | cut -d= -f2)"
 PUB_B="$(echo "$GENKEY_B" | grep '^public=' | cut -d= -f2)"
 PQ_PUB_B="$(echo "$GENKEY_B" | grep '^pq_public=' | cut -d= -f2)"
 
@@ -71,26 +73,26 @@ CFG_B="$TMPDIR_TEST/yipB.conf"
 cat > "$CFG_A" <<EOF
 # yipA — QUIC transport
 local_private=${PRIV_A}
+local_pq_seed=${PQ_SEED_A}
 local_public=${PUB_A}
 peer_public=${PUB_B}
 pq_public_key=${PQ_PUB_B}
 listen=${VETH_A_IP}:${PORT_A}
 peer_endpoint=${VETH_B_IP}:${PORT_B}
 device=${TUN_DEV}
-initiate=false
 transport=quic
 EOF
 
 cat > "$CFG_B" <<EOF
 # yipB — QUIC transport
 local_private=${PRIV_B}
+local_pq_seed=${PQ_SEED_B}
 local_public=${PUB_B}
 peer_public=${PUB_A}
 pq_public_key=${PQ_PUB_A}
 listen=${VETH_B_IP}:${PORT_B}
 peer_endpoint=${VETH_A_IP}:${PORT_A}
 device=${TUN_DEV}
-initiate=true
 transport=quic
 EOF
 

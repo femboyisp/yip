@@ -1,0 +1,9 @@
+generic-segmentation-offload: off
+generic-receive-offload: off
+tx-udp-segmentation: off
+[  4]   0.00-4.00   sec   477 MBytes  1.00 Gbits/sec    0            sender
+[  4]   0.00-4.01   sec   476 MBytes   997 Mbits/sec                  receiver
+wire mean bytes/skb=1305 ( Sent 576840924 bytes 441885 pkt (dropped 4376, overlimits 0 requeues 0) )
+wire ingress port rx mean bytes/skb=1305 over 446250 skbs, rx dropped 0
+wire sender veth tx mean bytes/skb=1305 over 446251 skbs
+wire: netem counted 4376 drops of 446265 (0.981%); the sender offered 446252 datagrams, the receiver got 441890: 0.977% lost

@@ -1,0 +1,45 @@
+    16.37%  [.] ring_core_0_17_14__chacha20_poly1305_open_avx2
+     7.46%  [.] <siphasher::sip::Hasher<siphasher::sip::Sip13Rounds> as core::hash::Hasher>::write
+     4.34%  [k] memcpy_orig
+            |--2.96%--netif_receive_generic_xdp
+            |          |--2.35%--gro_receive_skb
+            |          |           --2.35%--__irq_exit_rcu
+            |          |                      --2.34%--common_interrupt
+            |          |                                 --2.33%--cpuidle_enter_state
+            |           --0.61%--napi_complete_done
+            |                      --0.61%--common_interrupt
+             --1.33%--xsk_generic_rcv
+                        --1.12%--gro_receive_skb
+                                   --1.11%--cpuidle_enter_state
+     4.10%  [k] intel_idle
+             --4.08%--cpuidle_enter_state
+     2.92%  [k] intel_idle_xstate
+             --2.91%--cpuidle_enter_state
+                        --2.85%--start_secondary
+     2.76%  [k] memset_orig
+             --2.52%--kmalloc_reserve
+                        --2.40%--pskb_expand_head
+                                   --1.93%--gro_receive_skb
+                                              --1.93%--__irq_exit_rcu
+                                                         --1.92%--common_interrupt
+                                                                    --1.92%--cpuidle_enter_state
+     2.67%  [k] rep_movs_alternative
+            |--2.11%--simple_copy_to_iter
+            |           --2.08%--tcp_recvmsg_locked
+             --0.54%--copy_page_from_iter
+     1.44%  [.] 0x0000000000000a09
+                --0.54%--yipd::sharding::run_sharded::{closure#8}
+     1.39%  [.] yip_io::af_xdp::frame::udp_checksum_ok
+     1.36%  [k] ena_clean_rx_irq
+             --1.35%--ena_io_poll
+                        --1.35%--__irq_exit_rcu
+                                   --1.34%--common_interrupt
+                                              --1.34%--cpuidle_enter_state
+     1.14%  [k] kernel_init_pages
+                --1.13%--alloc_pages_noprof
+     1.03%  [.] <yipd::peer_manager::PeerManager>::on_udp_dispatch
+     0.84%  [.] <yip_crypto::session::Session>::open_phased_in_place
+     0.81%  [.] 0x00000000001bc5e4
+     0.80%  [.] <yip_transport::fec::ObjectTable>::find_slot
+     0.80%  [.] 0x00000000001bc712
+     0.72%  [k] read_tsc

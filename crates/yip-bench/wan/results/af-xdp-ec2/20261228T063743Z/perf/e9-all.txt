@@ -1,0 +1,45 @@
+    14.45%  [.] ring_core_0_17_14__chacha20_poly1305_seal_avx2
+     5.90%  [.] <siphasher::sip::Hasher<siphasher::sip::Sip13Rounds> as core::hash::Hasher>::write
+            |--4.48%--0x2cc0fc46b9528b3
+             --0.86%--0x59bf02d07110
+     5.64%  [k] intel_idle_xstate
+             --5.61%--cpuidle_enter_state
+                       |--5.03%--start_secondary
+                        --0.58%--rest_init
+     4.01%  [k] rep_movs_alternative
+            |--1.75%--ip_generic_getfrag
+            |           --1.75%--__sys_sendmsg
+             --1.71%--simple_copy_to_iter
+     3.88%  [.] <yip_transport::retxbuf::RetxBuffer>::put_inner
+     2.50%  [k] kernel_init_pages
+             --2.49%--post_alloc_hook
+                       |--1.57%--tcp_sendmsg_locked
+                        --0.92%--__ip_append_data
+     2.40%  [.] <yipd::dataplane::DataPlane>::on_opened_control
+     1.82%  [k] intel_idle
+             --1.82%--cpuidle_enter_state
+                        --1.80%--start_secondary
+     1.53%  [.] yip_io::tun_offload::split_gro
+     1.40%  [k] _raw_spin_lock
+             --1.01%--__qdisc_run
+                        --1.00%--net_tx_action
+                                   --0.99%--__irq_exit_rcu
+                                              --0.96%--common_interrupt
+                                                         --0.91%--cpuidle_enter_state
+     1.27%  [.] 0x00000000001bc54e
+     1.08%  [.] <yip_io::pipeline::io_threads::Pacer>::wait_for
+     1.08%  [.] <yip_io::pipeline::waker::Waker>::wait::<yip_io::pipeline::work::spawn_worker::{closure#0}::{closure#0}>
+     0.99%  [.] <yipd::dataplane::SentLog>::insert
+     0.97%  [.] ring::aead::chacha20_poly1305::seal
+     0.96%  [.] <yipd::pipeline_work::PipelineStageWork as yip_io::pipeline::work::StageWork>::process
+     0.87%  [k] ena_io_poll
+             --0.87%--__napi_poll
+                        --0.86%--__irq_exit_rcu
+                                   --0.85%--common_interrupt
+                                              --0.83%--cpuidle_enter_state
+     0.81%  [k] memcpy_orig
+             --0.52%--ena_start_xmit
+     0.81%  [k] ena_start_xmit
+             --0.80%--xmit_one.constprop.0
+                        --0.51%--__dev_xmit_skb
+     0.78%  [k] __iowrite64_copy

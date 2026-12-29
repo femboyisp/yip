@@ -1,0 +1,18 @@
+# The release the upgrade tests install first, then upgrade from to the
+# packages under test (packaging/test-packages.sh *-upgrade,
+# packaging/openwrt/test-openwrt.sh, packaging/scripts/smoke-upgrade-systemd.sh).
+# packaging/scripts/fetch-upgrade-from.sh downloads these x86_64 assets from
+# the GitHub release and checks them against the sums here, not against the
+# release's own SHA256SUMS.
+#
+# Format: "tag <tag>", then "<sha256>  <asset>" lines. Bump deliberately.
+tag v0.2.1
+ba280107a81acfc5bbcd11b2b7c62c4e0f82698318a2f35446696ec7b59fe3a9  yip_0.2.1-1_amd64.deb
+96c2bcf7d7dcf6741db2df431a70ba0db7ae92acd8bd1182f43d7c9248701f53  yip-0.2.1-1.x86_64.rpm
+2649065c45f6044e9a583ff0d129b3bc7b42c78fcbd13249aac3140c9f013e5a  yip_0.2.1-r1_x86_64.apk
+aefb6e75a235840cab4dcacb68218ccd291ee95988d8b3e3ef62ca4502da70e3  yip-v0.2.1-x86_64-unknown-linux-musl.tar.gz
+022dfc671d095c8573ba5a17f3e000b604d779bc186805dee6c706c7d3208334  PKGBUILD
+452103ab3225d5ced6c4183f91de295874550eea378c625b644dd70a9fda5d62  openwrt-yip_0.2.1-r1_x86_64.ipk
+3841c86172a7054d7bb367282d6a6bc88d9ff726dce3275f55acf122b5ee4dd2  openwrt-yip-rendezvous_0.2.1-r1_x86_64.ipk
+67319609b184bbe290fac53b7f93c02429107a9006696779e9c23b3f6e4f367c  openwrt-yip_0.2.1-r1_x86_64.apk
+b733e79a63149bda0dfc08e02885acbc7242150d0415f37040e6ebcefe693da5  openwrt-yip-rendezvous_0.2.1-r1_x86_64.apk

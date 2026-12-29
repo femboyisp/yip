@@ -3,6 +3,9 @@
 //! milestone fixes the public surface and the flow taxonomy.
 #![deny(unsafe_code)]
 
+// The only module that may use `unsafe` (#569): the SIMD GF(256) kernels and
+// their runtime-feature dispatch. It overrides the deny above with an inner
+// `#![allow(unsafe_code)]`; tests/unsafe_confinement_test.rs keeps it the only one.
 pub mod rs_simd;
 pub use rs_simd::{
     avx2_supported, avx512bw_supported, gfni_supported, neon_supported, ssse3_supported,
@@ -184,8 +187,8 @@ pub struct Transport {
     /// Members of RLNC repairs recovered and opened, for
     /// [`Self::fec_recovered_count`].
     rlnc_recovered: u64,
-    /// Receiver side of RLNC: repairs waiting for the members they lack.
-    rlnc_rx: rlnc_window::WindowDecoder,
+    /// Allocate the equation workspace only on the first RLNC repair.
+    rlnc_rx: Option<Box<rlnc_window::WindowDecoder>>,
 }
 
 /// Measured loss, averaged, above which a young TCP connection's packets get
@@ -223,7 +226,7 @@ impl Transport {
             fec_codec: FecCodec::Rs,
             rlnc_repairs_built: 0,
             rlnc_recovered: 0,
-            rlnc_rx: rlnc_window::WindowDecoder::new(),
+            rlnc_rx: None,
         }
     }
 
@@ -259,13 +262,14 @@ impl Transport {
 
     /// The RLNC repair decoder.
     pub fn rlnc_decoder_mut(&mut self) -> &mut rlnc_window::WindowDecoder {
-        &mut self.rlnc_rx
+        self.rlnc_rx.get_or_insert_default()
     }
 
     /// The RLNC repair decoder, read only.
     #[must_use]
     pub fn rlnc_decoder(&self) -> &rlnc_window::WindowDecoder {
-        &self.rlnc_rx
+        static EMPTY: rlnc_window::WindowDecoder = rlnc_window::WindowDecoder::new();
+        self.rlnc_rx.as_deref().unwrap_or(&EMPTY)
     }
 
     /// Fresh per-class controllers, indexed by [`class_index`].
@@ -370,10 +374,14 @@ impl Transport {
     /// [`Self::take_deferred_copies`]. A TCP handshake segment keeps its
     /// copies inline.
     fn next_repairs(&mut self, class: FlowClass, source: u32) -> u32 {
-        let repair = self.controllers[class_index(class)].next_repair_count(source, self.now_ms);
+        let controller = &mut self.controllers[class_index(class)];
+        let repair = controller.next_repair_count(source, self.now_ms);
+        // FEC off (#560) is off for handshakes too: no raise, but both flags
+        // are still cleared so they never carry over to a later object.
+        let off = controller.max_ratio() <= f32::EPSILON;
         let young = std::mem::take(&mut self.young_tcp) && self.link_shows_loss();
         let handshake = std::mem::take(&mut self.handshake);
-        let repair = if handshake || young {
+        let repair = if (handshake || young) && !off {
             repair.max(HANDSHAKE_REPAIRS)
         } else {
             repair
@@ -397,8 +405,8 @@ impl Transport {
     /// objects itself, spaced from the object (#522).
     ///
     /// A copy sent right behind its packet shares its fate under burst loss:
-    /// with Gilbert-Elliott runs of 4, one copy left 3.5-4% of packets lost
-    /// against 0.25% under the same rate of random loss. Off by default; the
+    /// with Gilbert-Elliott runs of 4 the next packet is lost too three times
+    /// in four, against p² under random loss. Off by default; the
     /// planners then return the copies with the object, as before.
     pub fn set_defer_copies(&mut self, defer: bool) {
         self.defer_copies = defer;
@@ -704,12 +712,34 @@ impl Transport {
         self.controllers[class_index(FlowClass::Bulk)].set_too_long_to_repair(too_long);
     }
 
+    /// See [`AdaptiveController::set_queue_standing`].
+    pub fn set_queue_standing(&mut self, standing: bool) {
+        self.controllers[class_index(FlowClass::Bulk)].set_queue_standing(standing);
+    }
+
     /// Dynamically override the repair ratio across all flow class controllers.
     pub fn set_fec_repair_ratio(&mut self, ratio: f32) {
         for c in &mut self.controllers {
+            c.set_max_ratio(1.0);
             c.set_ratio(ratio);
             c.set_min_ratio(ratio);
         }
+    }
+
+    /// Turn FEC off on every class: no parity and no up-front copies, at
+    /// any loss, until [`Self::set_fec_repair_ratio`] or
+    /// [`Self::clear_fec_repair_floor`] (#560).
+    pub fn set_fec_off(&mut self) {
+        for c in &mut self.controllers {
+            c.set_max_ratio(0.0);
+        }
+    }
+
+    /// Whether [`Self::set_fec_off`] is in force.
+    pub fn fec_off(&self) -> bool {
+        self.controllers
+            .iter()
+            .all(|c| c.max_ratio() <= f32::EPSILON)
     }
 
     /// Remove any parity floor set by [`Self::set_fec_repair_ratio`], returning
@@ -777,6 +807,8 @@ mod tests {
         let mut coded = Vec::new();
         let cm = encode_repair(&h, &[(&a, ma), (&b, mb)], &mut coded).unwrap();
         let recovered_before = t.fec_recovered_count();
+        assert_eq!(t.rlnc_decoder().pending(), 0);
+        assert!(t.rlnc_rx.is_none());
         let out = t
             .rlnc_decoder_mut()
             .on_repair(&h, cm, &coded, 0, |c| match c {
@@ -901,6 +933,26 @@ mod tests {
                 syms.len()
             );
         }
+    }
+
+    /// #560 review: FEC off is off for TCP handshakes and young TCP too,
+    /// and the flags do not carry over once FEC is back on.
+    #[test]
+    fn fec_off_sends_no_handshake_or_young_tcp_copies_under_loss() {
+        let mut t = Transport::new(vec![], 1200);
+        t.observe_loss(FlowClass::Default, 0.10);
+        t.set_fec_off();
+        for (what, flags, payload) in [("SYN", 0x02, 0), ("young TCP", 0x18, 37)] {
+            let class = t.classify(&tcp_with_flags(flags, payload), false, 0);
+            let n = t.encode_scratch_with_class(&[0u8; 80], class).len();
+            assert_eq!(n, 1, "{what}: no repairs with FEC off");
+        }
+        // Back on: a plain object after the off-time handshake is not raised.
+        t.clear_fec_repair_floor();
+        let n = t
+            .encode_scratch_with_class(&[0u8; 80], FlowClass::Default)
+            .len();
+        assert!(n < 3, "no stale handshake raise: {n}");
     }
 
     #[test]
@@ -1086,6 +1138,19 @@ mod tests {
             FlowClass::Ack,
         ] {
             assert_eq!(t.params_for(class).symbol_size, 1200);
+        }
+    }
+
+    /// So does the state of the queue: what is lost while one stands is not the
+    /// path's.
+    #[test]
+    fn a_standing_queue_reaches_the_bulk_class() {
+        let mut t = Transport::new(vec![], 1200);
+        let clean = t.bulk_raw_loss();
+        for (standing, raises) in [(true, false), (false, true)] {
+            t.set_queue_standing(standing);
+            t.observe_unprotected(FlowClass::Bulk, 200, 1_000);
+            assert_eq!(t.bulk_raw_loss() > clean, raises);
         }
     }
 
@@ -1571,5 +1636,18 @@ mod tests {
         assert_eq!(new.retransmit_symbols(), 2);
         assert_eq!(new.total_symbols_tx(), 1, "the copy built");
         assert!(new.source_symbols_planned() > 0 && new.repair_symbols_planned() > 0);
+    }
+
+    #[test]
+    fn fec_off_reports_true_only_after_set_fec_off() {
+        let mut t = Transport::new(vec![], 1448);
+        assert!(!t.fec_off(), "default transport must not report fec_off");
+        t.set_fec_off();
+        assert!(t.fec_off(), "set_fec_off must make fec_off return true");
+        t.clear_fec_repair_floor();
+        assert!(
+            !t.fec_off(),
+            "clear_fec_repair_floor must restore fec_off to false"
+        );
     }
 }

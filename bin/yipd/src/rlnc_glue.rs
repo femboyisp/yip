@@ -85,7 +85,8 @@ pub(crate) fn is_source_symbol(payload_id: [u8; 4], data_len: usize, object_size
 /// of `latest`, the newest counter received. A repair captured and replayed
 /// later is not.
 pub(crate) fn repair_is_recent(newest: u64, latest: u64, stride: u64) -> bool {
-    newest.saturating_add(RING_CAP as u64 * stride) >= latest
+    newest.saturating_add(u64::try_from(RING_CAP).expect("ring capacity fits u64") * stride)
+        >= latest
 }
 
 /// Whether `phase` is the phase of receive key `step`: plaintext opened
@@ -97,8 +98,13 @@ pub(crate) fn is_current_phase(phase: bool, step: u64) -> bool {
 /// Whether an RS repair symbol of `data_len` bytes for an object of
 /// `object_size` bytes is a copy of a one-symbol object: only then is the
 /// symbol as long as the object.
-pub(crate) fn is_one_symbol_copy(data_len: usize, object_size: u32) -> bool {
-    usize::try_from(object_size).is_ok_and(|s| s > 0 && data_len >= s)
+pub(crate) fn keep_rs_copy(
+    negotiated: bool,
+    repair: bool,
+    data_len: usize,
+    object_size: u32,
+) -> bool {
+    negotiated && repair && usize::try_from(object_size).is_ok_and(|s| s > 0 && data_len >= s)
 }
 
 /// Whether a copy of a packet the peer reports lost answers the report:
@@ -168,8 +174,6 @@ pub(crate) struct Entry {
     pub sealed: bool,
     /// The key step it was received under, for a receiver's reseal.
     pub step: u64,
-    /// Sender: whether it is owed a copy of its own.
-    pub copied: bool,
 }
 
 impl Entry {
@@ -231,7 +235,6 @@ impl SourceRing {
             bytes: buf,
             sealed,
             step,
-            copied: false,
         }))
     }
 
@@ -266,15 +269,12 @@ impl SourceRing {
 
     /// Once inactive, let everything go, plaintext wiped.
     pub fn sweep(&mut self, now_ms: u64) {
-        if self.is_active(now_ms) || self.map.is_empty() {
+        if self.is_active(now_ms) || self.order.is_empty() {
             return;
         }
-        self.order.clear();
-        let entries: Vec<Entry> = self.map.drain().map(|(_, e)| e).collect();
-        for e in entries {
-            self.recycle(e.bytes, e.sealed);
-        }
-        self.pool.truncate(POOL_CAP / 4);
+        // Drop wipes any remaining plaintext. Returning both the hash table
+        // and pooled buffers keeps idle peers from retaining a full window.
+        *self = Self::default();
     }
 
     fn recycle(&mut self, mut buf: Vec<u8>, sealed: bool) {
@@ -305,8 +305,8 @@ mod tests {
     #[test]
     fn keeps_at_most_ring_cap_and_drops_the_oldest() {
         let mut r = SourceRing::default();
-        for c in 0..(RING_CAP as u64 + 10) {
-            r.keep(c, false, 1, &[c as u8; 8], true, 0);
+        for c in 0..(u64::try_from(RING_CAP).expect("ring capacity fits u64") + 10) {
+            r.keep(c, false, 1, &[u8::try_from(c).unwrap(); 8], true, 0);
         }
         assert_eq!(r.len(), RING_CAP);
         assert!(r.get(9).is_none());
@@ -342,7 +342,7 @@ mod tests {
     }
 
     #[test]
-    fn the_pool_holds_at_most_pool_cap_buffers_and_a_sweep_keeps_a_quarter() {
+    fn the_pool_is_bounded_and_released_at_idle() {
         let mut r = SourceRing::default();
         for c in 0..40u64 {
             r.keep(c, false, 1, &[3; 8], c % 2 == 0, 0);
@@ -358,7 +358,14 @@ mod tests {
         assert_eq!(r.pool_len(), POOL_CAP - 20);
         r.sweep(0);
         assert_eq!(r.len(), 0);
-        assert_eq!(r.pool_len(), POOL_CAP / 4);
+        assert_eq!(r.pool_len(), 0);
+        assert_eq!(r.map.capacity(), 0);
+        assert_eq!(r.order.capacity(), 0);
+        r.keep(1, false, 1, &[3; 8], true, 0);
+        r.forget(1);
+        assert_eq!(r.pool_len(), 1);
+        r.sweep(0);
+        assert_eq!(r.pool_len(), 0, "last object already forgotten");
     }
 
     #[test]
@@ -389,9 +396,13 @@ mod tests {
         assert!(pending_copy_answers_nack(true, true, true));
         assert!(!pending_copy_answers_nack(true, false, true));
         assert!(!pending_copy_answers_nack(false, true, false));
-        assert!(is_one_symbol_copy(300, 300) && is_one_symbol_copy(301, 300));
-        assert!(!is_one_symbol_copy(299, 300) && !is_one_symbol_copy(0, 0));
-        let span = RING_CAP as u64 * 2;
+        assert!(keep_rs_copy(true, true, 300, 300));
+        assert!(keep_rs_copy(true, true, 301, 300));
+        assert!(!keep_rs_copy(true, true, 299, 300));
+        assert!(!keep_rs_copy(true, true, 0, 0));
+        assert!(!keep_rs_copy(false, true, 300, 300));
+        assert!(!keep_rs_copy(true, false, 300, 300));
+        let span = u64::try_from(RING_CAP).expect("ring capacity fits u64") * 2;
         assert!(repair_is_recent(1_000, 1_000 + span, 2));
         assert!(!repair_is_recent(1_000, 1_000 + span + 1, 2));
         assert!(repair_is_recent(u64::MAX - 1, u64::MAX, 2));

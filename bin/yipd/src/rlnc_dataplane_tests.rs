@@ -20,7 +20,7 @@ fn packet(id: u32, len: usize) -> Vec<u8> {
     p[24..26].copy_from_slice(&u16::try_from(len - 20).unwrap().to_be_bytes());
     p[28..32].copy_from_slice(&id.to_be_bytes());
     for (i, b) in p[32..].iter_mut().enumerate() {
-        *b = (id as u8).wrapping_add(i as u8);
+        *b = id.to_le_bytes()[0].wrapping_add(i.to_le_bytes()[0]);
     }
     p
 }
@@ -107,7 +107,7 @@ fn lossy_run(
         let t = t0 + u64::from(i / 8);
         last_t = t;
         // One symbol even at the smallest tier (1120), lengths mixed.
-        let inner = packet(i, 400 + (i as usize * 37) % 700);
+        let inner = packet(i, 400 + (usize::try_from(i).unwrap() * 37) % 700);
         let before = a.session.send_counter();
         let dgs = a.on_tun_packet(&inner, t).to_vec();
         let counter = before;
@@ -139,7 +139,7 @@ fn lossy_run(
     run.rlnc_repairs = a.transport.rlnc_repairs_built();
     run.rs_copies = usize::try_from(a.transport.total_symbols_tx()).unwrap()
         - usize::try_from(run.rlnc_repairs).unwrap()
-        - n as usize;
+        - usize::try_from(n).unwrap();
     run
 }
 
@@ -213,7 +213,7 @@ fn random_loss_run(
     for i in 1..=n {
         let t = t0 + u64::from(i / 8);
         last_t = t;
-        let mut inner = packet(i, 400 + (i as usize * 37) % 700);
+        let mut inner = packet(i, 400 + (usize::try_from(i).unwrap() * 37) % 700);
         if bulk {
             // DSCP AF11: `Bulk`.
             inner[1] = 10 << 2;
@@ -243,7 +243,7 @@ fn random_loss_run(
     run.rlnc_repairs = a.transport.rlnc_repairs_built();
     run.rs_copies = usize::try_from(a.transport.total_symbols_tx()).unwrap()
         - usize::try_from(run.rlnc_repairs).unwrap()
-        - n as usize;
+        - usize::try_from(n).unwrap();
     run
 }
 
@@ -354,7 +354,10 @@ fn rlnc_recovers_losses_rs_copies_cannot_at_the_same_cost() {
         assert!(rlnc.rlnc_repairs > 0, "RLNC repairs went out ({loss:?})");
         assert_eq!(rs.rlnc_repairs, 0);
         // One repair per copy owed, each as long as the copy it replaces.
-        assert_eq!(rlnc.rlnc_repairs as usize + rlnc.rs_copies, rs.rs_copies);
+        assert_eq!(
+            usize::try_from(rlnc.rlnc_repairs).unwrap() + rlnc.rs_copies,
+            rs.rs_copies
+        );
         assert_eq!(rlnc.extra_bytes, rs.extra_bytes);
         assert!(rs_missing > 0, "RS left no loss: the run proves nothing");
         assert!(
@@ -403,7 +406,10 @@ fn bulk_copies_below_one_per_packet_code_only_copied_packets() {
         let ((rlnc, rlnc_missing), (rs, rs_missing)) = compare(400, ratio, true, loss);
         assert!(rs.rs_copies > 0, "copies went out ({loss:?})");
         assert!(rlnc.rlnc_repairs > 0, "RLNC repairs went out ({loss:?})");
-        assert_eq!(rlnc.rlnc_repairs as usize + rlnc.rs_copies, rs.rs_copies);
+        assert_eq!(
+            usize::try_from(rlnc.rlnc_repairs).unwrap() + rlnc.rs_copies,
+            rs.rs_copies
+        );
         assert_eq!(rlnc.extra_bytes, rs.extra_bytes);
         assert!(rs_missing > 0, "RS left no loss: the run proves nothing");
         assert!(
@@ -424,8 +430,8 @@ fn rlnc_recovers_every_lost_source_when_repairs_arrive() {
     assert!(!run.lost.is_empty());
     let missing: Vec<_> = run.lost.difference(&run.got).collect();
     assert!(missing.is_empty(), "RLNC left {missing:?} lost");
-    assert_eq!(run.got.len(), run.sent as usize);
-    assert!(b.transport.fec_recovered_count() >= run.lost.len() as u64);
+    assert_eq!(run.got.len(), usize::try_from(run.sent).unwrap());
+    assert!(b.transport.fec_recovered_count() >= u64::try_from(run.lost.len()).unwrap());
 }
 
 /// Through the pipeline's receive path the sources arrive opened: the
@@ -637,7 +643,7 @@ fn deliver_until_waiting(
         lost.iter().all(|&i| {
             b.transport
                 .rlnc_decoder()
-                .is_waiting_on(sent[i as usize - 1].counter)
+                .is_waiting_on(sent[usize::try_from(i).unwrap() - 1].counter)
         })
     };
     for dg in repairs {
@@ -898,4 +904,80 @@ fn the_newest_counter_opened_follows_every_receive_path() {
     let p = packet(99, 300);
     let _ = b.on_preopened_single_symbol(worker, false, FlowClass::Default, &p, 1_050);
     assert_eq!(b.rx_newest, worker, "worker-opened");
+}
+
+#[test]
+fn uncopied_packets_do_not_enter_an_active_send_window() {
+    let mut ring = SourceRing::default();
+    for (counter, owed) in [(1, 1), (2, 0), (3, 2)] {
+        rlnc_keep_into(
+            &mut ring,
+            counter,
+            false,
+            FlowClass::Bulk,
+            &[1; 16],
+            true,
+            owed,
+            1200,
+            100,
+        );
+    }
+    assert!(ring.get(1).is_some());
+    assert!(ring.get(2).is_none());
+    assert!(ring.get(3).is_some());
+}
+
+#[test]
+fn rlnc_repairs_follow_the_same_df_policy_as_data() {
+    let (mut a, _) = pair(true, true);
+    for (t, enabled) in [(1_000, true), (3_000, false)] {
+        a.set_df_clear(enabled);
+        let before = a.transport.rlnc_repairs_built();
+        let (sent, repairs) = capture(&mut a, 24, t);
+        assert!(a.transport.rlnc_repairs_built() > before);
+        assert!(sent.iter().all(|p| p.dg.df_clear == enabled));
+        assert!(repairs.iter().all(|dg| dg.df_clear == enabled));
+    }
+}
+
+#[test]
+fn an_expired_row_cannot_recover_a_packet_from_a_late_source() {
+    use yip_transport::rlnc_window::ROW_TTL_MS;
+    for preopened in [false, true] {
+        for tick_first in [false, true] {
+            let (mut a, mut b) = pair(true, true);
+            let (sent, repairs) = capture(&mut a, 24, 1_000);
+            let t = 1_010;
+            let _ = deliver_until_waiting(&mut b, &sent, &repairs, &[3, 4], preopened, t);
+            let expired = t + ROW_TTL_MS + 1;
+            if tick_first {
+                let _ = b.tick(expired);
+                assert_eq!(b.transport.rlnc_decoder().pending(), 0);
+            }
+            assert_eq!(
+                late(&mut b, &sent[3], preopened, expired),
+                BTreeSet::from([4])
+            );
+            assert_eq!(b.transport.rlnc_decoder().pending(), 0);
+            assert!(!b.transport.rlnc_decoder().is_waiting_on(sent[2].counter));
+            assert!(b.transport.rlnc_decoder().dropped_total() > 0);
+        }
+    }
+}
+
+#[test]
+fn already_delivered_windows_leave_pipeline_sources_unsealed() {
+    let (mut a, mut b) = pair(true, true);
+    let (sent, repairs) = capture(&mut a, 24, 1_000);
+    assert!(a.transport.rlnc_repairs_built() > 0);
+    for p in &sent {
+        assert_eq!(late(&mut b, p, true, 1_010).len(), 1);
+    }
+    for dg in &repairs {
+        assert!(delivered(b.on_udp_datagram(&dg.bytes, 1_015)).is_empty());
+    }
+    assert!(sent
+        .iter()
+        .all(|p| !b.rlnc_rx.get(p.counter).unwrap().sealed));
+    assert_eq!(b.transport.rlnc_decoder().pending(), 0);
 }

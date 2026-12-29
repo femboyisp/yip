@@ -208,6 +208,7 @@ pub(crate) mod testkit {
             remove_peers: vec![],
             keepalive: false,
             relays: None,
+            dns: None,
         }
     }
 

@@ -189,18 +189,19 @@ gen_node() {
     local gk sk
     gk="$("$YIPD" --genkey)"
     sk="$("$YIPCA" genkey)"
-    local priv pub signpriv signpub pq_pub
+    local priv pub signpriv signpub pq_pub pq_seed
     priv="$(echo "$gk" | grep '^private=' | cut -d= -f2)"
     pub="$(echo "$gk" | grep '^public=' | cut -d= -f2)"
     pq_pub="$(echo "$gk" | grep '^pq_public=' | cut -d= -f2)"
+    pq_seed="$(echo "$gk" | grep '^local_pq_seed=' | cut -d= -f2)"
     signpriv="$(echo "$sk" | grep '^ca_private=' | cut -d= -f2)"
     signpub="$(echo "$sk" | grep '^ca_public=' | cut -d= -f2)"
-    echo "$priv $pub $signpriv $signpub $pq_pub"
+    echo "$priv $pub $signpriv $signpub $pq_pub $pq_seed"
 }
 
 echo "[setup] generating per-node data-plane + record-signing keypairs"
-read -r PRIV_A PUB_A SIGNPRIV_A SIGNPUB_A PQ_PUB_A <<<"$(gen_node)"
-read -r PRIV_B PUB_B SIGNPRIV_B SIGNPUB_B PQ_PUB_B <<<"$(gen_node)"
+read -r PRIV_A PUB_A SIGNPRIV_A SIGNPUB_A PQ_PUB_A PQ_SEED_A <<<"$(gen_node)"
+read -r PRIV_B PUB_B SIGNPRIV_B SIGNPUB_B PQ_PUB_B PQ_SEED_B <<<"$(gen_node)"
 
 ADDR_A="$("$YIPD" --addr "$PUB_A")"
 ADDR_B="$("$YIPD" --addr "$PUB_B")"
@@ -231,10 +232,11 @@ CFG_A="$TMPDIR_TEST/yipA.conf"
 CFG_B="$TMPDIR_TEST/yipB.conf"
 
 write_cfg() {
-    local file="$1" priv="$2" pub="$3" ip="$4" certfile="$5" signpriv="$6" peer_pub="$7" peer_pq_pub="$8"
+    local file="$1" priv="$2" pub="$3" ip="$4" certfile="$5" signpriv="$6" peer_pub="$7" peer_pq_pub="$8" pqseed="$9"
     cat > "$file" <<EOF
 local_private=${priv}
 local_public=${pub}
+local_pq_seed=${pqseed}
 listen=${ip}:${PORT}
 device=${TUN_DEV}
 device_kind=tun
@@ -249,8 +251,8 @@ public_key=${peer_pub}
 pq_public_key=${peer_pq_pub}
 EOF
 }
-write_cfg "$CFG_A" "$PRIV_A" "$PUB_A" "$IP_A" "$CERT_A_FILE" "$SIGNPRIV_A" "$PUB_B" "$PQ_PUB_B"
-write_cfg "$CFG_B" "$PRIV_B" "$PUB_B" "$IP_B" "$CERT_B_FILE" "$SIGNPRIV_B" "$PUB_A" "$PQ_PUB_A"
+write_cfg "$CFG_A" "$PRIV_A" "$PUB_A" "$IP_A" "$CERT_A_FILE" "$SIGNPRIV_A" "$PUB_B" "$PQ_PUB_B" "$PQ_SEED_A"
+write_cfg "$CFG_B" "$PRIV_B" "$PUB_B" "$IP_B" "$CERT_B_FILE" "$SIGNPRIV_B" "$PUB_A" "$PQ_PUB_A" "$PQ_SEED_B"
 
 # ── 3. create namespaces + shared bridge underlay ─────────────────────────────
 echo "[setup] creating network namespaces"
@@ -562,12 +564,18 @@ def cmd_nodeid(argv):
     print(node_id_hex(argv[0]))
 
 
+# The relay knows a host by address and port: were a forged Register taken, a
+# Lookup from the same port would be answered with a registration.
+PROBE_PORT = 40100
+
+
 def cmd_register(argv):
     rdv_ip, rdv_port, node_hex, counter = argv[0], int(argv[1]), argv[2], int(argv[3])
     node = bytes.fromhex(node_hex)
     assert len(node) == 16
     pkt = bytes([0]) + node + struct.pack(">Q", counter)
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("", PROBE_PORT))
     s.sendto(pkt, (rdv_ip, rdv_port))
     s.close()
 
@@ -621,6 +629,7 @@ def cmd_lookup(argv):
     assert len(node) == 16
     pkt = bytes([1]) + node
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("", PROBE_PORT))
     s.settimeout(timeout)
     s.sendto(pkt, (rdv_ip, rdv_port))
     try:
@@ -679,18 +688,31 @@ PYEOF
 A_NODE_ID="$(ip netns exec "$NS_S" python3 "$PROBE_PY" nodeid "$PUB_A")"
 echo "[setup] A's rendezvous node_id (independently derived by S): $A_NODE_ID"
 
-# ── 10. baseline: S's own Lookup for A resolves to A's real address ─────────
-# Also validates the probe's node_id derivation is actually correct -- a
-# wrong node_id here would come back NOTFOUND, not a false pass.
+# ── 10. baseline: S is not registered, so it learns nothing about A ─────────
+# Were an unsigned Register taken, S would be registered as A and the same
+# Lookup would resolve, to S's own address.
 BASELINE="$(ip netns exec "$NS_S" python3 "$PROBE_PY" lookup "$IP_R" "$RDV_PORT" "$A_NODE_ID" 3)"
 echo "[check] baseline Lookup(A) from S: $BASELINE"
-EXPECT_REFLEXIVE="REFLEXIVE=${IP_A}:${PORT}"
-if [ "$BASELINE" != "$EXPECT_REFLEXIVE" ]; then
-    echo "[FAIL] baseline Lookup(A) did not resolve to A's real address (expected $EXPECT_REFLEXIVE, got $BASELINE)"
+if [ "$BASELINE" != "NOTFOUND" ]; then
+    echo "[FAIL] baseline Lookup(A) from an unregistered host was answered with $BASELINE (expected NOTFOUND)"
     dump_logs
     exit 1
 fi
-echo "[PASS] baseline: A's registration resolves to its real reflexive address"
+echo "[PASS] baseline: a host that is not registered learns nothing about A"
+
+# A's registration is what a B that starts afresh finds A by: it knows A's
+# key and the relay, and no address.
+fresh_b_reaches_a() {
+    kill "$PID_B" 2>/dev/null || true
+    wait "$PID_B" 2>/dev/null || true
+    ip netns exec "$NS_B" "$YIPD" "$CFG_B" >>"$LOG_B" 2>&1 &
+    PID_B=$!
+    for _ in $(seq 1 10); do
+        ip netns exec "$NS_B" ping -6 -c 1 -W 1 "$ADDR_A" >/dev/null 2>&1 && return 0
+        sleep 0.5
+    done
+    return 1
+}
 
 # ── 11. attack: forged unsigned Register(node=A) from S, concurrently with a
 # steady ping B->A ─────────────────────────────────────────────────────────
@@ -747,8 +769,8 @@ fi
 # ── 12. no_overwrite: A's Lookup reflexive is unchanged after the attack ────
 AFTER="$(ip netns exec "$NS_S" python3 "$PROBE_PY" lookup "$IP_R" "$RDV_PORT" "$A_NODE_ID" 3)"
 echo "[check] post-attack Lookup(A) from S: $AFTER"
-if [ "$AFTER" != "$EXPECT_REFLEXIVE" ]; then
-    echo "[FAIL] no_overwrite: A's registration changed after the forged Register (expected $EXPECT_REFLEXIVE, got $AFTER) -- the rooted server accepted a forged overwrite!"
+if [ "$AFTER" != "NOTFOUND" ] || ! fresh_b_reaches_a; then
+    echo "[FAIL] no_overwrite: S's Lookup gave $AFTER (expected NOTFOUND), or a restarted B no longer finds A -- the rooted server accepted a forged overwrite!"
     dump_logs
     exit 1
 fi
@@ -814,11 +836,11 @@ if ! ip netns exec "$NS_B" ping -6 -c 5 -W 1 "$ADDR_A" >/dev/null 2>&1; then
 fi
 echo "[PASS] no_disruption_tls: B<->A ping unaffected by TLS front hijack attempt"
 
-# Post-attack lookup on primary rendezvous still yields A's real address
+# The primary rendezvous still has A's registration, and none of S's
 AFTER_TLS="$(ip netns exec "$NS_S" python3 "$PROBE_PY" lookup "$IP_R" "$RDV_PORT" "$A_NODE_ID" 3)"
 echo "[check] post-TLS-attack Lookup(A) from S: $AFTER_TLS"
-if [ "$AFTER_TLS" != "$EXPECT_REFLEXIVE" ]; then
-    echo "[FAIL] no_overwrite_tls: A's registration changed after TLS attack (expected $EXPECT_REFLEXIVE, got $AFTER_TLS)"
+if [ "$AFTER_TLS" != "NOTFOUND" ] || ! fresh_b_reaches_a; then
+    echo "[FAIL] no_overwrite_tls: S's Lookup gave $AFTER_TLS (expected NOTFOUND), or a restarted B no longer finds A"
     dump_logs
     exit 1
 fi

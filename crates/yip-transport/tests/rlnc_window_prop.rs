@@ -14,7 +14,7 @@ const OVERSHOOT: usize = 3;
 
 fn bytes(counter: u64, len: usize, salt: u8) -> Vec<u8> {
     (0..len)
-        .map(|i| (counter as u8) ^ (i as u8).wrapping_mul(13) ^ salt)
+        .map(|i| counter.to_le_bytes()[0] ^ i.to_le_bytes()[0].wrapping_mul(13) ^ salt)
         .collect()
 }
 
@@ -103,7 +103,7 @@ proptest! {
         let mut repairs = 0;
         let budget = c.lost.len() + OVERSHOOT;
         while have.iter().any(|h| !h) && repairs < budget {
-            let seed = (c.seed0 + repairs as u16) & 0x0fff;
+            let seed = (c.seed0 + u16::try_from(repairs).unwrap()) & 0x0fff;
             let h = RepairHeader::new(newest, mask, c.stride, seed).unwrap();
             let cm = encode_repair(&h, &srcs, &mut coded).unwrap();
             let out = d.on_repair(&h, cm, &coded, 0, |x| {

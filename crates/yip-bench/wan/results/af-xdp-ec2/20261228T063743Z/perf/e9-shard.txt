@@ -1,0 +1,30 @@
+    16.00%  [.] <yip_transport::retxbuf::RetxBuffer>::put_inner
+    11.23%  [.] ring_core_0_17_14__chacha20_poly1305_seal_avx2
+     9.95%  [.] <yipd::dataplane::DataPlane>::on_opened_control
+     5.40%  [.] <siphasher::sip::Hasher<siphasher::sip::Sip13Rounds> as core::hash::Hasher>::write
+             --3.55%--0x59bf02d07110
+     4.35%  [.] <yipd::dataplane::SentLog>::insert
+     2.44%  [.] <yipd::peer_manager::PeerManager as yip_io::poll::Dispatch>::prepare_outbound_batch
+     2.40%  [.] <yip_io::pipeline::waker::Waker>::wait::<<yip_io::pipeline::run::Ordered>::run<yipd::peer_manager::PeerManager>::{closure#5}>
+             --2.39%--0x8b4800000100888b
+     2.05%  [.] round
+     2.00%  [.] 0x00000000001bc54e
+     1.90%  [.] 0x00000000000bc2cc
+     1.86%  [.] 0x00000000000ba94c
+             --1.05%--<yipd::dataplane::DataPlane>::recycle
+     1.82%  [.] <yipd::dataplane::DataPlane>::prepare_outbound_item
+     1.63%  [.] 0x00000000000ba939
+             --1.03%--<yipd::dataplane::DataPlane>::emit_copy
+     1.58%  [.] <yip_io::pipeline::run::Ordered>::input_ready
+     1.16%  [.] 0x00000000000bc2e8
+     0.95%  [.] 0x00000000001bc594
+     0.91%  [.] <yipd::copy_line::CopyLine>::schedule
+     0.86%  [.] 0x00000000001bc586
+     0.82%  [.] 0x00000000001bc393
+     0.81%  [.] 0x00000000001bc58d
+     0.73%  [.] <hashbrown::map::HashMap<yip_transport::classify::FlowKey, yip_transport::flow::FlowStat, rustc_hash::FxBuildHasher>>::get_mut::<yip_transport::classify::FlowKey>
+     0.70%  [.] <yip_io::pipeline::run::Ordered>::run::<yipd::peer_manager::PeerManager>
+     0.63%  [.] <yip_transport::retxbuf::RetxBuffer>::get_with_kind
+     0.62%  [.] realloc
+             --0.60%--<alloc::raw_vec::RawVecInner>::finish_grow
+     0.54%  [.] 0x00000000001bc59b

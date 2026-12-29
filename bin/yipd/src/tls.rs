@@ -51,6 +51,14 @@
 //! a true wait-for-writability — see [`WOULD_BLOCK_RETRY_MS`] for why that is
 //! an acceptable tradeoff here.
 //!
+//! # Whose connection is it?
+//!
+//! The outer TLS authenticates nobody, so an accepted connection is no peer's
+//! at first ([`Provisional`]). It becomes a peer's stream, in place of the
+//! peer's older one, when it carries a datagram that only that peer can have
+//! sent; one that does not in time is closed. Unproven connections are few,
+//! and never count against the peers' own.
+//!
 //! # Reconnect
 //!
 //! On any TLS/TCP/framing error the connection is torn down (fail-closed,
@@ -60,8 +68,9 @@
 //! datagrams flow again — this module never resets `PeerManager`.
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::io;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, RawFd};
 use std::time::{Duration, Instant};
 
@@ -75,6 +84,8 @@ use boring::x509::X509;
 use yip_io::epoll::{read_fd, set_nonblocking, write_fd, Epoll};
 use yip_io::poll::{Dispatch, DispatchOut, EgressDatagram};
 
+use crate::handshake::PacketType;
+use crate::net_group::net_group;
 use crate::peer_manager::PeerManager;
 
 pub(crate) const TLS_FRAME_MAX: usize = yip_io::MAX_WIRE_DATAGRAM;
@@ -82,12 +93,29 @@ pub(crate) const TLS_FRAME_MAX: usize = yip_io::MAX_WIRE_DATAGRAM;
 pub(crate) const TOKEN_TUN: u64 = 0;
 pub(crate) const TOKEN_LISTENER: u64 = 1;
 pub(crate) const TOKEN_PEER_BASE: u64 = 100;
+/// First token of an accepted connection that has not proven whose it is
+/// ([`Provisional`]). Each gets its own, never reused.
+const TOKEN_PROVISIONAL_BASE: u64 = 1 << 32;
+/// Unproven connections from addresses no peer is configured at, at most.
+pub(crate) const TLS_PROVISIONAL_MAX: usize = 16;
+/// Of those, from one address (IPv4) or /64 (IPv6). A peer's configured
+/// address has as many of its own for each peer there, outside the total.
+pub(crate) const TLS_PROVISIONAL_PER_IP: usize = 2;
+/// Connections accepted per wake-up, so that a flood of them does not hold
+/// the loop; the rest wait in the listener's queue.
+const TLS_ACCEPTS_PER_WAKE: usize = 16;
 
 /// Append `[u16 BE length][dg]` to `out`. Errors if `dg` exceeds `TLS_FRAME_MAX`.
 pub(crate) fn frame_datagram(dg: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+    frame_up_to(TLS_FRAME_MAX, dg, out)
+}
+
+/// [`frame_datagram`] with another limit: a relay reads larger frames than a
+/// peer does.
+pub(crate) fn frame_up_to(max: usize, dg: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
     let len = u16::try_from(dg.len())
         .ok()
-        .filter(|_| dg.len() <= TLS_FRAME_MAX)
+        .filter(|_| dg.len() <= max)
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -329,6 +357,10 @@ pub(crate) fn write_all_tls(
     mut buf: &[u8],
 ) -> io::Result<()> {
     while !buf.is_empty() {
+        // A peer that reads nothing must not hold up a stop.
+        if yip_io::signal::stop_requested() {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
         match stream.ssl_write(buf) {
             Ok(0) => {
                 return Err(io::Error::new(
@@ -651,12 +683,7 @@ pub(crate) fn try_connect(
     peer_addr: SocketAddr,
     tls_sni: &str,
 ) -> io::Result<SslStream<TcpStream>> {
-    let domain = if peer_addr.is_ipv6() {
-        socket2::Domain::IPV6
-    } else {
-        socket2::Domain::IPV4
-    };
-    let sock = socket2::Socket::new(domain, socket2::Type::STREAM, None)?;
+    let sock = crate::port::tcp_socket(peer_addr)?;
     sock.set_nonblocking(true)?;
     sock.set_nodelay(true)?;
 
@@ -725,9 +752,29 @@ pub(crate) trait TlsDispatch {
     /// Milliseconds until the manager has egress due on time (a FEC copy,
     /// #522), if sooner than the tick.
     fn next_wait_ms(&self, now_ms: u64) -> Option<u64>;
+    /// Like [`Dispatch::should_stop`].
+    fn should_stop(&self) -> bool;
+    /// The peer the last `on_udp` datagram came from, if it proved it: see
+    /// [`PeerManager::take_proven_sender`].
+    fn take_proven_sender(&mut self) -> Option<[u8; 32]>;
+    /// Our stream to this peer is up: see [`PeerManager::stream_up`].
+    fn stream_up(&mut self, _pubkey: &[u8; 32]) {}
+    /// Reach the peer at `addr` from now on.
+    fn bind_peer_endpoint(&mut self, _pubkey: &[u8; 32], _addr: SocketAddr) {}
+    /// Identify the sender of a provisional datagram without mutating state.
+    fn peek_provisional_sender(
+        &mut self,
+        src: SocketAddr,
+        dg: &[u8],
+        now_ms: u64,
+    ) -> Option<[u8; 32]>;
 }
 
 impl TlsDispatch for PeerManager {
+    fn should_stop(&self) -> bool {
+        PeerManager::should_stop(self)
+    }
+
     fn on_udp(
         &mut self,
         src: SocketAddr,
@@ -762,6 +809,27 @@ impl TlsDispatch for PeerManager {
     fn next_wait_ms(&self, now_ms: u64) -> Option<u64> {
         Dispatch::next_timeout_ms(self, now_ms)
     }
+
+    fn take_proven_sender(&mut self) -> Option<[u8; 32]> {
+        self.take_proven_sender()
+    }
+
+    fn stream_up(&mut self, pubkey: &[u8; 32]) {
+        self.stream_up(pubkey);
+    }
+
+    fn bind_peer_endpoint(&mut self, pubkey: &[u8; 32], addr: SocketAddr) {
+        self.bind_peer_endpoint(pubkey, addr);
+    }
+
+    fn peek_provisional_sender(
+        &mut self,
+        src: SocketAddr,
+        dg: &[u8],
+        now_ms: u64,
+    ) -> Option<[u8; 32]> {
+        self.peek_provisional_sender(src, dg, now_ms)
+    }
 }
 
 // ── connect / accept ────────────────────────────────────────────────────────
@@ -778,7 +846,7 @@ pub(crate) fn connect_and_handshake(
     tls_sni: &str,
     tun_fd: RawFd,
 ) -> io::Result<(SslStream<TcpStream>, Epoll)> {
-    let tcp = TcpStream::connect(peer_endpoint)?;
+    let tcp = crate::port::dial(peer_endpoint, None)?;
     // Disable Nagle: the pump issues many small ssl_writes (ticks, keepalives,
     // small inner datagrams); Nagle+delayed-ACK would add up to ~40 ms latency
     // per small write, gratuitously so on a latency-sensitive VPN.
@@ -791,21 +859,329 @@ pub(crate) fn connect_and_handshake(
     Ok((stream, poller))
 }
 
-fn find_server_peer_idx(peers: &[PeerSlot], accepted_from: SocketAddr) -> Option<usize> {
-    if let Some(idx) = peers
-        .iter()
-        .position(|p| p.role == Role::Server && p.addr == accepted_from && !p.conn.is_connected())
-    {
-        return Some(idx);
-    }
-    if let Some(idx) = peers.iter().position(|p| {
-        p.role == Role::Server && p.addr.ip() == accepted_from.ip() && !p.conn.is_connected()
-    }) {
-        return Some(idx);
-    }
+// ── accepted connections that have proven nothing yet ───────────────────────
+
+/// An accepted connection that has not proven whose it is. The outer TLS
+/// authenticates nobody, so it holds no peer's place: it gets one when it
+/// carries a datagram that a peer's keys vouch for ([`Provisionals::prove`]),
+/// and is closed if it does not in time.
+struct Provisional {
+    conn: PeerConn,
+    from: SocketAddr,
+    /// The slot whose handshake went out on this connection, if one did: its
+    /// answer has to come from that peer's address.
+    asked: Option<usize>,
+}
+
+/// Every [`Provisional`], by epoll token; the lowest token is the oldest.
+#[derive(Default)]
+pub(crate) struct Provisionals {
+    held: BTreeMap<u64, Provisional>,
+    next: u64,
+}
+
+/// How many of `peers` that we accept from are configured at `ip`.
+fn peers_at(peers: &[PeerSlot], ip: IpAddr) -> usize {
     peers
         .iter()
-        .position(|p| p.role == Role::Server && p.conn.is_disconnected())
+        .filter(|p| p.role == Role::Server && p.addr.ip().to_canonical() == ip.to_canonical())
+        .count()
+}
+
+impl Provisionals {
+    fn close(&mut self, token: u64, poller: &Epoll) {
+        if let Some(fd) = self.held.remove(&token).and_then(|p| p.conn.raw_fd()) {
+            let _ = poller.remove(fd);
+        }
+    }
+
+    /// Close the oldest connections that a new one from `from` has no room
+    /// beside. The newcomer always gets in: turning it away would let whoever
+    /// came first keep a peer out.
+    fn make_room(&mut self, from: IpAddr, peers: &[PeerSlot], poller: &Epoll) {
+        let known = peers_at(peers, from);
+        let (same, strangers): (Vec<u64>, Vec<u64>) = {
+            let tokens = |keep: &dyn Fn(IpAddr) -> bool| -> Vec<u64> {
+                self.held
+                    .iter()
+                    .filter(|(_, p)| keep(p.from.ip()))
+                    .map(|(&t, _)| t)
+                    .collect()
+            };
+            let from = from.to_canonical();
+            if known > 0 {
+                (tokens(&|ip| ip.to_canonical() == from), Vec::new())
+            } else {
+                let stranger = |ip: IpAddr| peers_at(peers, ip) == 0;
+                (
+                    tokens(&|ip| stranger(ip) && net_group(ip) == net_group(from)),
+                    tokens(&stranger),
+                )
+            }
+        };
+        let per_ip = TLS_PROVISIONAL_PER_IP * known.max(1);
+        let oldest = if same.len() >= per_ip {
+            same.first()
+        } else if strangers.len() >= TLS_PROVISIONAL_MAX {
+            strangers.first()
+        } else {
+            None
+        };
+        if let Some(&token) = oldest {
+            self.close(token, poller);
+        }
+    }
+
+    /// Take one connection from the listener.
+    fn accept(
+        &mut self,
+        tcp: TcpStream,
+        from: SocketAddr,
+        acceptor: &SslAcceptor,
+        peers: &[PeerSlot],
+        poller: &Epoll,
+        now: Instant,
+    ) {
+        if let Err(e) = set_nonblocking(tcp.as_raw_fd()) {
+            eprintln!("tls: cannot make the connection from {from} non-blocking: {e}");
+            return;
+        }
+        let _ = tcp.set_nodelay(true);
+        self.make_room(from.ip(), peers, poller);
+        let stream = match try_accept(acceptor, tcp) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("tls: accept TLS init error from {from}: {e}");
+                return;
+            }
+        };
+        let token = TOKEN_PROVISIONAL_BASE + self.next;
+        if let Err(e) = poller.add(stream.get_ref().as_raw_fd(), token) {
+            eprintln!("tls: failed to register epoll token for {from}: {e}");
+            return;
+        }
+        self.next += 1;
+        self.held.insert(
+            token,
+            Provisional {
+                conn: PeerConn::Connecting { stream, start: now },
+                from,
+                asked: None,
+            },
+        );
+    }
+
+    /// Close every connection whose time to finish its TLS handshake, or
+    /// then to prove itself (`inner_timeout`), is up.
+    fn expire(&mut self, poller: &Epoll, now: Instant, inner_timeout: Duration) {
+        let late: Vec<u64> = self
+            .held
+            .iter()
+            .filter(|(_, p)| {
+                p.conn.is_handshake_timeout(now) || p.conn.is_inner_expired(now, inner_timeout)
+            })
+            .map(|(&t, _)| t)
+            .collect();
+        for token in late {
+            self.close(token, poller);
+        }
+    }
+
+    /// The whole datagrams connection `token` has received, after finishing
+    /// its TLS handshake if that was still under way.
+    fn read(
+        &mut self,
+        token: u64,
+        poller: &Epoll,
+        now: Instant,
+        buf: &mut [u8],
+    ) -> Option<Vec<Vec<u8>>> {
+        let p = self.held.get_mut(&token)?;
+        let mut frames = Vec::new();
+        let read = (|| {
+            p.conn.drive_handshake(now, false)?;
+            if let PeerConn::Connected { stream, reader, .. } = &mut p.conn {
+                drain_tls_read(stream, reader, buf)?;
+                while let Some(dg) = reader.next()? {
+                    frames.push(dg);
+                }
+            }
+            io::Result::Ok(())
+        })();
+        if read.is_err() {
+            // Not worth a log line each: anyone can connect.
+            self.close(token, poller);
+            return None;
+        }
+        Some(frames)
+    }
+
+    /// Connection `token` carried a datagram that peer `pubkey` vouches for:
+    /// it is that peer's stream from now on, in place of any older one.
+    /// Returns the peer's slot; a peer without one (configured without an
+    /// endpoint, or a member of the mesh) gets one.
+    fn prove(
+        &mut self,
+        token: u64,
+        pubkey: &[u8; 32],
+        peers: &mut Vec<PeerSlot>,
+        poller: &Epoll,
+        now: Instant,
+    ) -> Option<usize> {
+        let p = self.held.remove(&token)?;
+        let fd = p.conn.raw_fd()?;
+        let _ = poller.remove(fd);
+        let idx = match peers.iter().position(|s| s.public_key == *pubkey) {
+            // We dial this one, so it has no business dialing us.
+            Some(i) if peers[i].role == Role::Client => return None,
+            Some(i) => i,
+            None => {
+                peers.push(PeerSlot {
+                    public_key: *pubkey,
+                    addr: p.from,
+                    role: Role::Server,
+                    conn: PeerConn::new_disconnected(now),
+                });
+                peers.len() - 1
+            }
+        };
+        teardown_peer(idx, peers, poller, now);
+        if let Err(e) = poller.add(fd, TOKEN_PEER_BASE + idx as u64) {
+            eprintln!("tls: failed to register epoll token for server peer: {e}");
+            return None;
+        }
+        peers[idx].conn = p.conn;
+        peers[idx].conn.mark_inner_confirmed();
+        // The new stream owes nothing to the slot's older ones.
+        for other in self.held.values_mut() {
+            if other.asked == Some(idx) {
+                other.asked = None;
+            }
+        }
+        Some(idx)
+    }
+
+    /// Write one datagram to connection `token`, without waiting: one that
+    /// does not take it at once is closed, so it cannot hold the loop.
+    fn send(&mut self, token: u64, dg: &[u8], poller: &Epoll) {
+        let mut wire = Vec::new();
+        let sent = match self.held.get_mut(&token).and_then(|p| p.conn.stream_mut()) {
+            Some(stream) => {
+                frame_datagram(dg, &mut wire).is_ok()
+                    && matches!(stream.ssl_write(&wire), Ok(n) if n == wire.len())
+            }
+            None => return,
+        };
+        if !sent {
+            self.close(token, poller);
+        }
+    }
+
+    /// Offer our handshake for the peer in slot `idx`, which has no stream,
+    /// to the connections that may be that peer's: those from its address,
+    /// or if there are none, those from addresses no peer is configured at.
+    /// Only the peer can answer it.
+    fn ask(&mut self, idx: usize, dg: &[u8], peers: &[PeerSlot], poller: &Epoll) {
+        if !matches!(dg.first(), Some(&t) if t == PacketType::HandshakeInit as u8
+            || t == PacketType::HandshakeFrag as u8)
+        {
+            return;
+        }
+        let home = peers[idx].addr.ip().to_canonical();
+        let open = |keep: &dyn Fn(IpAddr) -> bool| -> Vec<u64> {
+            self.held
+                .iter()
+                .filter(|(_, p)| {
+                    p.conn.is_connected()
+                        && p.asked.is_none_or(|i| i == idx)
+                        && keep(p.from.ip().to_canonical())
+                })
+                .map(|(&t, _)| t)
+                .collect()
+        };
+        let mut to = open(&|ip| ip == home);
+        if to.is_empty() {
+            to = open(&|ip| peers_at(peers, ip) == 0);
+        }
+        for token in to {
+            if let Some(p) = self.held.get_mut(&token) {
+                p.asked = Some(idx);
+            }
+            self.send(token, dg, poller);
+        }
+    }
+}
+
+/// Take what an unproven connection sent, if anything. Its datagrams count
+/// as coming from its own address, not from any peer's, until one of them
+/// proves a peer; from there on it is that peer's stream.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the pump's state, for one connection"
+)]
+fn serve_provisional<M: TlsDispatch>(
+    token: u64,
+    held: &mut Provisionals,
+    peers: &mut Vec<PeerSlot>,
+    manager: &mut M,
+    poller: &Epoll,
+    tun_fd: RawFd,
+    now: Instant,
+    now_ms: u64,
+    buf: &mut [u8],
+) -> io::Result<()> {
+    let Some(frames) = held.read(token, poller, now, buf) else {
+        return Ok(());
+    };
+    let mut slot: Option<usize> = None;
+    for dg in frames {
+        let src = match (slot, held.held.get(&token)) {
+            (Some(idx), _) => peers[idx].addr,
+            (None, Some(p)) => p.asked.map_or(p.from, |i| peers[i].addr),
+            (None, None) => return Ok(()), // closed meanwhile
+        };
+        // Only a peer we dial has no business here: with none, do not ask.
+        if slot.is_none() && peers.iter().any(|s| s.role == Role::Client) {
+            if let Some(pubkey) = manager.peek_provisional_sender(src, &dg, now_ms) {
+                if peers
+                    .iter()
+                    .any(|s| s.public_key == pubkey && s.role == Role::Client)
+                {
+                    held.close(token, poller);
+                    return Ok(());
+                }
+            }
+        }
+        let (tun, egress) = manager.on_udp(src, &dg, now_ms);
+        let proven = manager.take_proven_sender();
+        if slot.is_none() {
+            if let Some(pubkey) = proven {
+                slot = held.prove(token, &pubkey, peers, poller, now);
+                let Some(idx) = slot else { return Ok(()) };
+                manager.bind_peer_endpoint(&pubkey, peers[idx].addr);
+            } else if dg.first() == Some(&(PacketType::HandshakeResp as u8)) {
+                // An answer that is none: do not let it have another go at
+                // the handshake it was asked to complete.
+                held.close(token, poller);
+                return Ok(());
+            }
+        }
+        for inner in &tun {
+            write_tun(tun_fd, inner);
+        }
+        // What answers this datagram goes back the way it came.
+        let (back, rest): (Vec<_>, Vec<_>) = egress.into_iter().partition(|d| d.dst == src);
+        match slot {
+            Some(idx) => send_to_slot(idx, &back, peers, poller, now),
+            None => {
+                for d in &back {
+                    held.send(token, &d.bytes, poller);
+                }
+            }
+        }
+        route_egress_to_peers(&rest, peers, held, poller, now)?;
+    }
+    Ok(())
 }
 
 fn teardown_peer(idx: usize, peers: &mut [PeerSlot], poller: &Epoll, now: Instant) {
@@ -819,44 +1195,55 @@ fn teardown_peer(idx: usize, peers: &mut [PeerSlot], poller: &Epoll, now: Instan
     }
 }
 
-fn route_egress_to_peers(
+/// Write `egress` to the stream of slot `idx`, if it is up.
+fn send_to_slot(
+    idx: usize,
     egress: &[EgressDatagram],
     peers: &mut [PeerSlot],
     poller: &Epoll,
     now: Instant,
-) -> io::Result<()> {
-    if egress.is_empty() {
-        return Ok(());
-    }
+) {
     let mut write_buf = Vec::new();
     for d in egress {
-        if let Some(idx) = peers.iter().position(|p| p.addr == d.dst) {
-            if peers[idx].conn.is_connected() {
-                if let Some(stream) = peers[idx].conn.stream_mut() {
-                    write_buf.clear();
-                    if let Err(e) = frame_datagram(&d.bytes, &mut write_buf) {
-                        eprintln!("tls: framing error for peer {}: {e}", d.dst);
-                        continue;
-                    }
-                    if let Err(e) = write_all_tls(stream, poller, &write_buf) {
-                        eprintln!(
-                            "tls: connection write error for peer {}, tearing down: {e}",
-                            d.dst
-                        );
-                        teardown_peer(idx, peers, poller, now);
-                    }
-                }
-            } else {
-                eprintln!(
-                    "tls: peer {} not connected; dropping egress datagram",
-                    d.dst
-                );
-            }
-        } else {
+        let addr = peers[idx].addr;
+        if !peers[idx].conn.is_connected() {
+            eprintln!("tls: peer {addr} not connected; dropping egress datagram");
+            continue;
+        }
+        let Some(stream) = peers[idx].conn.stream_mut() else {
+            continue;
+        };
+        write_buf.clear();
+        if let Err(e) = frame_datagram(&d.bytes, &mut write_buf) {
+            eprintln!("tls: framing error for peer {addr}: {e}");
+            continue;
+        }
+        if let Err(e) = write_all_tls(stream, poller, &write_buf) {
+            eprintln!("tls: connection write error for peer {addr}, tearing down: {e}");
+            teardown_peer(idx, peers, poller, now);
+        }
+    }
+}
+
+fn route_egress_to_peers(
+    egress: &[EgressDatagram],
+    peers: &mut [PeerSlot],
+    held: &mut Provisionals,
+    poller: &Epoll,
+    now: Instant,
+) -> io::Result<()> {
+    for d in egress {
+        let Some(idx) = peers.iter().position(|p| p.addr == d.dst) else {
             eprintln!(
                 "tls: no configured peer matches egress destination {}; dropped",
                 d.dst
             );
+            continue;
+        };
+        if peers[idx].role == Role::Server && !peers[idx].conn.is_connected() {
+            held.ask(idx, &d.bytes, peers, poller);
+        } else {
+            send_to_slot(idx, std::slice::from_ref(d), peers, poller, now);
         }
     }
     Ok(())
@@ -867,7 +1254,7 @@ fn route_egress_to_peers(
 /// Drive the multi-peer TLS event loop until a fatal epoll error or termination condition.
 #[expect(
     clippy::too_many_arguments,
-    reason = "pump requires epoll poller, tun fd, listener, acceptor, manager, peer slots, sni, timeout, and loop controls"
+    reason = "pump requires epoll poller, tun fd, listener, acceptor, manager, peer slots, unproven connections, sni, timeout, and loop controls"
 )]
 pub(crate) fn pump<M: TlsDispatch>(
     poller: &Epoll,
@@ -875,7 +1262,8 @@ pub(crate) fn pump<M: TlsDispatch>(
     listener: Option<&TcpListener>,
     acceptor: Option<&SslAcceptor>,
     manager: &mut M,
-    peers: &mut [PeerSlot],
+    peers: &mut Vec<PeerSlot>,
+    held: &mut Provisionals,
     tls_sni: &str,
     start: Instant,
     inner_timeout: Duration,
@@ -889,6 +1277,9 @@ pub(crate) fn pump<M: TlsDispatch>(
     let mut iters = 0;
 
     loop {
+        if manager.should_stop() {
+            return Ok(());
+        }
         if let Some(max) = max_iterations {
             if iters >= max {
                 return Ok(());
@@ -933,6 +1324,7 @@ pub(crate) fn pump<M: TlsDispatch>(
                                 inner_confirmed: false,
                                 was_established: manager.is_peer_established(&peer.public_key),
                             };
+                            manager.stream_up(&peer.public_key);
                         } else {
                             peer.conn = PeerConn::Connecting { stream, start: now };
                         }
@@ -962,6 +1354,8 @@ pub(crate) fn pump<M: TlsDispatch>(
             }
         }
 
+        held.expire(poller, now, inner_timeout);
+
         if stop_on_all_disconnected && peers.iter().all(|p| p.conn.is_disconnected()) {
             return Ok(());
         }
@@ -979,66 +1373,9 @@ pub(crate) fn pump<M: TlsDispatch>(
         for token in ready_tokens.drain(..) {
             if token == TOKEN_LISTENER {
                 if let (Some(listener), Some(acceptor)) = (listener, acceptor) {
-                    loop {
+                    for _ in 0..TLS_ACCEPTS_PER_WAKE {
                         match listener.accept() {
-                            Ok((tcp, accepted_from)) => {
-                                let _ = tcp.set_nodelay(true);
-                                let _ = set_nonblocking(tcp.as_raw_fd());
-                                if let Some(idx) = find_server_peer_idx(peers, accepted_from) {
-                                    if !peers[idx].conn.is_disconnected() {
-                                        teardown_peer(idx, peers, poller, now);
-                                    }
-                                    match try_accept(acceptor, tcp) {
-                                        Ok(mut stream) => {
-                                            let finished = match stream.do_handshake() {
-                                                Ok(()) => true,
-                                                Err(e)
-                                                    if e.code() == ErrorCode::WANT_READ
-                                                        || e.code() == ErrorCode::WANT_WRITE =>
-                                                {
-                                                    false
-                                                }
-                                                Err(e) => {
-                                                    eprintln!(
-                                                        "tls: server handshake error from {accepted_from}: {e}"
-                                                    );
-                                                    continue;
-                                                }
-                                            };
-                                            let fd = stream.get_ref().as_raw_fd();
-                                            if let Err(e) =
-                                                poller.add(fd, TOKEN_PEER_BASE + idx as u64)
-                                            {
-                                                eprintln!(
-                                                    "tls: failed to register epoll token for server peer: {e}"
-                                                );
-                                            } else if finished {
-                                                peers[idx].conn = PeerConn::Connected {
-                                                    stream,
-                                                    reader: FrameReader::default(),
-                                                    start: now,
-                                                    inner_confirmed: false,
-                                                    was_established: manager.is_peer_established(
-                                                        &peers[idx].public_key,
-                                                    ),
-                                                };
-                                            } else {
-                                                peers[idx].conn =
-                                                    PeerConn::Connecting { stream, start: now };
-                                            }
-                                        }
-                                        Err(e) => {
-                                            eprintln!(
-                                                "tls: accept TLS init error from {accepted_from}: {e}"
-                                            );
-                                        }
-                                    }
-                                } else {
-                                    eprintln!(
-                                        "tls: incoming connection from {accepted_from} rejected (no available server peer slot)"
-                                    );
-                                }
-                            }
+                            Ok((tcp, from)) => held.accept(tcp, from, acceptor, peers, poller, now),
                             Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                             Err(e) => {
@@ -1054,7 +1391,7 @@ pub(crate) fn pump<M: TlsDispatch>(
                         Ok(0) => break,
                         Ok(n) => {
                             let egress = manager.on_tun(&tun_read_buf[..n], now_ms);
-                            route_egress_to_peers(&egress, peers, poller, now)?;
+                            route_egress_to_peers(&egress, peers, held, poller, now)?;
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -1064,13 +1401,25 @@ pub(crate) fn pump<M: TlsDispatch>(
                         }
                     }
                 }
+            } else if token >= TOKEN_PROVISIONAL_BASE {
+                serve_provisional(
+                    token,
+                    held,
+                    peers,
+                    manager,
+                    poller,
+                    tun_fd,
+                    now,
+                    now_ms,
+                    &mut tls_read_buf,
+                )?;
             } else if token >= TOKEN_PEER_BASE {
                 let idx = (token - TOKEN_PEER_BASE) as usize;
                 if idx < peers.len() {
                     if peers[idx].conn.is_connecting() {
                         let is_est = manager.is_peer_established(&peers[idx].public_key);
                         match peers[idx].conn.drive_handshake(now, is_est) {
-                            Ok(true) => {}
+                            Ok(true) => manager.stream_up(&peers[idx].public_key),
                             Ok(false) => {}
                             Err(e) => {
                                 eprintln!(
@@ -1122,7 +1471,7 @@ pub(crate) fn pump<M: TlsDispatch>(
                                 for inner in &tun {
                                     write_tun(tun_fd, inner);
                                 }
-                                route_egress_to_peers(&egress, peers, poller, now)?;
+                                route_egress_to_peers(&egress, peers, held, poller, now)?;
                             }
                         }
                     }
@@ -1135,7 +1484,7 @@ pub(crate) fn pump<M: TlsDispatch>(
             if peers[idx].conn.is_connecting() {
                 let is_est = manager.is_peer_established(&peers[idx].public_key);
                 match peers[idx].conn.drive_handshake(now, is_est) {
-                    Ok(true) => {}
+                    Ok(true) => manager.stream_up(&peers[idx].public_key),
                     Ok(false) => {}
                     Err(e) => {
                         eprintln!("tls: handshake drive error for {}: {e}", peers[idx].addr);
@@ -1151,18 +1500,23 @@ pub(crate) fn pump<M: TlsDispatch>(
         for inner in tun_batch.drain(..) {
             write_tun(tun_fd, &inner);
         }
-        route_egress_to_peers(&ticked_egress, peers, poller, now)?;
+        route_egress_to_peers(&ticked_egress, peers, held, poller, now)?;
     }
 }
 
 // ── public entry point ─────────────────────────────────────────────────────
 
 /// Run the TLS-mimicry data loop until a fatal I/O error.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "threading an optional pre-bound TcpListener avoids double-binding the data-plane port"
+)]
 pub(crate) fn run_tls(
     tun_fd: RawFd,
     manager: &mut PeerManager,
     local_public: [u8; 32],
     peers: &[([u8; 32], SocketAddr)],
+    prebound_listener: Option<TcpListener>,
     listen: SocketAddr,
     listen_port_auto: bool,
     tls_sni: &str,
@@ -1180,7 +1534,10 @@ pub(crate) fn run_tls(
 
     let has_server_peer = roles.iter().any(|(_, _, role)| *role == Role::Server);
     let listener = if has_server_peer {
-        let listener = crate::port::bind_tcp(listen, listen_port_auto)?;
+        let listener = match prebound_listener {
+            Some(l) => l,
+            None => crate::port::bind_tcp(listen, listen_port_auto)?,
+        };
         poller.add(listener.as_raw_fd(), TOKEN_LISTENER)?;
         Some(listener)
     } else {
@@ -1212,6 +1569,7 @@ pub(crate) fn run_tls(
         acceptor.as_ref(),
         manager,
         &mut slots,
+        &mut Provisionals::default(),
         tls_sni,
         start,
         INNER_HANDSHAKE_TIMEOUT,
@@ -1221,8 +1579,19 @@ pub(crate) fn run_tls(
 }
 
 #[cfg(test)]
+mod listener_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tls_node_without_peers_does_not_start() {
+        let mut pm = crate::peer_manager::testutil::test_peer_manager();
+        let listen = SocketAddr::from(([127, 0, 0, 1], 0));
+        let e = run_tls(-1, &mut pm, [0; 32], &[], None, listen, false, "").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+    }
 
     #[test]
     fn frame_roundtrip_single() {
@@ -1303,8 +1672,13 @@ mod tests {
         }
     }
 
-    /// Read one complete framed datagram from a *blocking* stream.
+    /// Read one complete framed datagram from a *blocking* stream; fails
+    /// after 10 s without one, rather than hanging the test.
     fn blocking_read_one(stream: &mut SslStream<TcpStream>, reader: &mut FrameReader) -> Vec<u8> {
+        stream
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("set_read_timeout");
         let mut buf = [0u8; 4096];
         loop {
             if let Some(dg) = reader.next().expect("well-formed frame") {
@@ -1478,6 +1852,7 @@ mod tests {
             None,
             &mut manager,
             &mut slots,
+            &mut Provisionals::default(),
             sni,
             t0,
             test_timeout,
@@ -1575,6 +1950,7 @@ mod tests {
             None,
             &mut manager,
             &mut slots,
+            &mut Provisionals::default(),
             sni,
             t0,
             test_timeout,
@@ -2036,12 +2412,29 @@ mod tests {
 
             fn drain_tun(&mut self, _out: &mut Vec<Vec<u8>>) {}
 
+            fn take_proven_sender(&mut self) -> Option<[u8; 32]> {
+                None
+            }
+
+            fn peek_provisional_sender(
+                &mut self,
+                _src: SocketAddr,
+                _dg: &[u8],
+                _now_ms: u64,
+            ) -> Option<[u8; 32]> {
+                None
+            }
+
             fn is_peer_established(&self, _pubkey: &[u8; 32]) -> bool {
                 true
             }
 
             fn next_wait_ms(&self, _now_ms: u64) -> Option<u64> {
                 None
+            }
+
+            fn should_stop(&self) -> bool {
+                false
             }
         }
 
@@ -2064,6 +2457,7 @@ mod tests {
             None,
             &mut mock,
             &mut slots,
+            &mut Provisionals::default(),
             sni,
             t0,
             INNER_HANDSHAKE_TIMEOUT,
@@ -2086,43 +2480,6 @@ mod tests {
         let mut buf1 = [0u8; 128];
         let res1 = stream_remote_1.ssl_read(&mut buf1);
         assert!(res1.is_err(), "Peer 1 must receive no egress: {res1:?}");
-    }
-
-    #[test]
-    fn find_server_peer_idx_never_stomps_connecting_handshake() {
-        let now = Instant::now();
-        let pub1 = [1u8; 32];
-        let pub2 = [2u8; 32];
-        let addr1: SocketAddr = "10.0.0.1:5000".parse().unwrap();
-        let addr2: SocketAddr = "10.0.0.2:5000".parse().unwrap();
-
-        // Slot 0 is in Connecting state (TLS handshake in-flight)
-        // Slot 1 is Disconnected
-        let (stream1, _server, _addr) = loopback_tls_pair("example.test");
-        let peers = vec![
-            PeerSlot {
-                public_key: pub1,
-                addr: addr1,
-                role: Role::Server,
-                conn: PeerConn::Connecting {
-                    stream: stream1,
-                    start: now,
-                },
-            },
-            PeerSlot {
-                public_key: pub2,
-                addr: addr2,
-                role: Role::Server,
-                conn: PeerConn::new_disconnected(now),
-            },
-        ];
-
-        // An unknown IP arrives: Rule 3 must pick Slot 1 (Disconnected), NOT Slot 0 (Connecting)
-        let unknown: SocketAddr = "10.0.0.99:9999".parse().unwrap();
-        assert_eq!(find_server_peer_idx(&peers, unknown), Some(1));
-
-        // If only Slot 0 exists and is Connecting, Rule 3 returns None (does not stomp)
-        assert_eq!(find_server_peer_idx(&peers[..1], unknown), None);
     }
 
     #[test]
@@ -2149,7 +2506,14 @@ mod tests {
         }];
 
         // Must succeed without writing into connecting stream
-        route_egress_to_peers(&egress, &mut slots, &poller, now).expect("route egress");
+        route_egress_to_peers(
+            &egress,
+            &mut slots,
+            &mut Provisionals::default(),
+            &poller,
+            now,
+        )
+        .expect("route egress");
 
         // Remote stream must have nothing to read
         stream_remote.get_ref().set_nonblocking(true).unwrap();
@@ -2276,5 +2640,154 @@ mod tests {
             tick_egress.iter().any(|d| d.bytes == vec![0x77; 64]),
             "TlsDispatch::tick must drain scheduled datagrams"
         );
+
+        // 5. TlsDispatch::bind_peer_endpoint
+        let elsewhere: SocketAddr = "203.0.113.66:5555".parse().unwrap();
+        <PeerManager as TlsDispatch>::bind_peer_endpoint(&mut pm_a, &kp_b.public, elsewhere);
+        let egress = <PeerManager as TlsDispatch>::on_tun(&mut pm_a, &pkt, 110);
+        assert!(!egress.is_empty());
+        assert!(egress.iter().all(|d| d.dst == elsewhere));
+
+        // 6. TlsDispatch::stream_up
+        let mut now = 1_000;
+        while !<PeerManager as TlsDispatch>::tick(&mut pm_a, now).is_empty() || now < 60_000 {
+            now += 500;
+        }
+        <PeerManager as TlsDispatch>::stream_up(&mut pm_a, &kp_b.public);
+        assert_eq!(
+            <PeerManager as TlsDispatch>::tick(&mut pm_a, now + 1).len(),
+            1,
+            "TlsDispatch::stream_up must have the peer hear from us"
+        );
+    }
+
+    #[test]
+    fn role_client_peer_dialing_listener_does_not_mutate_manager() {
+        use yip_crypto::generate_keypair;
+
+        // Generate ordered keypairs so local_pub < peer_pub -> Role::Client for peer.
+        let k1 = generate_keypair();
+        let k2 = generate_keypair();
+        let (local_kp, peer_kp) = if k1.public < k2.public {
+            (k1, k2)
+        } else {
+            (k2, k1)
+        };
+        assert_eq!(
+            connection_role(&local_kp.public, &peer_kp.public).unwrap(),
+            Role::Client
+        );
+
+        let configured_addr: SocketAddr = "10.0.0.2:51820".parse().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let listen_addr = listener.local_addr().expect("local_addr");
+        let sni = "example.test";
+
+        // Peer (improperly) dials our TLS listener and sends a valid HandshakeInit.
+        let (_, init_pkt) = crate::handshake::HandshakeState::start_initiator(
+            &peer_kp.private,
+            &local_kp.public,
+            &crate::handshake::frame_init_payload(&[]),
+        )
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let client_thread = std::thread::spawn(move || {
+            let connector = build_client_connector().expect("connector");
+            let tcp = TcpStream::connect(listen_addr).expect("connect");
+            let tcp_fd = tcp.as_raw_fd();
+            let dummy = std::net::UdpSocket::bind("127.0.0.1:0").expect("dummy");
+            let poller = Epoll::new(tcp_fd, dummy.as_raw_fd()).expect("epoll");
+            let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+            let mut stream = drive_handshake(connector.connect(sni, tcp), &poller, deadline)
+                .expect("client handshake");
+            let mut wire = Vec::new();
+            frame_datagram(&init_pkt, &mut wire).unwrap();
+            blocking_write_all(&mut stream, &wire);
+            let _ = tx.send(());
+            std::thread::sleep(Duration::from_millis(100));
+        });
+
+        let (tcp, from) = listener.accept().expect("accept");
+        let acceptor = build_server_acceptor(sni).expect("acceptor");
+        let stream = acceptor.accept(tcp).expect("server handshake");
+        stream.get_ref().set_nonblocking(true).unwrap();
+        let fd = stream.get_ref().as_raw_fd();
+        let dummy = std::net::UdpSocket::bind("127.0.0.1:0").expect("dummy");
+        let poller = Epoll::new(fd, dummy.as_raw_fd()).expect("epoll");
+        let token = TOKEN_PROVISIONAL_BASE;
+        poller.remove(fd).unwrap();
+        poller.add(fd, token).unwrap();
+
+        let now = Instant::now();
+        let mut held = Provisionals::default();
+        held.held.insert(
+            token,
+            Provisional {
+                from,
+                conn: PeerConn::Connected {
+                    stream,
+                    reader: FrameReader::default(),
+                    start: now,
+                    inner_confirmed: false,
+                    was_established: false,
+                },
+                asked: None,
+            },
+        );
+
+        let mut peers = vec![PeerSlot {
+            public_key: peer_kp.public,
+            addr: configured_addr,
+            role: Role::Client,
+            conn: PeerConn::new_disconnected(now),
+        }];
+        let mut manager = PeerManager::new(
+            local_kp.private,
+            local_kp.public,
+            &[crate::config::PeerConfig {
+                public_key: peer_kp.public,
+                endpoint: Some(configured_addr),
+                alias: None,
+                kem: None,
+                pq_public_key: None,
+            }],
+            crate::mode::TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+
+        // Wait for the client's framed Init to be written onto the loopback socket.
+        rx.recv().expect("client sent Init");
+        let mut buf = [0u8; 4096];
+        for _ in 0..20 {
+            serve_provisional(
+                token,
+                &mut held,
+                &mut peers,
+                &mut manager,
+                &poller,
+                dummy.as_raw_fd(),
+                now,
+                1_000,
+                &mut buf,
+            )
+            .expect("serve_provisional");
+            if held.held.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(
+            held.held.is_empty(),
+            "provisional connection from Role::Client peer must be closed"
+        );
+        assert!(
+            !manager.is_peer_established(&peer_kp.public),
+            "rejected Role::Client provisional Init must not establish session in manager"
+        );
+
+        client_thread.join().expect("client thread");
     }
 }

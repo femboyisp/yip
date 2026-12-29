@@ -2,10 +2,17 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use subtle::ConstantTimeEq;
-use yip_membership::Record;
+use yip_membership::{Cert, Record};
 
 pub const RENDEZVOUS_NODE_ID_CONTEXT_V2: &str = "yip-v2-rendezvous-node-id";
 pub const RENDEZVOUS_REG_AUTH_KEY_CONTEXT_V2: &str = "yip-v2-reg-auth-key";
+
+/// Transport discriminator for `RegChallenge` / `RegisterSignedV2` over UDP.
+pub const REG_TRANSPORT_UDP: u8 = 1;
+/// Transport discriminator for `RegChallenge` / `RegisterSignedV2` over TLS.
+pub const REG_TRANSPORT_TLS: u8 = 2;
+/// Domain separation prefix for `RegisterSignedV2` Ed25519 proofs.
+pub const REG_V2_SIGNING_CONTEXT: &[u8] = b"YIP-RDV-REG-V2\0";
 
 /// A rendezvous identity: `BLAKE3-KDF(RENDEZVOUS_NODE_ID_CONTEXT_V2, pubkey)[..16]`.
 /// Distinct domain from `yipd`'s `node_addr` so the two derivations never coincide.
@@ -70,6 +77,69 @@ pub fn verify_register_auth_mac(
     verify_register_mac(&key, &payload, mac)
 }
 
+/// Canonical 88-byte signing payload for `Message::RegisterSignedV2`:
+/// `b"YIP-RDV-REG-V2\0" || relay_id(32) || [transport] || nonce(16) || node_id(16) || seq.to_be_bytes()(8)`.
+pub fn reg_v2_signing_body(
+    relay_id: &[u8; 32],
+    transport: u8,
+    nonce: &[u8; 16],
+    node_id: &NodeId,
+    seq: u64,
+) -> [u8; 88] {
+    let mut out = [0u8; 88];
+    out[0..15].copy_from_slice(REG_V2_SIGNING_CONTEXT);
+    out[15..47].copy_from_slice(relay_id);
+    out[47] = transport;
+    out[48..64].copy_from_slice(nonce);
+    out[64..80].copy_from_slice(node_id);
+    out[80..88].copy_from_slice(&seq.to_be_bytes());
+    out
+}
+
+/// Sign a `Message::RegisterSignedV2` proof with the member's 32-byte Ed25519
+/// signing key seed.
+pub fn sign_reg_v2(
+    member_sign_priv: &[u8; 32],
+    relay_id: &[u8; 32],
+    transport: u8,
+    nonce: &[u8; 16],
+    node_id: &NodeId,
+    seq: u64,
+) -> [u8; 64] {
+    use ed25519_dalek::{Signer, SigningKey};
+    let sk = SigningKey::from_bytes(member_sign_priv);
+    let body = reg_v2_signing_body(relay_id, transport, nonce, node_id, seq);
+    sk.sign(&body).to_bytes()
+}
+
+/// Verify a `Message::RegisterSignedV2` Ed25519 proof against
+/// `member_sign_pubkey`.
+pub fn verify_reg_v2(
+    member_sign_pubkey: &[u8; 32],
+    relay_id: &[u8; 32],
+    transport: u8,
+    nonce: &[u8; 16],
+    node_id: &NodeId,
+    seq: u64,
+    reg_sig: &[u8; 64],
+) -> bool {
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+    let Ok(vk) = VerifyingKey::from_bytes(member_sign_pubkey) else {
+        return false;
+    };
+    let sig = Signature::from_bytes(reg_sig);
+    let body = reg_v2_signing_body(relay_id, transport, nonce, node_id, seq);
+    vk.verify(&body, &sig).is_ok()
+}
+
+/// The largest message a relay takes, obfuscated. A signed registration with
+/// an ML-KEM-1024 certificate and 8 endpoints is over 2 KiB.
+pub const MAX_MESSAGE: usize = 4096;
+
+/// The body of a `RegChallenge`: relay id, transport and nonce. The request
+/// is padded to it.
+const REG_CHALLENGE_BODY: usize = 32 + 1 + 16;
+
 /// Message-type discriminants (the only permitted `as u8` in this crate).
 #[repr(u8)]
 enum Tag {
@@ -82,6 +152,98 @@ enum Tag {
     RelayDeliver = 6,
     RegisterSigned = 7,
     RegisterAuth = 8,
+    Reflect = 9,
+    Reflected = 10,
+    NatObs = 11,
+    RegChallengeReq = 12,
+    RegChallenge = 13,
+    RegisterSignedV2 = 14,
+}
+
+/// [`Message::Reflect`] flag: answer from the server's other IP address
+/// (RFC 5780's CHANGE-REQUEST "change IP" bit, same value).
+pub const CHANGE_IP: u8 = 0x04;
+/// [`Message::Reflect`] flag: answer from the server's other port (RFC 5780's
+/// "change port" bit, same value).
+pub const CHANGE_PORT: u8 = 0x02;
+/// The encoded length of every [`Message::Reflect`]: the tag, txid and flags,
+/// zero-padded. It is longer than the longest [`Message::Reflected`]
+/// ([`REFLECTED_MAX_LEN`]), so the reply to a spoofed source is never larger
+/// than the request (no amplification).
+pub const REFLECT_LEN: usize = 64;
+/// The longest encoded [`Message::Reflected`]: tag, txid, flags, an IPv6
+/// observed address, the other port and an IPv6 other address.
+pub const REFLECTED_MAX_LEN: usize = 1 + 8 + 1 + 19 + 2 + 19;
+
+/// Most addresses one [`NatObservations`] carries.
+pub const MAX_NAT_OBS: usize = 8;
+/// Domain separation for a [`NatObservations`] signature: never a valid
+/// directory record or any other signed object.
+pub const NAT_OBS_CONTEXT: &[u8] = b"yip-nat-obs-v1";
+
+/// A member's NAT observations (#568): the public addresses its newest NAT
+/// mappings got, signed with its record-signing key. Not a directory record
+/// and never gossiped: it rides only in [`Message::NatObs`]. An empty list
+/// withdraws earlier observations. The cert is carried so a receiver can
+/// verify it without the member's record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NatObservations {
+    pub cert: Cert,
+    /// Strictly increasing per member (its registration counter).
+    pub seq: u64,
+    pub addrs: Vec<SocketAddr>,
+    pub sig: [u8; 64],
+}
+
+impl NatObservations {
+    /// The signed bytes: [`NAT_OBS_CONTEXT`], the network id, the node id,
+    /// `seq`, the address count and the addresses.
+    pub fn signing_body(cert: &Cert, seq: u64, addrs: &[SocketAddr]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64 + addrs.len() * 19);
+        out.extend_from_slice(NAT_OBS_CONTEXT);
+        out.extend_from_slice(&cert.network_id);
+        out.extend_from_slice(&node_id(&cert.member_pubkey));
+        out.extend_from_slice(&seq.to_be_bytes());
+        out.push(u8::try_from(addrs.len()).unwrap_or(u8::MAX));
+        for a in addrs {
+            put_addr(&mut out, a);
+        }
+        out
+    }
+
+    /// Sign `addrs` (at most [`MAX_NAT_OBS`] are kept) at `seq` with the
+    /// member's record-signing key.
+    pub fn sign(cert: Cert, seq: u64, addrs: &[SocketAddr], sign_priv: &[u8; 32]) -> Self {
+        let addrs: Vec<SocketAddr> = addrs.iter().copied().take(MAX_NAT_OBS).collect();
+        let body = Self::signing_body(&cert, seq, &addrs);
+        let sig = yip_membership::record::sign(&body, sign_priv);
+        Self {
+            cert,
+            seq,
+            addrs,
+            sig,
+        }
+    }
+
+    /// The member's node id (from its cert).
+    pub fn node(&self) -> NodeId {
+        node_id(&self.cert.member_pubkey)
+    }
+
+    /// Whether `sig` is the cert's record-signing key's signature over the
+    /// body. The cert itself is not checked here: against the CA by the
+    /// receiver, against the stored registration by the server.
+    pub fn sig_ok(&self) -> bool {
+        if self.addrs.len() > MAX_NAT_OBS {
+            return false;
+        }
+        let Ok(key) = ed25519_dalek::VerifyingKey::from_bytes(&self.cert.member_sign_pubkey) else {
+            return false;
+        };
+        let body = Self::signing_body(&self.cert, self.seq, &self.addrs);
+        key.verify_strict(&body, &ed25519_dalek::Signature::from_bytes(&self.sig))
+            .is_ok()
+    }
 }
 
 /// A rendezvous/relay control message. See the 2b spec for direction/semantics.
@@ -132,6 +294,56 @@ pub enum Message {
         node: NodeId,
         counter: u64,
         mac: [u8; 16],
+    },
+    /// Client -> server (#568): "what address do you see me at?". The server
+    /// answers [`Message::Reflected`] to the source address only, from its
+    /// other IP and/or port when `change` asks for it ([`CHANGE_IP`],
+    /// [`CHANGE_PORT`]) and it has one. Stateless: it never registers or
+    /// moves a registration. Always encoded as [`REFLECT_LEN`] bytes.
+    Reflect {
+        /// Echoed in the answer, so the client matches it to its test.
+        txid: [u8; 8],
+        change: u8,
+    },
+    /// Server -> client: the answer to a [`Message::Reflect`].
+    Reflected {
+        txid: [u8; 8],
+        /// The `change` bits the server applied (those it has an address for).
+        applied: u8,
+        /// The source address the server saw the `Reflect` come from.
+        observed: SocketAddr,
+        /// The server's other port (`--nat-alt-port`), if it has one.
+        other_port: Option<u16>,
+        /// The server's other IP address (`--nat-alt-ip`), if it has one.
+        other_ip: Option<IpAddr>,
+    },
+    /// A member's signed NAT observations (#568). Client -> server: `seen`
+    /// is `None`; the server keeps the latest for the sender's registration.
+    /// Server -> client: `seen` is where the server sees that member, and
+    /// the message goes to a member that looked it up, and to a member it
+    /// looked up. Members before #568 do not decode the tag and ignore it.
+    NatObs {
+        seen: Option<SocketAddr>,
+        obs: Box<NatObservations>,
+    },
+    /// Request a stateless registration challenge before sending
+    /// `RegisterSignedV2`.
+    RegChallengeReq,
+    /// Stateless registration challenge binding `(relay_id, transport,
+    /// source/connection, time_bucket)` in `nonce`.
+    RegChallenge {
+        relay_id: [u8; 32],
+        transport: u8,
+        nonce: [u8; 16],
+    },
+    /// Relay- and transport-bound signed registration (v0.3.0): carries a
+    /// member Ed25519 proof over `(relay_id, transport, nonce, node_id, seq)`.
+    RegisterSignedV2 {
+        record: Box<Record>,
+        relay_id: [u8; 32],
+        transport: u8,
+        nonce: [u8; 16],
+        reg_sig: [u8; 64],
     },
 }
 
@@ -247,7 +459,120 @@ pub fn encode(msg: &Message, out: &mut Vec<u8>) {
             out.extend_from_slice(&counter.to_be_bytes());
             out.extend_from_slice(mac);
         }
+        Message::Reflect { txid, change } => {
+            let start = out.len();
+            out.push(Tag::Reflect as u8);
+            out.extend_from_slice(txid);
+            out.push(*change);
+            out.resize(start + REFLECT_LEN, 0);
+        }
+        Message::Reflected {
+            txid,
+            applied,
+            observed,
+            other_port,
+            other_ip,
+        } => {
+            out.push(Tag::Reflected as u8);
+            out.extend_from_slice(txid);
+            out.push(*applied);
+            put_addr(out, observed);
+            out.extend_from_slice(&other_port.unwrap_or(0).to_be_bytes());
+            match other_ip {
+                Some(ip) => put_addr(out, &SocketAddr::new(*ip, 0)),
+                None => out.push(0),
+            }
+        }
+        Message::NatObs { seen, obs } => {
+            out.push(Tag::NatObs as u8);
+            match seen {
+                Some(a) => put_addr(out, a),
+                None => out.push(0),
+            }
+            let mut cert = Vec::new();
+            obs.cert.encode(&mut cert);
+            let len = u16::try_from(cert.len()).expect("cert fits in u16");
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(&cert);
+            out.extend_from_slice(&obs.seq.to_be_bytes());
+            let n = obs.addrs.len().min(MAX_NAT_OBS);
+            out.push(u8::try_from(n).unwrap_or(0));
+            for a in &obs.addrs[..n] {
+                put_addr(out, a);
+            }
+            out.extend_from_slice(&obs.sig);
+        }
+        Message::RegChallengeReq => {
+            out.push(Tag::RegChallengeReq as u8);
+            // As long as the answer, which goes to an unproven address.
+            out.resize(out.len() + REG_CHALLENGE_BODY, 0);
+        }
+        Message::RegChallenge {
+            relay_id,
+            transport,
+            nonce,
+        } => {
+            out.push(Tag::RegChallenge as u8);
+            out.extend_from_slice(relay_id);
+            out.push(*transport);
+            out.extend_from_slice(nonce);
+        }
+        Message::RegisterSignedV2 {
+            record,
+            relay_id,
+            transport,
+            nonce,
+            reg_sig,
+        } => {
+            out.push(Tag::RegisterSignedV2 as u8);
+            out.extend_from_slice(relay_id);
+            out.push(*transport);
+            out.extend_from_slice(nonce);
+            out.extend_from_slice(reg_sig);
+            put_record(out, record);
+        }
     }
+}
+
+/// The body of a [`Message::NatObs`]; every byte must be used.
+fn decode_nat_obs(buf: &[u8]) -> Option<Message> {
+    let (seen, mut pos) = match buf.first()? {
+        0 => (None, 1),
+        _ => {
+            let (a, used) = take_addr(buf)?;
+            (Some(a), used)
+        }
+    };
+    let cert_len = usize::from(u16::from_be_bytes(buf.get(pos..pos + 2)?.try_into().ok()?));
+    pos += 2;
+    let cert = Cert::decode(buf.get(pos..pos + cert_len)?)?;
+    pos += cert_len;
+    let seq = u64::from_be_bytes(buf.get(pos..pos + 8)?.try_into().ok()?);
+    pos += 8;
+    let n = usize::from(*buf.get(pos)?);
+    pos += 1;
+    if n > MAX_NAT_OBS {
+        return None;
+    }
+    let mut addrs = Vec::with_capacity(n);
+    for _ in 0..n {
+        let (a, used) = take_addr(buf.get(pos..)?)?;
+        addrs.push(a);
+        pos += used;
+    }
+    let sig: [u8; 64] = buf.get(pos..pos + 64)?.try_into().ok()?;
+    if pos + 64 != buf.len() {
+        return None;
+    }
+    Some(Message::NatObs {
+        seen,
+        obs: Box::new(NatObservations {
+            cert,
+            seq,
+            addrs,
+            sig,
+        }),
+    })
 }
 
 /// Parse one datagram into a `Message`, or `None` if malformed/truncated.
@@ -320,6 +645,75 @@ pub fn decode(buf: &[u8]) -> Option<Message> {
             let counter = u64::from_be_bytes(rest.get(16..24)?.try_into().ok()?);
             let mac: [u8; 16] = rest.get(24..40)?.try_into().ok()?;
             Some(Message::RegisterAuth { node, counter, mac })
+        }
+        t if t == Tag::Reflect as u8 => {
+            // Shorter than REFLECT_LEN: could be answered with more bytes
+            // than it carried, so it is not a Reflect.
+            if buf.len() < REFLECT_LEN {
+                return None;
+            }
+            let txid: [u8; 8] = rest.get(..8)?.try_into().ok()?;
+            Some(Message::Reflect {
+                txid,
+                change: *rest.get(8)?,
+            })
+        }
+        t if t == Tag::Reflected as u8 => {
+            let txid: [u8; 8] = rest.get(..8)?.try_into().ok()?;
+            let applied = *rest.get(8)?;
+            let (observed, used) = take_addr(rest.get(9..)?)?;
+            let after = rest.get(9 + used..)?;
+            let port = u16::from_be_bytes(after.get(..2)?.try_into().ok()?);
+            let other_ip = match after.get(2)? {
+                0 => None,
+                _ => Some(take_addr(after.get(2..)?)?.0.ip()),
+            };
+            Some(Message::Reflected {
+                txid,
+                applied,
+                observed,
+                other_port: (port != 0).then_some(port),
+                other_ip,
+            })
+        }
+        t if t == Tag::NatObs as u8 => decode_nat_obs(rest),
+        t if t == Tag::RegChallengeReq as u8 => {
+            if rest.len() != REG_CHALLENGE_BODY {
+                return None;
+            }
+            Some(Message::RegChallengeReq)
+        }
+        t if t == Tag::RegChallenge as u8 => {
+            if rest.len() != REG_CHALLENGE_BODY {
+                return None;
+            }
+            let relay_id: [u8; 32] = rest.get(0..32)?.try_into().ok()?;
+            let transport = *rest.get(32)?;
+            let nonce: [u8; 16] = rest.get(33..49)?.try_into().ok()?;
+            Some(Message::RegChallenge {
+                relay_id,
+                transport,
+                nonce,
+            })
+        }
+        t if t == Tag::RegisterSignedV2 as u8 => {
+            let relay_id: [u8; 32] = rest.get(0..32)?.try_into().ok()?;
+            let transport = *rest.get(32)?;
+            let nonce: [u8; 16] = rest.get(33..49)?.try_into().ok()?;
+            let reg_sig: [u8; 64] = rest.get(49..113)?.try_into().ok()?;
+            let rec_slice = rest.get(113..)?;
+            let rec_len = usize::from(u16::from_be_bytes(rec_slice.get(..2)?.try_into().ok()?));
+            if rec_slice.len() != 2 + rec_len {
+                return None;
+            }
+            let record = Record::decode(rec_slice.get(2..2 + rec_len)?)?;
+            Some(Message::RegisterSignedV2 {
+                record: Box::new(record),
+                relay_id,
+                transport,
+                nonce,
+                reg_sig,
+            })
         }
         _ => None,
     }
@@ -404,6 +798,19 @@ mod tests {
             counter: 42,
             mac: [0xaa; 16],
         });
+        roundtrip(Message::RegChallengeReq);
+        roundtrip(Message::RegChallenge {
+            relay_id: [0x11; 32],
+            transport: REG_TRANSPORT_UDP,
+            nonce: [0x22; 16],
+        });
+        roundtrip(Message::RegisterSignedV2 {
+            record: Box::new(sample_record()),
+            relay_id: [0x33; 32],
+            transport: REG_TRANSPORT_TLS,
+            nonce: [0x44; 16],
+            reg_sig: [0x55; 64],
+        });
     }
 
     #[test]
@@ -487,6 +894,7 @@ mod tests {
             cert,
             endpoints: vec![addr("192.0.2.1:8080")],
             seq: 1,
+            tags: Vec::new(),
             sig: [0u8; 64],
         };
         let body = record_signing_body(&record);
@@ -495,6 +903,103 @@ mod tests {
             member_sign_key.to_bytes().as_ref().try_into().unwrap(),
         );
         record
+    }
+
+    /// A member's signed NAT observations, and its record-signing key.
+    fn sample_nat_obs(addrs: &[SocketAddr]) -> (NatObservations, [u8; 32]) {
+        use ed25519_dalek::SigningKey;
+        use getrandom::SysRng;
+        use rand_core::UnwrapErr;
+        let key = SigningKey::generate(&mut UnwrapErr(SysRng));
+        let mut cert = sample_record().cert;
+        cert.member_sign_pubkey = key.verifying_key().to_bytes();
+        let priv_ = key.to_bytes();
+        (NatObservations::sign(cert, 9, addrs, &priv_), priv_)
+    }
+
+    #[test]
+    fn nat_observations_roundtrip_and_verify() {
+        let addrs = [addr("198.51.100.7:20002"), addr("[2001:db8::7]:20003")];
+        let (obs, _) = sample_nat_obs(&addrs);
+        assert!(obs.sig_ok());
+        assert_eq!(obs.node(), node_id(&obs.cert.member_pubkey));
+        roundtrip(Message::NatObs {
+            seen: None,
+            obs: Box::new(obs.clone()),
+        });
+        roundtrip(Message::NatObs {
+            seen: Some(addr("198.51.100.7:20000")),
+            obs: Box::new(obs.clone()),
+        });
+        // Withdrawal: no addresses.
+        let (empty, _) = sample_nat_obs(&[]);
+        assert!(empty.sig_ok());
+        roundtrip(Message::NatObs {
+            seen: None,
+            obs: Box::new(empty),
+        });
+
+        // Any change to the signed fields breaks the signature.
+        let mut moved = obs.clone();
+        moved.addrs[0] = addr("198.51.100.7:20009");
+        assert!(!moved.sig_ok());
+        let mut older = obs.clone();
+        older.seq -= 1;
+        assert!(!older.sig_ok());
+    }
+
+    #[test]
+    fn nat_observations_are_not_a_record_signature() {
+        // The same key signing the same addresses as a record gives another
+        // signature: neither can be passed off as the other.
+        let addrs = [addr("198.51.100.7:20002")];
+        let (obs, priv_) = sample_nat_obs(&addrs);
+        let rec = Record {
+            node_id: obs.node(),
+            cert: obs.cert.clone(),
+            endpoints: addrs.to_vec(),
+            seq: obs.seq,
+            tags: Vec::new(),
+            sig: [0u8; 64],
+        };
+        let rec_sig = yip_membership::record::sign(
+            &yip_membership::record::record_signing_body(&rec),
+            &priv_,
+        );
+        assert_ne!(rec_sig, obs.sig);
+        assert!(
+            NatObservations::signing_body(&obs.cert, obs.seq, &obs.addrs)
+                .starts_with(NAT_OBS_CONTEXT)
+        );
+    }
+
+    #[test]
+    fn nat_observations_refuse_trailing_bytes_and_too_many_addresses() {
+        let (obs, _) = sample_nat_obs(&[addr("198.51.100.7:20002")]);
+        let mut buf = Vec::new();
+        encode(
+            &Message::NatObs {
+                seen: None,
+                obs: Box::new(obs),
+            },
+            &mut buf,
+        );
+        let mut long = buf.clone();
+        long.push(0);
+        assert_eq!(decode(&long), None);
+        assert_eq!(decode(&buf[..buf.len() - 1]), None);
+
+        let many: Vec<SocketAddr> = (0..=MAX_NAT_OBS as u16)
+            .map(|i| SocketAddr::from(([198, 51, 100, 7], 20_000 + i)))
+            .collect();
+        let (mut obs, _) = sample_nat_obs(&many);
+        assert_eq!(
+            obs.addrs.len(),
+            MAX_NAT_OBS,
+            "signing keeps the first eight"
+        );
+        obs.addrs = many;
+        assert!(!obs.sig_ok());
     }
 
     #[test]
@@ -659,9 +1164,164 @@ mod tests {
     }
 
     #[test]
+    fn reflect_roundtrips_at_its_fixed_length() {
+        let msg = Message::Reflect {
+            txid: [7u8; 8],
+            change: CHANGE_IP | CHANGE_PORT,
+        };
+        let mut buf = Vec::new();
+        encode(&msg, &mut buf);
+        assert_eq!(buf.len(), REFLECT_LEN);
+        assert_eq!(decode(&buf), Some(msg));
+    }
+
+    /// A Reflect shorter than REFLECT_LEN would let a spoofed source get a
+    /// reply larger than what was sent: refused.
+    #[test]
+    fn a_short_reflect_is_refused() {
+        let mut buf = Vec::new();
+        encode(
+            &Message::Reflect {
+                txid: [1u8; 8],
+                change: 0,
+            },
+            &mut buf,
+        );
+        buf.truncate(REFLECT_LEN - 1);
+        assert_eq!(decode(&buf), None);
+        assert_eq!(decode(&buf[..10]), None);
+    }
+
+    #[test]
+    fn reflected_roundtrips_and_never_exceeds_a_reflect() {
+        let v6: SocketAddr = "[2001:db8::7]:40000".parse().unwrap();
+        let v4: SocketAddr = "198.51.100.11:443".parse().unwrap();
+        for msg in [
+            Message::Reflected {
+                txid: [9u8; 8],
+                applied: CHANGE_PORT,
+                observed: v4,
+                other_port: Some(3479),
+                other_ip: Some("198.51.100.2".parse().unwrap()),
+            },
+            Message::Reflected {
+                txid: [9u8; 8],
+                applied: 0,
+                observed: v4,
+                other_port: None,
+                other_ip: None,
+            },
+            Message::Reflected {
+                txid: [3u8; 8],
+                applied: CHANGE_IP | CHANGE_PORT,
+                observed: v6,
+                other_port: Some(1),
+                other_ip: Some("2001:db8::2".parse().unwrap()),
+            },
+        ] {
+            let mut buf = Vec::new();
+            encode(&msg, &mut buf);
+            assert!(buf.len() <= REFLECTED_MAX_LEN, "{} bytes", buf.len());
+            assert_eq!(decode(&buf), Some(msg));
+        }
+        const { assert!(REFLECTED_MAX_LEN < REFLECT_LEN) };
+    }
+
+    #[test]
+    fn reflected_truncations_are_refused() {
+        let mut buf = Vec::new();
+        encode(
+            &Message::Reflected {
+                txid: [9u8; 8],
+                applied: 0,
+                observed: "198.51.100.11:443".parse().unwrap(),
+                other_port: Some(3479),
+                other_ip: Some("198.51.100.2".parse().unwrap()),
+            },
+            &mut buf,
+        );
+        for cut in 1..buf.len() {
+            assert_eq!(decode(&buf[..cut]), None, "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn a_v2_registration_signs_every_field_in_order() {
+        let body = reg_v2_signing_body(&[1; 32], 2, &[3; 16], &[4; 16], 0x0506_0708_090a_0b0c);
+        let mut want = b"YIP-RDV-REG-V2\0".to_vec();
+        want.extend([1; 32]);
+        want.push(2);
+        want.extend([3; 16]);
+        want.extend([4; 16]);
+        want.extend([5, 6, 7, 8, 9, 10, 11, 12]);
+        assert_eq!(body.as_slice(), want);
+    }
+
+    #[test]
     fn decode_unknown_tag_returns_none() {
         let mut buf = vec![99u8];
         buf.extend_from_slice(&[0u8; 40]);
         assert_eq!(decode(&buf), None);
+
+        // A valid NatObs body under an unknown tag must still be rejected.
+        let max_addrs: Vec<SocketAddr> = (0..MAX_NAT_OBS)
+            .map(|i| SocketAddr::from(([198, 51, 100, 1], 20_000 + i as u16)))
+            .collect();
+        let (obs, _) = sample_nat_obs(&max_addrs);
+        assert!(obs.sig_ok(), "exactly MAX_NAT_OBS addrs must verify");
+        let mut encoded = Vec::new();
+        encode(
+            &Message::NatObs {
+                seen: None,
+                obs: Box::new(obs),
+            },
+            &mut encoded,
+        );
+        assert!(decode(&encoded).is_some(), "exactly MAX_NAT_OBS decodes");
+        let mut bad_tag = encoded;
+        bad_tag[0] = 99;
+        assert_eq!(decode(&bad_tag), None, "unknown tag with NatObs body");
+
+        // So must a valid registration's.
+        let mut encoded = Vec::new();
+        encode(
+            &Message::RegisterSignedV2 {
+                record: Box::new(sample_record()),
+                relay_id: [0x33; 32],
+                transport: REG_TRANSPORT_TLS,
+                nonce: [0x44; 16],
+                reg_sig: [0x55; 64],
+            },
+            &mut encoded,
+        );
+        assert!(decode(&encoded).is_some());
+        encoded[0] = 99;
+        assert_eq!(decode(&encoded), None, "unknown tag with a registration");
+
+        // MAX_NAT_OBS + 1 addrs must be rejected by both sig_ok and decode.
+        let (mut over_obs, priv_) = sample_nat_obs(&max_addrs);
+        over_obs
+            .addrs
+            .push(SocketAddr::from(([198, 51, 100, 1], 21_000)));
+        over_obs.sig = yip_membership::record::sign(
+            &NatObservations::signing_body(&over_obs.cert, over_obs.seq, &over_obs.addrs),
+            &priv_,
+        );
+        assert!(!over_obs.sig_ok(), "over MAX_NAT_OBS must fail sig_ok");
+        // Wire payload declaring n = MAX_NAT_OBS + 1 must not decode.
+        let mut over_buf = Vec::new();
+        let mut cert_bytes = Vec::new();
+        over_obs.cert.encode(&mut cert_bytes);
+        over_buf.push(Tag::NatObs as u8);
+        over_buf.push(0); // seen = None
+        over_buf.extend_from_slice(&(cert_bytes.len() as u16).to_be_bytes());
+        over_buf.extend_from_slice(&cert_bytes);
+        over_buf.extend_from_slice(&over_obs.seq.to_be_bytes());
+        over_buf.push((MAX_NAT_OBS + 1) as u8);
+        for a in &over_obs.addrs {
+            put_addr(&mut over_buf, a);
+        }
+        over_buf.extend_from_slice(&over_obs.sig);
+        assert_eq!(decode(&over_buf), None, "over MAX_NAT_OBS must not decode");
     }
 }

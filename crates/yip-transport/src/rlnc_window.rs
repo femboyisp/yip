@@ -142,7 +142,7 @@ impl RepairHeader {
     pub fn new(newest: u64, mask: u32, stride: u64, seed: u16) -> Option<Self> {
         if !(1..=MAX_STRIDE).contains(&stride)
             || mask & !MASK_BITS != 0
-            || mask.count_ones() as usize >= MAX_WINDOW
+            || usize::try_from(mask.count_ones()).ok()? >= MAX_WINDOW
             || seed & !SEED_MASK != 0
         {
             return None;
@@ -182,7 +182,7 @@ impl RepairHeader {
     /// How many members the repair covers (1..=[`MAX_WINDOW`]).
     #[must_use]
     pub fn len(&self) -> usize {
-        self.mask.count_ones() as usize + 1
+        usize::try_from(self.mask.count_ones()).expect("mask has at most 24 bits") + 1
     }
 
     /// Always false: a repair covers at least its newest member.
@@ -212,8 +212,9 @@ impl RepairHeader {
     /// them differently.
     #[must_use]
     pub fn coefficients(&self) -> [u8; MAX_WINDOW] {
-        let mut s = (self.newest as u32)
-            ^ ((self.newest >> 32) as u32).rotate_left(16)
+        let [a, b, c, d, e, f, g, h] = self.newest.to_le_bytes();
+        let mut s = u32::from_le_bytes([a, b, c, d])
+            ^ u32::from_le_bytes([e, f, g, h]).rotate_left(16)
             ^ self.mask.rotate_left(7)
             ^ (u32::from(self.seed) << 20)
             ^ (u32::from(self.stride) << 27)
@@ -221,7 +222,7 @@ impl RepairHeader {
         let mut c = [0u8; MAX_WINDOW];
         for coeff in c.iter_mut().take(self.len()) {
             // 1..=255: never zero.
-            *coeff = (splitmix32(&mut s) % 255) as u8 + 1;
+            *coeff = u8::try_from(splitmix32(&mut s) % 255).expect("remainder fits u8") + 1;
         }
         c
     }
@@ -383,8 +384,14 @@ pub struct WindowDecoder {
 impl WindowDecoder {
     /// An empty decoder.
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+    pub const fn new() -> Self {
+        Self {
+            cols: [None; MAX_UNKNOWNS],
+            rows: Vec::new(),
+            recovered: VecDeque::new(),
+            recovered_total: 0,
+            dropped_total: 0,
+        }
     }
 
     /// Members solved since this decoder started, before the caller opens
@@ -433,7 +440,6 @@ impl WindowDecoder {
             return RepairOutcome::Malformed;
         }
         self.expire(now_ms);
-        self.free_unused_columns();
         let mut counters = [0u64; MAX_WINDOW];
         let n = header.members(&mut counters);
         let coeffs = header.coefficients();
@@ -535,7 +541,8 @@ impl WindowDecoder {
             .expect("keep is at most MAX_WINDOW < MAX_UNKNOWNS columns");
         let before = self.rows.len();
         self.rows.retain(|r| r.coeffs[col] == 0);
-        self.dropped_total += (before - self.rows.len()) as u64;
+        self.dropped_total +=
+            u64::try_from(before - self.rows.len()).expect("bounded by MAX_UNKNOWNS");
         // Columns this drop left unused stay taken until the next repair:
         // freeing them now could free one just given to this row.
         self.cols[col] = Some(counter);
@@ -595,13 +602,16 @@ impl WindowDecoder {
         solved
     }
 
-    /// Drop equations older than [`ROW_TTL_MS`].
-    fn expire(&mut self, now_ms: u64) {
+    /// Drop equations older than [`ROW_TTL_MS`], including during periods
+    /// without incoming repairs. Release their unused columns immediately.
+    pub fn expire(&mut self, now_ms: u64) {
         let before = self.rows.len();
         self.rows
             .retain(|r| now_ms.saturating_sub(r.born_ms) <= ROW_TTL_MS);
         if self.rows.len() != before {
-            self.dropped_total += (before - self.rows.len()) as u64;
+            self.free_unused_columns();
+            self.dropped_total +=
+                u64::try_from(before - self.rows.len()).expect("bounded by MAX_UNKNOWNS");
         }
     }
 
@@ -621,7 +631,11 @@ mod tests {
 
     fn ct(counter: u64, len: usize) -> Vec<u8> {
         (0..len)
-            .map(|i| (counter as u8).wrapping_mul(31) ^ (i as u8).wrapping_mul(7) ^ 0x5a)
+            .map(|i| {
+                counter.to_le_bytes()[0].wrapping_mul(31)
+                    ^ i.to_le_bytes()[0].wrapping_mul(7)
+                    ^ 0x5a
+            })
             .collect()
     }
 
@@ -662,7 +676,13 @@ mod tests {
     #[test]
     fn coefficients_are_never_zero() {
         for newest in 0..2_000u64 {
-            let h = RepairHeader::new(newest + 100, 0x7fff, 1, (newest & 0xfff) as u16).unwrap();
+            let h = RepairHeader::new(
+                newest + 100,
+                0x7fff,
+                1,
+                u16::try_from(newest & 0xfff).unwrap(),
+            )
+            .unwrap();
             assert!(h.coefficients().iter().all(|&c| c != 0));
         }
     }
@@ -772,7 +792,10 @@ mod tests {
     #[test]
     fn a_late_member_completes_a_pending_equation() {
         let counters: Vec<u64> = (10..14).collect();
-        let cts: Vec<Vec<u8>> = counters.iter().map(|&c| ct(c, 300 + c as usize)).collect();
+        let cts: Vec<Vec<u8>> = counters
+            .iter()
+            .map(|&c| ct(c, 300 + usize::try_from(c).unwrap()))
+            .collect();
         let metas: Vec<[u8; 4]> = cts.iter().map(|d| source_meta(d.len(), false, 2)).collect();
         let (newest, mask, _) = plan_window(10, 1, &mut [0; MAX_WINDOW], |c| counters.contains(&c));
         let h = RepairHeader::new(newest, mask, 1, 1).unwrap();
@@ -788,7 +811,7 @@ mod tests {
         let out = d.on_repair(&h, cm, &coded, 0, |c| match c {
             11 | 12 => Member::Missing,
             _ => {
-                let i = (c - 10) as usize;
+                let i = usize::try_from(c - 10).unwrap();
                 Member::Known {
                     meta: metas[i],
                     data: &cts[i],

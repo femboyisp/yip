@@ -2,10 +2,10 @@
 //!
 //! A one-symbol object can only be protected by sending it again. Sent right
 //! behind the packet, the copy shares its fate under burst loss: a run of
-//! losses takes both. Measured locally with one copy per packet, UDP at
-//! 20 Mbit/s and 62 ms: 5% random loss left 0.21-0.30% of packets lost
-//! (about p², as it should), but 5% Gilbert-Elliott loss in runs of 4 left
-//! 3.5-4.0% (about p × 0.75, the chance the next packet is lost too). Batching
+//! losses takes both. Under random loss at rate p a packet and its copy are
+//! both lost with probability p²; under Gilbert-Elliott loss in runs of 4 the
+//! next packet is lost too three times in four, so a copy right behind its
+//! packet leaves about p × 0.75. Batching
 //! copies behind their batch (#524) spaces them only as far as the batch is
 //! long, and a slow flow sends batches of one packet.
 //!
@@ -312,6 +312,17 @@ mod tests {
         assert!(line.is_retransmit_pending(7), "one still owed");
         assert!(line.pop_due(late).expect("due").retransmit);
         assert!(!line.is_pending(7) && !line.is_retransmit_pending(7));
+    }
+
+    #[test]
+    fn retransmit_count_clears_while_a_proactive_copy_is_still_pending() {
+        let mut line = CopyLine::new();
+        line.schedule(7, 1, true, 0);
+        line.schedule(7, 1, false, 1);
+        assert!(line.is_retransmit_pending(7));
+        assert!(line.pop_due(copy_due_ms(0, 1, 1)).unwrap().retransmit);
+        assert!(line.is_pending(7));
+        assert!(!line.is_retransmit_pending(7));
     }
 
     #[test]

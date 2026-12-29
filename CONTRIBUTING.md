@@ -6,14 +6,14 @@ everything else. Be kind, be rigorous, have fun.
 
 ## Getting set up
 
-Linux, a recent stable Rust toolchain, plus a C toolchain and `cmake` (the REALITY
-TLS-mimicry crate links BoringSSL).
+Linux, a recent stable Rust toolchain, plus a C toolchain, `cmake`, `clang` and libclang (the
+REALITY TLS-mimicry crate links BoringSSL). The commit hooks also need `cargo-deny` and `cargo-shear`.
 
 ```sh
 git clone https://github.com/femboyisp/yip && cd yip
 cargo build --release --workspace
 cargo test --workspace            # unit tests
-pre-commit install                # runs fmt/clippy/tests/hygiene before each commit
+pre-commit install                # runs fmt/clippy/tests/deny/shear/hygiene before each commit
 ```
 
 ## What "passing" means
@@ -47,8 +47,15 @@ guidelines](https://github.com/mullvad/mullvadvpn-app/blob/main/CODING_GUIDELINE
 - The workspace lint set with `-D warnings`. No bare `#[allow]` — use `#[expect(reason = "…")]`.
 - No `as` casts for numeric conversion — use `From`/`TryFrom`. (The one exception is the
   enum-discriminant idiom `PacketType::X as u8` for wire serialization.)
-- `#![forbid(unsafe_code)]` on every crate except `yip-io` (the packet-I/O layer). Any `unsafe`
-  there carries a `// SAFETY:` comment.
+- `#![forbid(unsafe_code)]` on every crate except `yip-io` (the packet-I/O layer), `yip-device`
+  (TUN ioctls), `yip-verify` (test harness), `yip-ca` and `yip-transport`. `yip-ca`'s
+  library is `#![deny(unsafe_code)]` and only `locked_mem` (the locked memory for its secret
+  keys) allows it; its binary is `#![forbid(unsafe_code)]`. `yip-transport` is
+  `#![deny(unsafe_code)]`, and only its `rs_simd` module (the SIMD GF(256) kernels and their
+  dispatch) may allow it; `tests/unsafe_confinement_test.rs` fails on `unsafe` anywhere else in
+  the crate's `src/`, and on `#[path]` or `include!` anywhere in it. Any `unsafe` carries a
+  `// SAFETY:` comment, does one unsafe operation per block, and inside an `unsafe fn` still
+  needs its own block.
 - Pinned dependency versions; `cargo-deny` and `cargo-shear` run in CI.
 - Prefer small, focused files and functions. When a file grows unwieldy, splitting it is fair
   game.
@@ -72,11 +79,26 @@ guidelines](https://github.com/mullvad/mullvadvpn-app/blob/main/CODING_GUIDELINE
 - Integration ("money") tests should carry a *positive* witness of the property under test,
   not just "nothing crashed."
 
+## Docs and generated files
+
+Some files are written by a script and checked in CI. Change their source, run the script, and
+commit both:
+
+| File | Script |
+|---|---|
+| Command reference in `docs/02-configuration.md` | `python3 scripts/generate-cli-reference.py` (after `cargo build --workspace`) |
+| Benchmark charts, `assets/bench-*.svg` | `python3 crates/yip-bench/generate-graphs.py` |
+| `assets/wire-format.svg` | `python3 crates/yip-bench/generate-wire-format.py` |
+
+- `python3 scripts/check-md-links.py` checks every relative link and anchor.
+- `cargo test -p yipd --test config_files_test` parses every `yipd` config in the docs.
+- A benchmark number needs its raw output committed under `crates/yip-bench/`.
+
 ## Pull requests
 
 - Branch off `main`; keep PRs focused. A short description of *what* and *why* beats a long one.
 - Reference the issue you're closing. If you found a new problem, file an issue too.
-- CI must be green (fmt, clippy, tests, coverage, mutation, the nDPI DPI-undetectability gate,
+- CI must be green (fmt, clippy, tests, coverage, mutation, the DPI-undetectability gate with its five engines,
   and the netns integration suite). Flaky-under-load netns tests are handled explicitly —
   don't paper over a real failure as flakiness.
 - Security-relevant changes: see [`SECURITY.md`](SECURITY.md) before disclosing anything.

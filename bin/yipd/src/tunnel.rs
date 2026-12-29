@@ -39,7 +39,6 @@ use std::process::Command;
 use yip_device::{DeviceKind, TunTap};
 use yip_io::set_socket_buffers;
 
-use crate::addr::MESH_PREFIX_LEN;
 use crate::config::{Config, PipelineMode};
 use crate::mode::TunnelMode;
 use crate::peer_manager::PeerManager;
@@ -52,13 +51,11 @@ pub(crate) const DEFAULT_TUN_MTU: u32 = 1400;
 /// Exact fixed raw-UDP wire overhead for a single-symbol (`K = 1`) data packet:
 /// 1 B PacketType + 15 B yip-wire header + 8 B wire_counter + 4 B object_size
 /// + 16 B ChaCha20-Poly1305 tag + 8 B SipHash-1-3 wire tag = 52 B UDP payload overhead.
-#[cfg(test)]
 pub(crate) const RAW_UDP_PAYLOAD_OVERHEAD: usize = 52;
-/// Exact fixed outer IPv4 + UDP + yip raw wire overhead (`20 + 8 + 52 = 80 B`).
-#[cfg(test)]
+/// Exact fixed outer IPv4 + UDP + yip raw wire overhead (`20 + 8 + 52 = 80 B`):
+/// a direct route's `margin` (#558).
 pub(crate) const IPV4_WIRE_OVERHEAD: usize = 20 + 8 + RAW_UDP_PAYLOAD_OVERHEAD;
 /// Exact fixed outer IPv6 + UDP + yip raw wire overhead (`40 + 8 + 52 = 100 B`).
-#[cfg(test)]
 pub(crate) const IPV6_WIRE_OVERHEAD: usize = 40 + 8 + RAW_UDP_PAYLOAD_OVERHEAD;
 
 /// Why `pipeline = on` (or `auto`) keeps a raw-UDP, single-shard daemon on
@@ -96,6 +93,19 @@ fn note_pipeline_unsupported(config: &Config, reason: &str, fallback: &str) {
     if config.pipeline == PipelineMode::On {
         eprintln!("yipd: note: pipeline: not supported with {reason}, using {fallback}");
     }
+}
+
+/// Whether the TUN device is opened with `IFF_VNET_HDR` (kernel GSO/GRO):
+/// only for the poll driver, as the uring driver and the QUIC pump have no
+/// `virtio_net_hdr` framing.
+fn wants_vnet_hdr(use_uring: bool, transport: crate::config::TransportMode) -> bool {
+    !use_uring && transport != crate::config::TransportMode::Quic
+}
+
+/// Whether the io_uring driver runs: asked for (`driver=uring` or
+/// `YIP_USE_URING`) and available on this kernel. Otherwise the poll driver.
+fn uses_uring(asked: bool, available: bool) -> bool {
+    asked && available
 }
 
 fn should_use_sharded(config: &Config, is_relay_tls_or_reality: bool) -> bool {
@@ -138,11 +148,79 @@ pub(crate) struct RelayAddrs {
     pub secondary: Option<std::net::SocketAddr>,
 }
 
-/// [`resolve_relays_with`] over the system resolver (its first address).
+/// The host of a configured relay, a name or an address.
+fn relay_host(r: &crate::config::Rendezvous) -> String {
+    use crate::config::Rendezvous;
+    match r {
+        Rendezvous::Udp(addr) => addr.ip().to_string(),
+        Rendezvous::HostUdp { host, .. }
+        | Rendezvous::Tls { host, .. }
+        | Rendezvous::Reality { host, .. } => host.clone(),
+    }
+}
+
+/// Where the `known` address cache is persisted (#573): beside
+/// `control_state=` when configured, else `/run/yipd/known-<dev>.json` when
+/// `require_exit=true` so static hostname relays survive `SIGKILL`.
+pub(crate) fn known_addrs_path(config: &Config) -> Option<std::path::PathBuf> {
+    if let Some(state) = &config.control_state {
+        return Some(crate::ctrl_state::addrs_path(state));
+    }
+    if config.require_exit {
+        let dev: String = config
+            .device
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        return Some(std::path::PathBuf::from(format!(
+            "/run/yipd/known-{dev}.json"
+        )));
+    }
+    None
+}
+
+/// [`resolve_relays_with`] over the system resolver (its first address), or
+/// what an earlier run knew: after a crash the resolver may be out of reach
+/// until the tunnel is up again (#573).
 pub(crate) fn resolve_relays(config: &Config) -> io::Result<RelayAddrs> {
-    resolve_relays_with(config, &|host: &str, port: u16| {
-        Ok((host, port).to_socket_addrs()?.next())
+    if let Some(path) = known_addrs_path(config) {
+        crate::known::open(path);
+    }
+    for r in config.rendezvous.iter().chain(&config.rendezvous_secondary) {
+        crate::known::need(crate::known::Role::Relay, &relay_host(r));
+    }
+    let look_up = || {
+        resolve_relays_with(config, &|host: &str, port: u16| {
+            let found = (host, port).to_socket_addrs().map(Iterator::collect);
+            let addrs = crate::known::or_last_known(host, port, found)?;
+            Ok(addrs.into_iter().next())
+        })
+    };
+    // A yipd that was killed with an exit up, or with `require_exit`, can have
+    // left the host unable to look anything up. Not done before a lookup has
+    // failed: until then, what is left keeps blocking.
+    again_if_cleared(look_up, || {
+        let mut ip = crate::ctrl_routes::IpCommand::default();
+        let done = crate::ctrl_routes::take_out_leftover(&mut ip, &config.device);
+        if let Ok(true) = done {
+            eprintln!("yipd: took out what an earlier yipd left of an exit, to look up the relays");
+        }
+        done.unwrap_or(false)
     })
+}
+
+/// `look_up`, and once more if it failed and `clear` found something in its way.
+fn again_if_cleared<T>(
+    look_up: impl Fn() -> io::Result<T>,
+    clear: impl FnOnce() -> bool,
+) -> io::Result<T> {
+    look_up().or_else(|e| if clear() { look_up() } else { Err(e) })
 }
 
 /// Resolve `config`'s relays, each `host:port` once with `resolve` (`None`:
@@ -211,15 +289,57 @@ pub(crate) fn secondary_relay(
     ))
 }
 
+/// What in `config` keeps peers from reaching this node, for the log at start.
+fn start_notes(config: &Config) -> Vec<String> {
+    let mut notes = Vec::new();
+    if let Some(cert_key) = config.cert.as_ref().and_then(|c| c.pq_encaps_key()) {
+        if cert_key != config.local_pq_keypair(config.kem).0.as_bytes() {
+            notes.push(
+                "the ML-KEM key in this node's certificate is not the one it runs with \
+                 (local_pq_seed= and kem=): peers cannot start a session with it. Enrol again \
+                 for a certificate with the new key, or restore the earlier local_pq_seed= \
+                 (none, if there was none)"
+                    .into(),
+            );
+        }
+    }
+    if let Some((ip, _)) = config.node_ipv4 {
+        if config.device_kind == TunnelMode::L3Tun && ip.is_link_local() {
+            notes.push(format!(
+                "ipv4={ip} is a link-local address: peers drop packets from it. Use a private \
+                 or 100.64.0.0/10 address"
+            ));
+        }
+    }
+    notes
+}
+
 /// Run the tunnel event loop over `config`'s TUN/TAP device and selected
 /// I/O driver, handshaking lazily in-loop as [`PeerManager`] needs to.
 ///
-/// Only returns on a fatal I/O error.
+/// Returns on a fatal I/O error, or with `Ok(())` once the event loop has
+/// stopped on SIGTERM or SIGINT. The handler is installed below for every
+/// loop (sharded, epoll, io_uring, pipeline, TLS, QUIC and relay), so each
+/// returns and what this process changed on the host is undone; with
+/// `driver=xdp` that includes detaching the XDP program.
 pub fn run(mut config: Config) -> io::Result<()> {
     // Every session from here on offers RLNC to its peer, or does not (#570).
     crate::dataplane::set_rlnc_offered(config.offers_rlnc());
     if config.offers_rlnc() {
-        eprintln!("yipd: note: fec_codec=rlnc: offering RLNC repairs; used with each peer that offers them too");
+        eprintln!("yipd: offering RLNC repairs to peers with fec_codec=rlnc");
+    }
+    if config.local_pq_seed.is_none() {
+        eprintln!(
+            "yipd: warning: local_pq_seed is not set; deriving ML-KEM static key from \
+             local_private, as 0.2.x did. Generate an independent seed with \
+             `yipd --genkey --kem {}`, add its local_pq_seed= line to your config (keep \
+             local_private and local_public), and give its pq_public= to the peers \
+             (pq_public_key=) or into a new certificate.",
+            config.kem.as_str()
+        );
+    }
+    for note in start_notes(&config) {
+        eprintln!("yipd: warning: {note}");
     }
     // Regime B single-peer multi-core throughput scaling & AF_XDP kernel bypass:
     // When shards > 1 or AF_XDP kernel bypass is enabled on raw UDP (without TLS/REALITY relay-dial),
@@ -247,6 +367,11 @@ pub fn run(mut config: Config) -> io::Result<()> {
             io::ErrorKind::InvalidInput,
             "AF_XDP currently only supports raw UDP transport without TLS/REALITY relay-dial",
         ));
+    }
+    // From here on the first SIGTERM or SIGINT makes the event loop return, so
+    // that what this process changed on the host is undone.
+    if let Err(e) = yip_io::signal::install() {
+        eprintln!("yipd: warning: cannot handle SIGTERM and SIGINT: {e}");
     }
     if should_use_sharded(&config, is_relay_tls_or_reality) {
         let shards = config.shards.max(1);
@@ -342,6 +467,16 @@ pub fn run(mut config: Config) -> io::Result<()> {
     // `listen_addr`, and self-cert addresses advertise the actual bound port.
     // TLS-only and TLS/REALITY relay-dial paths never bind UDP (3d, I1).
     let configured_listen = config.listen;
+    let tls_peers: Vec<([u8; 32], std::net::SocketAddr)> =
+        if config.transport == crate::config::TransportMode::Tls {
+            config
+                .peers
+                .iter()
+                .filter_map(|p| p.endpoint.map(|ep| (p.public_key, ep)))
+                .collect()
+        } else {
+            Vec::new()
+        };
     let mut udp_sock = if needs_dataplane_udp(config.transport, relay_only) {
         let sock = bind_dataplane_udp(&config)?;
         config.listen = sock.local_addr()?;
@@ -349,9 +484,13 @@ pub fn run(mut config: Config) -> io::Result<()> {
     } else {
         None
     };
+    let mut tls_listener = bind_dataplane_tls(&mut config, &tls_peers)?;
     // Build the mesh membership directory (2c) with our bound address.
-    let membership = build_membership(&config);
+    let membership = build_membership(&config)?;
     let signer = membership.as_ref().map(|m| m.registration_signer());
+    // Declared first to be dropped last: `manager` restores the host's DNS
+    // while the interface that it is set on still exists.
+    let tun: TunTap;
     let mut manager = PeerManager::new(
         config.local_private,
         config.local_public,
@@ -367,8 +506,7 @@ pub fn run(mut config: Config) -> io::Result<()> {
     if let Some((id, rdv)) = secondary_relay(&config, &relay_addrs) {
         manager.add_relay(id, rdv);
     }
-    manager.set_configured_secondary(config.rendezvous_secondary.clone());
-    configure_manager(&mut manager, &config, true);
+    configure_manager(&mut manager, &config, true)?;
     // `reload` compares the configured port; status, heartbeat, self-cert
     // addresses, and the own-address check use the bound one (#467, #474).
     manager.set_listen_addr(configured_listen);
@@ -376,14 +514,7 @@ pub fn run(mut config: Config) -> io::Result<()> {
     let local_ipv4 = config
         .node_ipv4
         .or_else(|| config.cert.as_ref().and_then(|c| c.node_ipv4()));
-    let control_handle = if let Some(ref path) = config.control_socket {
-        Some(crate::control::ControlHandle::bind_configured(
-            path,
-            &config.control_roles,
-        )?)
-    } else {
-        None
-    };
+    let control_handle = crate::control::ControlHandle::open_configured(&config)?;
     manager.set_control(
         control_handle,
         config.device.clone(),
@@ -418,11 +549,12 @@ pub fn run(mut config: Config) -> io::Result<()> {
         .as_deref()
         .map(|d| d.eq_ignore_ascii_case("uring"))
         .unwrap_or(false);
-    let use_uring = (driver_is_uring || std::env::var_os("YIP_USE_URING").is_some())
-        && yip_io::uring::uring_available();
-    let want_vnet_hdr = !use_uring && config.transport != crate::config::TransportMode::Quic;
-    let tun =
-        TunTap::create(&config.device, device_kind, want_vnet_hdr).map_err(io::Error::other)?;
+    let use_uring = uses_uring(
+        driver_is_uring || std::env::var_os("YIP_USE_URING").is_some(),
+        yip_io::uring::uring_available(),
+    );
+    let want_vnet_hdr = wants_vnet_hdr(use_uring, config.transport);
+    tun = TunTap::create(&config.device, device_kind, want_vnet_hdr).map_err(io::Error::other)?;
 
     let mtu = config.mtu.unwrap_or(DEFAULT_TUN_MTU);
     if let Err(e) = tun.set_mtu(mtu) {
@@ -433,23 +565,22 @@ pub fn run(mut config: Config) -> io::Result<()> {
         manager.set_data_symbol_size(derived_symbol_size);
     }
 
-    // Assign this node's self-certifying mesh address and route the mesh
-    // prefix over the device. Best-effort: shelling out to `ip` (no unsafe,
+    // Assign this node's self-certifying mesh address, and its IPv4 one if it
+    // has one. Best-effort: shelling out to `ip` (no unsafe,
     // no netlink code in this `forbid(unsafe_code)` binary) keeps this
     // simple, and a failure here (e.g. the address already present from a
     // prior run, or `ip` unavailable in some minimal test environment) must
     // not take down the tunnel — existing single-peer netns tests assign
     // their own (plain IPv4) tunnel addresses independently of this and do
     // not depend on it succeeding.
-    assign_mesh_address_from_config(&config, local_addr);
-    let extra_v4_routes: Vec<(std::net::Ipv4Addr, u8)> = config
-        .peer_allowed_ips
-        .values()
-        .flat_map(|v| v.iter().copied())
-        .collect();
-    if local_ipv4.is_some() || !extra_v4_routes.is_empty() {
-        assign_mesh_ipv4(&config.device, local_ipv4, &extra_v4_routes);
-    }
+    assign_mesh_addresses(&config.device, local_addr, local_ipv4);
+    manager.start_route_sync(
+        &config.device,
+        exit_listen(&config),
+        should_install_mesh_prefix(&config),
+    );
+    start_dns_if_enabled(&mut manager, &config);
+    start_mdns_if_enabled(&mut manager, &config);
 
     // Set TUN non-blocking before entering the epoll loop.  run_poll also
     // calls fcntl internally (belt-and-suspenders; idempotent).
@@ -488,17 +619,13 @@ pub fn run(mut config: Config) -> io::Result<()> {
     // `tun_fd`; it never binds a data-plane UDP socket — with 3d's 443 default
     // that would needlessly fail on a co-located UDP:443 decoy (3d, I1).
     if config.transport == crate::config::TransportMode::Tls {
-        let tls_peers: Vec<([u8; 32], std::net::SocketAddr)> = config
-            .peers
-            .iter()
-            .filter_map(|p| p.endpoint.map(|ep| (p.public_key, ep)))
-            .collect();
         note_pipeline_unsupported(&config, "transport=tls", "the TLS loop");
         return crate::tls::run_tls(
             tun_fd,
             &mut manager,
             config.local_public,
             &tls_peers,
+            tls_listener.take(),
             config.listen,
             config.listen_port_auto,
             &config.tls_sni,
@@ -641,7 +768,9 @@ pub fn run(mut config: Config) -> io::Result<()> {
 /// single-shard path ([`run`]) and the sharded path
 /// (`sharding::create_peer_manager`) call this, so `advertise=` pins the
 /// published endpoints on both (#527).
-pub(crate) fn build_membership(config: &Config) -> Option<crate::membership::Membership> {
+pub(crate) fn build_membership(
+    config: &Config,
+) -> io::Result<Option<crate::membership::Membership>> {
     match (
         &config.cert,
         &config.roots,
@@ -651,20 +780,130 @@ pub(crate) fn build_membership(config: &Config) -> Option<crate::membership::Mem
         (Some(cert), Some(roots), Some(sign_priv), Some(network_id))
             if !config.ca_public.is_empty() =>
         {
-            let mut m = crate::membership::Membership::new(
+            let own_nid = yip_membership::node_id(&config.local_public);
+            let resolved_name = config
+                .resolve_local_device_name(Some(cert), &own_nid)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            let mut m = crate::membership::Membership::with_device_name(
                 config.ca_public.clone(),
                 network_id,
                 cert.clone(),
                 sign_priv,
                 roots.clone(),
                 crate::membership::own_endpoints(config.listen, cert, &config.advertise),
+                Some(resolved_name),
             );
             // `advertise=` overrides any address learned from peers (#527).
             m.set_endpoints_fixed(!config.advertise.is_empty());
-            Some(m)
+            Ok(Some(m))
         }
-        _ => None,
+        _ => Ok(None),
     }
+}
+
+/// Port of the DNS stub where 53 can't be bound and only `systemd-resolved`,
+/// which is told the port, has to find it. Not 5353 or 5355: mDNS and LLMNR.
+const UNPRIVILEGED_DNS_PORT: u16 = 5354;
+
+/// The DNS stub's address without a `dns_listen=`: port 53 of `ip`, unless
+/// this process may not bind that (it runs without CAP_NET_BIND_SERVICE) and
+/// another port does as well.
+fn default_dns_listen(ip: std::net::IpAddr, mode: crate::config::DnsMode) -> std::net::SocketAddr {
+    use crate::dns::os::{OsDnsBackend, OsDnsManager, RealOsDnsOps, DEFAULT_RESOLV_CONF_PATH};
+
+    let addr = std::net::SocketAddr::new(ip, 53);
+    let denied = matches!(std::net::UdpSocket::bind(addr),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied);
+    let path = std::path::Path::new(DEFAULT_RESOLV_CONF_PATH);
+    if denied && OsDnsManager::detect(mode, &RealOsDnsOps, path) == OsDnsBackend::SystemdResolved {
+        eprintln!(
+            "yipd: port 53 needs CAP_NET_BIND_SERVICE; the DNS stub uses port \
+             {UNPRIVILEGED_DNS_PORT} and systemd-resolved is told so"
+        );
+        return std::net::SocketAddr::new(ip, UNPRIVILEGED_DNS_PORT);
+    }
+    addr
+}
+
+/// Start the unified `yipd` DNS stub server on this manager (single-shard or
+/// shard 0) when `config.effective_dns_enabled()` is true.
+pub(crate) fn start_dns_if_enabled(manager: &mut PeerManager, config: &Config) {
+    // After a stop there is no time to change the host and change it back.
+    if !config.effective_dns_enabled() || yip_io::signal::stop_requested() {
+        return;
+    }
+    let own_overlay_ipv6 = manager.local_addr();
+    let listen_addr = config
+        .dns_listen
+        .unwrap_or_else(|| default_dns_listen(own_overlay_ipv6.into(), config.dns_mode));
+    let mesh_domain = format!("{}.{}", manager.network_name(), manager.dns_suffix());
+    let local_ipv4 = config
+        .node_ipv4
+        .or_else(|| config.cert.as_ref().and_then(|c| c.node_ipv4()));
+    let split =
+        yip_dns::split::SplitDnsTable::build(&config.split_dns, &manager.accepted_ctrl_split_dns());
+    let initial = crate::dns::DnsSnapshot {
+        names: manager.name_table(),
+        mesh_domain,
+        mesh_ipv4_cidr: local_ipv4,
+        split,
+        fallback_upstreams: Vec::new(),
+        own_overlay_ipv6,
+        allow_cidrs: config.dns_allow_cidrs.clone(),
+        listen_addr,
+    };
+    let handle = std::sync::Arc::new(crate::dns::DnsHandle::start_with_metrics(
+        initial,
+        config.dns_mode,
+        config.device.clone(),
+        Some(manager.metrics()),
+    ));
+    manager.set_dns(
+        handle,
+        config.split_dns.clone(),
+        config.dns_mode,
+        config.dns_allow_cidrs.clone(),
+        config.dns_listen,
+    );
+}
+
+/// Start the opt-in `yipd` mDNS / DNS-SD mesh reflector on this manager
+/// (single-shard or shard 0) when `config.mdns_enabled` is true, and wire its
+/// shared `PeerServiceCatalog` into Track 2's `DnsHandle` for unicast DNS-SD.
+pub(crate) fn start_mdns_if_enabled(manager: &mut PeerManager, config: &Config) {
+    if !config.mdns_enabled {
+        return;
+    }
+    let (bound_interfaces, local_host_ips) =
+        crate::mdns::discover_local_interfaces(&config.mdns_interfaces, Some(&config.device));
+    let own_node_id = yip_membership::node_id(&config.local_public);
+    let names = manager.name_table();
+    let resolved_node_name = names
+        .by_node(&own_node_id)
+        .map(|r| r.name.clone())
+        .unwrap_or_else(|| yip_membership::names::fallback_device_name(&own_node_id));
+    let local_ipv4 = config
+        .node_ipv4
+        .or_else(|| config.cert.as_ref().and_then(|c| c.node_ipv4()))
+        .map(|(ip, _)| ip);
+
+    let mdns_cfg = crate::mdns::MdnsReflectorConfig {
+        services: config.mdns_services.clone(),
+        bound_interfaces,
+        local_host_ips,
+        own_overlay_ipv6: manager.local_addr(),
+        own_overlay_ipv4: local_ipv4,
+        resolved_node_name,
+    };
+    let handle = std::sync::Arc::new(crate::mdns::MdnsHandle::start_with_metrics(
+        mdns_cfg,
+        names,
+        Some(manager.metrics()),
+    ));
+    if let Some(dns) = manager.dns_handle() {
+        dns.set_service_catalog(Some(handle.catalog()));
+    }
+    manager.set_mdns_handle(handle);
 }
 
 /// Applies every per-node setting from `config` to a `PeerManager`. Both
@@ -673,16 +912,29 @@ pub(crate) fn build_membership(config: &Config) -> Option<crate::membership::Mem
 /// one and not the other (#431: `kem=` and `threshold_ca_server` used to
 /// skip sharded nodes). `owns_membership` is true for the manager holding
 /// the membership directory (shard 0): only it renews the certificate.
-pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns_membership: bool) {
+///
+/// Fails if `device_name=` is refused: the node must not start under
+/// another name than the one its operator set.
+pub(crate) fn configure_manager(
+    manager: &mut PeerManager,
+    config: &Config,
+    owns_membership: bool,
+) -> io::Result<()> {
+    manager.set_exit_options(config.exit_local.clone(), config.require_exit);
     // Enable anti-DPI obfuscation (3a) when the network `obf_psk` is configured.
     // `None` leaves the manager on the byte-identical 2a/2b/2c plaintext path.
     manager.set_obf_psk(config.obf_psk);
-    // Sessions offer RLNC by the process-wide flag `run` sets once (#570):
-    // a reload cannot change it.
-    manager.set_configured_fec_codec(config.fec_codec);
+    // What `yipctl daita set` is checked against (#559).
+    manager.set_transport_mode(config.transport);
     // quinn sizes QUIC datagrams itself: the raw-path MTU checks (#536,
     // #538) do not apply.
     manager.set_blackhole_check(config.transport != crate::config::TransportMode::Quic);
+    // What `peers`, `routes` and `trace` show as the transport (#558).
+    manager.set_carrier(match config.transport {
+        crate::config::TransportMode::RawUdp => None,
+        crate::config::TransportMode::Quic => Some("QUIC"),
+        crate::config::TransportMode::Tls => Some("TLS"),
+    });
     // Controllers assign relays only in CA meshes (#386); a `--control`
     // node has CA keys but no roots, hence no membership.
     manager.set_ca_keys_configured(!config.ca_public.is_empty());
@@ -694,16 +946,33 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
         .node_ipv4
         .or_else(|| config.cert.as_ref().and_then(|c| c.node_ipv4()));
     manager.set_local_ipv4(local_ipv4);
-    // Opt-in idle cover traffic (3b Task 4): a no-op unless obf is also on
-    // (`PeerManager::tick_dispatch` gates cover emission on both).
+    let own_nid = yip_membership::node_id(&config.local_public);
+    let resolved_name = config
+        .resolve_local_device_name(config.cert.as_ref(), &own_nid)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    manager.set_mdns_config(
+        owns_membership && config.mdns_enabled,
+        config.mdns_rate_limit,
+    );
+    manager.set_naming_config(
+        Some(resolved_name),
+        config.network_name.clone(),
+        config.dns_suffix.clone(),
+    );
     if let Some(allow) = config.allow_plaintext_gossip {
         manager.allow_plaintext_gossip = allow;
     }
-    manager.set_cover_traffic_ms(config.cover_traffic_ms);
+    manager.set_bert_policy(config.bert);
+    manager.set_bert_bind(config.listen);
     manager.set_kem(config.kem);
+    manager.set_local_pq_seed(config.local_pq_seed.as_ref());
     manager.set_learn_address(config.learn_address);
+    manager.set_nat_port_prediction(config.nat_port_prediction);
+    // Carries the legacy `cover_traffic_ms` too (folded in at parse): idle
+    // cover traffic, a no-op unless obf is also on (`tick_dispatch`).
     manager.set_traffic_defense(config.traffic_defense.clone());
     manager.set_cert_override(config.cert_override.clone());
+    manager.set_accept_dns(config.accept_dns);
     if owns_membership {
         manager.set_threshold_ca_server(config.threshold_ca_server);
         manager.set_cert_path(config.cert_path.clone());
@@ -719,7 +988,7 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
                 config.control_accept_v4.clone(),
                 config.control_accept_v6.clone(),
             );
-            manager.set_ctrl_route_device(Some(config.device.clone()));
+            manager.set_ctrl_accept_split_dns(config.control_accept_split_dns.clone());
             let opts = crate::ctrl_client::CtrlOptions {
                 ca_file: config.control_ca.clone(),
                 insecure: config.control_insecure,
@@ -764,13 +1033,20 @@ pub(crate) fn configure_manager(manager: &mut PeerManager, config: &Config, owns
     }
     manager.set_listen_addr(config.listen);
     manager.set_config_path(config.config_path.clone());
-    if let Some(mtu) = config.mtu {
-        manager.set_mtu(mtu);
+    // A reload reports what it cannot apply against this (#567), and the
+    // manager that owns the control socket (single-shard, or shard 0)
+    // reloads on SIGHUP and tells the other shards.
+    manager.set_running_config(config);
+    if owns_membership {
+        manager.set_reload_signal(Some(&crate::peer_manager::SIGHUP));
     }
+    // The MTU the device was given, also when the config names none.
+    manager.set_mtu(config.mtu.unwrap_or(DEFAULT_TUN_MTU));
     if let Some(fec) = config.fec {
         manager.set_fec_config(fec);
     }
     manager.set_crypto_workers(config.crypto_workers);
+    Ok(())
 }
 
 /// Clamps the reactor poll timeout (in milliseconds) to the soonest scheduled micro-jitter
@@ -825,182 +1101,176 @@ fn bind_dataplane_udp(config: &Config) -> io::Result<UdpSocket> {
     Ok(sock)
 }
 
-fn mask_v6_net(addr: std::net::Ipv6Addr, prefix: u8) -> std::net::Ipv6Addr {
-    let mask = if prefix == 0 {
-        0
-    } else if prefix >= 128 {
-        u128::MAX
-    } else {
-        u128::MAX << (128 - prefix)
-    };
-    std::net::Ipv6Addr::from(u128::from(addr) & mask)
-}
-
-fn mask_v4_net(addr: std::net::Ipv4Addr, prefix: u8) -> std::net::Ipv4Addr {
-    let mask = if prefix == 0 {
-        0
-    } else if prefix >= 32 {
-        u32::MAX
-    } else {
-        u32::MAX << (32 - prefix)
-    };
-    std::net::Ipv4Addr::from(u32::from(addr) & mask)
-}
-
 pub(crate) fn should_install_mesh_prefix(config: &Config) -> bool {
     config.cert.is_some() || config.rendezvous.is_some() || config.roots.is_some()
 }
 
-pub(crate) fn assign_mesh_address_from_config(config: &Config, local_addr: std::net::Ipv6Addr) {
-    let peer_addrs: Vec<std::net::Ipv6Addr> = config
-        .peers
+/// The prefix length `ip addr add` gets for an IPv4 mesh address. The kernel
+/// routes the whole prefix to the device, which for a very short one would be
+/// a full tunnel by another way (#573): only the address itself then.
+pub(crate) fn mesh_v4_prefix(prefix: u8) -> u8 {
+    if prefix < 8 {
+        32
+    } else {
+        prefix
+    }
+}
+
+/// Pre-bind the TCP listener for `transport=tls` when this node acts as a
+/// server peer so `config.listen` and `exit_listen(&config)` observe the real
+/// bound port before route sync starts.
+pub(crate) fn bind_dataplane_tls(
+    config: &mut Config,
+    tls_peers: &[([u8; 32], std::net::SocketAddr)],
+) -> io::Result<Option<std::net::TcpListener>> {
+    if config.transport != crate::config::TransportMode::Tls || tls_peers.is_empty() {
+        return Ok(None);
+    }
+    let roles = crate::tls::assign_peer_roles(&config.local_public, tls_peers)?;
+    if !roles
         .iter()
-        .map(|p| crate::addr::node_addr(&p.public_key))
-        .collect();
-    let extra_v6_routes: Vec<(std::net::Ipv6Addr, u8)> = config
-        .peer_allowed_ips_v6
-        .values()
-        .flat_map(|v| v.iter().copied())
-        .collect();
-    assign_mesh_address(
-        &config.device,
-        local_addr,
-        &peer_addrs,
-        &extra_v6_routes,
-        should_install_mesh_prefix(config),
-    );
-}
-
-/// Best-effort: install `/128` host routes for `peer_addrs` and masked IPv6/IPv4
-/// `allowed_ips` routes on `device` from shard 0 only (used on hot-reload).
-pub(crate) fn install_peer_routes_if_shard0(
-    shard_id: usize,
-    device: &str,
-    peer_addrs: &[std::net::Ipv6Addr],
-    v6_routes: &[(std::net::Ipv6Addr, u8)],
-    v4_routes: &[(std::net::Ipv4Addr, u8)],
-) {
-    if shard_id == 0 && !device.is_empty() {
-        install_peer_routes(device, peer_addrs, v6_routes, v4_routes);
-    }
-}
-
-/// Best-effort: install `/128` host routes for `peer_addrs` and masked IPv6/IPv4
-/// `allowed_ips` routes on `device` (used both at startup and on hot-reload).
-pub(crate) fn install_peer_routes(
-    device: &str,
-    peer_addrs: &[std::net::Ipv6Addr],
-    v6_routes: &[(std::net::Ipv6Addr, u8)],
-    v4_routes: &[(std::net::Ipv4Addr, u8)],
-) {
-    for &peer_addr in peer_addrs {
-        let route_arg = format!("{peer_addr}/128");
-        match Command::new("ip")
-            .args(["-6", "route", "replace", &route_arg, "dev", device])
-            .status()
-        {
-            Ok(s) if s.success() => {}
-            Ok(s) => eprintln!("yipd: `ip -6 route replace {route_arg} dev {device}` exited {s}"),
-            Err(e) => eprintln!("yipd: could not run ip to add peer route {route_arg}: {e}"),
-        }
-    }
-    for &(net, prefix) in v6_routes {
-        let masked = mask_v6_net(net, prefix);
-        let route_arg = format!("{masked}/{prefix}");
-        match Command::new("ip")
-            .args(["-6", "route", "replace", &route_arg, "dev", device])
-            .status()
-        {
-            Ok(s) if s.success() => {}
-            Ok(s) => eprintln!("yipd: `ip -6 route replace {route_arg} dev {device}` exited {s}"),
-            Err(e) => eprintln!("yipd: could not run ip to add IPv6 route {route_arg}: {e}"),
-        }
-    }
-    for &(net, prefix) in v4_routes {
-        let masked = mask_v4_net(net, prefix);
-        let route_arg = format!("{masked}/{prefix}");
-        match Command::new("ip")
-            .args(["-4", "route", "replace", &route_arg, "dev", device])
-            .status()
-        {
-            Ok(s) if s.success() => {}
-            Ok(s) => eprintln!("yipd: `ip -4 route replace {route_arg} dev {device}` exited {s}"),
-            Err(e) => eprintln!("yipd: could not run ip to add IPv4 route {route_arg}: {e}"),
-        }
-    }
-}
-
-/// Best-effort: assign `local_addr/128` to `device` and install `/128` routes
-/// for each statically configured peer's cryptographic IPv6 address plus any
-/// static IPv6 `allowed_ips` prefixes over `device`, via the `ip` CLI.
-///
-/// Only installs a blanket `fd00::/8` route when `install_mesh_prefix` is true
-/// (dynamic mesh discovery via `cert`/`rendezvous`/`roots`), so static-peer
-/// deployments never hijack existing RFC 4193 ULA subnets on the host.
-pub(crate) fn assign_mesh_address(
-    device: &str,
-    local_addr: std::net::Ipv6Addr,
-    peer_addrs: &[std::net::Ipv6Addr],
-    v6_routes: &[(std::net::Ipv6Addr, u8)],
-    install_mesh_prefix: bool,
-) {
-    let addr_arg = format!("{local_addr}/128");
-    match Command::new("ip")
-        .args(["-6", "addr", "add", &addr_arg, "dev", device])
-        .status()
+        .any(|(_, _, role)| *role == crate::tls::Role::Server)
     {
-        Ok(s) if s.success() => {}
-        Ok(s) => eprintln!("yipd: `ip -6 addr add {addr_arg} dev {device}` exited {s}"),
-        Err(e) => eprintln!("yipd: could not run ip to assign mesh address {addr_arg}: {e}"),
+        return Ok(None);
     }
-    if install_mesh_prefix {
-        let prefix_arg = format!("fd00::/{MESH_PREFIX_LEN}");
-        match Command::new("ip")
-            .args(["-6", "route", "replace", &prefix_arg, "dev", device])
-            .status()
-        {
-            Ok(s) if s.success() => {}
-            Ok(s) => eprintln!("yipd: `ip -6 route replace {prefix_arg} dev {device}` exited {s}"),
-            Err(e) => eprintln!("yipd: could not run ip to add mesh route {prefix_arg}: {e}"),
-        }
-    }
-    install_peer_routes(device, peer_addrs, v6_routes, &[]);
+    let listener = crate::port::bind_tcp(config.listen, config.listen_port_auto)?;
+    config.listen = listener.local_addr()?;
+    Ok(Some(listener))
 }
 
-/// Best-effort: assign the node's configured/cert IPv4 address (`addr/prefix`)
-/// and any static `allowed_ips` routes over `device` via the `ip` CLI.
-pub(crate) fn assign_mesh_ipv4(
-    device: &str,
-    local_ipv4: Option<(std::net::Ipv4Addr, u8)>,
-    routes: &[(std::net::Ipv4Addr, u8)],
-) {
-    if let Some((addr, prefix)) = local_ipv4 {
-        let addr_arg = format!("{addr}/{prefix}");
-        match Command::new("ip")
-            .args(["-4", "addr", "add", &addr_arg, "dev", device])
-            .status()
-        {
-            Ok(s) if s.success() => {}
-            Ok(s) => eprintln!("yipd: `ip -4 addr add {addr_arg} dev {device}` exited {s}"),
-            Err(e) => eprintln!("yipd: could not run ip to assign mesh IPv4 {addr_arg}: {e}"),
-        }
+/// Where peers send to, for what an exit does about reverse-path checks.
+pub(crate) fn exit_listen(config: &Config) -> crate::ctrl_routes::exit::Listen {
+    crate::ctrl_routes::exit::Listen {
+        tcp: config.transport == crate::config::TransportMode::Tls,
+        port: config.listen.port(),
     }
-    for &(net, prefix) in routes {
-        let masked = mask_v4_net(net, prefix);
-        let route_arg = format!("{masked}/{prefix}");
+}
+
+/// Best-effort: assign this node's mesh addresses to `device` with `ip`. The
+/// routes are [`crate::peer_manager::PeerManager::start_route_sync`]'s.
+pub(crate) fn assign_mesh_addresses(
+    device: &str,
+    v6: std::net::Ipv6Addr,
+    v4: Option<(std::net::Ipv4Addr, u8)>,
+) {
+    let v4 = v4.map(|(ip, prefix)| {
+        let len = mesh_v4_prefix(prefix);
+        if len != prefix {
+            eprintln!(
+                "yipd: warning: mesh address {ip}/{prefix} assigned as {ip}/{len}: \
+                 a route for a /{prefix} would take much of the internet into the tunnel"
+            );
+        }
+        ("-4", format!("{ip}/{len}"))
+    });
+    for (family, addr) in [("-6", format!("{v6}/128"))].into_iter().chain(v4) {
         match Command::new("ip")
-            .args(["-4", "route", "replace", &route_arg, "dev", device])
+            .args([family, "addr", "add", &addr, "dev", device])
             .status()
         {
             Ok(s) if s.success() => {}
-            Ok(s) => eprintln!("yipd: `ip -4 route replace {route_arg} dev {device}` exited {s}"),
-            Err(e) => eprintln!("yipd: could not run ip to add IPv4 route {route_arg}: {e}"),
+            Ok(s) => eprintln!("yipd: `ip {family} addr add {addr} dev {device}` exited {s}"),
+            Err(e) => eprintln!("yipd: could not run ip to assign mesh address {addr}: {e}"),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_the_poll_driver_without_quic_asks_for_a_vnet_header() {
+        use crate::config::TransportMode::{Quic, RawUdp, Tls};
+        assert!(super::wants_vnet_hdr(false, RawUdp));
+        assert!(super::wants_vnet_hdr(false, Tls));
+        assert!(!super::wants_vnet_hdr(false, Quic));
+        assert!(!super::wants_vnet_hdr(true, RawUdp));
+        assert!(!super::wants_vnet_hdr(true, Quic));
+    }
+
+    /// The uring driver runs only when asked for and available: a kernel
+    /// with io_uring does not move a node that did not ask off the poll
+    /// driver, and one without it keeps a node that asked on poll.
+    #[test]
+    fn the_uring_driver_runs_only_when_asked_for_and_available() {
+        assert!(super::uses_uring(true, true));
+        assert!(!super::uses_uring(false, true));
+        assert!(!super::uses_uring(true, false));
+        assert!(!super::uses_uring(false, false));
+    }
+
+    #[test]
+    fn a_relay_is_known_by_its_host_alone() {
+        let obf = format!("obf_psk={}\n", "ab".repeat(32));
+        for (line, host) in [
+            ("198.51.100.1:7000", "198.51.100.1"),
+            ("relay.test:7000", "relay.test"),
+            ("tls://relay.test:443", "relay.test"),
+        ] {
+            let cfg = cfg_with(&format!("rendezvous={line}\n{obf}"));
+            assert_eq!(relay_host(cfg.rendezvous.as_ref().unwrap()), host);
+        }
+    }
+
+    /// Whichever side of a pair it would be with `transport=tls`.
+    #[test]
+    fn only_a_tls_node_binds_a_tcp_port() {
+        let mut cfg = cfg_with("");
+        for peer in [[0; 32], [0xff; 32]] {
+            let peers = [(peer, std::net::SocketAddr::from(([127, 0, 0, 1], 1)))];
+            assert!(super::bind_dataplane_tls(&mut cfg, &peers)
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn known_addresses_are_kept_beside_the_enrolment_or_by_device() {
+        let mut cfg = crate::config::Config::parse(
+            "local_private=0101010101010101010101010101010101010101010101010101010101010101\n\
+             local_public=0202020202020202020202020202020202020202020202020202020202020202\n\
+             peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
+             peer_endpoint=127.0.0.1:51820\n\
+             listen=127.0.0.1:51821\ndevice=yip0\n",
+        )
+        .expect("valid config");
+        let path = |c: &crate::config::Config| {
+            super::known_addrs_path(c).map(|p| p.to_string_lossy().into_owned())
+        };
+        assert_eq!(path(&cfg), None);
+        cfg.require_exit = true;
+        cfg.device = "a-b_c.d/0".into();
+        assert_eq!(
+            path(&cfg).as_deref(),
+            Some("/run/yipd/known-a-b_c_d_0.json")
+        );
+        cfg.control_state = Some("/var/lib/yip/n.ctrl".into());
+        assert_eq!(path(&cfg).as_deref(), Some("/var/lib/yip/n.ctrl.addrs"));
+    }
+
+    /// A `device_name=` this node may not use stops the start, whatever
+    /// the mode: it does not run under another name instead.
+    #[test]
+    fn a_refused_device_name_stops_the_start() {
+        let mut cfg = crate::config::Config::parse(
+            "local_private=0101010101010101010101010101010101010101010101010101010101010101\n\
+             local_public=0202020202020202020202020202020202020202020202020202020202020202\n\
+             peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
+             peer_endpoint=127.0.0.1:51820\n\
+             listen=127.0.0.1:51821\ndevice=yip0\n",
+        )
+        .expect("valid config");
+        let other = yip_membership::fallback_device_name(&[0xAB; 16]);
+        for (name, ok) in [("front-desk", true), (other.as_str(), false)] {
+            cfg.device_name = Some(name.to_owned());
+            let mut pm = crate::peer_manager::testutil::test_peer_manager();
+            let res = super::configure_manager(&mut pm, &cfg, true);
+            assert_eq!(res.is_ok(), ok, "{name}: {res:?}");
+            if let Err(e) = res {
+                assert!(e.to_string().contains("invalid device_name"), "{e}");
+            }
+        }
+    }
+
     use super::*;
 
     /// A resolver that answers each lookup with a new address (round-robin
@@ -1025,6 +1295,42 @@ mod tests {
              listen=127.0.0.1:51821\ndevice=yip0\n{lines}"
         ))
         .expect("valid config")
+    }
+
+    #[test]
+    fn a_very_short_mesh_prefix_is_not_assigned() {
+        let got = [0, 1, 7, 8, 16, 32].map(mesh_v4_prefix);
+        assert_eq!(got, [32, 32, 32, 8, 16, 32]);
+    }
+
+    /// What is left of an earlier exit goes only if a lookup failed.
+    #[test]
+    fn a_failed_lookup_is_tried_again_once_the_way_is_clear() {
+        use std::cell::Cell;
+        let (lookups, clears) = (Cell::new(0), Cell::new(0));
+        let run = |fails: u32, cleared: bool| {
+            lookups.set(0);
+            clears.set(0);
+            let got = again_if_cleared(
+                || {
+                    lookups.set(lookups.get() + 1);
+                    if lookups.get() > fails {
+                        Ok(())
+                    } else {
+                        Err(io::Error::other("no answer"))
+                    }
+                },
+                || {
+                    clears.set(clears.get() + 1);
+                    cleared
+                },
+            );
+            (got.is_ok(), lookups.get(), clears.get())
+        };
+        assert_eq!(run(0, true), (true, 1, 0));
+        assert_eq!(run(1, true), (true, 2, 1));
+        assert_eq!(run(1, false), (false, 1, 1));
+        assert_eq!(run(9, true), (false, 2, 1));
     }
 
     #[test]
@@ -1167,22 +1473,25 @@ mod tests {
         // every shard.
         for owns in [true, false] {
             let mut pm = crate::peer_manager::testutil::test_peer_manager();
-            configure_manager(&mut pm, &ctrl, owns);
+            configure_manager(&mut pm, &ctrl, owns).unwrap();
             assert!(pm.ca_keys_configured(), "owns_membership={owns}");
         }
         let mut pm = crate::peer_manager::testutil::test_peer_manager();
-        configure_manager(&mut pm, &Config::parse(base).unwrap(), true);
+        configure_manager(&mut pm, &Config::parse(base).unwrap(), true).unwrap();
         assert!(!pm.ca_keys_configured());
         // The raw-path MTU checks (#536): on for raw UDP, off under QUIC.
         assert!(pm.blackhole_check_enabled());
         let quic = Config::parse(&format!("{base}transport=quic\n")).expect("valid config");
-        configure_manager(&mut pm, &quic, true);
+        configure_manager(&mut pm, &quic, true).unwrap();
         assert!(!pm.blackhole_check_enabled());
-        // The codec a reload compares against (#570).
-        assert_eq!(pm.configured_fec_codec(), yip_transport::FecCodec::Rs);
-        let rlnc = Config::parse(&format!("{base}fec_codec=rlnc\n")).expect("valid config");
-        configure_manager(&mut pm, &rlnc, true);
-        assert_eq!(pm.configured_fec_codec(), yip_transport::FecCodec::Rlnc);
+        // The carrier shown as the transport (#558).
+        assert_eq!(pm.carrier(), Some("QUIC"));
+        let mut tls = Config::parse(&format!("{base}transport=quic\n")).expect("valid config");
+        tls.transport = crate::config::TransportMode::Tls;
+        configure_manager(&mut pm, &tls, true).unwrap();
+        assert_eq!(pm.carrier(), Some("TLS"));
+        configure_manager(&mut pm, &Config::parse(base).unwrap(), true).unwrap();
+        assert_eq!(pm.carrier(), None);
         assert_eq!(reason("cover_traffic_ms=50\n"), Some("cover_traffic_ms"));
         let defense =
             Config::parse(&format!("{base}{psk}traffic_defense=balanced\n")).expect("valid config");
@@ -1269,50 +1578,6 @@ device=interface_name_that_is_way_too_long_for_linux_ifnamsiz
     }
 
     #[test]
-    fn mask_net_clears_host_bits_for_v4_and_v6() {
-        assert_eq!(
-            mask_v6_net(
-                "fdcd:edcb:d76f:1234:5678:9abc:def0:1234".parse().unwrap(),
-                48
-            ),
-            "fdcd:edcb:d76f::".parse::<std::net::Ipv6Addr>().unwrap()
-        );
-        assert_eq!(
-            mask_v6_net(
-                "fdcd:edcb:d76f:1234:5678:9abc:def0:1234".parse().unwrap(),
-                64
-            ),
-            "fdcd:edcb:d76f:1234::"
-                .parse::<std::net::Ipv6Addr>()
-                .unwrap()
-        );
-        assert_eq!(
-            mask_v6_net("fdcd:edcb:d76f::2".parse().unwrap(), 128),
-            "fdcd:edcb:d76f::2".parse::<std::net::Ipv6Addr>().unwrap()
-        );
-        assert_eq!(
-            mask_v6_net("fdcd:edcb:d76f::2".parse().unwrap(), 0),
-            std::net::Ipv6Addr::UNSPECIFIED
-        );
-        assert_eq!(
-            mask_v4_net(std::net::Ipv4Addr::new(192, 168, 123, 55), 16),
-            std::net::Ipv4Addr::new(192, 168, 0, 0)
-        );
-        assert_eq!(
-            mask_v4_net(std::net::Ipv4Addr::new(192, 168, 1, 55), 24),
-            std::net::Ipv4Addr::new(192, 168, 1, 0)
-        );
-        assert_eq!(
-            mask_v4_net(std::net::Ipv4Addr::new(192, 168, 1, 55), 32),
-            std::net::Ipv4Addr::new(192, 168, 1, 55)
-        );
-        assert_eq!(
-            mask_v4_net(std::net::Ipv4Addr::new(192, 168, 1, 55), 0),
-            std::net::Ipv4Addr::UNSPECIFIED
-        );
-    }
-
-    #[test]
     fn should_install_mesh_prefix_only_when_dynamic_mesh_enabled() {
         let base = "\
 local_private=0101010101010101010101010101010101010101010101010101010101010101
@@ -1385,5 +1650,323 @@ device=yip0
             bound.ip(),
             std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
         );
+    }
+
+    #[test]
+    fn start_dns_if_enabled_respects_effective_flag() {
+        let base = "\
+local_private=0101010101010101010101010101010101010101010101010101010101010101
+local_public=0202020202020202020202020202020202020202020202020202020202020202
+peer_public=0303030303030303030303030303030303030303030303030303030303030303
+peer_endpoint=127.0.0.1:51820
+listen=127.0.0.1:0
+device=yip0
+";
+        let cfg_off = Config::parse(&format!("{base}dns=off\n")).expect("valid cfg");
+        let mut pm_off = PeerManager::new(
+            cfg_off.local_private,
+            cfg_off.local_public,
+            &[],
+            TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+        start_dns_if_enabled(&mut pm_off, &cfg_off);
+        assert!(pm_off.dns_handle().is_none());
+        let cfg_default = Config::parse(base).expect("valid cfg");
+        start_dns_if_enabled(&mut pm_off, &cfg_default);
+        assert!(pm_off.dns_handle().is_none(), "off by default");
+
+        // Without a backend that can be told a port, it is always 53.
+        let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        assert_eq!(
+            default_dns_listen(ip, crate::config::DnsMode::ResolvConf).port(),
+            53
+        );
+
+        let cfg_on = Config::parse(&format!(
+            "{base}dns=on\ndns_listen=127.0.0.1:0\ndns_mode=none\n"
+        ))
+        .expect("valid cfg");
+        let mut pm_on = PeerManager::new(
+            cfg_on.local_private,
+            cfg_on.local_public,
+            &[],
+            TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+        start_dns_if_enabled(&mut pm_on, &cfg_on);
+        let handle = pm_on.dns_handle().expect("dns handle should be started");
+        assert!(handle.actual_listen_addr().is_some());
+        handle.shutdown();
+    }
+
+    /// The relay data-plane loop keeps running until it is asked to stop.
+    #[test]
+    fn the_relay_loop_runs_until_it_is_asked_to_stop() {
+        static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (tun, _app) = UnixDatagram::pair().unwrap();
+            let (sock, _relay_end) = UnixDatagram::pair().unwrap();
+            let mut m =
+                PeerManager::new([1; 32], [2; 32], &[], TunnelMode::L3Tun, None, None, false);
+            m.set_stop_flag(&STOP);
+            let relay = "127.0.0.1:9".parse().unwrap();
+            let res = crate::relay_client::run_relay_tls(tun.as_raw_fd(), &mut m, relay, sock);
+            let _ = tx.send(res.map_err(|e| e.to_string()));
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "it keeps running"
+        );
+        STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(10)),
+            Ok(Ok(()))
+        );
+    }
+
+    #[test]
+    fn the_transports_own_loops_return_when_asked_to_stop() {
+        static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+        type Loop = fn(std::os::fd::RawFd, &mut PeerManager) -> io::Result<()>;
+        let loops: [(&str, Loop); 3] = [
+            ("quic", |tun, m| {
+                let sock = UdpSocket::bind("127.0.0.1:0")?;
+                let peer = ([9; 32], sock.local_addr()?);
+                crate::quic::run_quic(sock, tun, m, [2; 32], &[peer])
+            }),
+            ("tls", |tun, m| {
+                let peer = ([1; 32], "127.0.0.1:9".parse().unwrap());
+                let listen = "127.0.0.1:0".parse().unwrap();
+                crate::tls::run_tls(tun, m, [2; 32], &[peer], None, listen, false, "example.com")
+            }),
+            ("relay", |tun, m| {
+                let (sock, _other) = UnixDatagram::pair()?;
+                let relay = "127.0.0.1:9".parse().unwrap();
+                crate::relay_client::run_relay_tls(tun, m, relay, sock)
+            }),
+        ];
+        for (name, run) in loops {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let (tun, _app) = UnixDatagram::pair().unwrap();
+                let mut m =
+                    PeerManager::new([1; 32], [2; 32], &[], TunnelMode::L3Tun, None, None, false);
+                m.set_stop_flag(&STOP);
+                let _ = tx.send(run(tun.as_raw_fd(), &mut m).map_err(|e| e.to_string()));
+            });
+            let got = rx.recv_timeout(std::time::Duration::from_secs(10));
+            assert_eq!(got, Ok(Ok(())), "{name}");
+        }
+    }
+
+    #[test]
+    fn configure_manager_and_start_mdns_if_enabled_honor_flags() {
+        let raw = "\
+local_private=0101010101010101010101010101010101010101010101010101010101010101
+local_public=0202020202020202020202020202020202020202020202020202020202020202
+peer_public=0303030303030303030303030303030303030303030303030303030303030303
+peer_endpoint=127.0.0.1:51820
+listen=127.0.0.1:0
+device=yip0
+";
+        let mut cfg = Config::parse(raw).expect("valid config");
+        let new_mgr = || {
+            PeerManager::new(
+                cfg.local_private,
+                cfg.local_public,
+                &[],
+                crate::mode::TunnelMode::L3Tun,
+                None,
+                None,
+                false,
+            )
+        };
+
+        // configure_manager: mdns_enabled requires BOTH owns_membership && config.mdns_enabled.
+        cfg.mdns_enabled = true;
+        let mut m_non_owner = new_mgr();
+        configure_manager(&mut m_non_owner, &cfg, false).unwrap();
+        assert!(!m_non_owner.mdns_enabled());
+
+        cfg.mdns_enabled = false;
+        let mut m_disabled = new_mgr();
+        configure_manager(&mut m_disabled, &cfg, true).unwrap();
+        assert!(!m_disabled.mdns_enabled());
+        start_mdns_if_enabled(&mut m_disabled, &cfg);
+        assert!(m_disabled.mdns_handle().is_none());
+
+        cfg.mdns_enabled = true;
+        cfg.mdns_services = vec!["_ssh._tcp".to_owned()];
+        let mut m_enabled = new_mgr();
+        configure_manager(&mut m_enabled, &cfg, true).unwrap();
+        assert!(m_enabled.mdns_enabled());
+        start_mdns_if_enabled(&mut m_enabled, &cfg);
+        let handle = m_enabled.mdns_handle().expect("mdns handle started");
+        handle.shutdown();
+    }
+
+    #[test]
+    fn run_reports_a_config_it_can_not_run() {
+        let mut cfg = Config::parse(NODE).unwrap();
+        cfg.xdp = true;
+        cfg.transport = crate::config::TransportMode::Quic;
+        assert_eq!(run(cfg).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+
+    /// The response code of the stub to a query for all service types.
+    fn ask_for_services(stub: std::net::SocketAddr, domain: &str) -> u8 {
+        let mut query = vec![0, 7, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        for label in "_services._dns-sd._udp".split('.').chain(domain.split('.')) {
+            query.push(u8::try_from(label.len()).unwrap());
+            query.extend_from_slice(label.as_bytes());
+        }
+        query.extend_from_slice(&[0, 0, 12, 0, 1]);
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        sock.send_to(&query, stub).unwrap();
+        let mut buf = [0u8; 1500];
+        let n = sock.recv(&mut buf).unwrap();
+        assert!(n >= 12 && buf[1] == 7);
+        buf[3] & 0x0f
+    }
+
+    #[test]
+    fn without_mdns_the_stub_knows_no_services() {
+        let text = format!("{NODE}dns=on\ndns_listen=127.0.0.1:0\n");
+        let mut cfg = Config::parse(&text).unwrap();
+        // The file refuses `mdns_services` without `mdns=on` (#567).
+        cfg.mdns_services = vec!["_ssh._tcp".to_owned()];
+        let mut pm = PeerManager::new([1; 32], [2; 32], &[], TunnelMode::L3Tun, None, None, false);
+        configure_manager(&mut pm, &cfg, true).unwrap();
+        start_dns_if_enabled(&mut pm, &cfg);
+        start_mdns_if_enabled(&mut pm, &cfg);
+        assert!(pm.mdns_handle().is_none());
+        let dns = pm.dns_handle().unwrap();
+        assert!(!dns.has_service_catalog());
+        let stub = dns.actual_listen_addr().unwrap();
+        let domain = dns.snapshot().mesh_domain.clone();
+        assert_eq!(ask_for_services(stub, &domain), 3, "NXDOMAIN");
+
+        // With the reflector's catalog, even an empty one, the name exists.
+        dns.set_service_catalog(Some(Default::default()));
+        assert_eq!(ask_for_services(stub, &domain), 0, "NOERROR");
+    }
+
+    const NODE: &str = "\
+local_private=0101010101010101010101010101010101010101010101010101010101010101
+local_public=0202020202020202020202020202020202020202020202020202020202020202
+peer_public=0303030303030303030303030303030303030303030303030303030303030303
+peer_endpoint=127.0.0.1:51820
+listen=127.0.0.1:0
+device=yip0
+";
+
+    #[test]
+    fn tls_prebound_listener_updates_exit_listen_port() {
+        let raw = "\
+local_private=0101010101010101010101010101010101010101010101010101010101010101
+local_public=ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+peer_public=0303030303030303030303030303030303030303030303030303030303030303
+peer_endpoint=127.0.0.1:51820
+listen=127.0.0.1:0
+transport=tls
+device=yip0
+";
+        let mut cfg = Config::parse(raw).expect("valid tls config");
+        let tls_peers: Vec<([u8; 32], std::net::SocketAddr)> = cfg
+            .peers
+            .iter()
+            .filter_map(|p| p.endpoint.map(|ep| (p.public_key, ep)))
+            .collect();
+        let listener = bind_dataplane_tls(&mut cfg, &tls_peers)
+            .expect("bind_dataplane_tls should succeed")
+            .expect("server peer should pre-bind a TCP listener");
+        let bound_port = listener.local_addr().unwrap().port();
+        assert_ne!(bound_port, 0);
+        let listen = exit_listen(&cfg);
+        assert!(listen.tcp);
+        assert_eq!(listen.port, bound_port);
+    }
+
+    #[test]
+    fn known_cache_selected_for_require_exit_without_control_state_and_confirm_persists() {
+        let mut cfg = cfg_with("require_exit=true\n");
+        assert!(cfg.control_state.is_none());
+        let path = known_addrs_path(&cfg)
+            .expect("require_exit=true without control_state must select a fallback known cache");
+        assert!(
+            path.to_string_lossy().contains("yip0"),
+            "fallback path should be scoped to device: {}",
+            path.display()
+        );
+
+        // When require_exit=false and control_state=None, no cache file is needed.
+        cfg.require_exit = false;
+        assert!(known_addrs_path(&cfg).is_none());
+
+        // Verify confirm() persists a resolved relay IP into an opened cache file.
+        let dir = std::env::temp_dir().join(format!("yip-relay-known-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("nested").join("known-yip0.json");
+        crate::known::open(file.clone());
+        let host = "relay-persist-test.invalid";
+        let addr = std::net::SocketAddr::from(([192, 0, 2, 77], 443));
+        crate::known::or_last_known(host, 443, Ok(vec![addr])).unwrap();
+        crate::known::confirm(addr.ip());
+        let saved = std::fs::read_to_string(&file).expect("known cache file should be written");
+        assert!(saved.contains("192.0.2.77"), "{saved}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A certificate with another ML-KEM key than the node's own, and a
+    /// link-local mesh address, are said at start.
+    #[test]
+    fn what_keeps_peers_away_is_said_at_start() {
+        let base = "local_private=0101010101010101010101010101010101010101010101010101010101010101
+local_public=0202020202020202020202020202020202020202020202020202020202020202
+listen=127.0.0.1:51820
+device=yip0
+device_kind=tun
+peer_public=0303030303030303030303030303030303030303030303030303030303030303
+peer_endpoint=127.0.0.1:51821
+";
+        let mut cfg = Config::parse(base).unwrap();
+        assert!(start_notes(&cfg).is_empty());
+
+        let own = cfg.local_pq_keypair(cfg.kem).0.as_bytes().to_vec();
+        cfg.cert = Some(yip_membership::Cert {
+            version: 1,
+            member_pubkey: cfg.local_public,
+            member_sign_pubkey: [0; 32],
+            network_id: [0; 16],
+            not_before: 0,
+            not_after: 1,
+            tags: vec![(yip_membership::TAG_PQ_ENCAPS_KEY, own)],
+            ca_sig: [0; 64],
+        });
+        assert!(start_notes(&cfg).is_empty());
+        cfg.local_pq_seed = Some([7; 64]);
+        let notes = start_notes(&cfg);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("certificate"), "{notes:?}");
+
+        cfg.cert = None;
+        cfg.node_ipv4 = Some(("169.254.7.7".parse().unwrap(), 16));
+        let notes = start_notes(&cfg);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("169.254.7.7"), "{notes:?}");
+        cfg.device_kind = TunnelMode::L2Tap;
+        assert!(start_notes(&cfg).is_empty(), "a TAP carries the whole link");
+        cfg.device_kind = TunnelMode::L3Tun;
+        cfg.node_ipv4 = Some(("10.1.2.3".parse().unwrap(), 16));
+        assert!(start_notes(&cfg).is_empty());
     }
 }

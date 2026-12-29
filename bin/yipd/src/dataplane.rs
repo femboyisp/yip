@@ -49,6 +49,9 @@ pub struct DataPlaneCounters {
     /// Times a peer went to DF-clear sends: even floor-size probes needed
     /// router fragmentation (#538).
     pub mtu_df_clear: AtomicU64,
+    /// Times a peer went back to DF set: the raise timer's floor-size probe
+    /// passed with DF set (#538 follow-up).
+    pub mtu_df_clear_recoveries: AtomicU64,
 }
 
 // ── constants (wired into DataPlane::new; tunnel.rs keeps its own copies until
@@ -208,6 +211,14 @@ const BH_ROUND_NO_RTT_MS: u64 = 300;
 const BH_HOLDOFF_MS: u64 = 1_000;
 /// Probe ids of the check, apart from PLPMTUD's (which count up from 1).
 const BH_PROBE_ID_BASE: u16 = 0xF000;
+/// How long a DF-clear fallback lasts before a floor-size probe with DF set
+/// checks whether the path still needs it: RFC 8899's `PMTU_RAISE_TIMER`
+/// (600 s). A false positive, or a narrow hop that has gone, would otherwise
+/// keep the peer at the floor, one `sendto` a datagram, for the session.
+const DF_CLEAR_RAISE_MS: u64 = 600_000;
+/// Tries of that probe, a round wait apart, before another
+/// [`DF_CLEAR_RAISE_MS`]: one lost to congestion does not cost ten minutes.
+const DF_CLEAR_RAISE_TRIES: u8 = 3;
 /// Least time between reads of the local interface MTU after refusals.
 const LOCAL_MTU_MIN_INTERVAL_MS: u64 = 1_000;
 /// Smallest symbol size a local interface MTU cuts to: the IPv4 minimum
@@ -267,6 +278,22 @@ struct BlackholeCheck {
     df_clear_trial: bool,
 }
 
+/// The raise timer of a DF-clear fallback (see [`DF_CLEAR_RAISE_MS`]).
+#[derive(Debug, Clone, Copy, Default)]
+struct DfClearRaise {
+    /// When the next floor-size DF-set probe is due.
+    next_ms: u64,
+    /// The probe out now: its id and when it went.
+    probe: Option<(u16, u64)>,
+    /// Probes sent since the timer last fired.
+    tries: u8,
+    /// Ids of this cycle's probes: an ack of any, however late, proves the
+    /// path carries the floor with DF set. Kept until the next cycle starts.
+    ids: [Option<u16>; DF_CLEAR_RAISE_TRIES as usize],
+    /// A cycle of tries is under way (its first probe has gone).
+    in_cycle: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct BlackholeRound {
     /// Symbol size the large probe stands for.
@@ -286,9 +313,10 @@ const RETX_BUFFER_TTL_MS: u64 = 2000;
 
 // A retransmission is the whole object plus this many repair symbols, so it
 // survives losses of its own: alone, a lost retransmission holds the inner
-// TCP's data for another round trip (#522: 1-10% random loss ran 10-35% slower).
+// TCP's data for another round trip (#522).
 // A repeat means the last one did not get through. For a one-symbol object the
 // repair symbols are copies, and go on the copy line rather than right behind it.
+// With FEC off (`fec_preset=off`) it is the object alone.
 const RETX_REPAIR_FIRST: u32 = 1;
 const RETX_REPAIR_REPEAT: u32 = 2;
 
@@ -338,6 +366,9 @@ const FEEDBACK_INTERVAL_MS: u64 = 30;
 /// sends only a keepalive every [`IDLE_KEEPALIVE_MS`], instead of a feedback
 /// packet every 30 ms for as long as it exists.
 pub(crate) const FEEDBACK_LINGER_MS: u64 = 2_000;
+/// Data unanswered for this long means the peer no longer has the session: see
+/// [`DataPlane::unanswered`].
+pub(crate) const UNANSWERED_REKEY_MS: u64 = 15_000;
 /// Keepalive interval for an idle session: holds NAT and firewall mappings
 /// open (they commonly expire after 30 s or more of silence).
 pub(crate) const IDLE_KEEPALIVE_MS: u64 = 25_000;
@@ -346,6 +377,10 @@ pub(crate) const IDLE_KEEPALIVE_MS: u64 = 25_000;
 /// fixed period for traffic analysis to match. Jittered only downward, to stay
 /// inside the NAT timeouts above.
 const MIN_IDLE_KEEPALIVE_MS: u64 = 20_000;
+
+/// From this long after the last traffic on, feedback draws the gap to the
+/// first keepalive: before [`FEEDBACK_LINGER_MS`] ends, but not all the time.
+const EARLY_KEEPALIVE_ROLL_MS: u64 = 1_000;
 
 /// A value drawn uniformly from `lo..=hi` (`lo <= hi`) with the OS RNG.
 fn random_in(lo: u64, hi: u64) -> u64 {
@@ -583,6 +618,17 @@ pub enum Outcome<'a> {
 
 // ── DataPlane ─────────────────────────────────────────────────────────────────
 
+/// Encoded length of a path challenge: an `MtuProbe` with no padding, which
+/// its acknowledgement echoes.
+const PATH_CHALLENGE_LEN: u16 = 6;
+
+/// An authenticated control packet, for the peer manager to weigh its source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ControlHeard {
+    /// The [`DataPlane::path_challenge`] it acknowledges.
+    pub(crate) path_ack: Option<u16>,
+}
+
 /// Mutex-free, I/O-free data-plane state machine.
 ///
 /// Owns the AEAD [`yip_crypto::Session`], the FEC [`Transport`], the
@@ -607,7 +653,11 @@ pub struct DataPlane {
     /// Anti-replay sliding window for inbound control frames (#207).
     pub ctrl_replay: yip_crypto::ReplayWindow,
     transport: Transport,
-    codec: Codec,
+    /// Frames what this side sends; the peer's `recv_codec`.
+    send_codec: Codec,
+    /// Opens what the peer sends. Its keys are not `send_codec`'s, so a
+    /// datagram of this side's own that comes back does not authenticate.
+    recv_codec: Codec,
     conn_tag: u64,
     l2: bool,
     /// This (single) peer's UDP endpoint, stamped as `dst` on every egress
@@ -616,6 +666,11 @@ pub struct DataPlane {
     /// arriving in Task 5 is what actually routes by address; until then,
     /// one peer must behave exactly as it did when the socket was connected.
     peer_addr: SocketAddr,
+    /// Set by an authenticated control packet, until taken.
+    control_heard: Option<ControlHeard>,
+    /// Set by data that authenticated and that the replay window lets by,
+    /// until taken.
+    data_heard: bool,
     sent_log: SentLog,
     retx: RetxBuffer,
     detector: LossDetector,
@@ -624,9 +679,14 @@ pub struct DataPlane {
 
     // Feedback / log timers (mirror what ingress thread holds in tunnel.rs).
     last_feedback_ms: u64,
+    /// See [`Self::keepalive_now`].
+    keepalive_wanted: bool,
     /// When this session last sent or received DATA (not control: counting
     /// control would let two idle peers keep each other's feedback going).
     last_traffic_ms: u64,
+    /// The first and the newest data sent since anything the peer sealed was
+    /// last heard; see [`Self::unanswered`].
+    unanswered: Option<(u64, u64)>,
     last_sweep_ms: u64,
     /// Whether obfuscation is on for this session (`PeerManager::obf_key.is_some()`
     /// at construction). Gates whether the feedback cadence is jittered (3b Task 5).
@@ -641,6 +701,9 @@ pub struct DataPlane {
     /// after each idle keepalive into `MIN_IDLE_KEEPALIVE_MS..=IDLE_KEEPALIVE_MS`
     /// when `obf_on`.
     keepalive_interval_ms: u64,
+    /// Where in its range the next of the first keepalives after traffic
+    /// falls: see [`Self::keepalive_gap`].
+    early_keepalive_permille: u64,
     /// Count of ARQ retransmits emitted (for observability / periodic log).
     arq_retx_count: u64,
     /// This shard, and how many there are.
@@ -722,6 +785,14 @@ pub struct DataPlane {
     /// holds it), because a path narrower than the floor lies on the way and
     /// only router fragmentation carries it. IPv4 only.
     df_clear: bool,
+    /// Whether this session stamps its datagrams DF-clear: it holds the peer
+    /// DF-clear, or another session does (another shard's, or the epoch a
+    /// rekey replaced). Looked up through `df_clear_cache` once per call that
+    /// builds egress, never per datagram; the send paths read only the flag.
+    egress_df_clear: bool,
+    df_clear_cache: yip_io::local_mtu::DfClearCache,
+    /// The raise timer of this session's DF-clear fallback.
+    df_raise: DfClearRaise,
     /// The symbol size this session was created with: the TUN MTU + 48.
     configured_symbol_size: u16,
     /// Local MTU signal (#538): the [`yip_io::local_mtu`] refusal counts last
@@ -847,21 +918,46 @@ fn rlnc_keep_into(
     symbol_size: u16,
     now_ms: u64,
 ) {
-    if !matches!(class, FlowClass::Bulk | FlowClass::Default) {
-        return;
-    }
-    if owed > 0 {
-        ring.mark_active(now_ms);
-    }
-    if !ring.is_active(now_ms)
+    // Only a packet with its own copy can join another packet's window.
+    // In particular an active ring does not need to hold unprotected data.
+    if owed == 0
+        || !matches!(class, FlowClass::Bulk | FlowClass::Default)
         || !rlnc_glue::fits_one_symbol(rlnc_glue::ct_len(bytes.len(), sealed), symbol_size)
     {
         return;
     }
     let class_idx = wire_glue::class_to_flags(class) & 0x03;
-    if let Some(e) = ring.keep(counter, phase, class_idx, bytes, sealed, 0) {
-        e.copied = owed > 0;
-    }
+    ring.mark_active(now_ms);
+    ring.keep(counter, phase, class_idx, bytes, sealed, 0);
+}
+
+/// Write a source or repair into its final datagram buffer.
+fn frame_symbol(
+    bytes: &mut Vec<u8>,
+    codec: &Codec,
+    data_type: PacketType,
+    conn_tag: u64,
+    sym: &yip_transport::Symbol,
+    wire_counter: u64,
+    class: FlowClass,
+) {
+    bytes.clear();
+    let header_offset = 1;
+    let payload_offset = header_offset + yip_wire::HEADER_LEN;
+    bytes.reserve(payload_offset + 12 + sym.data.len() + yip_wire::TAG_LEN);
+    bytes.push(data_type as u8);
+    bytes.resize(payload_offset, 0);
+    bytes.extend_from_slice(&wire_counter.to_be_bytes());
+    bytes.extend_from_slice(&sym.object_size.to_be_bytes());
+    bytes.extend_from_slice(&sym.data);
+    codec.frame_in_place(
+        bytes,
+        header_offset,
+        conn_tag,
+        sym.object_id,
+        sym.payload_id,
+        wire_glue::class_to_flags(class),
+    );
 }
 
 #[expect(
@@ -882,6 +978,7 @@ fn frame_symbols_with_class_into(
     wire_counter: u64,
     ciphertext: &[u8],
     class: FlowClass,
+    df_clear: bool,
     now_ms: u64,
     out: &mut Vec<yip_io::poll::EgressDatagram>,
 ) -> u32 {
@@ -930,28 +1027,19 @@ fn frame_symbols_with_class_into(
                 fate: sym.object_id,
                 dst: peer_addr,
                 bytes: Vec::with_capacity(1500),
-                df_clear: false,
+                df_clear,
             });
         dg.fate = sym.object_id;
         dg.dst = peer_addr;
-        dg.df_clear = false;
-        dg.bytes.clear();
-        let header_offset = 1;
-        let payload_offset = header_offset + yip_wire::HEADER_LEN;
-        dg.bytes
-            .reserve(payload_offset + 12 + sym.data.len() + yip_wire::TAG_LEN);
-        dg.bytes.push(data_type as u8);
-        dg.bytes.resize(payload_offset, 0);
-        dg.bytes.extend_from_slice(&wire_counter.to_be_bytes());
-        dg.bytes.extend_from_slice(&sym.object_size.to_be_bytes());
-        dg.bytes.extend_from_slice(&sym.data);
-        codec.frame_in_place(
+        dg.df_clear = df_clear;
+        frame_symbol(
             &mut dg.bytes,
-            header_offset,
+            codec,
+            data_type,
             conn_tag,
-            sym.object_id,
-            sym.payload_id,
-            wire_glue::class_to_flags(class),
+            sym,
+            wire_counter,
+            class,
         );
         let _ = &wire_payload_scratch;
         out.push(dg);
@@ -978,6 +1066,7 @@ fn frame_symbols_into(
     wire_counter: u64,
     ciphertext: &[u8],
     effective_inner: &[u8],
+    df_clear: bool,
     now_ms: u64,
     out: &mut Vec<yip_io::poll::EgressDatagram>,
 ) -> (FlowClass, u32) {
@@ -996,6 +1085,7 @@ fn frame_symbols_into(
         wire_counter,
         ciphertext,
         class,
+        df_clear,
         now_ms,
         out,
     );
@@ -1083,7 +1173,8 @@ impl DataPlane {
     ///
     /// The wire codec keys are derived from the same channel-binding sub-keys
     /// that were derived during the handshake (`established.auth_key` /
-    /// `established.hp_key`), so both peers end up with the same codec.
+    /// `established.hp_key`) and the data keys, so each side's receive codec
+    /// is the other's send codec.
     ///
     /// `peer_addr` is this (single) peer's UDP endpoint; it is stamped as
     /// `dst` on every egress datagram this `DataPlane` produces.
@@ -1093,7 +1184,7 @@ impl DataPlane {
     /// `1200` (byte-identical to the pre-3c.1 hardcode); QUIC mode (3c.1
     /// Tasks 4/5) will pass a different value.
     pub fn new(
-        established: Established,
+        mut established: Established,
         conn_tag: u64,
         mode: TunnelMode,
         peer_addr: SocketAddr,
@@ -1104,6 +1195,8 @@ impl DataPlane {
         let hp_key = established.hp_key;
         let raw_send_key = established.raw_send_key;
         let raw_recv_key = established.raw_recv_key;
+        established.raw_send_key.zeroize();
+        established.raw_recv_key.zeroize();
         let send_cipher = Arc::new(ChaCha20Poly1305Cipher::new(*established.session.send_key()));
         let recv_cipher = Arc::new(ChaCha20Poly1305Cipher::new(*established.session.recv_key()));
         let mut ctrl_codec = established.ctrl_codec;
@@ -1113,7 +1206,12 @@ impl DataPlane {
             established.session.send_key(),
             established.session.recv_key(),
         );
-        let codec = Codec::new(auth_key, hp_key);
+        let codec = |data_key: &[u8; 32]| {
+            let (auth, hp) = wire_glue::derive_direction_keys(&auth_key, &hp_key, data_key);
+            Codec::new(auth, hp)
+        };
+        let send_codec = codec(established.session.send_key());
+        let recv_codec = codec(established.session.recv_key());
         Self {
             counters: Arc::default(),
             session: established.session,
@@ -1138,7 +1236,8 @@ impl DataPlane {
             local_mtu_lookup: yip_io::local_mtu::interface_mtu_toward,
             local_mtu_enabled: true,
             local_mtu_via: None,
-            codec,
+            send_codec,
+            recv_codec,
             conn_tag,
             l2: matches!(mode, TunnelMode::L2Tap),
             peer_addr,
@@ -1152,7 +1251,9 @@ impl DataPlane {
             mac_table: MacTable::new(DEFAULT_MAC_TABLE_CAPACITY, DEFAULT_MAC_TABLE_TTL_MS),
             last_loss_report_high: 0,
             last_feedback_ms: 0,
+            keepalive_wanted: false,
             last_traffic_ms: 0,
+            unanswered: None,
             last_sweep_ms: 0,
             obf_on,
             obf_key: if obf_on {
@@ -1162,8 +1263,11 @@ impl DataPlane {
             },
             feedback_interval_ms: FEEDBACK_INTERVAL_MS,
             keepalive_interval_ms: IDLE_KEEPALIVE_MS,
+            early_keepalive_permille: 1_000,
             arq_retx_count: 0,
             shard: (0, 1),
+            control_heard: None,
+            data_heard: false,
             peer_shards: None,
             replay_sized_for: None,
             shards_sent_ms: None,
@@ -1199,6 +1303,9 @@ impl DataPlane {
             bh: BlackholeCheck::default(),
             bh_enabled: true,
             df_clear: false,
+            egress_df_clear: false,
+            df_clear_cache: yip_io::local_mtu::DfClearCache::new(),
+            df_raise: DfClearRaise::default(),
             blackhole_note: None,
             symbol_pinned: false,
             daita_engine: None,
@@ -1248,12 +1355,59 @@ impl DataPlane {
         self.conn_tag
     }
 
-    /// Redirect this data plane's egress to a new peer address — WireGuard-style
-    /// roaming, after the peer's authenticated source moved (M2). Every
-    /// subsequently-built egress datagram (data, ARQ retransmit, tick feedback)
-    /// is stamped with `addr`. Callers gate this on a cryptographically
-    /// authenticated, non-replayed inbound packet, so it cannot be steered by a
-    /// spoofed source.
+    /// Where this data plane sends.
+    pub fn peer_addr(&self) -> SocketAddr {
+        self.peer_addr
+    }
+
+    /// Whether `dg` can be this epoch's. Settles it for data at the cost of a
+    /// hash; a control packet names nothing, so only opening it tells. This
+    /// only picks a session to try: it authenticates and changes nothing.
+    pub(crate) fn may_open(&self, dg: &[u8]) -> bool {
+        match dg.split_first() {
+            Some((&t, wire))
+                if t == PacketType::Data as u8 || t == PacketType::SteeredData as u8 =>
+            {
+                self.recv_codec.names_conn_tag(wire, self.conn_tag)
+            }
+            _ => true,
+        }
+    }
+
+    /// The control packet the last [`Self::on_udp_datagram`] or
+    /// [`Self::on_shared_control`] took, if it was one and authenticated. Those
+    /// mostly return [`Outcome::None`] for it, as for a packet that failed.
+    pub(crate) fn take_control_heard(&mut self) -> Option<ControlHeard> {
+        self.control_heard.take()
+    }
+
+    /// Whether the last inbound call took data that authenticated, even if it
+    /// completed no packet. That is no proof of where the peer is.
+    pub(crate) fn take_data_heard(&mut self) -> bool {
+        std::mem::take(&mut self.data_heard)
+    }
+
+    /// A sealed challenge `id` for the peer to acknowledge, addressed to `dst`
+    /// rather than to where this data plane sends.
+    pub(crate) fn path_challenge(
+        &mut self,
+        id: u16,
+        dst: SocketAddr,
+        now_ms: u64,
+    ) -> Option<yip_io::poll::EgressDatagram> {
+        let probe = ControlFrame::MtuProbe {
+            probe_id: id,
+            target_symbol_size: PATH_CHALLENGE_LEN,
+            padding: Vec::new(),
+        };
+        let mut dg = self.emit_control(&probe, now_ms)?.first()?.clone();
+        dg.dst = dst;
+        Some(dg)
+    }
+
+    /// Redirect this data plane's egress to a new peer address, after the peer
+    /// answered a challenge there. Every subsequently-built egress datagram
+    /// (data, ARQ retransmit, tick feedback) is stamped with `addr`.
     pub fn set_peer_addr(&mut self, addr: SocketAddr) {
         if self.peer_addr != addr {
             let is_initial = self.peer_addr.port() == 0 && self.peer_addr.ip().is_unspecified();
@@ -1267,11 +1421,13 @@ impl DataPlane {
                 self.bh = BlackholeCheck::default();
                 // A new path: back to DF set; the check finds out again.
                 self.set_df_clear(false);
+                self.df_raise = DfClearRaise::default();
                 self.rtt.reset();
                 self.detector.set_retry_ms(NACK_RETRY_DEFAULT_MS);
                 self.detector.reset_reorder();
             }
             self.peer_addr = addr;
+            self.refresh_egress_df_clear();
         }
     }
 
@@ -1290,6 +1446,15 @@ impl DataPlane {
             Some(pct) => self.transport.set_fec_repair_ratio(f32::from(pct) / 100.0),
             None => self.transport.clear_fec_repair_floor(),
         }
+        // `off` is a ceiling of zero (#560), not a floor loss can raise.
+        if config.is_off() {
+            self.transport.set_fec_off();
+        }
+    }
+
+    /// Whether FEC is off on this session ([`Self::apply_fec_config`]).
+    pub fn fec_off(&self) -> bool {
+        self.transport.fec_off()
     }
 
     /// Total count of FEC symbols produced and transmitted.
@@ -1317,9 +1482,10 @@ impl DataPlane {
         yip_proto::control::FecAdaptiveStatus {
             source_symbols_tx: self.transport.source_symbols_planned(),
             repair_symbols_tx: self.transport.repair_symbols_planned(),
+            retransmits_tx: Some(self.arq_retx_count),
             bulk_raw_loss_pct: (self.transport.bulk_raw_loss() * 100.0) as f32,
             bulk_proactive: self.transport.bulk_proactive(),
-            retransmit_symbols_tx: self.transport.retransmit_symbols(),
+            retransmit_symbols_tx: Some(self.transport.retransmit_symbols()),
         }
     }
 
@@ -1337,6 +1503,11 @@ impl DataPlane {
         self.shard = (shard_id, num_shards);
         self.transport.set_shard(shard_id, num_shards);
         self.detector.set_stride(num_shards as u64);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shard_info(&self) -> (usize, usize) {
+        self.shard
     }
 
     /// Keep what `old`, the previous epoch, knew of the peer's shards.
@@ -1399,7 +1570,10 @@ impl DataPlane {
     pub fn adopt_path_state(&mut self, old: &mut Self) {
         self.inherit_peer_shards(old);
         std::mem::swap(&mut self.reorder_buffer, &mut old.reorder_buffer);
-        self.rtt = old.rtt.for_new_counters();
+        // Another address, another path: from a relay to direct, say.
+        if old.peer_addr == self.peer_addr {
+            self.rtt = old.rtt.for_new_counters();
+        }
         self.detector.adopt_reorder_from(&old.detector);
         self.transport.adopt_controllers_from(&old.transport);
         // The loss runs carry over; copies owed under the old keys do not.
@@ -1417,10 +1591,21 @@ impl DataPlane {
             self.bh.suspect_large = self.bh.suspect_large.max(BH_SUSPECT_LARGE);
             self.bh.suspect_sym = self.bh.suspect_sym.max(round.sym);
         }
-        // DF clear toward the peer carries over (the old epoch's hold is
-        // dropped with it).
+        // DF clear toward the peer carries over, and so does its raise
+        // timer: rekeys come more often than it fires, so restarting it each
+        // epoch would keep it from ever firing. A probe out now is sent again
+        // from here (its ack would reach this epoch's id check too late).
+        // The hold moves: the old epoch's would outlive a recovery seen here.
+        // Probe ids go on from the old epoch's, so a probe of this epoch
+        // never reuses the id of one still out (a resent raise probe too).
+        self.bh.next_id = old.bh.next_id;
         if old.df_clear && old.peer_addr == self.peer_addr {
             self.set_df_clear(true);
+            self.df_raise = std::mem::take(&mut old.df_raise);
+            if self.df_raise.probe.take().is_some() {
+                self.df_raise.tries = self.df_raise.tries.saturating_sub(1);
+            }
+            old.set_df_clear(false);
         }
         // A fallback the old epoch has not reported yet is reported from here.
         if self.blackhole_note.is_none() {
@@ -1437,6 +1622,7 @@ impl DataPlane {
     /// what it is still missing, so gaps it left behind get filled.
     pub fn tick_feedback(&mut self, now_ms: u64) -> Option<&[yip_io::poll::EgressDatagram]> {
         self.step_keys(now_ms);
+        self.refresh_egress_df_clear();
         if now_ms.saturating_sub(self.last_feedback_ms) >= self.gap_feedback_interval_ms
             && self.detector.has_expired_pending(now_ms)
             && self.emit_feedback_into_scratch(now_ms)
@@ -1636,10 +1822,7 @@ impl DataPlane {
         }
         if step > self.session.recv_step() {
             self.session.advance_recv_to(step);
-            let mut key = *self.session.recv_key();
-            let cipher = ChaCha20Poly1305Cipher::new(key);
-            key.zeroize();
-            self.recv_cipher = Arc::new(cipher);
+            self.refresh_recv_cipher();
             // See [`FallbackCipher`]: it goes once the receive step moves.
             self.fallback_cipher = None;
         }
@@ -1651,6 +1834,15 @@ impl DataPlane {
             self.ctrl_codec.drop_previous_recv();
             self.prev_send_cipher = None;
         }
+    }
+
+    /// Rebuild the pipeline workers' receive cipher from the session's
+    /// current receive key.
+    fn refresh_recv_cipher(&mut self) {
+        let mut key = *self.session.recv_key();
+        let cipher = ChaCha20Poly1305Cipher::new(key);
+        key.zeroize();
+        self.recv_cipher = Arc::new(cipher);
     }
 
     /// The wire counter of `counter`, sent earlier from this shard: with the
@@ -1706,7 +1898,13 @@ impl DataPlane {
             self.caps_learned_at = Some(counter);
         }
         let to = step.min(self.ratchet_step(now_ms));
+        // A no-op unless `to` is ahead of the receive step.
         self.session.advance_recv_to(to);
+        // The pipeline workers open with `recv_cipher`: `step_keys` below
+        // finds the step already moved and would not refresh it. Rebuilt
+        // even when the step did not move: this runs once per lesson (it
+        // drops the fallback key that makes a packet open stepped).
+        self.refresh_recv_cipher();
         self.ctrl_codec.advance_recv_to(to);
         // No fallback from here on: its key goes.
         self.fallback_cipher = None;
@@ -1789,7 +1987,54 @@ impl DataPlane {
 
     /// Whether an idle session's keepalive is due.
     fn keepalive_due(&self, now_ms: u64) -> bool {
-        now_ms.saturating_sub(self.last_feedback_ms) >= self.keepalive_interval_ms
+        self.keepalive_wanted
+            || now_ms.saturating_sub(self.last_feedback_ms) >= self.keepalive_gap()
+    }
+
+    /// Send a keepalive with the next tick, whenever the last one went.
+    pub(crate) fn keepalive_now(&mut self) {
+        self.keepalive_wanted = true;
+    }
+
+    /// The time from the last feedback or keepalive to the next keepalive.
+    ///
+    /// The keepalive interval, but at first no longer than the session had
+    /// been idle when that one was sent. A peer whose traffic stopped because
+    /// its own network was away for a while (#576) is then heard from its new
+    /// address after about as long again, not only 25 s later. Each of these
+    /// first gaps is a random half to whole of that time, so that they form
+    /// no pattern to recognise.
+    fn keepalive_gap(&self) -> u64 {
+        let idle = self
+            .last_feedback_ms
+            .saturating_sub(self.last_traffic_ms)
+            .max(FEEDBACK_LINGER_MS);
+        if self.last_traffic_ms == 0 || idle >= IDLE_KEEPALIVE_MS {
+            return self.keepalive_interval_ms;
+        }
+        (idle.saturating_mul(self.early_keepalive_permille) / 1_000).min(self.keepalive_interval_ms)
+    }
+
+    /// Draw the next early gap. Not while traffic flows: only what the last
+    /// feedback before the session goes idle, and those after it, draw counts.
+    fn roll_early_keepalive(&mut self, now_ms: u64) {
+        let idle = now_ms.saturating_sub(self.last_traffic_ms);
+        if (EARLY_KEEPALIVE_ROLL_MS..IDLE_KEEPALIVE_MS).contains(&idle) {
+            self.early_keepalive_permille = random_in(500, 1_000);
+        }
+    }
+
+    /// Set the next early gap, in thousandths of the idle time so far, for
+    /// runs that have to keep one schedule: `u64::MAX` makes it a whole
+    /// interval. Feedback draws again.
+    #[cfg(test)]
+    pub(crate) fn pin_early_keepalive(&mut self, permille: u64) {
+        self.early_keepalive_permille = permille;
+    }
+
+    /// When an idle session's next keepalive is due.
+    pub(crate) fn keepalive_at(&self) -> u64 {
+        self.last_feedback_ms.saturating_add(self.keepalive_gap())
     }
 
     fn capabilities_resend_due(&self, now_ms: u64) -> bool {
@@ -1845,6 +2090,7 @@ impl DataPlane {
         now_ms: u64,
         out: &mut Vec<yip_io::poll::EgressDatagram>,
     ) {
+        self.refresh_egress_df_clear();
         let before = out.len();
         self.seal_and_frame(inner, now_ms, out);
         let symbols = u32::try_from(out.len().saturating_sub(before)).unwrap_or(u32::MAX);
@@ -1873,9 +2119,8 @@ impl DataPlane {
             // One thread drives a PeerManager and its data planes: a plain
             // load and store, not a locked read-modify-write. (An atomic only
             // so the data plane stays `Send`.)
-            if due < self.copy_hint.load(Ordering::Relaxed) {
-                self.copy_hint.store(due, Ordering::Relaxed);
-            }
+            let hint = self.copy_hint.load(Ordering::Relaxed);
+            self.copy_hint.store(hint.min(due), Ordering::Relaxed);
         }
     }
 
@@ -1896,7 +2141,14 @@ impl DataPlane {
 
     /// Build every copy due at `now_ms` into `copy_out`.
     fn release_copies(&mut self, now_ms: u64) {
+        let mut df_read = false;
         while let Some(copy) = self.copy_line.pop_due(now_ms) {
+            // A copy goes with DF as its packet would now (#538): read once
+            // per release, and only when a copy is due.
+            if !df_read {
+                self.refresh_egress_df_clear();
+                df_read = true;
+            }
             self.emit_copy(copy, now_ms);
         }
     }
@@ -1928,16 +2180,36 @@ impl DataPlane {
             self.transport.note_retransmit_symbols(1);
         }
         let wire_counter = self.sent_wire_counter(copy.counter);
-        let frame = wire_glue::symbol_to_frame(self.conn_tag, &sym, wire_counter, class);
-        let dg_bytes = self.codec.frame(&frame);
-        let mut pkt = Vec::with_capacity(1 + dg_bytes.len());
-        pkt.push(self.data_type(now_ms) as u8);
-        pkt.extend_from_slice(&dg_bytes);
+        self.queue_copy(&sym, wire_counter, class, now_ms);
+    }
+
+    /// Both codecs use the same send direction, DF policy and buffer pool.
+    fn queue_copy(
+        &mut self,
+        sym: &yip_transport::Symbol,
+        wire_counter: u64,
+        class: FlowClass,
+        now_ms: u64,
+    ) {
+        let mut bytes = self
+            .egress_pool
+            .pop()
+            .map(|dg| dg.bytes)
+            .unwrap_or_default();
+        frame_symbol(
+            &mut bytes,
+            &self.send_codec,
+            self.data_type(now_ms),
+            self.conn_tag,
+            sym,
+            wire_counter,
+            class,
+        );
         self.copy_out.push(yip_io::poll::EgressDatagram {
-            fate: oid,
+            fate: sym.object_id,
             dst: self.peer_addr,
-            bytes: pkt,
-            df_clear: false,
+            bytes,
+            df_clear: self.egress_df_clear,
         });
     }
 
@@ -2074,7 +2346,7 @@ impl DataPlane {
             // members, as the RS copies would. A packet owed none
             // (copies below one per packet, as an ARQ class spends them) is
             // left out, and left to ARQ as under RS.
-            ring.get(c).is_some_and(|e| e.copied && e.ct_len() <= limit)
+            ring.get(c).is_some_and(|e| e.ct_len() <= limit)
         });
         if !rlnc_glue::worth_coding(n) {
             return false;
@@ -2120,18 +2392,8 @@ impl DataPlane {
             data: coded,
         };
         let wire_counter = rlnc_glue::with_phase(newest, newest_phase);
-        let frame = wire_glue::symbol_to_frame(self.conn_tag, &sym, wire_counter, class);
+        self.queue_copy(&sym, wire_counter, class, now_ms);
         self.rlnc_scratch = sym.data;
-        let dg_bytes = self.codec.frame(&frame);
-        let mut pkt = Vec::with_capacity(1 + dg_bytes.len());
-        pkt.push(self.data_type(now_ms) as u8);
-        pkt.extend_from_slice(&dg_bytes);
-        self.copy_out.push(yip_io::poll::EgressDatagram {
-            fate: object_id,
-            dst: self.peer_addr,
-            bytes: pkt,
-            df_clear: false,
-        });
         self.transport.note_rlnc_repair();
         RLNC_REPAIRS_SENT.fetch_add(1, Ordering::Relaxed);
         true
@@ -2176,9 +2438,11 @@ impl DataPlane {
         now_ms: u64,
     ) -> Option<crate::pipeline_work::OutboundWorkItem> {
         self.step_keys(now_ms);
+        self.refresh_egress_df_clear();
         if !inner.is_empty() {
             self.last_traffic_ms = now_ms;
             self.note_data();
+            self.note_sent(now_ms);
         }
         let data_type = self.data_type(now_ms) as u8;
         if self.l2 {
@@ -2272,13 +2536,14 @@ impl DataPlane {
             clamped_syn,
             wire_counter,
             dst: self.peer_addr,
+            df_clear: self.egress_df_clear,
             conn_tag: self.conn_tag,
             data_type,
             class,
             object_id,
             repair,
             params,
-            codec: self.codec,
+            codec: self.send_codec,
             cipher: Arc::clone(&self.send_cipher),
         })
     }
@@ -2286,7 +2551,11 @@ impl DataPlane {
     /// Snapshot of keys and symbol sizes needed by inbound pipeline workers.
     pub fn inbound_worker_keys(&self) -> (Codec, Arc<ChaCha20Poly1305Cipher>, bool) {
         let current_phase = self.session.recv_step() & 1 == 1;
-        (self.codec, Arc::clone(&self.recv_cipher), current_phase)
+        (
+            self.recv_codec,
+            Arc::clone(&self.recv_cipher),
+            current_phase,
+        )
     }
 
     fn seal_and_frame(
@@ -2302,6 +2571,7 @@ impl DataPlane {
         if !inner.is_empty() {
             self.last_traffic_ms = now_ms;
             self.note_data();
+            self.note_sent(now_ms);
         }
         let data_type = self.data_type(now_ms);
         if self.l2 {
@@ -2368,7 +2638,7 @@ impl DataPlane {
             &mut self.retx_buf_pool,
             &mut self.egress_pool,
             &mut self.wire_payload_scratch,
-            &self.codec,
+            &self.send_codec,
             self.conn_tag,
             self.l2,
             self.peer_addr,
@@ -2376,6 +2646,7 @@ impl DataPlane {
             wire_counter,
             &self.seal_buf,
             effective_inner,
+            self.egress_df_clear,
             now_ms,
             out,
         );
@@ -2400,9 +2671,10 @@ impl DataPlane {
         let retx_buf_pool = &mut self.retx_buf_pool;
         let egress_pool = &mut self.egress_pool;
         let wire_payload_scratch = &mut self.wire_payload_scratch;
-        let codec = &self.codec;
+        let codec = &self.send_codec;
         let conn_tag = self.conn_tag;
         let peer_addr = self.peer_addr;
+        let df_clear = self.egress_df_clear;
         let start = out.len();
         let mut sent = std::mem::take(&mut self.sealed_sent);
         let rlnc_tx = &mut self.rlnc_tx;
@@ -2422,6 +2694,7 @@ impl DataPlane {
                 dg.counter,
                 &dg.bytes[..dg.len],
                 dg.class,
+                df_clear,
                 now_ms,
                 out,
             );
@@ -2454,6 +2727,7 @@ impl DataPlane {
     /// handed to it, and frame it. Nothing else would send a burst's last packets
     /// until the next burst arrives.
     pub fn finish_tun(&mut self, now_ms: u64, out: &mut Vec<yip_io::poll::EgressDatagram>) {
+        self.refresh_egress_df_clear();
         let start = std::time::Instant::now();
         while self
             .outbound_pool
@@ -2519,9 +2793,12 @@ impl DataPlane {
     ) -> Outcome<'a> {
         self.last_open = None;
         self.step_keys(now_ms);
+        self.refresh_egress_df_clear();
         if !self.session.try_commit_replay(counter) {
             return Outcome::None;
         }
+        self.data_heard = true;
+        self.unanswered = None;
         self.record_open(counter, &Opened::Current);
         self.detector.on_seen(counter, now_ms);
         self.detector.on_delivered(counter);
@@ -2580,6 +2857,17 @@ impl DataPlane {
         // Seal again the members kept as plaintext (the pipeline's), once.
         let mut members = [0u64; MAX_WINDOW];
         let n = header.members(&mut members);
+        // The common case on a low-loss link. Every source was delivered,
+        // so avoid resealing pipeline plaintext and coding a redundant row.
+        if members[..n].iter().all(|&m| self.rlnc_rx.get(m).is_some()) {
+            if !sym.data.is_empty()
+                && sym.data.len() <= yip_transport::rlnc_window::MAX_CODED_LEN
+                && rlnc_glue::repair_is_recent(newest, self.rx_newest, u64::from(header.stride()))
+            {
+                self.rlnc_rx.mark_active(now_ms);
+            }
+            return Outcome::None;
+        }
         for &m in &members[..n] {
             let Some((phase, step)) = self
                 .rlnc_rx
@@ -2659,6 +2947,12 @@ impl DataPlane {
             self.rlnc_rx
                 .keep(counter, phase, class_idx, bytes, sealed, step);
         }
+        if self.transport.rlnc_decoder().pending() == 0 {
+            return false;
+        }
+        // The ordered receive path can run between ticks. A late source
+        // must not complete a row that has already timed out.
+        self.transport.rlnc_decoder_mut().expire(now_ms);
         if !self.transport.rlnc_decoder().is_waiting_on(counter) {
             return false;
         }
@@ -2674,9 +2968,8 @@ impl DataPlane {
     }
 
     /// Open and deliver, behind what `tun_drained` holds, every member the
-    /// RLNC decoder recovered. Returns how many opened.
-    fn deliver_rlnc_recovered(&mut self, now_ms: u64) -> usize {
-        let mut delivered = 0;
+    /// RLNC decoder recovered.
+    fn deliver_rlnc_recovered(&mut self, now_ms: u64) {
         while let Some(r) = self.transport.rlnc_decoder_mut().pop_recovered() {
             let allow_next = self.allow_next(now_ms);
             let mut pt = std::mem::take(&mut self.inner_scratch);
@@ -2694,6 +2987,8 @@ impl DataPlane {
             if opened.is_ok() {
                 self.transport.note_rlnc_recovered();
                 RLNC_RECOVERED.fetch_add(1, Ordering::Relaxed);
+                self.data_heard = true;
+                self.unanswered = None;
                 self.record_open(r.counter, &Opened::Current);
                 // A repaired loss, never reordering, however late (#522).
                 self.detector.on_seen_repair(r.counter, now_ms);
@@ -2703,12 +2998,10 @@ impl DataPlane {
                         .keep(r.counter, r.phase, r.class, &r.data, true, 0);
                 }
                 self.append_delivered(&pt, now_ms);
-                delivered += 1;
             }
             pt.clear();
             self.inner_scratch = pt;
         }
-        delivered
     }
 
     /// Seal `buf`, the plaintext of received packet `counter`, again under
@@ -2863,6 +3156,9 @@ impl DataPlane {
     /// for eligible NACKed counters → `Send`.
     pub fn on_udp_datagram(&mut self, dg: &[u8], now_ms: u64) -> Outcome<'_> {
         self.last_open = None;
+        self.control_heard = None;
+        self.data_heard = false;
+        self.refresh_egress_df_clear();
         if dg.is_empty() {
             return Outcome::None;
         }
@@ -2874,7 +3170,7 @@ impl DataPlane {
                 let wire = &dg[1..];
 
                 // Deframe (auth + header-deprotect). On failure, drop the packet.
-                let frame = match self.codec.deframe_borrowed(wire) {
+                let frame = match self.recv_codec.deframe_borrowed(wire) {
                     Ok(f) => f,
                     Err(_) => {
                         self.counters
@@ -2909,6 +3205,8 @@ impl DataPlane {
                 if !self.session.check_replay(counter) {
                     return Outcome::None;
                 }
+                self.data_heard = true;
+                self.unanswered = None;
                 let allow_next = self.allow_next(now_ms);
                 let fallback = self.fallback_step(now_ms, phase);
 
@@ -2923,9 +3221,12 @@ impl DataPlane {
 
                 // A copy of a one-symbol object that decodes delivers its
                 // packet: kept for RLNC like the packet itself (#570).
-                let copy_for_rlnc = sym.is_repair()
-                    && rlnc_glue::is_one_symbol_copy(sym.data.len(), sym.object_size)
-                    && self.rlnc_negotiated();
+                let copy_for_rlnc = rlnc_glue::keep_rs_copy(
+                    self.rlnc_negotiated(),
+                    sym.is_repair(),
+                    sym.data.len(),
+                    sym.object_size,
+                );
 
                 // Feed the symbol to the FEC reassembler; continue until an object decodes.
                 let ciphertext = match self
@@ -3110,6 +3411,7 @@ impl DataPlane {
 
     /// Process a control packet that another shard opened.
     pub fn on_shared_control(&mut self, counter: u64, payload: &[u8], now_ms: u64) -> Outcome<'_> {
+        self.refresh_egress_df_clear();
         self.control_scratch.clear();
         self.control_scratch.extend_from_slice(payload);
         // A probe is acknowledged once, by the shard that opened it: an ack
@@ -3119,6 +3421,8 @@ impl DataPlane {
             Some(ControlFrame::MtuProbe { .. })
         ) {
             self.detector.on_control(counter, now_ms);
+            self.control_heard = Some(ControlHeard { path_ack: None });
+            self.unanswered = None;
             return Outcome::None;
         }
         self.on_opened_control(counter, now_ms)
@@ -3128,6 +3432,8 @@ impl DataPlane {
     fn on_opened_control(&mut self, counter: u64, now_ms: u64) -> Outcome<'_> {
         // The detector saw this control counter; it is immediately resolved.
         self.detector.on_control(counter, now_ms);
+        self.control_heard = Some(ControlHeard { path_ack: None });
+        self.unanswered = None;
 
         // Decode the ControlFrame.
         let frame = match ControlFrame::decode(&self.control_scratch) {
@@ -3141,6 +3447,18 @@ impl DataPlane {
         };
 
         match frame {
+            // Far below any MTU probe's size, so it can only answer a
+            // `path_challenge`.
+            ControlFrame::MtuProbeAck {
+                probe_id,
+                accepted_symbol_size: PATH_CHALLENGE_LEN,
+            } => {
+                self.control_heard = Some(ControlHeard {
+                    path_ack: Some(probe_id),
+                });
+                Outcome::None
+            }
+
             ControlFrame::Feedback(report) => {
                 // Reports reach every shard, but a counter only means
                 // something to the shard whose sequence it belongs to.
@@ -3322,7 +3640,7 @@ impl DataPlane {
                     if rlnc_glue::pending_copy_answers_nack(
                         self.copy_line.is_pending(missing_counter),
                         self.copy_line.is_retransmit_pending(missing_counter),
-                        rlnc_copies && self.rlnc_tx.get(missing_counter).is_some_and(|e| e.copied),
+                        rlnc_copies && self.rlnc_tx.get(missing_counter).is_some(),
                     ) {
                         continue;
                     }
@@ -3344,7 +3662,10 @@ impl DataPlane {
                         continue;
                     }
 
-                    let extra_repair = if self.retx.was_retransmitted(missing_counter) {
+                    // FEC off (#560): the resend is the object alone.
+                    let extra_repair = if self.transport.fec_off() {
+                        0
+                    } else if self.retx.was_retransmitted(missing_counter) {
                         RETX_REPAIR_REPEAT
                     } else {
                         RETX_REPAIR_FIRST
@@ -3402,7 +3723,7 @@ impl DataPlane {
                     for sym in &repair_syms {
                         let frame =
                             wire_glue::symbol_to_frame(self.conn_tag, sym, wire_counter, cls);
-                        let dg_bytes = self.codec.frame(&frame);
+                        let dg_bytes = self.send_codec.frame(&frame);
                         let mut pkt = Vec::with_capacity(1 + dg_bytes.len());
                         pkt.push(self.data_type(now_ms) as u8);
                         pkt.extend_from_slice(&dg_bytes);
@@ -3410,7 +3731,7 @@ impl DataPlane {
                             fate: oid,
                             dst: self.peer_addr,
                             bytes: pkt,
-                            df_clear: false,
+                            df_clear: self.egress_df_clear,
                         });
                     }
                 }
@@ -3491,7 +3812,7 @@ impl DataPlane {
                     fate: 0,
                     dst: self.peer_addr,
                     bytes: pkt,
-                    df_clear: false,
+                    df_clear: self.egress_df_clear,
                 });
                 Outcome::Send(&self.retx_scratch)
             }
@@ -3500,6 +3821,10 @@ impl DataPlane {
                 probe_id,
                 accepted_symbol_size,
             } => {
+                if self.df_clear && self.df_raise.ids.contains(&Some(probe_id)) {
+                    self.df_clear_recovered();
+                    return Outcome::None;
+                }
                 if let Some(round) = self.bh.round.as_mut() {
                     if probe_id == round.large_id {
                         round.large_acked = true;
@@ -3529,7 +3854,8 @@ impl DataPlane {
     }
 
     /// Seal each of `frames` into a control datagram of its own, in
-    /// `tick_scratch`. False if any failed to seal (none is sent then).
+    /// `tick_scratch`, with DF set (they are the black-hole check's probes).
+    /// False if any failed to seal (none is sent then).
     fn emit_controls(&mut self, frames: &[ControlFrame], now_ms: u64) -> bool {
         self.tick_scratch.truncate(frames.len());
         while self.tick_scratch.len() < frames.len() {
@@ -3562,10 +3888,22 @@ impl DataPlane {
         true
     }
 
-    /// Seal `frame` into a single control datagram.
+    /// Seal `frame` into a single control datagram, DF-clear as the
+    /// session's other datagrams are.
     fn emit_control(
         &mut self,
         frame: &ControlFrame,
+        now_ms: u64,
+    ) -> Option<&[yip_io::poll::EgressDatagram]> {
+        self.emit_control_df(frame, self.egress_df_clear, now_ms)
+    }
+
+    /// Seal `frame` into a single control datagram, sent with DF clear if
+    /// `df_clear` (a probe: never).
+    fn emit_control_df(
+        &mut self,
+        frame: &ControlFrame,
+        df_clear: bool,
         now_ms: u64,
     ) -> Option<&[yip_io::poll::EgressDatagram]> {
         let sealed = match self.session.seal(&frame.encode()) {
@@ -3590,7 +3928,7 @@ impl DataPlane {
         let wire_counter = self.session.wire_counter(sealed.counter);
         let dg = &mut self.tick_scratch[0];
         dg.dst = self.peer_addr;
-        dg.df_clear = false;
+        dg.df_clear = df_clear;
         dg.bytes.clear();
         dg.bytes.push(PacketType::Control as u8);
         dg.bytes.extend_from_slice(&wire_counter.to_be_bytes());
@@ -3609,11 +3947,15 @@ impl DataPlane {
         // Before anything that may return early: an idle session's keys step
         // on the clock whatever it sends.
         self.step_keys(now_ms);
+        self.refresh_egress_df_clear();
         // Also before: an interface too narrow for the data must not wait.
         self.check_local_mtu(now_ms);
         // RLNC windows let go of what they kept once repairs stop (#570).
         self.rlnc_tx.sweep(now_ms);
         self.rlnc_rx.sweep(now_ms);
+        if self.transport.rlnc_decoder().pending() != 0 {
+            self.transport.rlnc_decoder_mut().expire(now_ms);
+        }
         if self.tun_drained.len() > DRAINED_SCRATCH_CAP {
             self.tun_drained.truncate(DRAINED_SCRATCH_CAP);
             self.tun_drained.shrink_to_fit();
@@ -3669,6 +4011,7 @@ impl DataPlane {
                 // interval away. The peer takes either as a sign of life the
                 // same way: an authenticated control packet.
                 self.last_feedback_ms = now_ms;
+                self.roll_early_keepalive(now_ms);
             }
             if self.capabilities_resend_due(now_ms) {
                 self.caps_sends += 1;
@@ -3695,6 +4038,12 @@ impl DataPlane {
             }
         }
 
+        // ── DF-clear raise timer ───────────────────────────────────────────────
+        if let Some(probe) = self.df_clear_raise(now_ms) {
+            // With DF set: it passes only if the path no longer needs DF clear.
+            return self.emit_control_df(&probe, false, now_ms);
+        }
+
         // ── gap-triggered loss feedback emission ───────────────────────────────
         if now_ms.saturating_sub(self.last_feedback_ms) >= self.gap_feedback_interval_ms
             && self.detector.has_expired_pending(now_ms)
@@ -3705,8 +4054,8 @@ impl DataPlane {
 
         // ── periodic feedback emission ─────────────────────────────────────────
         let since_feedback = now_ms.saturating_sub(self.last_feedback_ms);
-        let quiet = !self.is_active(now_ms) && since_feedback < self.keepalive_interval_ms;
-        if since_feedback < self.feedback_interval_ms || quiet {
+        let quiet = !self.is_active(now_ms) && since_feedback < self.keepalive_gap();
+        if !self.keepalive_wanted && (since_feedback < self.feedback_interval_ms || quiet) {
             // Check if PLPMTUD has an in-band probe to emit between feedback ticks
             let (probing, probe) = if self.symbol_pinned {
                 (None, None)
@@ -3719,15 +4068,17 @@ impl DataPlane {
             if let Some(failed) = probing.filter(|_| self.plpmtu.is_converged()) {
                 self.plpmtu_tier_failed(failed);
             }
-            // With DF clear a probe passes by being fragmented: it proves
-            // nothing, so none is sent.
-            if let Some((probe_id, symbol_size, pad_len)) = probe.filter(|_| !self.df_clear) {
+            // While the peer is sent to with DF clear the path is narrower
+            // than the floor: no tier fits, so none is probed (the raise
+            // timer checks the floor).
+            if let Some((probe_id, symbol_size, pad_len)) = probe.filter(|_| !self.egress_df_clear)
+            {
                 let probe = ControlFrame::MtuProbe {
                     probe_id,
                     target_symbol_size: yip_transport::plpmtu::probe_len(symbol_size),
                     padding: vec![0u8; pad_len],
                 };
-                return self.emit_control(&probe, now_ms);
+                return self.emit_control_df(&probe, false, now_ms);
             }
             return None;
         }
@@ -3753,6 +4104,32 @@ impl DataPlane {
     /// received, on any shard. An epoch that carried none is not rekeyed.
     pub fn carried_data(&self) -> bool {
         self.session.carried_data()
+    }
+
+    /// Data went to the peer.
+    fn note_sent(&mut self, now_ms: u64) {
+        // After a pause as long as the wait itself the count starts afresh.
+        let first = self
+            .unanswered
+            .filter(|&(_, newest)| now_ms.saturating_sub(newest) < UNANSWERED_REKEY_MS)
+            .map_or(now_ms, |(first, _)| first);
+        self.unanswered = Some((first, now_ms));
+    }
+
+    /// Whether the peer seems to have lost this session (it restarted, say):
+    /// data has gone out for [`UNANSWERED_REKEY_MS`] and still does, and nothing
+    /// of the peer's has come back. A peer that has the session answers data
+    /// with feedback within a few round trips.
+    pub(crate) fn unanswered(&self, now_ms: u64) -> bool {
+        self.unanswered.is_some_and(|(first, newest)| {
+            now_ms.saturating_sub(first) >= UNANSWERED_REKEY_MS
+                && now_ms.saturating_sub(newest) < UNANSWERED_REKEY_MS
+        })
+    }
+
+    /// Another handshake was asked for because of it: count afresh.
+    pub(crate) fn unanswered_told(&mut self) {
+        self.unanswered = None;
     }
 
     /// Record that data moved under this epoch's keys (see
@@ -3810,12 +4187,7 @@ impl DataPlane {
         let floor = yip_transport::plpmtu::PLPMTU_LADDER[0];
         if let Some(round) = self.bh.round {
             let sent_ms = round.sent_ms;
-            let wait = self
-                .rtt
-                .upper_ms()
-                .unwrap_or(BH_ROUND_NO_RTT_MS)
-                .saturating_add(BH_ROUND_EXTRA_MS)
-                .clamp(BH_ROUND_MIN_MS, BH_ROUND_MAX_MS);
+            let wait = self.bh_round_wait();
             let large_acked = round.large_acked || self.bh.late_large_ack;
             if !large_acked && now_ms.saturating_sub(sent_ms) < wait {
                 return None;
@@ -3838,7 +4210,7 @@ impl DataPlane {
                     // Floor-size probes got through only with DF clear: a
                     // path narrower than the floor, which routers fragment
                     // for. Stay DF-clear.
-                    self.df_clear_fallback(round.sym);
+                    self.df_clear_fallback(round.sym, now_ms);
                 } else {
                     self.mtu_blackhole_fallback(round.sym, floor);
                 }
@@ -3891,6 +4263,15 @@ impl DataPlane {
         Some(self.blackhole_round(sym, now_ms))
     }
 
+    /// How long a check round, or a raise-timer probe, waits for its acks.
+    fn bh_round_wait(&self) -> u64 {
+        self.rtt
+            .upper_ms()
+            .unwrap_or(BH_ROUND_NO_RTT_MS)
+            .saturating_add(BH_ROUND_EXTRA_MS)
+            .clamp(BH_ROUND_MIN_MS, BH_ROUND_MAX_MS)
+    }
+
     /// PLPMTUD gave up on tier `failed`. If the symbol size is at or above it,
     /// the data may not fit either: check the size the data really uses now,
     /// before a flow finds out by losing packets (#536). On a path narrower
@@ -3930,15 +4311,8 @@ impl DataPlane {
     /// Open a check round for symbol size `sym`: its probe pair.
     fn blackhole_round(&mut self, sym: u16, now_ms: u64) -> [ControlFrame; 2] {
         let floor = yip_transport::plpmtu::PLPMTU_LADDER[0];
-        // 0xF000 | shard (4 bits) | sequence (8 bits): shards of one peer
-        // never reuse each other's ids, so an ack another shard's check is
-        // waiting for is not taken for this one's.
-        let shard_bits = u16::try_from(self.shard.0 % 16).unwrap_or(0) << 8;
-        let mut id = || {
-            self.bh.next_id = (self.bh.next_id + 1) % 256;
-            BH_PROBE_ID_BASE + shard_bits + self.bh.next_id
-        };
-        let (large_id, floor_id) = (id(), id());
+        let large_id = self.next_bh_probe_id();
+        let floor_id = self.next_bh_probe_id();
         let slot = usize::from(self.bh.confirmed + self.bh.silent) % self.bh.earlier_large.len();
         self.bh.earlier_large[slot] = Some(large_id);
         self.bh.round = Some(BlackholeRound {
@@ -3985,12 +4359,117 @@ impl DataPlane {
             yip_io::local_mtu::release_df_clear(self.peer_addr);
         }
         self.df_clear = on;
+        self.refresh_egress_df_clear();
+    }
+
+    /// Look again whether this session's datagrams go DF-clear: one atomic
+    /// load unless the held set or the peer address changed.
+    fn refresh_egress_df_clear(&mut self) {
+        self.egress_df_clear = self.df_clear || self.df_clear_cache.is_held(self.peer_addr);
+    }
+
+    /// Whether datagrams to the peer go with DF clear now: for what others
+    /// send it (padding, cover traffic), which must look like the data.
+    pub fn egress_df_clear(&mut self) -> bool {
+        self.refresh_egress_df_clear();
+        self.egress_df_clear
+    }
+
+    /// A probe id of the black-hole check's: 0xF000 | shard (4 bits) |
+    /// sequence (8 bits). Shards of one peer never reuse each other's ids, so
+    /// an ack another shard's check is waiting for is not taken for this
+    /// one's.
+    fn next_bh_probe_id(&mut self) -> u16 {
+        let shard_bits = u16::try_from(self.shard.0 % 16).unwrap_or(0) << 8;
+        self.bh.next_id = (self.bh.next_id + 1) % 256;
+        BH_PROBE_ID_BASE + shard_bits + self.bh.next_id
+    }
+
+    /// Advance the raise timer of a DF-clear fallback (RFC 8899 §5.1.1's
+    /// `PMTU_RAISE_TIMER`); returns the probe to send now, if one is due.
+    ///
+    /// [`DF_CLEAR_RAISE_MS`] after the fallback, a floor-size probe goes with
+    /// DF set. Acknowledged, the path carries the floor unfragmented again
+    /// ([`Self::df_clear_recovered`]); an ack of any of the cycle's tries
+    /// counts, late ones too. Not acknowledged within a round wait, it is
+    /// tried again, [`DF_CLEAR_RAISE_TRIES`] times in all, and then the timer
+    /// starts over with DF clear kept.
+    fn df_clear_raise(&mut self, now_ms: u64) -> Option<ControlFrame> {
+        if !self.df_clear || !self.bh_enabled {
+            return None;
+        }
+        if let Some((_, sent_ms)) = self.df_raise.probe {
+            if now_ms.saturating_sub(sent_ms) < self.bh_round_wait() {
+                return None;
+            }
+            self.df_raise.probe = None;
+            if self.df_raise.tries >= DF_CLEAR_RAISE_TRIES {
+                // Still narrow: DF clear stays, for another full interval.
+                self.df_raise.tries = 0;
+                self.df_raise.in_cycle = false;
+                self.df_raise.next_ms = now_ms.saturating_add(DF_CLEAR_RAISE_MS);
+                return None;
+            }
+        } else if now_ms < self.df_raise.next_ms {
+            return None;
+        }
+        let id = self.next_bh_probe_id();
+        if !self.df_raise.in_cycle {
+            self.df_raise.ids = [None; DF_CLEAR_RAISE_TRIES as usize];
+            self.df_raise.in_cycle = true;
+        }
+        // The first free slot: a rekey takes back the try it resent, so
+        // `tries` would point at the slot of the probe still out. All full
+        // (a rekey after the last try): the oldest id makes room.
+        let ids = &mut self.df_raise.ids;
+        if let Some(free) = ids.iter_mut().find(|slot| slot.is_none()) {
+            *free = Some(id);
+        } else {
+            ids.rotate_left(1);
+            if let Some(last) = ids.last_mut() {
+                *last = Some(id);
+            }
+        }
+        self.df_raise.tries += 1;
+        self.df_raise.probe = Some((id, now_ms));
+        let floor = yip_transport::plpmtu::PLPMTU_LADDER[0];
+        Some(ControlFrame::MtuProbe {
+            probe_id: id,
+            target_symbol_size: yip_transport::plpmtu::probe_len(floor),
+            padding: vec![0u8; yip_transport::plpmtu::probe_padding_len(floor)],
+        })
+    }
+
+    /// The raise timer's DF-set floor probe was acknowledged: the path no
+    /// longer needs DF clear. Back to DF set, and PLPMTUD probes up from the
+    /// floor again (it stopped probing while DF was clear). A symbol size a
+    /// local interface cut below the floor stays.
+    ///
+    /// Counted once the peer leaves the held set. Another session (another
+    /// shard's) that holds it keeps its datagrams DF-clear until its own
+    /// raise timer finds the same; that one counts then.
+    fn df_clear_recovered(&mut self) {
+        self.df_raise = DfClearRaise::default();
+        self.set_df_clear(false);
+        if !self.symbol_pinned {
+            let _ = self.plpmtu.reset_to_floor();
+        }
+        if !self.egress_df_clear {
+            self.counters
+                .mtu_df_clear_recoveries
+                .fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Floor-size probes passed only with DF clear: keep DF clear for this
-    /// peer, use the floor symbol size, and say so once.
-    fn df_clear_fallback(&mut self, lost: u16) {
+    /// peer, use the floor symbol size, and say so once. The raise timer
+    /// checks again in [`DF_CLEAR_RAISE_MS`].
+    fn df_clear_fallback(&mut self, lost: u16, now_ms: u64) {
         self.set_df_clear(true);
+        self.df_raise = DfClearRaise {
+            next_ms: now_ms.saturating_add(DF_CLEAR_RAISE_MS),
+            ..DfClearRaise::default()
+        };
         let floor = yip_transport::plpmtu::PLPMTU_LADDER[0];
         let from = self.transport.symbol_size();
         let _ = self.plpmtu.on_blackhole();
@@ -4204,11 +4683,14 @@ impl DataPlane {
             .set_proactive(long_path && self.rtt.has_headroom());
         let too_long = self.too_long_to_repair();
         self.transport.set_too_long_to_repair(too_long);
+        self.transport.set_queue_standing(self.rtt.queue_standing());
     }
 
     /// Construct and seal a `ControlFrame::Feedback` packet into `tick_scratch`.
     fn emit_feedback_into_scratch(&mut self, now_ms: u64) -> bool {
+        self.keepalive_wanted = false;
         self.last_feedback_ms = now_ms;
+        self.roll_early_keepalive(now_ms);
         // Re-roll the interval for the NEXT emission (3a's stored-jittered-interval
         // pattern, e.g. `retry_ms`): ±25% when obf is on, held exactly at the
         // constant when off — this only reshuffles WHEN the report is emitted,
@@ -4265,7 +4747,7 @@ impl DataPlane {
             let wire_counter = self.session.wire_counter(sealed.counter);
             let dg = &mut self.tick_scratch[built];
             dg.dst = self.peer_addr;
-            dg.df_clear = false;
+            dg.df_clear = self.egress_df_clear;
             dg.bytes.clear();
             dg.bytes.push(PacketType::Control as u8);
             dg.bytes.extend_from_slice(&wire_counter.to_be_bytes());
@@ -4419,10 +4901,14 @@ fn fraction_f32(numerator: u32, denominator: u32) -> f32 {
 
 impl Drop for DataPlane {
     fn drop(&mut self) {
-        if let Some(pool) = self.outbound_pool.take() {
-            pool.shutdown();
-        }
         self.set_df_clear(false);
+        // The session, its ciphers and the control codec wipe their own, and
+        // the worker pool stops its threads. Taking the pool out here would
+        // leave a slot's worth of old stack bytes in its place.
+        self.raw_send_key.zeroize();
+        self.raw_recv_key.zeroize();
+        self.auth_key.zeroize();
+        self.hp_key.zeroize();
     }
 }
 
@@ -4630,6 +5116,47 @@ mod tests {
         assert!(!s.bulk_proactive);
         a.transport.set_proactive(true);
         assert!(a.fec_adaptive_status().bulk_proactive);
+    }
+
+    /// The round trips of a relay say nothing about the direct path after it.
+    #[test]
+    fn round_trips_carry_over_only_on_the_same_path() {
+        let (mut old, mut same) = dataplane_pair(TunnelMode::L3Tun, false);
+        let (mut other, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        old.rtt.on_send(1, 0);
+        old.rtt.on_feedback(1, 40);
+        same.peer_addr = old.peer_addr;
+        other.peer_addr = "198.51.100.9:9".parse().unwrap();
+        same.adopt_path_state(&mut old);
+        assert_eq!(same.rtt.min_ms(), Some(40));
+        other.adopt_path_state(&mut old);
+        assert_eq!(other.rtt.min_ms(), None);
+    }
+
+    /// #522: the controller learns from the round trips whether a queue stands,
+    /// also from one report that is late on its own.
+    #[test]
+    fn loss_under_a_standing_queue_is_not_the_paths() {
+        let (mut a, _b) = dataplane_pair(TunnelMode::L3Tun, false);
+        let (mut counter, mut now) = (0, 0);
+        let mut round_trips = |a: &mut DataPlane, n: u64, rtt: u64| {
+            for _ in 0..n {
+                counter += 1;
+                a.rtt.on_send(counter, now);
+                now += rtt;
+                a.on_feedback_rtt(counter, now);
+            }
+        };
+        round_trips(&mut a, 20, 200);
+        let clean = a.transport.bulk_raw_loss();
+        round_trips(&mut a, 1, 400);
+        a.transport
+            .observe_unprotected(FlowClass::Bulk, 800, 10_000);
+        assert_eq!(a.transport.bulk_raw_loss(), clean, "a queue of 200 ms");
+        round_trips(&mut a, 60, 200);
+        a.transport
+            .observe_unprotected(FlowClass::Bulk, 800, 10_000);
+        assert!(a.transport.bulk_raw_loss() > 0.05, "the path's own loss");
     }
 
     /// Full round-trip: A encodes a TUN packet, B decodes it via `on_udp_datagram`,
@@ -5284,45 +5811,78 @@ mod tests {
         let interval = b.feedback_interval_ms;
         assert!(!small(b.tick(200 + interval - 1)));
         assert!(small(b.tick(200 + interval)), "feedback on the interval");
-        let last_feedback = 200 + interval;
-        // Long after the last data, nothing until the keepalive is due.
-        let quiet = 100 + FEEDBACK_LINGER_MS + 1;
-        assert!(!b.is_active(quiet));
-        let mut sent = 0;
-        let mut t = quiet;
-        while t < last_feedback + IDLE_KEEPALIVE_MS - 50 {
-            // MTU probes (padded to the probed size) may still go out;
-            // periodic feedback (small control packets) must not.
-            sent += b.tick(t).map_or(0, |out| {
-                out.iter().filter(|d| d.bytes.len() < 1_000).count()
-            });
-            t += 10;
+        // After that only keepalives.
+        let gaps = keepalive_gaps(&mut b, 100, 200 + interval);
+        assert!(gaps.len() > 8, "{gaps:?}");
+        assert!(gaps[8..].iter().all(|g| (25_000..25_020).contains(g)));
+    }
+
+    /// Tick `b`, idle since its last data at `data_ms`, up to 300 s; the gaps
+    /// between its keepalives, from its last feedback at `last` on. Checks
+    /// that each is half to whole the time it had been idle, or the interval.
+    fn keepalive_gaps(b: &mut DataPlane, data_ms: u64, mut last: u64) -> Vec<u64> {
+        let mut gaps = Vec::new();
+        for t in (data_ms + FEEDBACK_LINGER_MS..300_000).step_by(10) {
+            // MTU probes, padded to the probed size, may still go out.
+            let sent = b.tick(t);
+            if sent.is_none_or(|o| o.iter().all(|d| d.bytes.len() >= 1_000)) {
+                continue;
+            }
+            let idle = (last - data_ms).max(FEEDBACK_LINGER_MS);
+            let least = match idle < IDLE_KEEPALIVE_MS {
+                true => idle / 2,
+                false => MIN_IDLE_KEEPALIVE_MS,
+            };
+            let gap = t - last;
+            let most = idle.min(IDLE_KEEPALIVE_MS) + 20;
+            assert!((least..most).contains(&gap), "{gap} after {idle} idle");
+            gaps.push(gap);
+            last = t;
         }
-        assert_eq!(
-            sent, 0,
-            "an idle session sends no feedback between keepalives"
-        );
-        let keepalive_at = last_feedback + IDLE_KEEPALIVE_MS;
-        assert!(
-            b.tick(keepalive_at)
-                .is_some_and(|out| out.iter().any(|d| d.bytes.len() < 1_000)),
-            "keepalive after IDLE_KEEPALIVE_MS"
-        );
-        assert!(
-            b.tick(keepalive_at + 10)
-                .is_none_or(|out| out.iter().all(|d| d.bytes.len() >= 1_000)),
-            "then no feedback again"
-        );
-        // The next keepalive is due exactly IDLE_KEEPALIVE_MS later.
-        let next = keepalive_at + IDLE_KEEPALIVE_MS;
-        assert!(b
-            .tick(next - 1)
-            .is_none_or(|out| out.iter().all(|d| d.bytes.len() >= 1_000)));
-        assert!(
-            b.tick(next)
-                .is_some_and(|out| out.iter().any(|d| d.bytes.len() < 1_000)),
-            "keepalive exactly IDLE_KEEPALIVE_MS after the last one"
-        );
+        gaps
+    }
+
+    /// Data is told by its header, steered or not; control may be anyone's.
+    #[test]
+    fn a_session_knows_its_data_by_the_header() {
+        let (mut a, b) = dataplane_pair(TunnelMode::L3Tun, false);
+        let (_, other) = dataplane_pair(TunnelMode::L3Tun, false);
+        let mut dg = a.on_tun_packet(&[0x45u8; 200], 100)[0].bytes.clone();
+        for t in [PacketType::Data, PacketType::SteeredData] {
+            dg[0] = t as u8;
+            assert!(b.may_open(&dg) && !other.may_open(&dg));
+        }
+        dg[0] = PacketType::Control as u8;
+        assert!(other.may_open(&dg));
+        assert!(!b.may_open(&[PacketType::Data as u8]));
+    }
+
+    /// The first keepalives after traffic stops come at times of their own in
+    /// every session, whether or not there is obfuscation.
+    #[test]
+    fn the_first_keepalives_after_traffic_have_no_fixed_times() {
+        for obf in [false, true] {
+            let mut seen = [(); 3].map(|()| std::collections::HashSet::new());
+            for _ in 0..12 {
+                let (_a, mut b) = dataplane_pair(TunnelMode::L3Tun, obf);
+                b.settle_capabilities();
+                let _ = b.on_tun_packet(&[0x45u8; 200], 100);
+                let mut last = 100;
+                for t in (110..100 + FEEDBACK_LINGER_MS).step_by(10) {
+                    let sent = b.tick(t);
+                    if sent.is_some_and(|o| o.iter().any(|d| d.bytes.len() < 1_000)) {
+                        last = t;
+                    }
+                }
+                let gaps = keepalive_gaps(&mut b, 100, last);
+                for (seen, gap) in seen.iter_mut().zip(gaps) {
+                    seen.insert(gap);
+                }
+            }
+            for (n, seen) in seen.iter().enumerate() {
+                assert!(seen.len() >= 6, "keepalive {n}, obf {obf}: {seen:?}");
+            }
+        }
     }
 
     /// #390/#393: the empty frame a rekey sends to confirm its new epoch is
@@ -5714,12 +6274,6 @@ mod tests {
         assert_eq!(feed_report(&mut a, &mut b, 0, vec![0], 0), 0, "not kept");
         a.rlnc_tx.mark_active(0);
         let _ = a.rlnc_tx.keep(0, false, 1, &[0xA5; 1000], true, 0);
-        assert_eq!(
-            feed_report(&mut a, &mut b, 0, vec![0], 0),
-            0,
-            "kept, owed no copy"
-        );
-        a.rlnc_tx.get_mut(0).expect("kept").copied = true;
         a.caps.rlnc = false;
         assert_eq!(
             feed_report(&mut a, &mut b, 0, vec![0], 0),
@@ -5745,7 +6299,6 @@ mod tests {
         a.caps.rlnc = true;
         a.rlnc_tx.mark_active(0);
         let _ = a.rlnc_tx.keep(0, false, 1, &[0xA5; 1000], true, 0);
-        a.rlnc_tx.get_mut(0).expect("kept").copied = true;
         let _ = a.copy_line.schedule(0, 1, true, 0);
         assert_eq!(feed_report(&mut a, &mut b, 0, vec![0], 0), 0);
     }
@@ -5923,7 +6476,10 @@ mod tests {
         a.take_copies(200, &mut copies);
         assert_eq!(copies.len(), 2);
         let symbol = |dg: &[u8]| {
-            let frame = a.codec.deframe_borrowed(&dg[1..]).expect("our own frame");
+            let frame = a
+                .send_codec
+                .deframe_borrowed(&dg[1..])
+                .expect("our own frame");
             wire_glue::frame_ref_to_symbol(&frame).expect("a symbol").0
         };
         assert!(!symbol(&out[0].bytes).is_repair(), "the original");
@@ -6151,6 +6707,98 @@ mod tests {
         new.adopt_path_state(&mut old);
         assert!((new.transport.bulk_repair_ratio() - old_ratio).abs() < 1e-6);
         assert_eq!(new.gap_feedback_interval_ms, 42);
+    }
+
+    /// #560 review: with FEC off, a packet the peer reports lost is resent
+    /// alone, with no repair symbol; with FEC on it carries one.
+    #[test]
+    fn a_resend_under_fec_off_carries_no_repair_symbol() {
+        // Datagrams resent, and whether a copy is owed besides.
+        let resent = |off: bool, len: u16| -> (usize, bool) {
+            let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+            if off {
+                a.transport.set_fec_off();
+            }
+            let mut p = vec![7u8; usize::from(len)];
+            p[0] = 0x45;
+            p[2..4].copy_from_slice(&len.to_be_bytes());
+            p[9] = 6; // TCP: Bulk, with ARQ
+            let dgs = a.on_tun_packet(&p, 0).to_vec();
+            // Past any copy of the packet itself.
+            a.take_copies(40, &mut Vec::new());
+            let c0 = split_wire_counter(data_wire_counter(&dgs[0])).0;
+            let report = yip_transport::LossReport {
+                delivered_count: 0,
+                high_counter: c0 + 1,
+                missing: vec![c0],
+            };
+            let sealed = b
+                .session
+                .seal(&ControlFrame::Feedback(report).encode())
+                .unwrap();
+            let mut fb = vec![PacketType::Control as u8];
+            fb.extend_from_slice(&sealed.counter.to_be_bytes());
+            fb.extend_from_slice(&sealed.ciphertext);
+            a.retx_budget = RETX_BUDGET_MAX;
+            let n = match a.on_udp_datagram(&fb, 51) {
+                Outcome::Send(out) => out.len(),
+                _ => 0,
+            };
+            assert_eq!(a.fec_adaptive_status().retransmits_tx, Some(1));
+            (n, a.next_copy_due_ms().is_some())
+        };
+        // One symbol once sealed: on, the repair is a copy sent later.
+        assert_eq!(resent(true, 1150), (1, false), "off: no copy owed");
+        assert_eq!(resent(false, 1150), (1, true), "on: a copy owed");
+        let ((off, _), (on, _)) = (resent(true, 1200), resent(false, 1200));
+        assert!(off >= 1, "resent");
+        assert_eq!(
+            on,
+            off + RETX_REPAIR_FIRST as usize,
+            "off: the object alone"
+        );
+    }
+
+    /// #560: the handshakes now apply the node's FEC setting to every new
+    /// session (relayed ones had none). With the default preset that must
+    /// change nothing on the wire: the same datagrams, of the same sizes,
+    /// for a SYN, a full-size TCP packet and a small UDP one.
+    #[test]
+    fn the_default_fec_setting_changes_nothing_on_a_new_session() {
+        let mut syn = vec![0u8; 40];
+        syn[0] = 0x45;
+        syn[2..4].copy_from_slice(&40u16.to_be_bytes());
+        syn[9] = 6;
+        syn[32] = 0x50;
+        syn[33] = 0x02;
+        let mut bulk = vec![7u8; 1200];
+        bulk[0] = 0x45;
+        bulk[2..4].copy_from_slice(&1200u16.to_be_bytes());
+        bulk[9] = 6;
+        bulk[32] = 0x50;
+        bulk[33] = 0x10;
+        let mut udp = vec![3u8; 200];
+        udp[0] = 0x45;
+        udp[2..4].copy_from_slice(&200u16.to_be_bytes());
+        udp[9] = 17;
+        let wire = |apply: bool| {
+            let (mut a, _b) = dataplane_pair(TunnelMode::L3Tun, false);
+            if apply {
+                a.apply_fec_config(&yip_proto::control::FecConfig::default());
+            }
+            let sizes: Vec<Vec<usize>> = [&syn, &bulk, &udp, &bulk, &syn]
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    a.on_tun_packet(p, 10 * i as u64)
+                        .iter()
+                        .map(|d| d.bytes.len())
+                        .collect()
+                })
+                .collect();
+            (sizes, a.fec_adaptive_status())
+        };
+        assert_eq!(wire(true), wire(false));
     }
 
     /// An ARQ repair is cut at the symbol size the object was sent at, not the
@@ -6969,6 +7617,32 @@ mod tests {
                 "control: {control}"
             );
         }
+    }
+
+    /// Learning from a stepped packet moves the receive step: the pipeline
+    /// workers' key must move with it, or every packet they get fails to
+    /// open and takes the slow path until the next boundary.
+    #[test]
+    fn learning_from_a_stepped_packet_moves_the_workers_key_too() {
+        const CREATED: u64 = 1_000;
+        let (mut a, mut b) = ratcheting_pair(CREATED);
+        a.caps = PeerCapabilities::default();
+        let boundary = CREATED + ratchet_interval(&a);
+        let _ = a.tick(boundary);
+        let _ = b.tick(boundary);
+        let t = boundary + 1;
+        assert!(delivers(&mut a, &data_from(&mut b, t), t), "opens");
+        assert_eq!(a.session.recv_step(), 1);
+        let (_, cipher, phase) = a.inbound_worker_keys();
+        assert!(phase, "step 1's phase");
+        let mut buf = b"worker".to_vec();
+        buf.resize(buf.len() + 16, 0);
+        let ct_len = b.send_cipher.seal_in_place(77, &mut buf, 6).unwrap();
+        assert_eq!(
+            cipher.open_in_place(77, &mut buf, ct_len).ok(),
+            Some(6),
+            "the workers' key is step 1's"
+        );
     }
 
     /// With one shard there is no one to tell: learning from a stepped
@@ -8076,25 +8750,38 @@ mod tests {
         assert_eq!(a.transport.symbol_size(), 1386);
     }
 
+    /// Give `a` a peer address of its own: DF-clear holds are process-wide,
+    /// and a session to a held address stamps its datagrams DF-clear, so a
+    /// test that holds the shared test address would change its neighbours'.
+    fn own_peer_addr(a: &mut DataPlane) -> SocketAddr {
+        static NEXT_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(20_000);
+        let port = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
+        a.peer_addr = SocketAddr::from(([203, 0, 113, 2], port));
+        a.refresh_egress_df_clear();
+        a.peer_addr
+    }
+
     /// Run `a`'s check rounds over a path that carries nothing with DF set
     /// and everything with DF clear (a hop narrower than the floor that
-    /// fragments): a datagram's `df_clear`, or `a.df_clear` for a peer held
-    /// DF-clear, stands for its DF bit.
+    /// fragments): a datagram's `df_clear` alone stands for its DF bit, as
+    /// on the send paths. `a` gets an address of its own first, unless it
+    /// already holds one DF-clear.
     fn run_df_clear_rounds(
         a: &mut DataPlane,
         b: &mut DataPlane,
         mut now_ms: u64,
         rounds: usize,
     ) -> u64 {
+        if !a.df_clear {
+            own_peer_addr(a);
+        }
         for _ in 0..rounds {
             let sent: Vec<(Vec<u8>, bool)> = a
                 .tick(now_ms)
                 .map(|d| d.iter().map(|d| (d.bytes.clone(), d.df_clear)).collect())
                 .unwrap_or_default();
-            // Only what went out with DF clear: the datagram's own flag, or
-            // the peer held DF-clear as it went out.
-            let held = a.df_clear;
-            for (dg, _) in sent.iter().filter(|(_, df_clear)| *df_clear || held) {
+            // Only what went out with DF clear.
+            for (dg, _) in sent.iter().filter(|(_, df_clear)| *df_clear) {
                 let acks: Vec<Vec<u8>> = match b.on_udp_datagram(dg, now_ms + 5) {
                     Outcome::Send(out) => out.iter().map(|d| d.bytes.clone()).collect(),
                     _ => Vec::new(),
@@ -8128,9 +8815,14 @@ mod tests {
                 assert!(out.iter().all(|d| d.bytes.len() < 1300), "no large probe");
             }
         }
-        // A roam goes back to DF set.
+        // A roam goes back to DF set, and drops the raise timer.
+        assert_ne!(a.df_raise.next_ms, 0);
         a.set_peer_addr("198.51.100.20:443".parse().unwrap());
         assert!(!a.df_clear);
+        assert!(!a.egress_df_clear);
+        assert_eq!(a.df_raise.next_ms, 0);
+        assert!(a.df_raise.probe.is_none() && !a.df_raise.in_cycle);
+        assert_eq!(a.df_raise.ids, [None; DF_CLEAR_RAISE_TRIES as usize]);
     }
 
     /// A black hole whose floor-probe acks come late for a while (a queue
@@ -8227,8 +8919,345 @@ mod tests {
         let _ = run_df_clear_rounds(&mut old, &mut b, 100, 12);
         assert!(old.df_clear);
         let (mut new, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        new.peer_addr = old.peer_addr;
         new.adopt_path_state(&mut old);
         assert!(new.df_clear);
+        // The hold moved: the old epoch no longer holds, but still sends
+        // DF-clear while it lasts (the new one holds the peer).
+        assert!(!old.df_clear);
+        assert!(yip_io::local_mtu::is_df_clear(old.peer_addr));
+        if let Some(out) = old.tick_feedback(100_000) {
+            assert!(out.iter().all(|d| d.df_clear));
+        }
+        assert!(old.egress_df_clear);
+        drop(new);
+        assert!(!yip_io::local_mtu::is_df_clear(old.peer_addr));
+    }
+
+    /// Tick `a` from `from_ms` on until the raise timer sends a probe; what
+    /// that tick sent, as (bytes, DF clear), and when.
+    fn tick_until_raise_probe(a: &mut DataPlane, from_ms: u64) -> (u64, Vec<(Vec<u8>, bool)>) {
+        let before = a.df_raise.probe;
+        for now_ms in from_ms..from_ms + 50 {
+            let out: Vec<(Vec<u8>, bool)> = a
+                .tick(now_ms)
+                .map(|d| d.iter().map(|d| (d.bytes.clone(), d.df_clear)).collect())
+                .unwrap_or_default();
+            if a.df_raise.probe.is_some() && a.df_raise.probe != before {
+                return (now_ms, out);
+            }
+        }
+        panic!("no raise probe");
+    }
+
+    /// RFC 8899's raise timer ends a DF-clear fallback once the path carries
+    /// the floor with DF set again: not before it is due; a lost probe is
+    /// tried again a round wait later; the acknowledged one goes back to DF
+    /// set and lets PLPMTUD probe up again.
+    #[test]
+    fn df_clear_ends_once_the_floor_passes_with_df_set() {
+        let (mut a, mut b) = pair_for_black_hole();
+        report_large_lost(&mut a, &mut b, 64, 1416, 100);
+        let t = run_df_clear_rounds(&mut a, &mut b, 100, 12);
+        assert!(a.df_clear);
+        let peer = a.peer_addr;
+        let due = a.df_raise.next_ms;
+        assert!(due > t && due <= t + DF_CLEAR_RAISE_MS);
+        // No raise probe before the first interval is up.
+        assert_eq!(a.df_raise.ids, [None; DF_CLEAR_RAISE_TRIES as usize]);
+        assert_eq!(a.df_raise.tries, 0);
+        // Meanwhile the data goes DF-clear.
+        let dgs = a.on_tun_packet(&[0x45u8; 1000], t).to_vec();
+        assert!(!dgs.is_empty() && dgs.iter().all(|d| d.df_clear));
+        // Not before it is due; at once when it is (the first try is lost).
+        assert!(a.df_clear_raise(due - 1).is_none(), "not yet");
+        assert!(a.df_clear_raise(due).is_some(), "due");
+        let wait = a.bh_round_wait();
+        assert!(a.df_clear_raise(due + wait - 1).is_none(), "waiting");
+        // Tried again, from tick, with DF set.
+        let (_, out) = tick_until_raise_probe(&mut a, due + wait);
+        assert_eq!(a.df_raise.tries, 2);
+        assert_eq!(out.len(), 1);
+        assert!(!out[0].1, "DF set");
+        assert!(out[0].0.len() > 1100, "floor-size: {}", out[0].0.len());
+        // The narrow hop has gone: it is delivered and acknowledged.
+        let now_ms = due + wait + 60;
+        let acks: Vec<Vec<u8>> = match b.on_udp_datagram(&out[0].0, now_ms) {
+            Outcome::Send(out) => out.iter().map(|d| d.bytes.clone()).collect(),
+            _ => Vec::new(),
+        };
+        assert_eq!(acks.len(), 1);
+        let backoff = a.plpmtu.probe_interval_ms();
+        let _ = a.on_udp_datagram(&acks[0], now_ms + 5);
+        assert!(!a.df_clear, "back to DF set");
+        // PLPMTUD starts over without the fallback's backoff.
+        let base = yip_transport::plpmtu::PlpmtuController::new().probe_interval_ms();
+        assert!(backoff > base, "the fallback backed off");
+        assert_eq!(a.plpmtu.probe_interval_ms(), base);
+        assert!(!yip_io::local_mtu::is_df_clear(peer));
+        assert!(a.df_raise.probe.is_none());
+        assert_eq!(
+            a.counters.mtu_df_clear_recoveries.load(Ordering::Relaxed),
+            1
+        );
+        let dgs = a.on_tun_packet(&[0x45u8; 1000], now_ms + 10).to_vec();
+        assert!(!dgs.is_empty() && dgs.iter().all(|d| !d.df_clear));
+        // PLPMTUD probes up from the floor again, with DF set.
+        assert_eq!(
+            a.plpmtu.candidate_symbol_size(),
+            Some(yip_transport::plpmtu::PLPMTU_LADDER[1])
+        );
+        let probe = (0..60u64)
+            .filter_map(|i| a.tick(now_ms + 20 + i * 1_000).map(<[_]>::to_vec))
+            .flatten()
+            .find(|d| d.bytes.len() > 1250);
+        assert!(probe.is_some_and(|d| !d.df_clear), "a larger probe, DF set");
+        // No raise timer left running.
+        assert!(a.df_clear_raise(now_ms + 2 * DF_CLEAR_RAISE_MS).is_none());
+    }
+
+    /// While the path is still narrower than the floor every DF-set probe
+    /// is lost: after its tries DF clear stays, and the timer starts over.
+    #[test]
+    fn df_clear_stays_while_the_path_is_still_narrow() {
+        let (mut a, mut b) = pair_for_black_hole();
+        report_large_lost(&mut a, &mut b, 64, 1416, 100);
+        let _ = run_df_clear_rounds(&mut a, &mut b, 100, 12);
+        assert!(a.df_clear);
+        let mut now_ms = a.df_raise.next_ms;
+        // An ack of a probe that is not a raise probe proves nothing.
+        let ack = ControlFrame::MtuProbeAck {
+            probe_id: 0x0042,
+            accepted_symbol_size: 1416,
+        };
+        let sealed = b.session.seal(&ack.encode()).unwrap();
+        let mut dg = vec![PacketType::Control as u8];
+        dg.extend_from_slice(&sealed.counter.to_be_bytes());
+        dg.extend_from_slice(&sealed.ciphertext);
+        let _ = a.on_udp_datagram(&dg, now_ms - 1);
+        assert!(a.df_clear, "still DF clear after another probe's ack");
+        for tries in 1..=DF_CLEAR_RAISE_TRIES {
+            let (sent_ms, out) = tick_until_raise_probe(&mut a, now_ms);
+            assert_eq!(a.df_raise.tries, tries);
+            // DF set: lost on the narrow hop (never delivered).
+            assert!(out.iter().all(|(_, df_clear)| !df_clear));
+            now_ms = sent_ms + a.bh_round_wait();
+        }
+        let last_sent = a.df_raise.probe.map(|(_, sent)| sent).unwrap();
+        assert!(a.df_clear_raise(now_ms - 1).is_none());
+        assert_eq!(a.df_raise.probe.map(|(_, sent)| sent), Some(last_sent));
+        assert!(a.df_clear_raise(now_ms).is_none(), "no fourth try");
+        assert!(a.df_clear, "still DF clear");
+        assert_eq!(a.df_raise.tries, 0);
+        assert!(a.df_raise.probe.is_none());
+        assert_eq!(a.df_raise.next_ms, now_ms + DF_CLEAR_RAISE_MS);
+        assert_eq!(
+            a.counters.mtu_df_clear_recoveries.load(Ordering::Relaxed),
+            0
+        );
+        // The data still goes DF-clear, and the next interval tries again.
+        let dgs = a.on_tun_packet(&[0x45u8; 1000], now_ms + 1).to_vec();
+        assert!(dgs.iter().all(|d| d.df_clear));
+        assert!(a.df_clear_raise(now_ms + DF_CLEAR_RAISE_MS - 1).is_none());
+        // Not with the check off (QUIC, a relay).
+        a.set_blackhole_check(false);
+        assert!(a.df_clear_raise(now_ms + DF_CLEAR_RAISE_MS).is_none());
+        a.set_blackhole_check(true);
+        let old_ids = a.df_raise.ids;
+        assert!(a.df_clear_raise(now_ms + DF_CLEAR_RAISE_MS).is_some());
+        // A new cycle: the last one's ids no longer count.
+        let id = a.df_raise.probe.map(|(id, _)| id);
+        assert_eq!(a.df_raise.ids, [id, None, None]);
+        assert!(old_ids.iter().all(|old| old.is_some() && *old != id));
+    }
+
+    /// A rekey keeps the raise timer: rekeys come more often than it fires.
+    /// A probe out at the rekey is sent again by the new epoch.
+    #[test]
+    fn rekey_keeps_the_raise_timer() {
+        let (mut old, mut b) = pair_for_black_hole();
+        report_large_lost(&mut old, &mut b, 64, 1416, 100);
+        let _ = run_df_clear_rounds(&mut old, &mut b, 100, 12);
+        let due = old.df_raise.next_ms;
+        let (mut new, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        new.peer_addr = old.peer_addr;
+        new.adopt_path_state(&mut old);
+        assert_eq!(new.df_raise.next_ms, due);
+        assert!(new.df_clear_raise(due - 1).is_none());
+        // A probe out when the next rekey comes.
+        assert!(new.df_clear_raise(due).is_some());
+        let first = new.df_raise.probe.map(|(id, _)| id);
+        let (mut newer, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        newer.peer_addr = new.peer_addr;
+        newer.adopt_path_state(&mut new);
+        assert!(newer.df_raise.probe.is_none());
+        assert_eq!(newer.df_raise.tries, 0, "the try is not counted");
+        assert!(
+            newer.df_clear_raise(due + 1).is_some(),
+            "sent again at once"
+        );
+        // The first probe's id still counts: its ack may yet come; the
+        // resent one has an id of its own.
+        let second = newer.df_raise.probe.map(|(id, _)| id);
+        assert_ne!(first, second, "a new id");
+        assert!(newer.df_raise.ids.contains(&first));
+        assert!(newer.df_raise.ids.contains(&second));
+        assert!(
+            new.df_raise.ids.iter().all(Option::is_none),
+            "moved, not copied"
+        );
+    }
+
+    /// A rekey after the last try: every id slot is taken, so the resent
+    /// probe's id takes the oldest one's. The probe out at the rekey still
+    /// counts.
+    #[test]
+    fn a_rekey_after_the_last_try_keeps_the_probe_out() {
+        let (mut old, mut b) = pair_for_black_hole();
+        report_large_lost(&mut old, &mut b, 64, 1416, 100);
+        let _ = run_df_clear_rounds(&mut old, &mut b, 100, 12);
+        let mut now_ms = old.df_raise.next_ms;
+        let mut sent = Vec::new();
+        for _ in 0..DF_CLEAR_RAISE_TRIES {
+            assert!(old.df_clear_raise(now_ms).is_some());
+            sent.push(old.df_raise.probe.map(|(id, _)| id));
+            now_ms += old.bh_round_wait();
+        }
+        assert_eq!(old.df_raise.ids.to_vec(), sent);
+        let (mut new, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        new.peer_addr = old.peer_addr;
+        new.adopt_path_state(&mut old);
+        assert_eq!(new.df_raise.tries, DF_CLEAR_RAISE_TRIES - 1);
+        assert!(new.df_clear_raise(now_ms).is_some(), "sent again");
+        let resent = new.df_raise.probe.map(|(id, _)| id);
+        assert!(!sent.contains(&resent));
+        assert_eq!(new.df_raise.ids, [sent[1], sent[2], resent]);
+    }
+
+    /// Another session's hold (another shard's) flags this session's
+    /// datagrams too, and its release unflags them; PLPMTUD does not probe
+    /// meanwhile.
+    #[test]
+    fn another_sessions_hold_flags_this_sessions_datagrams() {
+        let (mut a, mut b) = pair_for_black_hole();
+        report_large_lost(&mut a, &mut b, 64, 1416, 100);
+        let _ = run_df_clear_rounds(&mut a, &mut b, 100, 12);
+        assert!(a.df_clear);
+        let (mut c, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        c.peer_addr = a.peer_addr;
+        let dgs = c.on_tun_packet(&[0x45u8; 1000], 10).to_vec();
+        assert!(!dgs.is_empty() && dgs.iter().all(|d| d.df_clear));
+        assert!(!c.df_clear, "c holds nothing itself");
+        // Pipeline mode too: the worker's item carries the flag.
+        let item = c
+            .prepare_outbound_item(&[0x45u8; 100], 0, 11)
+            .expect("item");
+        assert!(item.df_clear);
+        for i in 0..30u64 {
+            if let Some(out) = c.tick(20 + i * 1_000) {
+                assert!(out.iter().all(|d| d.df_clear && d.bytes.len() < 1250));
+            }
+        }
+        a.df_clear_recovered();
+        let dgs = c.on_tun_packet(&[0x45u8; 1000], 40_000).to_vec();
+        assert!(!dgs.is_empty() && dgs.iter().all(|d| !d.df_clear));
+        let item = c
+            .prepare_outbound_item(&[0x45u8; 100], 0, 40_001)
+            .expect("item");
+        assert!(!item.df_clear);
+    }
+
+    /// #547 with main's DF-clear hold: a copy leaves with DF as its packet
+    /// would when the copy goes, not when it was owed, whether this session
+    /// or another holds the peer.
+    #[test]
+    fn a_copy_goes_with_df_as_its_packet_would() {
+        let (mut a, mut b) = pair_for_black_hole();
+        report_large_lost(&mut a, &mut b, 64, 1416, 100);
+        let _ = run_df_clear_rounds(&mut a, &mut b, 100, 12);
+        assert!(a.df_clear);
+        // A retransmission at `at` + 100 owes one copy.
+        let owe = |c: &mut DataPlane, d: &mut DataPlane, at: u64| {
+            stock_retx(c, 1, at);
+            c.rtt.on_send(1, at);
+            assert_eq!(feed_report(c, d, 1, vec![0], at + 100), 1, "retransmitted");
+        };
+        let take = |c: &mut DataPlane, at: u64| {
+            let mut out = Vec::new();
+            c.take_copies(at + 100 + ONE_COPY, &mut out);
+            assert_eq!(out.len(), 1, "its copy");
+            out[0].df_clear
+        };
+        let (mut c, mut d) = dataplane_pair(TunnelMode::L3Tun, false);
+        c.peer_addr = a.peer_addr;
+        owe(&mut c, &mut d, 1_000);
+        assert!(take(&mut c, 1_000), "held by another session");
+        // Owed while held, sent after the hold ended: DF set again.
+        let (mut e, mut f) = dataplane_pair(TunnelMode::L3Tun, false);
+        e.peer_addr = a.peer_addr;
+        owe(&mut e, &mut f, 50_000);
+        a.df_clear_recovered();
+        assert!(!take(&mut e, 50_000), "released before the copy went");
+    }
+
+    /// A recovery is counted when the peer leaves the held set: while
+    /// another session still holds it, its datagrams stay DF-clear, and that
+    /// session counts once its own timer finds the same.
+    #[test]
+    fn a_recovery_is_counted_once_the_peer_leaves_the_held_set() {
+        let (mut a, mut b) = pair_for_black_hole();
+        report_large_lost(&mut a, &mut b, 64, 1416, 100);
+        let _ = run_df_clear_rounds(&mut a, &mut b, 100, 12);
+        let (mut c, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        c.peer_addr = a.peer_addr;
+        c.set_df_clear(true);
+        a.df_clear_recovered();
+        assert!(!a.df_clear && a.egress_df_clear, "c still holds the peer");
+        assert_eq!(
+            a.counters.mtu_df_clear_recoveries.load(Ordering::Relaxed),
+            0
+        );
+        c.df_clear_recovered();
+        assert!(!c.egress_df_clear);
+        assert_eq!(
+            c.counters.mtu_df_clear_recoveries.load(Ordering::Relaxed),
+            1
+        );
+        assert!(!a.egress_df_clear());
+    }
+
+    /// An ack of an earlier try of the cycle counts, however late: any
+    /// DF-set floor probe acknowledged proves the path.
+    #[test]
+    fn a_late_raise_probe_ack_still_ends_df_clear() {
+        let (mut a, mut b) = pair_for_black_hole();
+        report_large_lost(&mut a, &mut b, 64, 1416, 100);
+        let _ = run_df_clear_rounds(&mut a, &mut b, 100, 12);
+        assert!(a.df_clear);
+        let due = a.df_raise.next_ms;
+        let (sent_ms, first) = tick_until_raise_probe(&mut a, due);
+        let mut now_ms = sent_ms;
+        // All three tries time out; the timer starts over.
+        for _ in 1..DF_CLEAR_RAISE_TRIES {
+            now_ms += a.bh_round_wait();
+            let (t, _) = tick_until_raise_probe(&mut a, now_ms);
+            now_ms = t;
+        }
+        now_ms += a.bh_round_wait();
+        assert!(a.df_clear_raise(now_ms).is_none());
+        assert!(a.df_raise.probe.is_none() && a.df_clear);
+        // Now the first try's ack arrives.
+        let acks: Vec<Vec<u8>> = match b.on_udp_datagram(&first[0].0, now_ms + 1) {
+            Outcome::Send(out) => out.iter().map(|d| d.bytes.clone()).collect(),
+            _ => Vec::new(),
+        };
+        assert_eq!(acks.len(), 1);
+        let _ = a.on_udp_datagram(&acks[0], now_ms + 2);
+        assert!(!a.df_clear, "a late ack ends it");
+        assert_eq!(
+            a.counters.mtu_df_clear_recoveries.load(Ordering::Relaxed),
+            1
+        );
     }
 
     /// A round is judged once its wait is over, not before; a large probe
@@ -8395,6 +9424,32 @@ mod tests {
         assert!(yip_io::local_mtu::is_df_clear(peer));
         drop(a);
         assert!(!yip_io::local_mtu::is_df_clear(peer));
+    }
+
+    /// A roam releases the old address's DF-clear hold, not the new one's:
+    /// `set_peer_addr` drops the hold before it changes the address.
+    #[test]
+    fn a_roam_releases_the_old_addresss_df_clear_hold() {
+        let (mut a, _b) = pair_for_black_hole();
+        let old: SocketAddr = "198.51.100.81:4242".parse().unwrap();
+        let new: SocketAddr = "198.51.100.82:4242".parse().unwrap();
+        a.set_peer_addr(old);
+        a.set_df_clear(true);
+        assert!(yip_io::local_mtu::is_df_clear(old));
+        a.set_peer_addr(new);
+        assert!(!a.df_clear, "a new path starts with DF set");
+        assert!(!yip_io::local_mtu::is_df_clear(old), "the old hold is gone");
+        assert!(
+            !yip_io::local_mtu::is_df_clear(new),
+            "and none was taken for the new path"
+        );
+        // Held again on the new path, it is the new address that is held,
+        // and dropping the session releases that one.
+        a.set_df_clear(true);
+        assert!(yip_io::local_mtu::is_df_clear(new));
+        assert!(!yip_io::local_mtu::is_df_clear(old));
+        drop(a);
+        assert!(!yip_io::local_mtu::is_df_clear(new));
     }
 
     static MTU_READS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
