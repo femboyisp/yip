@@ -839,9 +839,12 @@ peers never receive these announcements.
 
 Both sliding codecs use the [same decoder](../crates/yip-transport/src/rlnc_window.rs).
 It can combine their equations and substitute late originals. Each decoder
-holds up to 32 unknowns and 32 rows, with a one-second lifetime for each
-row. Every recovered ciphertext goes through normal packet authentication
-and replay checks before delivery.
+holds up to 32 unknowns and 32 independent repairs. Each row records how
+the original repairs contributed to it in 32 extra bytes. When a repair
+expires after one second, the decoder removes its contribution from the
+remaining rows in one pass. Overlapping repairs retain their own deadlines
+without storing a second copy of the ciphertexts. Every recovered ciphertext
+goes through normal packet authentication and replay checks before delivery.
 
 ---
 
