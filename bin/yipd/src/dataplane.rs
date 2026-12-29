@@ -9816,9 +9816,11 @@ mod tests {
         pkt[0] = 0x45;
         pkt[2..4].copy_from_slice(&1200u16.to_be_bytes());
         pkt[9] = 6;
+        let _ = single.prepare_outbound_item(&pkt, 0, 1_000).unwrap();
         let item = single.prepare_outbound_item(&pkt, 0, 1_000).unwrap();
+        assert!(item.wire_counter > 0);
         let report = yip_transport::LossReport {
-            delivered_count: 1,
+            delivered_count: 2,
             high_counter: item.wire_counter,
             missing: vec![],
         };
@@ -9934,6 +9936,27 @@ mod tests {
             shard0.take_path_hint(),
             None,
             "repeated NACK with no new delivery or new loss must not emit a 0% loss hint"
+        );
+
+        // Advancing high_counter past last_acked_counter when sent_log has no
+        // packets in that range (total_sent == 0, saw_new_loss == false) must
+        // not emit a bogus 0% loss PathHint.
+        let report_empty_window = yip_transport::LossReport {
+            delivered_count: 0,
+            high_counter: high3 + 4,
+            missing: vec![],
+        };
+        let _ = shard0.on_shared_control(
+            7,
+            &ControlFrame::Feedback(report_empty_window).encode(),
+            1_055 + 4 * PATH_HINT_MIN_INTERVAL_MS,
+        );
+        let empty_window_hint = shard0
+            .take_path_hint()
+            .expect("RTT sample still emits PathHint");
+        assert_eq!(
+            empty_window_hint.loss_ppm, None,
+            "advancing high_counter with total_sent == 0 and no new loss must leave loss_ppm None"
         );
 
         // Changing peer_addr on roam clears pending hint and feedback/hint timestamps.
