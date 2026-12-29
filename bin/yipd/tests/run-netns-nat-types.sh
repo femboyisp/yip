@@ -32,7 +32,8 @@
 #                       (probes 20001..20003, peer 20004): the order once a
 #                       node has classified, which needs the ports past the
 #                       last observation
-#   symmetric_random    masquerade fully-random: a random port per flow
+#   symmetric_random    a random port per flow, with disjoint ranges for
+#                       the relay, its mapping probes and the peer
 #
 # Linux allocates SNAT ports from a random offset, so a sequential symmetric
 # NAT is built from one SNAT rule per destination, numbered in that order.
@@ -287,7 +288,16 @@ nat_router() {
                 oifname \"wan\" masquerade random"
             ;;
         symmetric_random)
-            snat='oifname "wan" masquerade fully-random'
+            # Different destinations can draw the same random port. If the
+            # peer gets the relay's port, a direct path can work in runs 5
+            # and 5b. Give each destination its own pool and make the three
+            # probe ranges go up then down so they cannot form a fixed step.
+            snat="oifname \"wan\" ip daddr $IP_T1 udp dport $RDV_PORT snat to $pub:10000-19999 fully-random
+                oifname \"wan\" ip daddr $IP_T1 udp dport $RDV_ALT_PORT snat to $pub:20000-29999 fully-random
+                oifname \"wan\" ip daddr $IP_T2 udp dport $RDV_PORT snat to $pub:40000-49999 fully-random
+                oifname \"wan\" ip daddr $IP_T2 udp dport $RDV_ALT_PORT snat to $pub:30000-39999 fully-random
+                oifname \"wan\" ip daddr $peer udp dport $PORT snat to $pub:50000-59999 fully-random
+                oifname \"wan\" masquerade fully-random"
             ;;
         *) echo "unknown NAT profile $profile" >&2; exit 1 ;;
     esac
