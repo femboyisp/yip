@@ -6,6 +6,7 @@ use std::time::Duration;
 use ed25519_dalek::SigningKey;
 use yip_ca::enroll::{enroll_node, CertRequest, EnrollAuth};
 use yip_ca::policy::{now_unix, BootstrapToken};
+use yip_ca::revocation::RevocationPolicy;
 use yip_ca::rpc::{
     CaWireMessage, CertTbs, ClientRpcRequest, ClientRpcResponse, EnrollmentCredential,
     QuorumRpcMessage, SubmitEnrollmentPayload, ENROLL_POP_CONTEXT,
@@ -31,6 +32,13 @@ async fn start_ca() -> Ca {
 
 /// Starts a CA whose signers run `signer_policy(coordinator's policy)`.
 async fn start_ca_with(signer_policy: impl Fn(SignerPolicy) -> SignerPolicy) -> Ca {
+    start_ca_configured(None, signer_policy).await
+}
+
+async fn start_ca_configured(
+    revocations: Option<RevocationPolicy>,
+    signer_policy: impl Fn(SignerPolicy) -> SignerPolicy,
+) -> Ca {
     let (pubkey_package, key_packages) = dealer_generate(2, 3).unwrap();
     let root_pk: [u8; 32] = pubkey_package
         .verifying_key()
@@ -41,6 +49,7 @@ async fn start_ca_with(signer_policy: impl Fn(SignerPolicy) -> SignerPolicy) -> 
     let admin = SigningKey::from_bytes(&[0x21; 32]);
     let policy = SignerPolicy {
         admin_provisioning_pubkey: Some(admin.verifying_key()),
+        revocations,
         ..SignerPolicy::default()
     };
 
@@ -66,6 +75,49 @@ async fn start_ca_with(signer_policy: impl Fn(SignerPolicy) -> SignerPolicy) -> 
         root_pk,
         admin,
     }
+}
+
+#[tokio::test]
+async fn coordinator_publishes_a_delegation_approved_by_the_signers() {
+    use yip_membership::revocation::Delegation;
+
+    let directory = std::env::temp_dir().join(format!(
+        "yip-ca-delegation-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    let delegate = SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes();
+    let policy = RevocationPolicy {
+        network: NET,
+        delegate,
+        directory: directory.clone(),
+    };
+    let start = now_unix();
+    let ca = start_ca_configured(Some(policy), |p| p).await;
+    let path = directory.join("delegation.bin");
+    // Startup may precede the signers' first commitments. Wait for publication,
+    // including a retry if necessary, without assuming a fixed startup time.
+    let published = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match std::fs::read(&path) {
+                Ok(bytes) => break bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Err(e) => panic!("cannot read delegation: {e}"),
+            }
+        }
+    })
+    .await;
+    std::fs::remove_dir_all(directory).unwrap();
+    let bytes = published.expect("coordinator never published the delegation");
+    let grant = Delegation::decode(&bytes).expect("complete delegation");
+    assert_eq!(grant.delegate, delegate);
+    assert_eq!(grant.network, NET);
+    assert!(grant.valid_from >= start);
+    assert_eq!(grant.valid_until - grant.valid_from, 21_600);
+    assert!(grant.verify(&[ca.root_pk], &NET, now_unix()));
 }
 
 fn token_for(

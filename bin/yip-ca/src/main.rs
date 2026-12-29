@@ -1056,6 +1056,8 @@ mod tests {
 
     #[test]
     fn serve_policy_requires_complete_delegation_flags() {
+        let default = parse_serve_policy(&flags(&[])).unwrap();
+        assert!(default.revocations.is_none());
         let key = SigningKey::from_bytes(&[30; 32]);
         let delegate = hex_encode(&key.verifying_key().to_bytes());
         let network = hex_encode(&[4; 16]);

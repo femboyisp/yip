@@ -1050,6 +1050,23 @@ mod tests {
         drop(permits);
     }
 
+    #[tokio::test]
+    async fn unavailable_quorum_defers_policy_retry() {
+        let (group, _) = crate::threshold::dealer_generate(2, 3).unwrap();
+        let state = Arc::new(Mutex::new(CoordinatorState::new(2, group)));
+        let lock = Arc::new(Mutex::new(()));
+
+        // No signers have connected. The first failure must schedule a retry
+        // in the future, and a second request must respect that deadline.
+        let before = Instant::now();
+        assert!(ensure_signed_policy(&state, &lock, 3_600).await.is_none());
+        let after = Instant::now();
+        let retry = state.lock().await.policy_retry_after.unwrap();
+        assert!((before + POLICY_RETRY_COOLDOWN..=after + POLICY_RETRY_COOLDOWN).contains(&retry));
+        assert!(ensure_signed_policy(&state, &lock, 3_600).await.is_none());
+        assert_eq!(state.lock().await.policy_retry_after, Some(retry));
+    }
+
     #[test]
     fn cached_policy_freshness_boundaries() {
         let p = SignedPolicy {
