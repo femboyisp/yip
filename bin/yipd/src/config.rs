@@ -10,7 +10,7 @@
 // this module's own tests.
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 
@@ -1778,6 +1778,7 @@ fn flush_peer_block(
     cur_kem: Option<yip_crypto::PqKemAlgorithm>,
     cur_pq_pk: Option<Vec<u8>>,
     peers: &mut Vec<PeerConfig>,
+    aliases: &mut HashSet<String>,
 ) -> io::Result<()> {
     match cur_pk {
         // `endpoint` is optional: a peer known only by public key is
@@ -1786,17 +1787,11 @@ fn flush_peer_block(
         Some(pk) => {
             if let Some(ref alias) = cur_alias {
                 let clean = alias.trim();
-                if !clean.is_empty() {
-                    for existing in peers.iter() {
-                        if let Some(ref existing_alias) = existing.alias {
-                            if existing_alias.trim().eq_ignore_ascii_case(clean) {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    format!("duplicate peer alias: {clean}"),
-                                ));
-                            }
-                        }
-                    }
+                if !clean.is_empty() && !aliases.insert(clean.to_ascii_lowercase()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("duplicate peer alias: {clean}"),
+                    ));
                 }
             }
             peers.push(PeerConfig {
@@ -1903,6 +1898,7 @@ impl Config {
         let mut local_public: Option<[u8; 32]> = None;
         let mut local_pq_seed: Option<zeroize::Zeroizing<[u8; 64]>> = None;
         let mut peers: Vec<PeerConfig> = Vec::new();
+        let mut aliases = HashSet::new();
         let mut cur_pk: Option<[u8; 32]> = None;
         let mut cur_ep: Option<SocketAddr> = None;
         let mut cur_alias: Option<String> = None;
@@ -2046,7 +2042,15 @@ impl Config {
                 if let (Some(header), None) = (peer_header, cur_pk) {
                     return Err(peer_without_key(header));
                 }
-                flush_peer_block(cur_pk, cur_ep, cur_alias, cur_kem, cur_pq_pk, &mut peers)?;
+                flush_peer_block(
+                    cur_pk,
+                    cur_ep,
+                    cur_alias,
+                    cur_kem,
+                    cur_pq_pk,
+                    &mut peers,
+                    &mut aliases,
+                )?;
                 cur_pk = None;
                 cur_ep = None;
                 cur_alias = None;
@@ -2853,7 +2857,15 @@ impl Config {
         if let (Some(header), None) = (peer_header, cur_pk) {
             return Err(peer_without_key(header));
         }
-        flush_peer_block(cur_pk, cur_ep, cur_alias, cur_kem, cur_pq_pk, &mut peers)?;
+        flush_peer_block(
+            cur_pk,
+            cur_ep,
+            cur_alias,
+            cur_kem,
+            cur_pq_pk,
+            &mut peers,
+            &mut aliases,
+        )?;
         let at = |names: &[&str]| key_at(&key_lines, names);
 
         // `overlay_ip=` is `ipv4=` under its docs/02 name (#567); both
@@ -4307,6 +4319,34 @@ peer_public=0000000000000000000000000000000000000000000000000000000000000003
         assert_eq!(cfg.peers[0].alias.as_deref(), Some("home-gateway"));
         assert_eq!(cfg.peers[1].alias.as_deref(), Some("alice-laptop"));
         assert_eq!(cfg.peers[2].alias, None);
+    }
+
+    #[test]
+    fn peer_aliases_compare_only_final_nonempty_values_with_ascii_case_folded() {
+        let text = format!(
+            "{CTRL_BASE}[peer]\npublic_key={:064x}\nalias=old\nalias=\"  Home  \"\n\
+             [peer]\npublic_key={:064x}\nalias=old\n\
+             [peer]\npublic_key={:064x}\nalias=\"  \"\n\
+             [peer]\npublic_key={:064x}\nalias=\n\
+             [peer]\npublic_key={:064x}\nalias=Ä\n\
+             [peer]\npublic_key={:064x}\nalias=ä\n",
+            10, 11, 12, 13, 15, 16
+        );
+        let cfg = Config::parse(&text).expect("blank and superseded aliases are free");
+        assert_eq!(cfg.peers[0].alias.as_deref(), Some("Home"));
+        assert_eq!(cfg.peers[1].alias.as_deref(), Some("old"));
+        assert_eq!(cfg.peers[2].alias, None);
+        assert_eq!(cfg.peers[3].alias, None);
+        assert_eq!(cfg.peers[4].alias.as_deref(), Some("Ä"));
+        assert_eq!(cfg.peers[5].alias.as_deref(), Some("ä"));
+
+        let duplicate = format!("{text}[peer]\npublic_key={:064x}\nalias=' hOME '\n", 14);
+        for suffix in ["", "[peer]\ninvalid\n"] {
+            let err = Config::parse(&format!("{duplicate}{suffix}"))
+                .expect_err("reject the duplicate when closing its block");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(err.to_string(), "duplicate peer alias: hOME");
+        }
     }
 
     #[test]
