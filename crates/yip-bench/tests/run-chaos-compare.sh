@@ -904,15 +904,17 @@ underlay_md() {
 
 render_json() {
     local invalid
+    local -x IPERF_IDLE_SECONDS="$IPERF_IDLE_SECONDS"
     invalid="$(invalid_list)"
     awk -F'\t' -v invalid=" $invalid " -v ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)" -v streams="$STREAMS" -v scp_mb="$SCP_SIZE_MB" \
-        -v dur="$IPERF_DURATION" -v idle="$IPERF_IDLE_SECONDS" -v cc="$TCP_CC" '
+        -v dur="$IPERF_DURATION" -v cc="$TCP_CC" '
     # An INVALID cell keeps no numbers.
     function num(v) { return (inv || v == "N/A" || v == "" || v == "TIMEOUT") ? "null" : v }
     function str(v) { return (inv || v == "N/A" || v == "") ? "null" : "\"" v "\"" }
     BEGIN {
         printf "{\n  \"benchmark\": \"chaos-compare\",\n  \"timestamp\": \"%s\",\n", ts
         printf "  \"iperf_duration_s\": %s,\n  \"tcp_cc\": \"%s\",\n  \"scp_size_mb\": %s,\n", dur, cc, scp_mb
+        idle = ENVIRON["IPERF_IDLE_SECONDS"] + 0
         if (idle != 0) printf "  \"iperf_idle_s\": %g,\n", idle
         n = split(streams, s, " "); printf "  \"streams\": ["
         for (i = 1; i <= n; i++) printf "%s%s", (i > 1 ? ", " : ""), s[i]
