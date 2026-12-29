@@ -180,6 +180,11 @@ The runner now queries the interface after enrollment. The subsequent
 
 ## What the probe measures
 
+For separate IPv4 and IPv6 runs, capped wire rates and a CUBIC/BBR
+matrix, see [the follow-up and reproduction steps](../dual/README.md).
+The current runner appends family, cap, queue and startup loss columns
+to the original UDP output. Use `bash run.sh --header` for the new schema.
+
 - Each [trial](run.sh) creates a fresh pair of namespaces separated by
   the standard netem wire with segmentation and receive offloads disabled.
   The tunnel answers a ping before delay and loss are applied. The

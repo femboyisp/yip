@@ -4,9 +4,18 @@
 set -euo pipefail
 export LC_ALL=C
 [[ $# -gt 0 ]] || exit 2
+if [[ $1 == --header ]]; then
+    printf '%s\n' 'tool loss target_mbps offered_mbps goodput_mbps wire_mbps sent missing duplicates corrupt residual_pct measured_pct problems rlc_rlnc_sent rx_bytes cpu_pct ping_rx ping_ms flows seed seconds delay_ms ping_tx reverse_pct reverse_packets reverse_problems receiver_udp_rx_err receiver_udp_tx_err receiver_link_drop sender_udp_rx_err sender_udp_tx_err sender_link_drop first_one_pct_missing last_one_pct_missing family outer wire_limit_mbps forward_queue_drops reverse_queue_drops opening_missing next_missing rest_missing' | tr ' ' '\t'
+    exit 0
+fi
 if [[ $1 != --inner ]]; then
-    [[ $# == 3 && -x $3 ]] || exit 2
-    opts=(--user --map-root-user --net --mount --pid --fork --mount-proc)
+    [[ $# == 3 && ( -x $3 || $3 == --tcp ) ]] || exit 2
+    opts=(--net --mount --propagation private --pid --fork --mount-proc)
+    # The privileged CI runner already has permission to create this
+    # isolated pair. Other callers map their own uid in a user namespace.
+    if [[ $EUID != 0 || ( $1 != plain && $1 != yip && $1 != wireguard ) ]]; then
+        opts+=(--user --map-root-user)
+    fi
     # Both setups use subordinate identities inside the namespace.
     if [[ $1 == n2n || $1 == netbird ]]; then opts+=(--map-auto); fi
     exec unshare "${opts[@]}" bash "$0" --inner "$@"
@@ -42,6 +51,12 @@ apparmor_parser() { return 1; }
 tool=$1
 YIPD=$2
 probe=$3
+family=${FAMILY:-4}
+cap=${WIRE_MBIT:-0}
+outer=${YIP_OUTER_FAMILY:-4}
+[[ $family == 4 || $family == 6 ]] || exit 2
+[[ $outer == 4 || ( $tool == yip && $outer == 6 ) ]] || exit 2
+[[ $cap =~ ^(0|[1-9][0-9]{0,4})$ ]] || exit 2
 YIP_CONTROL_SOCKETS=true
 NETEM_WIRE=1
 unset NETBIRD_MGMT_URL NETBIRD_SETUP_KEY
@@ -59,18 +74,35 @@ if [[ $tool == plain ]]; then
     make_pair "$NS_A" "$NS_B" "$VETH_A" "$VETH_B" "$VETH_A_IP" "$VETH_B_IP"
     TUN_A_IP=$VETH_A_IP
     TUN_B_IP=$VETH_B_IP
+    if [[ $family == 6 ]]; then
+        ip -n "$NS_A" -6 addr add "$TUN_A_IP6/64" dev "$VETH_A" nodad
+        ip -n "$NS_B" -6 addr add "$TUN_B_IP6/64" dev "$VETH_B" nodad
+    fi
 else
-    start_contender "$tool" >&2 || exit 77
+    if ! start_contender "$tool" >&2; then
+        # A built daemon that fails to start is a failed TCP trial.
+        if [[ $probe == --tcp && $tool == yip && -x $YIPD ]]; then exit 66; fi
+        exit 77
+    fi
     # Some controllers assign both addresses when the peers join.
     get_contender_info "$tool"
 fi
-warm_tunnel "$tool" "$NS_B" "$TUN_A_IP"
 if [[ $tool == netmaker ]]; then
     # Enrollment order can swap A and B. The shared setup discovers A
     # for ping. Bind the sender and filter the receiver by B's actual IP.
-    TUN_B_IP=$(ip -n "$NS_B" -4 -o address show dev netmaker |
+    TUN_B_IP=$(ip -n "$NS_B" "-$family" -o address show dev netmaker scope global |
         awk 'NR == 1 {split($4, a, "/"); print a[1]}')
-    [[ -n $TUN_B_IP && $TUN_B_IP != "$TUN_A_IP" ]] || exit 77
+    if [[ $family == 6 ]]; then TUN_B_IP6=$TUN_B_IP; fi
+fi
+if [[ $family == 6 ]]; then
+    TUN_A_IP=${TUN_A_IP6:-}
+    TUN_B_IP=${TUN_B_IP6:-}
+    [[ $TUN_A_IP == *:* && $TUN_B_IP == *:* && $tool != openziti ]] || exit 77
+fi
+[[ -n $TUN_B_IP && $TUN_B_IP != "$TUN_A_IP" ]] || exit 77
+if ! warm_tunnel "$tool" "$NS_B" "$TUN_A_IP"; then
+    if [[ $probe == --tcp ]]; then exit 66; fi
+    exit 77
 fi
 if [[ $tool == openziti ]]; then
     # This contender uses an application proxy. There is no overlay
@@ -94,14 +126,27 @@ delay=${DELAY_MS:-5}
 seed=${SEED:-58201}
 duration=${SECONDS_PER_TRIAL:-3}
 flows=${FLOWS:-1}
-for value in "$delay" "$seed" "$duration" "$flows"; do
+[[ $seed == random || $seed =~ ^(0|[1-9][0-9]{0,8})$ ]] || exit 2
+for value in "$delay" "$duration" "$flows"; do
     [[ $value =~ ^(0|[1-9][0-9]{0,8})$ ]] || exit 2
 done
 ((flows>=1 && flows<=16 && duration>=1 && duration<=300)) || exit 2
 shape() {
     local ns=$1 veth=$2 salt=$3 wire port
+    local -a seed_args=()
+    # Older tc versions lack deterministic netem seeds. Only use a
+    # non-reproducible stream when explicitly selected in the report.
+    if [[ $seed != random ]]; then seed_args=(seed "$((seed+salt))"); fi
     read -r wire port <<<"$(netem_where "$ns" "$veth")"
-    ip netns exec "$wire" tc qdisc replace dev "$port" root handle 1: netem delay "${delay}ms" "${drop[@]}" seed "$((seed+salt))" limit 50000
+    ip netns exec "$wire" tc qdisc replace dev "$port" root handle 1: netem delay "${delay}ms" "${drop[@]}" "${seed_args[@]}" limit 50000
+    if ((cap)); then
+        # One millisecond of burst with a floor for low rates. This
+        # shapes surviving wire traffic after netem applies its loss.
+        local burst=$((cap*125))
+        if ((burst < 4096)); then burst=4096; fi
+        ip netns exec "$wire" tc qdisc add dev "$port" parent 1:1 handle 10: \
+            tbf rate "${cap}mbit" burst "$burst" latency 50ms
+    fi
 }
 scenario=${SCENARIO:-10}
 rate=${RATE:-200}
@@ -120,6 +165,16 @@ else
 fi
 shape "$NS_A" "$VETH_A" 1
 shape "$NS_B" "$VETH_B" 0
+if [[ $probe == --tcp ]]; then
+    source crates/yip-bench/results/491/rate/tcp.sh
+    exit 0
+fi
+host_a=$TUN_A_IP
+host_b=$TUN_B_IP
+if [[ $family == 6 ]]; then
+    host_a="[$TUN_A_IP]"
+    host_b="[$TUN_B_IP]"
+fi
 ((rate%flows == 0)) || exit 2
 per_flow=$((rate/flows))
 count=$((per_flow * 1000000 * duration / 9600))
@@ -129,15 +184,19 @@ senders=()
 # Endpoint counters include the local tunnel processes. They help
 # distinguish socket and interface overload from the seeded loss.
 endpoint() {
+    local -a files=(/proc/net/snmp /proc/net/dev)
+    if [[ -e /proc/net/snmp6 ]]; then files+=(/proc/net/snmp6); fi
     ip netns exec "$1" awk '
         /^Udp:/ && !u++ { for(i=2;i<=NF;i++) f[$i]=i; next }
         /^Udp:/ { rx=$(f["RcvbufErrors"]); tx=$(f["SndbufErrors"]) }
+        /^Udp6RcvbufErrors/ { rx+=$2 }
+        /^Udp6SndbufErrors/ { tx+=$2 }
         FILENAME=="/proc/net/dev" && /:/ && !/^[[:space:]]*lo:/ {
             sub(/^[^:]+:/,"")
             dropped+=$4+$12
         }
         END { print rx+0,tx+0,dropped+0 }
-    ' /proc/net/snmp /proc/net/dev
+    ' "${files[@]}"
 }
 read -r rx_a tx_a dropped_a <<<"$(endpoint "$NS_A")"
 read -r rx_b tx_b dropped_b <<<"$(endpoint "$NS_B")"
@@ -149,7 +208,7 @@ if [[ "$tool" == yip ]]; then
 fi
 for ((i=0;i<flows;i++)); do
     timeout "$((duration*5+10))" ip netns exec "$NS_A" "$probe" recv \
-        "$TUN_A_IP:$((5291+i))" "$TUN_B_IP:$((5391+i))" "$count" "$per_flow" \
+        "$host_a:$((5291+i))" "$host_b:$((5391+i))" "$count" "$per_flow" \
         >"$TMPDIR_TEST/received-$i" 2>"$TMPDIR_TEST/listen-$i" &
     receivers+=("$!")
 done
@@ -168,7 +227,7 @@ ip netns exec "$NS_B" ping -n -W 1 -w "$((duration*5+8))" -i "$interval" "$TUN_A
 ping_pid=$!
 for ((i=0;i<flows;i++)); do
     ip netns exec "$NS_B" "$probe" send \
-        "$TUN_B_IP:$((5391+i))" "$TUN_A_IP:$((5291+i))" "$count" "$per_flow" \
+        "$host_b:$((5391+i))" "$host_a:$((5291+i))" "$count" "$per_flow" \
         >"$TMPDIR_TEST/sent-$i" &
     senders+=("$!")
 done
@@ -178,7 +237,11 @@ kill -INT "$ping_pid" 2>/dev/null || true
 wait "$ping_pid" || true
 for pid in "${receivers[@]}"; do wait "$pid"; done
 read -r total start finish < <(awk '{n+=$1; if(!s || $2<s)s=$2; if($3>e)e=$3}END{printf "%d %.0f %.0f\n",n,s,e}' "$TMPDIR_TEST"/sent-*)
-read -r good dup bad last recvbuf first final < <(awk '{g+=$1; d+=$2; b+=$3; if($4>t)t=$4; f+=$6; z+=$7}END{printf "%d %d %d %.0f %d %d %d\n",g,d,b,t,$5,f,z}' "$TMPDIR_TEST"/received-*)
+read -r good dup bad last recvbuf first final opening next rest < <(awk '
+    NF != 10 { exit 1 }
+    { g+=$1; d+=$2; b+=$3; if ($4>t) t=$4; f+=$6; z+=$7; i+=$8; j+=$9; k+=$10 }
+    END { if (NF==10) printf "%d %d %d %.0f %d %d %d %d %d %d\n",g,d,b,t,$5,f,z,i,j,k }
+' "$TMPDIR_TEST"/received-*)
 ((total == count*flows && finish>start))
 end_counts=$(netem_path_counts "$NS_B" "$VETH_B")
 read -r ra ta da <<<"$(endpoint "$NS_A")"
@@ -187,6 +250,7 @@ netem_cell_end ab "$NS_A" "$VETH_A" "$loss" "${drop[*]}"
 rev_loss=$NETEM_CELL_LOSS
 rev_packets=$NETEM_CELL_PACKETS
 rev_why=$NETEM_CELL_WHY
+rev_queue=$NETEM_CELL_QUEUE_DROPS
 netem_cell_end ba "$NS_B" "$VETH_B" "$loss" "${drop[*]}"
 read -r _ start_bytes _ <<<"$start_counts"
 read -r _ end_bytes _ <<<"$end_counts"
@@ -202,9 +266,17 @@ row=$(awk -v tool="$tool" -v scenario="$scenario" -v rate="$rate" -v n="$total" 
     span=((last>end?last:end)-start)/1e9
     printf "%s\t%s\t%s\t%.2f\t%.2f\t%.2f\t%d\t%d\t%d\t%d\t%.5f\t%s\t%s\t%s\t%d\n",tool,scenario,rate,n*0.0096/((end-start)/1e9),g*0.0096/span,bytes*8e-6/span,n,n-g,dup,bad,100*(n-g)/n,per,why,repairs,rx
 }' | awk -v hz="$hz" -v ticks="$((after-before))" -v gap="$((finish-start))" -v ping="${ping_avg:--}" -v responses="$ping_recv" -v npids="${#pids[@]}" -v flows="$flows" '{printf "%s\t%s\t%d\t%s\t%d\n",$0,npids ? sprintf("%.2f",100*ticks*1e9/(hz*gap)) : "-",responses,ping,flows}')
-printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-    "$row" "$seed" "$duration" "$delay" "$ping_sent" "$rev_loss" "$rev_packets" "$rev_why" \
+underlay=$outer
+if [[ $tool == plain ]]; then underlay=$family
+elif [[ $tool != yip ]]; then underlay=-
+fi
+fields=(
+    "$row" "$seed" "$duration" "$delay" "$ping_sent" "$rev_loss" "$rev_packets" "$rev_why"
     "$((ra-rx_a))" "$((ta-tx_a))" "$((da-dropped_a))" "$((rb-rx_b))" "$((tb-tx_b))" "$((db-dropped_b))" "$first" "$final"
+    "$family" "$underlay" "$cap" "$NETEM_CELL_QUEUE_DROPS" "$rev_queue"
+    "$opening" "$next" "$rest"
+)
+(IFS=$'\t'; printf '%s\n' "${fields[*]}")
 [[ $NETEM_CELL_VALID == true && $rev_why == - ]] || exit 65
 # An ICMP proxy can answer even when no UDP service is reachable.
 # Keep the diagnostic row, but exclude it from throughput comparisons.

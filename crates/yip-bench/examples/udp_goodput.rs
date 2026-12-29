@@ -101,6 +101,18 @@ impl Delivered {
             missing(&self.seen[self.seen.len() - width..]),
         )
     }
+
+    /// Report the same sequence ranges regardless of the duration. Each
+    /// sender numbers its own stream, so these are per-flow counts.
+    fn startup_losses(&self) -> [usize; 3] {
+        let mut from = 0;
+        [50, 256, 1024].map(|end| {
+            let to = end.min(self.seen.len());
+            let missing = self.seen[from..to].iter().filter(|&&seen| !seen).count();
+            from = to;
+            missing
+        })
+    }
 }
 
 fn receive(socket: UdpSocket, count: usize) -> io::Result<()> {
@@ -127,8 +139,9 @@ fn receive(socket: UdpSocket, count: usize) -> io::Result<()> {
         }
     }
     let (first, final_part) = delivered.edge_losses();
+    let [opening, next, rest] = delivered.startup_losses();
     println!(
-        "{} {} {} {last} {} {first} {final_part}",
+        "{} {} {} {last} {} {first} {final_part} {opening} {next} {rest}",
         delivered.good,
         delivered.duplicate,
         delivered.malformed,
@@ -173,6 +186,17 @@ mod tests {
         d.seen[2] = true;
         assert_eq!(d.edge_losses(), (2, 1));
         assert_eq!(Delivered::new(10).edge_losses(), (0, 0));
+    }
+
+    #[test]
+    fn startup_ranges_are_disjoint_and_clipped_to_short_flows() {
+        let mut d = Delivered::new(1025);
+        for i in [0, 49, 50, 255, 256, 1023, 1024] {
+            d.seen[i] = true;
+        }
+        assert_eq!(d.startup_losses(), [48, 204, 766]);
+        assert_eq!(Delivered::new(8).startup_losses(), [8, 0, 0]);
+        assert_eq!(Delivered::new(51).startup_losses(), [50, 1, 0]);
     }
 
     #[test]
