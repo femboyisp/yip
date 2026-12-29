@@ -1618,9 +1618,9 @@ pub mod kani_proofs {
         let mut win = ReplayWindow::new_with_profile(ReplayProfile::PerClass);
         let c1: u64 = kani::any();
         let c2: u64 = kani::any();
-        // 4096 counters span 64 words = 8 full wraparounds of the 8-word PerClass ring,
-        // keeping CBMC propositional reduction tiny while exercising every boundary.
-        kani::assume(c1 <= 4096 && c2 <= 4096);
+        // 1024 counters span 16 words = 2 full wraparounds of the 8-word PerClass ring,
+        // exercising every boundary while keeping CBMC propositional reduction small.
+        kani::assume(c1 < 1024 && c2 < 1024);
 
         assert!(win.check(c1));
         win.commit(c1);

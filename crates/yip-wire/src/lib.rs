@@ -652,7 +652,7 @@ pub mod kani_proofs {
         kani::assume(len < MIN_FRAME);
 
         let codec = Codec::new([0x11; 16], [0x22; 16]);
-        let res = codec.deframe(&buf[..len]);
+        let res = codec.deframe_borrowed(&buf[..len]);
         kani::cover!(len == 0, "empty datagram");
         kani::cover!(len == MIN_FRAME - 1, "one byte short of MIN_FRAME");
         assert_eq!(res, Err(WireError::Malformed));
