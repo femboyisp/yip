@@ -4055,6 +4055,9 @@ impl PeerManager {
         }
         let not_after = cert.not_after;
         let _record = membership.update_own_cert(cert.clone());
+        if let Some(client) = &self.ctrl_sync {
+            client.set_certificate(&cert);
+        }
         if let Some(pinned) = cert.device_name() {
             self.local_device_name = Some(pinned.to_owned());
         }
@@ -4067,6 +4070,9 @@ impl PeerManager {
 
     /// Attach the background `yip-ctrl` resumable netmap sync client (#370).
     pub fn set_ctrl_sync(&mut self, client: Option<crate::ctrl_client::CtrlSyncClient>) {
+        if let (Some(client), Some(membership)) = (&client, &self.membership) {
+            client.set_certificate(membership.own_cert());
+        }
         self.ctrl_sync = client;
     }
 

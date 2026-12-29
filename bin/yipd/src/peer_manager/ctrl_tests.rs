@@ -285,6 +285,39 @@ fn ca_pm(ca: &SigningKey) -> PeerManager {
 }
 
 #[test]
+fn ctrl_sync_gets_the_saved_certificate_then_only_verified_renewals() {
+    let ca = test_ca();
+    let mut pm = ca_pm(&ca);
+    let now = now_secs();
+    let mut current = pm.membership().unwrap().own_cert().clone();
+    current.not_before = now - 300;
+    current.not_after = now + 100;
+    current.ca_sig = ca.sign(&cert_signing_body(&current)).to_bytes();
+    pm.membership
+        .as_mut()
+        .unwrap()
+        .update_own_cert(current.clone());
+    pm.set_ctrl_sync(Some(offline_client(None)));
+    let queued = |pm: &PeerManager| {
+        pm.ctrl_sync
+            .as_ref()
+            .unwrap()
+            .certificate_for_test()
+            .unwrap()
+    };
+    assert_eq!(queued(&pm), current);
+
+    let mut renewal = current.clone();
+    renewal.not_before = now - 30;
+    renewal.not_after = now + 400;
+    assert!(pm.install_renewed_cert(renewal.clone()).is_err());
+    assert_eq!(queued(&pm), current);
+    renewal.ca_sig = ca.sign(&cert_signing_body(&renewal)).to_bytes();
+    pm.install_renewed_cert(renewal.clone()).unwrap();
+    assert_eq!(queued(&pm), renewal);
+}
+
+#[test]
 fn delegated_cutoff_stops_the_established_session_before_vetting_upserts() {
     use yip_membership::revocation::{Delegation, Revocation};
 

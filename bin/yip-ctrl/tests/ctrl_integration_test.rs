@@ -937,6 +937,18 @@ async fn yip_ca_handoff_verifies_cert_without_ctrl_holding_ca_key() {
     )
     .await;
     assert_eq!(full.revocations, change.revocations);
+    let resumed = read_first_sync_delta(
+        ctrl_addr,
+        &mesh.mesh_id,
+        &viewer.node_id,
+        &viewer_sk,
+        full.rev,
+        "current",
+    )
+    .await;
+    assert_eq!(resumed.rev, full.rev);
+    assert!(!resumed.keepalive && !resumed.full_snapshot);
+    assert_eq!(resumed.revocations, full.revocations);
     let journal = std::fs::read(dir.join("revoked.bin")).unwrap();
     let entries =
         yip_membership::revocation::Revocations::restore(&journal, &[ca_pub], &net_id, now_unix())

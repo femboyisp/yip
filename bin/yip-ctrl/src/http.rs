@@ -755,13 +755,13 @@ async fn handle_connection(
             stream.write_all(hdr.as_bytes()).await?;
             stream.flush().await?;
 
-            // While a key rotation is served, its hand-over goes out at
-            // once, on a keepalive when there is nothing new (#478).
-            let rotating = state
+            // A rotation or a refreshed delegation can change without a
+            // mesh revision. Send them immediately even on a current resume.
+            let announce = state
                 .netmap_key
                 .as_deref()
-                .is_some_and(NetmapSigner::is_rotating);
-            let initial = if initial.is_empty() && rotating {
+                .is_some_and(|s| s.is_rotating() || s.revocations.is_some());
+            let initial = if initial.is_empty() && announce {
                 vec![keepalive_delta(last_rev)]
             } else {
                 initial

@@ -76,7 +76,12 @@ signing context. Keep existing short certificate lifetimes as a fallback.
    and a writable state directory. A controller-enrolled CA peer can
    discover peers through the network map without a seed root. The
    controller needs the enrolled node's uploaded, current certificate
-   to derive both public keys.
+   to derive both public keys. The daemon checks in with its current
+   certificate on startup and reconnect, then uploads renewals on the
+   next controller heartbeat. It retries failed uploads in the background.
+   An unchanged upload leaves the mesh revision alone. After a controller
+   outage, let the renewed certificate synchronize before revoking a
+   member whose original certificate has expired.
 
 ## Revoke a node
 
@@ -94,6 +99,10 @@ The response reports the mesh revision. The controller writes the
 journal before publishing the removal. If a later database operation
 fails, the durable cutoff still applies. Retry the removal and check
 the journal on both the controller and CA hosts.
+
+A reconnect at the current revision receives a signed update containing
+the notices even when no peers have changed. This lets a peer forward
+existing cutoffs under a renewed delegation.
 
 A connected daemon verifies the notice before processing any new
 peers in the same update. It drops affected sessions and forwards

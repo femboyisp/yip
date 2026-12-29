@@ -102,7 +102,7 @@ enum StoreCmd {
         mesh_id: String,
         node_id: String,
         cert_hex: String,
-        reply: oneshot::Sender<Result<u64, StoreError>>,
+        reply: oneshot::Sender<Result<(u64, bool), StoreError>>,
     },
     GetNodeAuth {
         mesh_id: String,
@@ -362,10 +362,12 @@ impl StoreHandle {
             })
             .await
             .map_err(|_| StoreError::Internal("store writer closed".into()))?;
-        let rev = rx
+        let (rev, changed) = rx
             .await
             .map_err(|_| StoreError::Internal("store writer dropped".into()))??;
-        self.presence.notify_revision(&mesh_id, rev);
+        if changed {
+            self.presence.notify_revision(&mesh_id, rev);
+        }
         Ok(rev)
     }
 
@@ -1398,12 +1400,13 @@ fn op_enroll_node(
     })
 }
 
+/// The current revision and whether this upload changed it.
 pub(crate) fn op_upload_cert(
     conn: &Connection,
     mesh_id: &str,
     node_id: &str,
     cert_hex: &str,
-) -> Result<u64, StoreError> {
+) -> Result<(u64, bool), StoreError> {
     let cert_bytes = decode_hex(cert_hex).map_err(StoreError::BadRequest)?;
     let cert = Cert::decode(&cert_bytes)
         .ok_or_else(|| StoreError::BadRequest("invalid encoded yip certificate".into()))?;
@@ -1412,11 +1415,11 @@ pub(crate) fn op_upload_cert(
         .unchecked_transaction()
         .map_err(|e| StoreError::Internal(e.to_string()))?;
 
-    let ca_json: String = tx
+    let (ca_json, revision): (String, i64) = tx
         .query_row(
-            "SELECT ca_pubkeys_json FROM meshes WHERE id = ?1",
+            "SELECT ca_pubkeys_json, revision FROM meshes WHERE id = ?1",
             params![mesh_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
         .map_err(|e| StoreError::Internal(e.to_string()))?
@@ -1432,11 +1435,11 @@ pub(crate) fn op_upload_cert(
         ));
     }
 
-    let (pubkey_hex, sign_pubkey_hex): (String, String) = tx
+    let (pubkey_hex, sign_pubkey_hex, previous): (String, String, Option<String>) = tx
         .query_row(
-            "SELECT pubkey_hex, sign_pubkey_hex FROM nodes WHERE mesh_id = ?1 AND node_id = ?2",
+            "SELECT pubkey_hex, sign_pubkey_hex, cert_hex FROM nodes WHERE mesh_id = ?1 AND node_id = ?2",
             params![mesh_id, node_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
         .map_err(|e| StoreError::Internal(e.to_string()))?
@@ -1488,15 +1491,33 @@ pub(crate) fn op_upload_cert(
         ));
     }
 
+    // A node reconciles the current certificate after reconnecting. Do
+    // not publish a mesh-wide update on every reconnect or let a delayed
+    // upload replace a newer certificate for the same network.
+    let encoded = cert_hex.trim().to_ascii_lowercase();
+    if let Some(previous) = previous {
+        if previous == encoded {
+            let rev = u64::try_from(revision)
+                .map_err(|_| StoreError::Internal("negative mesh revision".into()))?;
+            return Ok((rev, false));
+        }
+        if let Some(old) = decode_hex(&previous).ok().and_then(|b| Cert::decode(&b)) {
+            if old.network_id == cert.network_id && old.not_before > cert.not_before {
+                return Err(StoreError::Conflict(
+                    "a newer certificate is already registered".into(),
+                ));
+            }
+        }
+    }
     tx.execute(
         "UPDATE nodes SET cert_hex = ?3 WHERE mesh_id = ?1 AND node_id = ?2",
-        params![mesh_id, node_id, cert_hex.trim().to_ascii_lowercase()],
+        params![mesh_id, node_id, encoded],
     )
     .map_err(|e| StoreError::Internal(e.to_string()))?;
     let rev = bump_revision(&tx, mesh_id, "upsert", node_id, &pubkey_hex)?;
     tx.commit()
         .map_err(|e| StoreError::Internal(e.to_string()))?;
-    Ok(rev)
+    Ok((rev, true))
 }
 
 fn op_get_node_auth(
@@ -2200,6 +2221,88 @@ mod tests {
             params![rev],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn renewed_node_can_be_revoked_after_its_original_certificate_expires() {
+        use crate::relay_http::load_or_create_signing_key;
+        use crate::revocation::Authority;
+        use ed25519_dalek::{Signer, SigningKey};
+        use yip_membership::cert::cert_signing_body;
+        use yip_membership::revocation::{Delegation, Revocations};
+
+        let dir = std::env::temp_dir().join(format!("yip-revoke-renewed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("delegate");
+        let key = load_or_create_signing_key(&path, "delegate").unwrap();
+        let ca = SigningKey::from_bytes(&[34; 32]);
+        let ca_pk = ca.verifying_key().to_bytes();
+        let network = [8; 16];
+        let mesh = hex_encode(&network);
+        let now = now_unix();
+        let mut grant = Delegation {
+            network,
+            delegate: key.verifying_key().to_bytes(),
+            valid_from: now - 60,
+            valid_until: now + 600,
+            signature: [0; 64],
+        };
+        grant.signature = ca.sign(&grant.signing_bytes()).to_bytes();
+        std::fs::write(dir.join("delegation.bin"), grant.encode()).unwrap();
+        let journal = dir.join("revoked.bin");
+        std::fs::write(&journal, []).unwrap();
+        let authority =
+            Authority::open(mesh.clone(), dir.clone(), &path, &hex_encode(&ca_pk)).unwrap();
+
+        let issue = |not_before, not_after| {
+            let mut cert = Cert {
+                version: 1,
+                member_pubkey: [5; 32],
+                member_sign_pubkey: [6; 32],
+                network_id: network,
+                not_before,
+                not_after,
+                tags: vec![],
+                ca_sig: [0; 64],
+            };
+            cert.set_first_issued(now - 1500);
+            cert.ca_sig = ca.sign(&cert_signing_body(&cert)).to_bytes();
+            let mut bytes = Vec::new();
+            cert.encode(&mut bytes);
+            (cert, hex_encode(&bytes))
+        };
+        let (original, old) = issue(now - 1200, now - 400);
+        let (renewed, current) = issue(now - 600, now + 600);
+        let c = mem();
+        c.execute(
+            "INSERT INTO meshes (id, name, ca_pubkeys_json, created_at) VALUES (?1, 'renew', ?2, 0)",
+            params![mesh, serde_json::to_string(&[hex_encode(&ca_pk)]).unwrap()],
+        ).unwrap();
+        c.execute(
+            "INSERT INTO nodes (mesh_id, node_id, pubkey_hex, sign_pubkey_hex, cert_hex, ipv6, created_at)
+             VALUES (?1, 'n', ?2, ?3, ?4, 'fd00::1/128', 0)",
+            params![mesh, hex_encode(&original.member_pubkey), hex_encode(&original.member_sign_pubkey), old],
+        ).unwrap();
+        let revoke = || op_delete_node(&c, &mesh, "n", Some(&authority));
+        assert!(matches!(revoke(), Err(StoreError::BadRequest(_))));
+        assert!(std::fs::read(&journal).unwrap().is_empty());
+        let upload = |hex: &str| op_upload_cert(&c, &mesh, "n", hex);
+        let (rev, changed) = upload(&current).unwrap();
+        assert!(changed);
+        assert_eq!(upload(&current.to_uppercase()).unwrap(), (rev, false));
+        let (_, delayed) = issue(now - 700, now + 100);
+        assert!(matches!(upload(&delayed), Err(StoreError::Conflict(_))));
+        assert_eq!(revoke().unwrap(), rev + 1);
+        let records = Revocations::restore(
+            &std::fs::read(&journal).unwrap(),
+            &[ca_pk],
+            &network,
+            now_unix(),
+        )
+        .unwrap();
+        assert!(records.denies_cert(&original));
+        assert!(records.denies_cert(&renewed));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

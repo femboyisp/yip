@@ -407,11 +407,18 @@ impl<'a> StreamSigner<'a> {
             rotate: None,
         };
         if let Some(s) = self.signer {
-            if !f.delta.keepalive
-                && (self.seq == 0 || f.delta.full_snapshot || !f.delta.remove_peers.is_empty())
+            if self.seq == 0
+                || (!f.delta.keepalive
+                    && (f.delta.full_snapshot || !f.delta.remove_peers.is_empty()))
             {
                 if let Some(authority) = &s.revocations {
                     f.delta.revocations = authority.notices(&self.mesh_id);
+                    // A current resume starts with a keepalive. Turn it into
+                    // a same-revision delta so the node applies and caches
+                    // the new attestations. Ordinary heartbeats stay empty.
+                    if !f.delta.revocations.is_empty() {
+                        f.delta.keepalive = false;
+                    }
                 }
             }
             if self.seq == 0 {
@@ -514,6 +521,24 @@ mod tests {
         assert_eq!(stream.frame(remove).delta.revocations, expected);
         let latest = publish(now, now + 600);
         let fresh = stream.frame(delta(4, true)).delta.revocations;
+        let mut resumed = StreamSigner::new(Some(&signer), "mesh", "node", "resume", 4);
+        let mut idle = delta(4, false);
+        idle.keepalive = true;
+        let refresh = resumed.frame(idle.clone());
+        assert_eq!(
+            (refresh.seq, refresh.base_rev, refresh.delta.rev),
+            (0, 4, 4)
+        );
+        assert!(!refresh.delta.full_snapshot && !refresh.delta.keepalive);
+        assert_eq!(refresh.delta.revocations, fresh);
+        assert!(verifies(
+            &signer.key.verifying_key(),
+            &netmap_signing_bytes("mesh", "node", "resume", &refresh),
+            refresh.sig.as_deref().unwrap()
+        ));
+        assert_eq!(resumed.frame(idle.clone()).delta, idle);
+        let mut other = StreamSigner::new(Some(&signer), "other", "node", "resume", 4);
+        assert_eq!(other.frame(idle.clone()).delta, idle);
         let notice = Revocation::decode(&crate::store::decode_hex(&fresh[0]).unwrap()).unwrap();
         assert!(notice.verify(&[pin], &network, now));
         assert_eq!(notice.grant, latest);
