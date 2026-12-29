@@ -15,8 +15,8 @@ const MAX_DUPLICATES_PER_SEC: f64 = 5_000.0;
 /// if the duplicates are too much. Bounds CPU cost, not link load.
 const MAX_PROACTIVE_PER_SEC: f64 = 40_000.0;
 
-/// Burst allowance for either ceiling, as seconds of it.
-const DUPLICATE_BURST_SECS: f64 = 0.010;
+/// Burst allowance for either ceiling in milliseconds.
+const DUPLICATE_BURST_MS: u32 = 10;
 
 /// Long-run loss at which an ARQ class on a long path protects every object...
 const PROACTIVE_MIN_LOSS: f64 = 0.0025;
@@ -123,7 +123,7 @@ struct TokenBucket {
 
 impl TokenBucket {
     fn new(per_sec: f64) -> Self {
-        let burst = per_sec * DUPLICATE_BURST_SECS;
+        let burst = per_sec * f64::from(DUPLICATE_BURST_MS) / 1_000.0;
         Self {
             per_ms: per_sec / 1000.0,
             burst,
@@ -547,7 +547,7 @@ pub(crate) struct SlidingCredit {
     bytes: f64,
     retry_bytes: u32,
     decay_ms: u64,
-    pub(crate) queued: bool,
+    queued: bool,
     pub(crate) fast: bool,
     pub(crate) member: bool,
     pub(crate) retain: bool,
@@ -588,6 +588,16 @@ impl SlidingCredit {
     const RETRY_COST: u32 = 8;
     const MAX_RETRY_CREDIT: u32 = 32 * 1024 * Self::RETRY_COST;
 
+    pub(crate) fn set_queue_standing(&mut self, standing: bool) {
+        self.queued = standing;
+        if standing {
+            // Feedback can both detect and clear a queue between two
+            // sends. Invalidate old credit even if no plan runs between.
+            self.bytes = 0.0;
+            self.retry_bytes = 0;
+        }
+    }
+
     fn decay(&mut self, now_ms: u64) {
         if self.rate > 0.0 && now_ms >= self.decay_ms {
             let elapsed = (now_ms - self.decay_ms) / Self::DECAY_MS;
@@ -619,11 +629,15 @@ impl SlidingCredit {
             self.retry_bytes = 0;
             self.bytes = 0.0;
             if low_rate {
-                // The initial token burst can hide the start of a fast
-                // stream. Keep at most 50 sources in spare history, without
-                // earning retry credit or sending anything extra. A stream
-                // that stays slow can never spend this history.
-                self.retain = self.startup_left > 0 && ordinary == 0 && !self.queued;
+                // The detector can refill while the first burst is still
+                // arriving. Cover the initial 50 tokens plus at most nine
+                // refills of five within that same 10 ms. Idle traffic
+                // cannot restart this window or earn retry credit.
+                if self.warm_until_ms == 0 {
+                    self.warm_until_ms = now_ms.saturating_add(u64::from(DUPLICATE_BURST_MS));
+                }
+                self.retain =
+                    (self.startup_left > 0 || now_ms < self.warm_until_ms) && ordinary == 0;
                 self.startup_left = self.startup_left.saturating_sub(1);
                 return ordinary;
             }
@@ -639,7 +653,12 @@ impl SlidingCredit {
         if self.queued {
             self.bytes = 0.0;
             self.retry_bytes = 0;
-            return u32::from(low_rate && ordinary > 0);
+            // Feedback may clear a standing queue while these sources
+            // are still timely. Keep uncovered startup packets in spare
+            // history. Only fresh unqueued traffic can pay for a retry.
+            let copies = u32::from(low_rate && ordinary > 0);
+            self.retain = copies == 0 && now_ms < self.warm_until_ms;
+            return copies;
         }
         self.fast = true;
         self.member = self.rate > 0.0;
@@ -1547,6 +1566,85 @@ mod tests {
     }
 
     #[test]
+    fn sliding_decay_preserves_partial_repairs_only_while_active() {
+        let mut credit = SlidingCredit::default();
+        credit.observe(0.0, 10);
+        assert_eq!(credit.decay_ms, 0);
+        credit.observe(0.125, 100);
+        for _ in 0..53 {
+            credit.plan(0, 1_000, 100);
+        }
+        assert_eq!(credit.bytes, 750.0);
+        credit.observe(0.0, 350);
+        assert_eq!(credit.rate, 0.1875);
+        assert_eq!(credit.bytes, 750.0);
+        credit.observe(0.0, 1_100);
+        assert_eq!(credit.rate, 0.0);
+        assert_eq!(credit.bytes, 0.0);
+        // Clean traffic must not keep rescheduling an inactive timer.
+        let stopped = credit.decay_ms;
+        credit.observe(0.0, 2_000);
+        assert_eq!(credit.decay_ms, stopped);
+    }
+
+    #[test]
+    fn sliding_initial_tokens_are_retained_once_even_on_a_slow_start() {
+        let mut credit = SlidingCredit::default();
+        for i in 0..=50 {
+            // Each packet is a full burst interval after the previous one.
+            let now = 100 + i * u64::from(DUPLICATE_BURST_MS);
+            assert_eq!(credit.plan(0, 500, now), 0);
+            assert_eq!(credit.retain, i < 50);
+            assert!(!credit.can_retry(1, now));
+        }
+    }
+
+    #[test]
+    fn sliding_repair_rate_tracks_loss_between_threshold_and_cap() {
+        // Count actual repairs in two windows of equally sized sources.
+        // Above the threshold each window needs one spare row plus
+        // headroom for one and a half times the reported losses.
+        for (loss, expected) in [(0.0009, 0), (0.001, 2), (0.0625, 5), (0.125, 8), (0.25, 10)] {
+            let mut credit = SlidingCredit::default();
+            credit.observe(loss, 100);
+            for _ in 0..50 {
+                credit.plan(0, 1_000, 100);
+            }
+            let repairs: u32 = (0..32).map(|_| credit.plan(0, 1_000, 100)).sum();
+            assert_eq!(repairs, expected, "loss {loss}");
+        }
+    }
+
+    #[test]
+    fn sliding_queue_respects_the_ordinary_copy_and_discards_fractional_credit() {
+        let mut credit = SlidingCredit::default();
+        credit.observe(0.125, 100);
+        // Three eligible packets pay for three quarters of one repair.
+        for _ in 0..53 {
+            assert_eq!(credit.plan(0, 1_000, 100), 0);
+        }
+        credit.set_queue_standing(false);
+        assert_eq!(credit.plan(0, 1_000, 100), 1);
+        for _ in 0..3 {
+            assert_eq!(credit.plan(0, 1_000, 100), 0);
+        }
+        credit.set_queue_standing(true);
+        credit.observe(0.5, 100);
+        credit.set_queue_standing(false);
+        // No queued loss increase, no carry across the queue interval.
+        for i in 1..=16 {
+            assert_eq!(credit.plan(0, 1_000, 100), u32::from(i % 4 == 0));
+        }
+        credit.set_queue_standing(true);
+        // The bucket is empty. After a refill, only an ordinary copy
+        // already owed is permitted to go out.
+        assert_eq!(credit.plan(1, 1_000, 100), 0);
+        assert_eq!(credit.plan(0, 1_000, 101), 0);
+        assert_eq!(credit.plan(1, 1_000, 101), 1);
+        assert!(!credit.retain);
+    }
+
+    #[test]
     fn sliding_default_rate_and_retries_are_bounded() {
         let mut credit = SlidingCredit::default();
         credit.observe(0.5, 100);
@@ -1598,6 +1696,61 @@ mod tests {
         assert!(credit.rate > 0.2);
         credit.observe(0.0, u64::MAX);
         assert_eq!(credit.rate, 0.0);
+    }
+
+    #[test]
+    fn sliding_startup_refills_are_bounded_and_earn_no_credit() {
+        let mut credit = SlidingCredit::default();
+        for now in 100..=110 {
+            for _ in 0..if now == 100 { 50 } else { 5 } {
+                assert_eq!(credit.plan(0, 1_000, now), 0);
+                assert_eq!(credit.retain, now < 110);
+                assert!(!credit.member && !credit.fast);
+                assert!(!credit.can_retry(1, now));
+            }
+        }
+        for now in [111, 1_000, 2_000] {
+            assert_eq!(credit.plan(0, 1_000, now), 0);
+            assert!(!credit.retain && !credit.can_retry(1, now));
+        }
+    }
+
+    #[test]
+    fn sliding_queue_between_sends_discards_old_credit() {
+        let mut credit = SlidingCredit::default();
+        for _ in 0..64 {
+            credit.plan(0, 1_000, 100);
+        }
+        assert!(credit.can_retry(1_000, 101));
+        credit.set_queue_standing(true);
+        credit.set_queue_standing(false);
+        assert!(!credit.can_retry(1, 102));
+        for _ in 0..8 {
+            credit.plan(0, 1_000, 103);
+        }
+        assert!(credit.take_retry(1_000, 104));
+        assert!(!credit.can_retry(1, 104));
+    }
+
+    #[test]
+    fn sliding_queued_startup_keeps_only_uncovered_sources_without_credit() {
+        let mut credit = SlidingCredit {
+            queued: true,
+            ..SlidingCredit::default()
+        };
+        for now in [100, 110, 199, 200] {
+            // A copy owed under the ordinary policy keeps its own slot.
+            assert_eq!(credit.plan(1, 1_000, now), 1);
+            assert!(!credit.retain);
+            for _ in 0..64 {
+                assert_eq!(credit.plan(0, 1_000, now), 0);
+                assert_eq!(credit.retain, now < 200);
+                assert!(!credit.fast && !credit.member);
+                assert!(!credit.take_retry(1, now));
+            }
+        }
+        credit.queued = false;
+        assert!(!credit.can_retry(1, 200));
     }
 
     #[test]

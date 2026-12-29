@@ -881,7 +881,7 @@ impl Transport {
     pub fn set_queue_standing(&mut self, standing: bool) {
         self.controllers[class_index(FlowClass::Bulk)].set_queue_standing(standing);
         if let Some(sliding) = &mut self.sliding {
-            sliding.queued = standing;
+            sliding.set_queue_standing(standing);
         }
     }
 
@@ -1031,6 +1031,124 @@ mod tests {
         p.extend_from_slice(&[0xff, 0xff, 0, 0, 0, 0]);
         p.resize(usize::from(total), 0xaa);
         p
+    }
+
+    #[test]
+    fn sliding_credit_requires_a_current_hybrid_offer_and_an_unqueued_path() {
+        let mut t = Transport::new(vec![], 1200);
+        t.set_defer_copies(true);
+        for codec in [FecCodec::Rs, FecCodec::Rlnc] {
+            t.set_fec_codec(codec);
+            t.set_sliding_default(true);
+            assert!(t.sliding.is_none());
+            assert!(!t.can_slide_retry(1, 0));
+        }
+        t.set_fec_codec(FecCodec::Hybrid);
+        t.set_queue_standing(true);
+        t.set_sliding_default(true);
+        for _ in 0..64 {
+            t.plan_encode_with_class(500, FlowClass::Default);
+        }
+        assert!(!t.fast_sliding_default());
+        t.set_queue_standing(false);
+        assert!(!t.can_slide_retry(1, 1));
+        for _ in 0..16 {
+            t.plan_encode_with_class(500, FlowClass::Default);
+        }
+        // Repeating the same offer preserves earned credit. Backing off
+        // or reverting to an older codec invalidates it immediately.
+        t.set_fec_codec(FecCodec::Hybrid);
+        t.set_sliding_default(true);
+        assert!(t.take_sliding_retry(500, 1));
+        assert!(t.can_slide_retry(500, 1));
+        t.set_queue_standing(true);
+        t.set_queue_standing(false);
+        assert!(!t.can_slide_retry(1, 1));
+        t.set_fec_codec(FecCodec::Rlnc);
+        assert!(t.sliding.is_none());
+        assert!(!t.take_sliding_retry(1, 1));
+        t.set_fec_codec(FecCodec::Hybrid);
+        t.set_sliding_default(true);
+        t.set_sliding_default(false);
+        assert!(t.sliding.is_none());
+    }
+
+    #[test]
+    fn sliding_default_honors_the_floor_and_cap_at_each_decision() {
+        let eps = f32::EPSILON;
+        for (floor, cap, allowed) in [
+            (0.0, 1.0, true),
+            (eps, 1.0, true),
+            (2.0 * eps, 1.0, false),
+            (0.0, 2.0 * eps, true),
+            (0.0, eps, false),
+            (0.0, 0.0, false),
+        ] {
+            let policy = |t: &mut Transport| {
+                let c = &mut t.controllers[class_index(FlowClass::Default)];
+                c.set_max_ratio(cap);
+                c.set_min_ratio(floor);
+            };
+            let mut t = Transport::new(vec![], 1200);
+            t.set_fec_codec(FecCodec::Hybrid);
+            t.set_defer_copies(true);
+            policy(&mut t);
+            t.set_sliding_default(true);
+            assert_eq!(t.sliding.is_some(), allowed, "agreement at {floor}..{cap}");
+
+            // Exercise planning and feedback independently of negotiation.
+            // A report received under a floor or with FEC off must not
+            // create a sliding repair obligation once the limit is lifted.
+            t.clear_fec_repair_floor();
+            t.set_sliding_default(true);
+            policy(&mut t);
+            t.observe_loss(FlowClass::Default, 0.125);
+            for _ in 0..64 {
+                t.plan_encode_with_class(500, FlowClass::Default);
+            }
+            assert_eq!(t.fast_sliding_default(), allowed, "plan at {floor}..{cap}");
+            t.controllers = Transport::default_controllers();
+            for _ in 0..64 {
+                t.plan_encode_with_class(500, FlowClass::Default);
+            }
+            assert_eq!(
+                t.default_sliding_source(),
+                allowed,
+                "loss at {floor}..{cap}"
+            );
+        }
+    }
+
+    #[test]
+    fn sliding_sources_are_nonempty_single_symbols_within_the_coding_limit() {
+        let limit = rlnc_window::MAX_CODED_LEN;
+        // Leave room for one uncodable byte within a single symbol.
+        let mut t = Transport::new(vec![], u16::try_from(limit + 1).unwrap());
+        t.set_fec_codec(FecCodec::Hybrid);
+        t.set_defer_copies(true);
+        t.set_sliding_default(true);
+        for _ in 0..64 {
+            t.plan_encode_with_class(500, FlowClass::Default);
+        }
+        assert!(t.fast_sliding_default());
+        t.observe_loss(FlowClass::Bulk, 0.125);
+        t.plan_encode_with_class(500, FlowClass::Default);
+        assert!(!t.default_sliding_source());
+        t.observe_loss(FlowClass::Default, 0.125);
+        for (len, allowed) in [(1, true), (0, false), (limit, true), (limit + 1, false)] {
+            t.plan_encode_with_class(len, FlowClass::Default);
+            assert_eq!(t.default_sliding_source(), allowed, "length {len}");
+            assert_eq!(t.retain_sliding_default(), allowed, "length {len}");
+            assert_eq!(t.fast_sliding_default(), allowed, "length {len}");
+        }
+        t.set_symbol_size(500);
+        t.plan_encode_with_class(501, FlowClass::Default);
+        assert!(!t.default_sliding_source());
+        t.plan_encode_with_class(500, FlowClass::Bulk);
+        assert!(!t.default_sliding_source());
+        t.set_defer_copies(false);
+        t.plan_encode_with_class(500, FlowClass::Default);
+        assert!(!t.default_sliding_source());
     }
 
     #[test]

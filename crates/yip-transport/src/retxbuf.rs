@@ -631,6 +631,20 @@ mod tests {
     }
 
     #[test]
+    fn sliding_default_limit_still_admits_ordinary_sends_without_eviction() {
+        let mut b = RetxBuffer::new(MAX_TIMELY + 1, 2_000);
+        let count = u64::try_from(MAX_TIMELY).unwrap();
+        for c in 1..=count {
+            b.put_sliding_default(c, vec![1, 2], 1, 100, false);
+        }
+        assert!(b.put(count + 1, vec![9], FlowClass::Bulk, 2, 100).is_none());
+        assert_eq!(b.len(), MAX_TIMELY + 1);
+        assert_eq!(b.evict_timely(201), Some(vec![1, 2]));
+        assert_eq!(b.len(), 1);
+        assert_eq!(b.get(count + 1, 201).unwrap().0, [9]);
+    }
+
+    #[test]
     fn sliding_default_duplicate_replacement_and_rollback_preserve_ordinary_history() {
         let mut b = RetxBuffer::new(3, 20);
         b.put_sliding_default(4, vec![2], 1, 9, true);

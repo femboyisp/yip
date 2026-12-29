@@ -3753,21 +3753,23 @@ impl DataPlane {
                 if !report.missing.is_empty() {
                     self.last_loss_seen_ms = Some(now_ms);
                 }
-                if sent_rt > 0 || missing_rt > 0 || channel_loss > 0.0 {
+                // A gap in any class updates the shared channel estimate
+                // for all three. Clean reports update active classes only.
+                if sent_rt != 0 || total_missing != 0 {
                     self.transport.observe_loss_at(
                         FlowClass::Realtime,
                         frac_rt.max(channel_loss),
                         now_ms,
                     );
                 }
-                if sent_bulk > 0 || missing_bulk > 0 || channel_loss > 0.0 {
+                if sent_bulk != 0 || total_missing != 0 {
                     self.transport.observe_loss_at(
                         FlowClass::Bulk,
                         frac_bulk.max(channel_loss),
                         now_ms,
                     );
                 }
-                if sent_default > 0 || missing_default > 0 || channel_loss > 0.0 {
+                if sent_default != 0 || total_missing != 0 {
                     self.transport.observe_loss_at(
                         FlowClass::Default,
                         frac_default.max(channel_loss),
@@ -8378,6 +8380,58 @@ mod tests {
             a.transport.observe_loss(FlowClass::Bulk, 0.0);
         }
         assert_eq!(a.bulk_repair_ratio(), 0.0, "floor lifted again");
+    }
+
+    // Twenty source symbols make each 5% step in the non-ARQ repair
+    // ratios visible as one symbol, including the boost after a clean report.
+    fn planned_repairs(a: &mut DataPlane, class: FlowClass) -> u32 {
+        let len = 20 * usize::from(a.transport.symbol_size());
+        a.transport.plan_encode_with_class(len, class).1
+    }
+
+    #[test]
+    fn peer_report_only_primes_active_classes_but_shares_channel_loss() {
+        use FlowClass::{Bulk, Default, Realtime};
+
+        for (active, other, rt, bulk, default) in [
+            (Realtime, Bulk, 11, 0.30, 6),
+            (Bulk, Default, 6, 0.55, 6),
+            (Default, Realtime, 6, 0.30, 11),
+        ] {
+            let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+            a.sent_log.insert(1, active, 1000);
+            feed_report(&mut a, &mut b, 1, vec![], 10);
+            assert_eq!(a.last_loss_seen_ms, None);
+
+            // One of two packets in the previously active class is lost.
+            // Only that class has a clean baseline, so its ratio rises to
+            // 55%. Both the other class and the idle one see 1/10 channel
+            // loss as their first sample, giving 30% without the boost.
+            for c in 2..=11 {
+                a.sent_log
+                    .insert(c, if c <= 3 { active } else { other }, 1000);
+            }
+            feed_report(&mut a, &mut b, 11, vec![2], 20);
+            assert_eq!(a.last_loss_seen_ms, Some(20));
+            assert_eq!(planned_repairs(&mut a, Realtime), rt, "{active:?}");
+            assert!((a.bulk_repair_ratio() - bulk).abs() < 1e-6, "{active:?}");
+            assert_eq!(planned_repairs(&mut a, Default), default, "{active:?}");
+        }
+    }
+
+    #[test]
+    fn peer_report_without_sent_history_distinguishes_empty_from_missing() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        let initial = a.bulk_repair_ratio();
+        feed_report(&mut a, &mut b, 1, vec![], 10);
+        assert_eq!(a.bulk_repair_ratio(), initial);
+
+        // No denominator is available. A missing counter still counts as
+        // full channel loss, with no prior clean sample in any class.
+        feed_report(&mut a, &mut b, 3, vec![2], 20);
+        assert_eq!(planned_repairs(&mut a, FlowClass::Realtime), 10);
+        assert!((a.bulk_repair_ratio() - 0.50).abs() < 1e-6);
+        assert_eq!(planned_repairs(&mut a, FlowClass::Default), 10);
     }
 
     #[test]

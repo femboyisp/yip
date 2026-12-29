@@ -688,6 +688,21 @@ mod tests {
     }
 
     #[test]
+    fn only_a_current_front_can_skip_the_next_expiry_check() {
+        let mut table = FlowTable::new(2, 10);
+        table.observe(&key(1), 100, 1);
+        table.observe(&key(2), 100, 2);
+        assert_eq!(table.fresh_front_ms, None);
+        table.observe(&key(1), 100, 2);
+        table.observe(&key(2), 100, 2);
+        assert_eq!(table.fresh_front_ms, Some(2));
+        table.observe(&key(3), 100, 2);
+        assert_eq!(table.fresh_front_ms, None);
+        table.observe(&key(3), 100, 13);
+        assert_eq!(table.len(), 1);
+    }
+
+    #[test]
     fn same_tick_observations_match_a_full_expiry_check() {
         let mut fast = FlowTable::new(3, 10);
         let mut reference = FlowTable::new(3, 10);
