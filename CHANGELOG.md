@@ -5,6 +5,9 @@ All notable changes to this project are documented here, following
 
 ## [Unreleased]
 
+### Added
+- [HTTPS ingress over a mesh](bin/yip-edge/README.md) (#376). An administrator can reserve a name for an enrolled origin and edge. The origin activates it with `yip expose`. The edge supports ACME, SNI passthrough and policy-required OIDC through a local provider proxy.
+
 ### Changed
 - **Faster sync in restricted meshes (`bin/yip-ctrl`, #622).** Full snapshots read only visible peers. A presence update checks visibility for the affected peer alone.
 

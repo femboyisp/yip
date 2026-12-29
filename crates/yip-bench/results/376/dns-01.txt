@@ -1,0 +1,10 @@
+idle_rss_kib=6848
+https://first.test
+first_https_ms=1511
+https://second.test
+second_https_ms=323
+acme=dns-01
+https://pass.test
+sni_passthrough=ok
+other_tenant_after_outage=ok
+route_removal=ok

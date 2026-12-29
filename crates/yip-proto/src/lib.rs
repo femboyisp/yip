@@ -6,6 +6,7 @@ pub mod addr;
 pub mod bert;
 pub mod control;
 pub mod ctrl;
+pub mod edge;
 pub mod metrics;
 pub mod peer;
 pub mod policy;

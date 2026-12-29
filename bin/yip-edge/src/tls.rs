@@ -1,0 +1,184 @@
+//! Route a bounded, potentially fragmented ClientHello without losing bytes.
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{bail, ensure, Context, Result};
+use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerName};
+use rustls::server::{Accepted, Acceptor};
+use rustls::ServerConfig;
+use serde::Deserialize;
+use tokio::io::{copy_bidirectional, AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::time::{sleep, timeout};
+use tokio_rustls::server::StartHandshake;
+use x509_parser::prelude::{ASN1Time, FromDer, X509Certificate};
+use yip_proto::edge::{domain, Mode};
+use zeroize::Zeroizing;
+
+use crate::{acme::Challenge, http, origin, Edge, Site, HANDSHAKE};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Files {
+    chain: PathBuf,
+    key: PathBuf,
+}
+
+pub(crate) struct Certificate {
+    config: Arc<ServerConfig>,
+    expires: i64,
+    renew: i64,
+}
+
+impl Certificate {
+    pub(crate) fn parse(host: &str, chain: &[u8], key: &[u8]) -> Result<Self> {
+        let chain = CertificateDer::pem_slice_iter(chain).collect::<Result<Vec<_>, _>>()?;
+        let leaf = chain.first().context("missing leaf certificate")?;
+        webpki::EndEntityCert::try_from(leaf)?
+            .verify_is_valid_for_subject_name(&ServerName::try_from(host)?)?;
+        let (_, cert) = X509Certificate::from_der(leaf.as_ref())
+            .map_err(|_| anyhow::anyhow!("invalid X.509 certificate"))?;
+        ensure!(
+            cert.validity.is_valid(),
+            "certificate outside validity period"
+        );
+        let expires = cert.validity.not_after.timestamp();
+        let renew = expires - (expires - cert.validity.not_before.timestamp()) / 3;
+        let key = PrivateKeyDer::from_pem_slice(key)?;
+        let mut config =
+            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()?
+                .with_no_client_auth()
+                .with_single_cert(chain, key)?;
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Ok(Self {
+            config: Arc::new(config),
+            expires,
+            renew,
+        })
+    }
+
+    fn current(&self) -> Option<Arc<ServerConfig>> {
+        (ASN1Time::now().timestamp() < self.expires).then(|| Arc::clone(&self.config))
+    }
+}
+
+async fn refresh(edge: &Edge, site: &Site) -> Result<Duration> {
+    let host = &site.route.domain;
+    if let Some(files) = edge.config.certificates.get(host) {
+        let key = Zeroizing::new(std::fs::read(&files.key)?);
+        let chain = std::fs::read(&files.chain)?;
+        *site.certificate.write().await = Some(Certificate::parse(host, &chain, &key)?);
+        return Ok(Duration::from_secs(60));
+    }
+    let issuer = edge
+        .config
+        .acme
+        .as_ref()
+        .context("no certificate or ACME configured")?;
+    if site.certificate.read().await.is_none() {
+        if let Some(cert) = issuer.cached(host)? {
+            *site.certificate.write().await = Some(cert);
+        }
+    }
+    if site
+        .certificate
+        .read()
+        .await
+        .as_ref()
+        .is_none_or(|c| c.renew <= ASN1Time::now().timestamp())
+    {
+        let cert = issuer.issue(edge, site).await?;
+        *site.certificate.write().await = Some(cert);
+    }
+    Ok(Duration::from_secs(3600))
+}
+
+pub(crate) async fn provision(edge: Arc<Edge>, site: Arc<Site>) {
+    let mut retry = Duration::from_secs(30);
+    loop {
+        let delay = match refresh(&edge, &site).await {
+            Ok(d) => {
+                retry = Duration::from_secs(30);
+                d
+            }
+            Err(e) => {
+                eprintln!("certificate for {} unavailable: {e}", site.route.domain);
+                let delay = retry;
+                retry = (retry * 2).min(Duration::from_secs(3600));
+                delay
+            }
+        };
+        tokio::select! {
+            ()=edge.revoked(&site)=>return,
+            ()=sleep(delay)=>{}
+        }
+    }
+}
+
+async fn hello(stream: &mut TcpStream) -> Result<(Accepted, Vec<u8>)> {
+    let mut acceptor = Acceptor::default();
+    let mut wire = Vec::new();
+    let mut buf = [0; 4096];
+    loop {
+        let n = stream.read(&mut buf).await?;
+        ensure!(
+            n > 0 && wire.len() + n <= 64 * 1024,
+            "incomplete or oversized ClientHello"
+        );
+        wire.extend_from_slice(&buf[..n]);
+        let mut input = &buf[..n];
+        while !input.is_empty() {
+            ensure!(acceptor.read_tls(&mut input)? > 0, "invalid TLS record");
+        }
+        if let Some(accepted) = acceptor.accept().map_err(|(e, _)| e)? {
+            return Ok((accepted, wire));
+        }
+    }
+}
+
+pub(crate) async fn serve(mut stream: TcpStream, edge: Arc<Edge>) -> Result<()> {
+    let (accepted, wire) = timeout(HANDSHAKE, hello(&mut stream)).await??;
+    let hello = accepted.client_hello();
+    let name = domain(hello.server_name().context("SNI required")?).map_err(anyhow::Error::msg)?;
+    let site = edge.site(&name).context("unknown name")?;
+    let _slot = site.slots.try_acquire()?;
+    let challenge = hello
+        .alpn()
+        .is_some_and(|mut p| p.next() == Some(b"acme-tls/1".as_slice()) && p.next().is_none());
+    let connection = async {
+        if site.route.mode == Mode::Tls {
+            let mut remote = origin(&edge.config.device, site.route.upstream).await?;
+            timeout(HANDSHAKE, remote.write_all(&wire)).await??;
+            copy_bidirectional(&mut stream, &mut remote).await?;
+            return Ok(());
+        }
+        let config = if challenge {
+            let guard = site.challenge.read().await;
+            let Some(Challenge::Alpn(cert)) = guard.as_ref() else {
+                bail!("no active TLS-ALPN-01 challenge")
+            };
+            Some(Arc::clone(cert))
+        } else {
+            site.certificate
+                .read()
+                .await
+                .as_ref()
+                .and_then(Certificate::current)
+        }
+        .context("certificate unavailable")?;
+        let tls = StartHandshake::from_parts(accepted, stream).into_stream(config);
+        let mut tls = timeout(HANDSHAKE, tls).await??;
+        if challenge {
+            tls.shutdown().await?
+        } else {
+            http::serve(tls, Arc::clone(&edge), Arc::clone(&site)).await?
+        }
+        Ok(())
+    };
+    tokio::select! {
+        result=connection=>result,
+        ()=edge.revoked(&site)=>Ok(()),
+    }
+}

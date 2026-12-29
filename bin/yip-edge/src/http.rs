@@ -1,0 +1,377 @@
+//! One HTTP/1 request per TLS connection. Never route using an untrusted URI.
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{ensure, Result};
+use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Empty, Full};
+use hyper::body::{Body, Bytes, Incoming};
+use hyper::header::{
+    HeaderMap, HeaderName, HeaderValue, CONNECTION, COOKIE, HOST, LOCATION, SET_COOKIE,
+};
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+use tokio_rustls::server::TlsStream;
+use yip_proto::edge::domain;
+
+use crate::{acme::Challenge, origin, Edge, Site, HANDSHAKE};
+
+type Reply = Response<UnsyncBoxBody<Bytes, hyper::Error>>;
+
+fn response(status: StatusCode, msg: impl Into<Bytes>) -> Reply {
+    let body = Full::new(msg.into())
+        .map_err(|never| match never {})
+        .boxed_unsync();
+    let mut res = Response::new(body);
+    *res.status_mut() = status;
+    res
+}
+
+fn host<B>(req: &Request<B>) -> Option<String> {
+    if req.uri().authority().is_some()
+        || req.uri().scheme().is_some()
+        || req.method() == Method::CONNECT
+        || req.headers().get_all(HOST).iter().count() != 1
+    {
+        return None;
+    }
+    let value = req.headers().get(HOST)?.to_str().ok()?;
+    let name = if let Some((name, port)) = value.split_once(':') {
+        port.parse::<u16>().ok()?;
+        name
+    } else {
+        value
+    };
+    domain(name).ok()
+}
+
+fn strip_hop_by_hop(headers: &mut HeaderMap) {
+    let mut remove = Vec::new();
+    for value in headers.get_all(CONNECTION) {
+        if let Ok(value) = value.to_str() {
+            remove.extend(
+                value
+                    .split(',')
+                    .filter_map(|s| HeaderName::from_bytes(s.trim().as_bytes()).ok()),
+            );
+        }
+    }
+    for name in remove {
+        headers.remove(name);
+    }
+    for name in [
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ] {
+        headers.remove(name);
+    }
+}
+
+fn strip_identity(headers: &mut HeaderMap) {
+    let names: Vec<_> = headers
+        .keys()
+        .filter(|name| {
+            let n = name.as_str();
+            n == "forwarded"
+                || n == "x-real-ip"
+                || n.starts_with("x-forwarded-")
+                || n.starts_with("x-auth-request-")
+        })
+        .cloned()
+        .collect();
+    for name in names {
+        headers.remove(name);
+    }
+    headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+}
+
+// oauth2-proxy's default cookie name, including split cookies and CSRF.
+// The origin must neither see the edge session nor replace it.
+fn session(cookie: &str) -> bool {
+    cookie.trim_start().starts_with("_oauth2_proxy")
+}
+
+fn cookies(headers: &HeaderMap, auth: bool) -> Result<Option<HeaderValue>> {
+    let mut keep = Vec::new();
+    for value in headers.get_all(COOKIE) {
+        keep.extend(
+            value
+                .to_str()?
+                .split(';')
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && session(s) == auth),
+        );
+    }
+    if keep.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(HeaderValue::from_str(&keep.join("; "))?))
+    }
+}
+
+async fn send<B>(stream: TcpStream, req: Request<B>) -> Result<Reply>
+where
+    B: Body<Data = Bytes> + Send + Unpin + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let mut res = timeout(Duration::from_secs(30), sender.send_request(req)).await??;
+    strip_hop_by_hop(res.headers_mut());
+    Ok(res.map(BodyExt::boxed_unsync))
+}
+
+/// Delegate the authorization-code flow and token verification to a dedicated
+/// local OIDC proxy. Only its exact affirmative status opens the origin.
+async fn authorize<B>(req: &Request<B>, addr: SocketAddr, host: &str) -> Result<Option<Reply>> {
+    let path = req.uri().path();
+    let login = matches!(path, "/oauth2/start" | "/oauth2/callback");
+    let uri = if login {
+        ensure!(req.method() == Method::GET, "login requires GET");
+        req.uri().clone()
+    } else {
+        "/oauth2/auth".parse()?
+    };
+    let mut check = Request::get(uri)
+        .header(HOST, host)
+        .header("x-forwarded-proto", "https")
+        .body(Empty::<Bytes>::new())?;
+    if let Some(value) = cookies(req.headers(), true)? {
+        check.headers_mut().insert(COOKIE, value);
+    }
+    let stream = timeout(HANDSHAKE, TcpStream::connect(addr)).await??;
+    let res = send(stream, check).await?;
+    if login {
+        return Ok(Some(res));
+    }
+    match res.status() {
+        StatusCode::ACCEPTED => Ok(None),
+        StatusCode::UNAUTHORIZED => {
+            let mut redirect = response(StatusCode::SEE_OTHER, "Sign in");
+            redirect
+                .headers_mut()
+                .insert(LOCATION, HeaderValue::from_static("/oauth2/start?rd=%2F"));
+            Ok(Some(redirect))
+        }
+        _ => Ok(Some(response(StatusCode::FORBIDDEN, "Access denied"))),
+    }
+}
+
+async fn forward(mut req: Request<Incoming>, edge: &Edge, site: &Site) -> Result<Reply> {
+    let route = &site.route;
+    if host(&req).as_ref() != Some(&route.domain) {
+        return Ok(response(
+            StatusCode::MISDIRECTED_REQUEST,
+            "Host must match SNI",
+        ));
+    }
+    strip_hop_by_hop(req.headers_mut());
+    strip_identity(req.headers_mut());
+    req.headers_mut()
+        .insert(HOST, HeaderValue::from_str(&route.domain)?);
+    if route.oidc {
+        let Some(proxy) = edge.config.oidc.get(&route.domain) else {
+            return Ok(response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Sign-in unavailable",
+            ));
+        };
+        if let Some(reply) = authorize(&req, *proxy, &route.domain).await? {
+            return Ok(reply);
+        }
+        let origin_cookies = cookies(req.headers(), false)?;
+        req.headers_mut().remove(COOKIE);
+        if let Some(value) = origin_cookies {
+            req.headers_mut().insert(COOKIE, value);
+        }
+    }
+    let upstream = origin(&edge.config.device, route.upstream).await?;
+    let mut reply = send(upstream, req).await?;
+    if route.oidc {
+        let keep: Vec<_> = reply
+            .headers()
+            .get_all(SET_COOKIE)
+            .iter()
+            .filter(|v| v.to_str().is_ok_and(|s| !session(s)))
+            .cloned()
+            .collect();
+        reply.headers_mut().remove(SET_COOKIE);
+        for value in keep {
+            reply.headers_mut().append(SET_COOKIE, value);
+        }
+    }
+    Ok(reply)
+}
+
+pub(crate) async fn serve(
+    tls: TlsStream<TcpStream>,
+    edge: Arc<Edge>,
+    site: Arc<Site>,
+) -> Result<()> {
+    let service = service_fn(|req| async {
+        let reply = forward(req, &edge, &site)
+            .await
+            .unwrap_or_else(|_| response(StatusCode::BAD_GATEWAY, "Upstream unavailable"));
+        Ok::<_, Infallible>(reply)
+    });
+    hyper::server::conn::http1::Builder::new()
+        .keep_alive(false)
+        .timer(TokioTimer::new())
+        .header_read_timeout(HANDSHAKE)
+        .serve_connection(TokioIo::new(tls), service)
+        .await?;
+    Ok(())
+}
+
+async fn proof(req: Request<Incoming>, edge: &Edge) -> Option<Reply> {
+    if req.method() != Method::GET {
+        return None;
+    }
+    let site = edge.site(&host(&req)?)?;
+    let guard = site.challenge.read().await;
+    let Challenge::Http { path, value } = guard.as_ref()? else {
+        return None;
+    };
+    if req.uri().path() != path {
+        return None;
+    }
+    Some(response(StatusCode::OK, value.clone()))
+}
+
+pub(crate) async fn challenge(stream: TcpStream, edge: Arc<Edge>) -> Result<()> {
+    let service = service_fn(|req| async {
+        let res = proof(req, &edge)
+            .await
+            .unwrap_or_else(|| response(StatusCode::NOT_FOUND, "Not found"));
+        Ok::<_, Infallible>(res)
+    });
+    hyper::server::conn::http1::Builder::new()
+        .keep_alive(false)
+        .serve_connection(TokioIo::new(stream), service)
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn host_must_be_unique_and_the_request_target_relative() {
+        for (method, uri, value, expected) in [
+            ("GET", "/abc?x=y", "App.test:443", Some("app.test")),
+            ("GET", "/", "app.test:bad", None),
+            ("GET", "https://other.test/", "app.test", None),
+            ("GET", "/", "app.test@other.test", None),
+            ("GET", "/", "127.0.0.1", None),
+            ("CONNECT", "other.test:443", "app.test", None),
+        ] {
+            let req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(HOST, value)
+                .body(())
+                .unwrap();
+            assert_eq!(host(&req).as_deref(), expected);
+        }
+        let req = Request::get("/")
+            .header(HOST, "app.test")
+            .header(HOST, "other.test")
+            .body(())
+            .unwrap();
+        assert!(host(&req).is_none());
+        assert!(host(&Request::new(())).is_none());
+    }
+
+    #[test]
+    fn identity_and_session_headers_are_isolated() {
+        let req = Request::get("/")
+            .header("connection", "X-Private, Upgrade")
+            .header("upgrade", "websocket")
+            .header("x-private", "private")
+            .header("x-auth-request-user", "ignored")
+            .header("x-real-ip", "ignored")
+            .header("x-forwarded-for", "ignored")
+            .header("x-forwarded-proto", "http")
+            .header("forwarded", "ignored")
+            .header(COOKIE, "_oauth2_proxy=a; app=b")
+            .header(COOKIE, "x=c; _oauth2_proxy_1=d")
+            .body(())
+            .unwrap();
+        let mut headers = req.into_parts().0.headers;
+        strip_identity(&mut headers);
+        strip_hop_by_hop(&mut headers);
+        assert_eq!(headers.len(), 3);
+        assert_eq!(headers["x-forwarded-proto"], "https");
+        assert_eq!(
+            cookies(&headers, true).unwrap().unwrap(),
+            "_oauth2_proxy=a; _oauth2_proxy_1=d"
+        );
+        assert_eq!(cookies(&headers, false).unwrap().unwrap(), "app=b; x=c");
+    }
+
+    async fn mock_proxy(uri: &str, code: u16) -> (Option<Reply>, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (mut io, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let n = io.read_buf(&mut request).await.unwrap();
+                assert_ne!(n, 0);
+            }
+            let head =
+                format!("HTTP/1.1 {code} Result\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            io.write_all(head.as_bytes()).await.unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        let req = Request::get(uri)
+            .header(COOKIE, "_oauth2_proxy=session; origin=private")
+            .body(())
+            .unwrap();
+        let reply = authorize(&req, addr, "app.test").await.unwrap();
+        (reply, task.await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn only_an_explicit_accepted_response_reaches_the_origin() {
+        let (reply, check) = mock_proxy("/private?x=y", 202).await;
+        assert!(reply.is_none());
+        assert!(check.starts_with("GET /oauth2/auth HTTP/1.1"));
+        assert!(check.contains("host: app.test"));
+        assert!(check.contains("x-forwarded-proto: https"));
+        assert!(check.contains("cookie: _oauth2_proxy=session"));
+        assert!(!check.contains("private"));
+        let (reply, _) = mock_proxy("/private", 401).await;
+        let redirect = reply.unwrap();
+        assert_eq!(redirect.status(), StatusCode::SEE_OTHER);
+        assert_eq!(redirect.headers()[LOCATION], "/oauth2/start?rd=%2F");
+        for status in [200, 302, 403, 500] {
+            assert_eq!(
+                mock_proxy("/private", status).await.0.unwrap().status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        for uri in ["/oauth2/start?rd=%2F", "/oauth2/callback?code=example"] {
+            let (reply, request) = mock_proxy(uri, 302).await;
+            assert!(request.starts_with(&format!("GET {uri} HTTP/1.1")));
+            assert_eq!(reply.unwrap().status(), StatusCode::FOUND);
+        }
+    }
+}

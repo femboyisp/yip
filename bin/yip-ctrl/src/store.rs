@@ -161,6 +161,11 @@ enum StoreCmd {
         mesh_id: String,
         reply: oneshot::Sender<Result<Option<CtrlDnsConfig>, StoreError>>,
     },
+    Edge {
+        mesh: String,
+        action: crate::edge::Action,
+        reply: oneshot::Sender<Result<Vec<yip_proto::edge::Route>, StoreError>>,
+    },
     /// Relays, root set chains and relay manifests (#386).
     Relay(RelayCmd),
     /// One chunk of a relay reconcile pass (#386): up to `limit` meshes
@@ -556,6 +561,24 @@ impl StoreHandle {
         Ok(rev)
     }
 
+    pub(crate) async fn edge(
+        &self,
+        mesh: String,
+        action: crate::edge::Action,
+    ) -> Result<Vec<yip_proto::edge::Route>, StoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::Edge {
+                mesh,
+                action,
+                reply,
+            })
+            .await
+            .map_err(|_| StoreError::Internal("store writer closed".into()))?;
+        rx.await
+            .map_err(|_| StoreError::Internal("store writer dropped".into()))?
+    }
+
     pub async fn get_mesh_dns(&self, mesh_id: String) -> Result<Option<CtrlDnsConfig>, StoreError> {
         let (reply, rx) = oneshot::channel();
         self.tx
@@ -669,6 +692,7 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), StoreError> {
     }
     add_missing_columns(conn)?;
     create_tables(conn)?;
+    crate::edge::create_table(conn)?;
     conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
         .map_err(|e| StoreError::Internal(format!("set schema version: {e}")))
 }
@@ -1003,6 +1027,13 @@ fn dispatch_cmd(conn: &Connection, presence: &PresenceHub, relay_hub: &RelayHub,
             reply,
         } => {
             let _ = reply.send(op_update_mesh_dns(conn, &mesh_id, dns));
+        }
+        StoreCmd::Edge {
+            mesh,
+            action,
+            reply,
+        } => {
+            let _ = reply.send(crate::edge::execute(conn, &mesh, action));
         }
         StoreCmd::GetMeshDns { mesh_id, reply } => {
             let _ = reply.send(op_get_mesh_dns(conn, &mesh_id));
