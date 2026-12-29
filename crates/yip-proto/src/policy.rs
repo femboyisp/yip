@@ -9,6 +9,9 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::str::FromStr;
 
+mod filter;
+pub use filter::IngressFilter;
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
@@ -57,6 +60,8 @@ struct Assertion {
     allow: bool,
     #[serde(default)]
     oidc: Option<bool>,
+    #[serde(default)]
+    route_via: bool,
 }
 
 /// An IP address and prefix length. Rules use a host prefix for a node's
@@ -91,6 +96,7 @@ impl Network {
         }
     }
 
+    #[inline]
     pub fn contains(self, other: IpAddr) -> bool {
         let common = match (self.address, other) {
             (IpAddr::V4(a), IpAddr::V4(b)) => (a.to_bits() ^ b.to_bits()).leading_zeros(),
@@ -177,10 +183,21 @@ impl Service {
         last: 22,
     };
 
+    #[inline]
     pub fn includes(self, protocol: Protocol, port: u16) -> bool {
         (self.protocol == Protocol::Any || self.protocol == protocol)
             && (self.first..=self.last).contains(&port)
     }
+}
+
+/// Bound each projection before allocation can exceed the frame budget.
+pub const MAX_INGRESS_RULES: usize = 16_384;
+
+/// Trusted address inventory used to bound the size of each snapshot.
+pub struct PolicyNode {
+    pub id: String,
+    pub hosts: Vec<IpAddr>,
+    pub routes: Vec<Network>,
 }
 
 /// A resolved destination and protocol for one authenticated source.
@@ -319,9 +336,10 @@ impl Policy {
         }
         let outcome = self
             .sourced(src)
+            .filter(|g| !test.route_via || g.route_via)
             .filter(|g| {
                 g.dst.iter().any(|s| match address {
-                    Some(ip) => subnet(s).is_some_and(|n| n.contains(ip)),
+                    Some(ip) => s == "*" || subnet(s).is_some_and(|n| n.contains(ip)),
                     None => self.matches(dst, s),
                 })
             })
@@ -333,13 +351,62 @@ impl Policy {
             .reduce(|a, b| a || b);
         if test.allow != outcome.is_some() || test.oidc.is_some_and(|v| Some(v) != outcome) {
             return Err(format!(
-                "{} -> {} {} expected allow={}, got {}",
+                "{} -> {} {} expected allow={} oidc={:?}, got allow={} oidc={outcome:?}",
                 test.src,
                 test.dst,
                 test.ip,
                 test.allow,
+                test.oidc,
                 outcome.is_some()
             ));
+        }
+        Ok(())
+    }
+
+    fn destinations<'a>(
+        &'a self,
+        grant: &'a Grant,
+        dst: &'a str,
+        hosts: &'a [IpAddr],
+        routes: &'a [Network],
+    ) -> impl Iterator<Item = Network> + 'a {
+        grant.dst.iter().flat_map(move |selector| {
+            let node = self.matches(dst, selector);
+            let prefix = subnet(selector);
+            let hosts = hosts
+                .iter()
+                .copied()
+                .filter(move |ip| node || prefix.is_some_and(|p| p.contains(*ip)))
+                .map(Network::host);
+            let routes = routes
+                .iter()
+                .copied()
+                .filter(move |_| grant.route_via)
+                .filter_map(move |r| if node { Some(r) } else { prefix?.intersect(r) });
+            hosts.chain(routes)
+        })
+    }
+
+    /// Check the whole mesh once per administration change, before the
+    /// transaction commits. Count senders per grant instead of expanding
+    /// every pair. Reserve room even for peers hidden by visibility ACLs.
+    pub fn check_capacity(&self, nodes: &[PolicyNode]) -> Result<(), String> {
+        let mut totals = vec![0_usize; nodes.len()];
+        for grant in &self.grants {
+            let matches = |node: &PolicyNode| grant.src.iter().any(|s| self.matches(&node.id, s));
+            let senders = nodes.iter().filter(|node| matches(node)).count();
+            let services = grant.services().count();
+            for (node, total) in nodes.iter().zip(&mut totals) {
+                let others = senders.saturating_sub(usize::from(matches(node)));
+                let destinations = self
+                    .destinations(grant, &node.id, &node.hosts, &node.routes)
+                    .count();
+                *total = total
+                    .saturating_add(others.saturating_mul(services).saturating_mul(destinations));
+                if *total > MAX_INGRESS_RULES {
+                    return Err(format!("too many ingress rules for {}", node.id));
+                }
+            }
         }
         Ok(())
     }
@@ -353,32 +420,23 @@ impl Policy {
         dst: &str,
         hosts: &[IpAddr],
         routes: &[Network],
-    ) -> Vec<IngressRule> {
+    ) -> Result<Vec<IngressRule>, String> {
         let mut out = Vec::new();
         for grant in self.sourced(src) {
-            for selector in &grant.dst {
-                let node = self.matches(dst, selector);
-                let prefix = subnet(selector);
-                let hosts = hosts
-                    .iter()
-                    .copied()
-                    .filter(|ip| node || prefix.is_some_and(|p| p.contains(*ip)))
-                    .map(Network::host);
-                let routes = routes
-                    .iter()
-                    .copied()
-                    .filter(|_| grant.route_via)
-                    .filter_map(|r| if node { Some(r) } else { prefix?.intersect(r) });
-                for destination in hosts.chain(routes) {
-                    out.extend(grant.services().map(|service| IngressRule {
+            for destination in self.destinations(grant, dst, hosts, routes) {
+                for service in grant.services() {
+                    if out.len() == MAX_INGRESS_RULES {
+                        return Err("too many ingress rules".into());
+                    }
+                    out.push(IngressRule {
                         source,
                         destination,
                         service,
-                    }));
+                    });
                 }
             }
         }
-        out
+        Ok(out)
     }
 }
 
@@ -420,6 +478,22 @@ mod tests {
     }
 
     #[test]
+    fn invalid_ports_fail_before_any_assertions_are_evaluated() {
+        for input in [
+            "tcp:0",
+            "udp:0-1",
+            "tcp:10-9",
+            "udp:65536",
+            "tcp:",
+            "ip:80",
+            "80",
+        ] {
+            assert!(input.parse::<Service>().is_err(), "{input}");
+        }
+        assert_eq!("tcp:22".parse::<Service>().unwrap(), Service::SSH);
+    }
+
+    #[test]
     fn validation_rejects_ambiguous_or_untrue_policies() {
         for (from, to) in [
             ("tcp:440-445", "tcp:0"),
@@ -441,11 +515,142 @@ mod tests {
     }
 
     #[test]
+    fn invalid_selectors_and_identities_fail_even_without_assertions() {
+        for name in ["", "a*b", "a:b", "a/b", "a b", " "] {
+            assert!(!valid_name(name), "{name:?}");
+        }
+        assert!(valid_name("alice@example.org"));
+        for invalid in [
+            r#"{"identities":{"":{"user":"alice"}},"grants":[]}"#,
+            r#"{"identities":{"a":{"groups":["*"]}},"grants":[]}"#,
+            r#"{"grants":[{"src":[],"dst":["*"],"ip":["*"]}]}"#,
+            r#"{"grants":[{"src":["*"],"dst":[],"ip":["*"]}]}"#,
+            r#"{"grants":[{"src":["*"],"dst":["*"]}]}"#,
+            r#"{"grants":[{"src":["user:*"],"dst":["*"],"ip":["*"]}]}"#,
+            r#"{"grants":[{"src":["role:root"],"dst":["*"],"ip":["*"]}]}"#,
+            r#"{"grants":[{"src":["*"],"dst":["tag:"],"ip":["*"]}]}"#,
+            r#"{"grants":[{"src":["*"],"dst":["group:g"],"ip":["*"]}]}"#,
+            r#"{"grants":[{"src":["*"],"dst":["10.0.0.0/33"],"ip":["*"]}]}"#,
+            r#"{"grants":[{"src":["*"],"dst":["*"],"ip":["bogus"]}]}"#,
+        ] {
+            assert!(Policy::parse(invalid.as_bytes()).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn malformed_assertions_cannot_succeed_by_expected_denial() {
+        for (src, dst, ip) in [
+            ("user:alice", "b", "ssh"),
+            ("a", "group:g", "ssh"),
+            ("a", "b", "*"),
+            ("a", "b", "tcp:1-2"),
+            ("a", "b", "udp:*"),
+        ] {
+            let bad = serde_json::json!({"grants":[],"tests":[{"src":src,"dst":dst,"ip":ip,"allow":false}]});
+            assert!(Policy::parse(bad.to_string().as_bytes()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn validation_rejects_empty_grants_and_bad_bindings_and_assertions() {
+        for (from, to) in [
+            (r#""a":{"user":"alice""#, r#""":{"user":"alice""#),
+            (r#""a":{"user":"alice""#, r#""a":{"user":"a b""#),
+            ("\"user:alice\"", ""),
+            ("\"tag:db\"", ""),
+            ("\"tcp:440-445\"", ""),
+            ("user:alice", "user:*"),
+            ("user:alice", "user:"),
+            ("node:b", "node:*"),
+            ("node:b", "node:"),
+            ("\"src\":\"node:a\"", "\"src\":\"user:alice\""),
+            ("\"dst\":\"b\"", "\"dst\":\"tag:db\""),
+            ("\"ip\":\"tcp:443\"", "\"ip\":\"tcp:443-444\""),
+            ("\"ip\":\"tcp:443\"", "\"ip\":\"*\""),
+            (
+                "\"allow\":true,\"oidc\":true",
+                "\"allow\":true,\"oidc\":false",
+            ),
+        ] {
+            assert!(EXAMPLE.contains(from));
+            assert!(
+                Policy::parse(EXAMPLE.replace(from, to).as_bytes()).is_err(),
+                "{from} -> {to}"
+            );
+        }
+    }
+
+    #[test]
+    fn projection_capacity_counts_matching_senders_only_and_excludes_self() {
+        let mut p =
+            Policy::parse(br#"{"grants":[{"src":["*"],"dst":["*"],"ip":["tcp:443"]}]}"#).unwrap();
+        let mut nodes = vec![
+            PolicyNode {
+                id: "a".into(),
+                hosts: vec!["10.0.0.1".parse().unwrap()],
+                routes: vec![],
+            },
+            PolicyNode {
+                id: "b".into(),
+                hosts: vec!["10.0.0.2".parse().unwrap()],
+                routes: vec![],
+            },
+        ];
+        p.grants[0].ip = vec!["tcp:443".into(); MAX_INGRESS_RULES];
+        assert!(p.check_capacity(&nodes).is_ok());
+        p.grants[0].ip.push("udp:80".into());
+        assert!(p.check_capacity(&nodes).is_err());
+        assert!(p.rules([0; 32], "a", "b", &nodes[1].hosts, &[]).is_err());
+        nodes.pop();
+        assert!(p.check_capacity(&nodes).is_ok());
+    }
+
+    #[test]
+    fn wildcards_ssh_and_single_protocol_grants_are_distinct() {
+        let p = Policy::parse(
+            br#"{"grants":[
+            {"src":["*"],"dst":["node:a"],"ip":["tcp:*","icmp6"]},
+            {"src":["node:f"],"dst":["*"],"ssh":true},
+            {"src":["node:w"],"dst":["node:c"],"ip":["*"]}
+        ],"tests":[
+            {"src":"x","dst":"a","ip":"tcp:1","allow":true},
+            {"src":"x","dst":"a","ip":"tcp:65535","allow":true},
+            {"src":"x","dst":"a","ip":"icmp6","allow":true},
+            {"src":"x","dst":"a","ip":"icmp","allow":false},
+            {"src":"f","dst":"b","ip":"ssh","allow":true},
+            {"src":"f","dst":"b","ip":"udp:22","allow":false},
+            {"src":"w","dst":"c","ip":"udp:22","allow":true},
+            {"src":"w","dst":"c","ip":"udp:22","allow":false,"route_via":true},
+            {"src":"f","dst":"10.0.0.4","ip":"ssh","allow":true},
+            {"src":"x","dst":"10.0.0.4","ip":"tcp:80","allow":false}
+        ]}"#,
+        )
+        .unwrap();
+        assert_eq!(p.edge_access("x", "a", 0), None);
+        assert_eq!(p.edge_access("f", "b", 22), Some(false));
+        assert_eq!(p.edge_access("f", "b", 23), None);
+    }
+
+    #[test]
+    fn subnet_intersections_never_span_address_families_or_change_equal_prefixes() {
+        let a: Network = "10.0.0.0/24".parse().unwrap();
+        let b: Network = "10.0.0.12/24".parse().unwrap();
+        assert_eq!(a.intersect(b), Some(a));
+        assert!(a.contains("10.0.0.128".parse().unwrap()));
+        assert!(!a.contains("10.0.1.0".parse().unwrap()));
+        let v6: Network = "fd00::/8".parse().unwrap();
+        assert!(v6.contains("fdff::1".parse().unwrap()));
+        assert!(!v6.contains("fe00::1".parse().unwrap()));
+        assert!(v6.intersect(a).is_none());
+        assert!("::/129".parse::<Network>().is_err());
+    }
+
+    #[test]
     fn node_grants_and_routes_resolve_to_distinct_addresses() {
         let p = Policy::parse(EXAMPLE.as_bytes()).unwrap();
         let host: IpAddr = "fd00::2".parse().unwrap();
         let local = "10.10.0.0/16".parse().unwrap();
-        let rules = p.rules([1; 32], "a", "b", &[host], &[local]);
+        let rules = p.rules([1; 32], "a", "b", &[host], &[local]).unwrap();
         assert_eq!(rules.len(), 5);
         assert_eq!(rules[0].destination, Network::host(host));
         assert_eq!(rules[0].source, [1; 32]);
@@ -456,16 +661,22 @@ mod tests {
         assert!(!rule.destination.contains("10.10.3.1".parse().unwrap()));
         let small = "10.10.2.0/28".parse().unwrap();
         assert_eq!(
-            p.rules([1; 32], "a", "b", &[], &[small])[0].destination,
+            p.rules([1; 32], "a", "b", &[], &[small]).unwrap()[0].destination,
             small
         );
-        assert!(p.rules([1; 32], "b", "a", &[host], &[local]).is_empty());
+        assert!(p
+            .rules([1; 32], "b", "a", &[host], &[local])
+            .unwrap()
+            .is_empty());
         let no_route = Policy::parse(
             EXAMPLE
                 .replace("\"route_via\":true", "\"route_via\":false")
                 .as_bytes(),
         )
         .unwrap();
-        assert!(no_route.rules([1; 32], "a", "b", &[], &[small]).is_empty());
+        assert!(no_route
+            .rules([1; 32], "a", "b", &[], &[small])
+            .unwrap()
+            .is_empty());
     }
 }

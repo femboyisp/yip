@@ -6,6 +6,7 @@ All notable changes to this project are documented here, following
 ## [Unreleased]
 
 ### Changed
+- **Faster `yipctl status` on large meshes (`bin/yipd`, #621).** The daemon counts peers directly without collecting statistics for each one.
 - **Faster sync in restricted meshes (`bin/yip-ctrl`, #622).** Full snapshots read only visible peers. A presence update checks visibility for the affected peer alone.
 
 ### HTTPS ingress
@@ -13,6 +14,9 @@ All notable changes to this project are documented here, following
 
 ### Fixed
 - **Container Images of 0.3.0 (`packaging`, `.github/workflows`).** The release run built and tested the images but could not push them: the skopeo image it pins had been deleted from quay.io. The pin is now one that stays, pull requests read every image archive with it, and the new `publish-images.yml` pushes the archives of a finished release run. The signature of the 0.3.0 images names that workflow; `docs/01-getting-started.md` has the command to verify them, and the one for later releases.
+
+### Security
+- Controller snapshots can now enforce [identity grants](docs/identity-grants.md) for peer visibility and receiving TUN traffic (#374). Upgrade all receivers before installing grants. Check assertions with `yip policy test`.
 
 ## [0.3.0] - 2026-12-28
 

@@ -42,6 +42,7 @@ fn delta(full: bool, upsert: Vec<CtrlPeer>, remove: Vec<String>) -> NetmapDelta 
         keepalive: false,
         relays: None,
         dns: None,
+        ingress: None,
     }
 }
 
@@ -53,6 +54,59 @@ fn plain_pm() -> PeerManager {
     let mut pm = test_peer_manager();
     pm.set_local_ipv4(Some(v4("10.55.0.1/24")));
     pm
+}
+
+#[test]
+fn grants_reach_workers_and_filter_each_packet_in_a_batch() {
+    let mut owner = plain_pm();
+    owner.set_num_shards(2);
+    let mut worker = plain_pm();
+    worker.set_num_shards(2);
+    worker.set_shard_id(1);
+    let key = generate_keypair().public;
+    let mut update = delta(
+        true,
+        vec![ctrl_peer(key, Some("10.55.0.2/24"), &[])],
+        vec![],
+    );
+    let mut packet = vec![0u8; 28];
+    packet[0] = 0x45;
+    packet[3] = 28;
+    packet[9] = 17;
+    packet[12..20].copy_from_slice(&[10, 55, 0, 2, 10, 55, 0, 1]);
+    packet[23] = 53;
+    packet[25] = 8;
+    let mut denied = packet.clone();
+    denied[23] = 54;
+    let mut drops = 0;
+    for rules in [
+        Some(vec![yip_proto::policy::IngressRule {
+            source: key,
+            destination: "10.55.0.1/32".parse().unwrap(),
+            service: "udp:53".parse().unwrap(),
+        }]),
+        None,
+        Some(vec![]),
+    ] {
+        let allow = rules.as_ref().is_none_or(|r| !r.is_empty());
+        drops += if allow { 2 } else { 4 };
+        update.ingress = rules;
+        owner.apply_netmap_delta(&update);
+        for msg in owner.drain_shard_msgs() {
+            crate::sharding::apply_peer_msg(&mut worker, &msg, 0);
+        }
+        for pm in [&mut owner, &mut worker] {
+            let idx = pm.peers.iter().position(|peer| peer.pubkey == key).unwrap();
+            // The static peer in the fixture cannot claim the new peer's address.
+            assert!(!pm.verify_ingress_ip(0, &packet));
+            assert_eq!(pm.verify_ingress_ip(idx, &packet), allow);
+            assert!(!pm.verify_ingress_ip(idx, &denied));
+            let kept = pm.filter_ingress_batch(idx, vec![packet.clone(), denied.clone()]);
+            assert_eq!(kept.len(), usize::from(allow));
+            let metrics = pm.metrics.render_prometheus(&[]);
+            assert!(metrics.contains(&format!("yip_ingress_denied_total {drops}\n")));
+        }
+    }
 }
 
 #[test]

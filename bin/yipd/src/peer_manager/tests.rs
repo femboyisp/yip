@@ -12363,6 +12363,7 @@ fn name_table_netmap_delta_ignores_unverified_cert_hex_without_membership() {
         keepalive: false,
         relays: None,
         dns: None,
+        ingress: None,
     };
 
     pm.apply_vetted_netmap_delta(&delta);

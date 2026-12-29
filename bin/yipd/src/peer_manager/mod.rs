@@ -1090,6 +1090,7 @@ pub struct PeerManager {
     local_network_name: Option<String>,
     /// Vetted controller-supplied `mesh_name` from `NetmapDelta.dns` (#375).
     ctrl_mesh_name: Option<String>,
+    ingress: Option<yip_proto::policy::IngressFilter>,
     /// Vetted controller-supplied split-DNS rules from `NetmapDelta.dns` (#375).
     ctrl_split_dns: Vec<yip_dns::split::SplitDnsRule>,
     /// Domains whose nameservers the controller may choose
@@ -1685,6 +1686,7 @@ impl PeerManager {
             local_device_name: initial_local_device_name,
             local_network_name: None,
             ctrl_mesh_name: None,
+            ingress: None,
             ctrl_split_dns: Vec::new(),
             ctrl_accept_split_dns: Vec::new(),
             refused_split_dns: Vec::new(),
@@ -4314,6 +4316,7 @@ impl PeerManager {
             // Checked where it is used (`set_relay_list`); workers ignore it.
             relays: delta.relays.clone(),
             dns: None,
+            ingress: delta.ingress.clone(),
         };
         if delta.keepalive {
             return out;
@@ -4586,6 +4589,9 @@ impl PeerManager {
     ) {
         if delta.keepalive {
             return;
+        }
+        if let Some(rules) = &delta.ingress {
+            self.ingress = Some(yip_proto::policy::IngressFilter::compile(rules));
         }
         // One name table for the whole delta, not one per peer.
         self.names_hold = true;
@@ -6583,6 +6589,12 @@ impl PeerManager {
             split_tunnel: Some(self.split_tunnel.config()),
             kem: Some(self.default_kem.as_str().to_string()),
         }
+    }
+
+    /// Count all known peers without collecting their telemetry for a status request.
+    #[must_use]
+    pub(crate) fn peer_count(&self) -> usize {
+        self.peers.len()
     }
 
     /// Retrieve summary status telemetry for all known peers.

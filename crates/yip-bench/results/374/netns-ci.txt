@@ -1,0 +1,10 @@
+Trial 1
+revision=3 peer=yip374-1-a udp=40501 received=47 receiver_drops=94 http_ns=5789915 first_ns=initial
+revision=3 peer=yip374-1-b udp=40501 received=46 receiver_drops=115 http_ns=5789915 first_ns=initial
+revision=4 peer=yip374-1-a udp=40502 received=43 receiver_drops=204 http_ns=2272458 first_ns=34251052
+revision=4 peer=yip374-1-b udp=40502 received=45 receiver_drops=205 http_ns=2272458 first_ns=34012033
+revision=5 peer=yip374-1-a udp=40501 received=45 receiver_drops=172 http_ns=10348737 first_ns=60665734
+revision=5 peer=yip374-1-b udp=40501 received=44 receiver_drops=190 http_ns=10348737 first_ns=49251526
+revision=6 peer=yip374-1-a udp=40502 received=45 receiver_drops=207 http_ns=2928641 first_ns=24237133
+revision=6 peer=yip374-1-b udp=40502 received=46 receiver_drops=212 http_ns=2928641 first_ns=31672128
+PASS receiving grants and live updates
