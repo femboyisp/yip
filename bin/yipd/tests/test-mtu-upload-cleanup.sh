@@ -21,9 +21,19 @@ server=$(<"$tmp/server")
 kill -0 "$client" "$server"
 cleanup
 [[ -z $TCP_CLIENT && -z $TCP_SERVER ]]
-# A killed child may briefly be a zombie until the system reaps it.
+# timeout sends KILL to its own process group. The wrapper can exit before
+# the kernel finishes stopping its child. Allow up to 500 ms for that race.
+wait_for_exit() {
+    local pid=$1 state
+    for _ in {1..25}; do
+        read -r _ _ state _ 2>/dev/null <"/proc/$pid/stat" || return 0
+        [[ $state == Z ]] && return 0
+        sleep 0.02
+    done
+    return 1
+}
 for pid in "$client" "$server"; do
-    if [[ -r /proc/$pid/stat ]] && read -r _ _ state _ <"/proc/$pid/stat" && [[ $state != Z ]]; then
+    if ! wait_for_exit "$pid"; then
         echo "iperf stand-in $pid survived cleanup" >&2
         exit 1
     fi
