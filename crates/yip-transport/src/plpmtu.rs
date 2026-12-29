@@ -18,6 +18,10 @@ pub const MAGIC_SHARDS: [u8; 2] = [0xFF, 0x53];
 /// Magic 2-byte header identifying a capabilities frame ("C" = 0xFF43).
 pub const MAGIC_CAPABILITIES: [u8; 2] = [0xFF, 0x43];
 
+/// A separate, versioned offer. Older hybrid peers ignore this short frame.
+/// Reusing both existing codec bits would make an older RLNC peer see bit 2.
+const RLC_V1_OFFER: [u8; 3] = [0xff, b'R', 1];
+
 /// [`ControlFrame::Capabilities`] flag: the sender steps its keys on the clock.
 const CAP_RATCHET: u8 = 0b01;
 /// [`ControlFrame::Capabilities`] flag: the sender has received the peer's.
@@ -95,6 +99,9 @@ pub enum ControlFrame {
     },
     /// The sender's number of worker shards.
     Shards(u8),
+    /// The sender of this authenticated control frame can receive RLC-v1
+    /// repairs within an already negotiated hybrid session.
+    RlcV1,
     /// What the sender supports. Three bytes, too short for a loss report, so
     /// a version without it drops it as malformed; one with it ignores the
     /// flags it does not know.
@@ -163,6 +170,7 @@ impl ControlFrame {
                 bytes.extend_from_slice(&accepted_symbol_size.to_be_bytes());
                 bytes
             }
+            Self::RlcV1 => RLC_V1_OFFER.to_vec(),
             Self::Shards(count) => {
                 let mut bytes = MAGIC_SHARDS.to_vec();
                 bytes.push(*count);
@@ -217,6 +225,8 @@ impl ControlFrame {
             })
         } else if bytes.len() == 3 && bytes[0..2] == MAGIC_SHARDS {
             Some(Self::Shards(bytes[2]))
+        } else if bytes == RLC_V1_OFFER {
+            Some(Self::RlcV1)
         } else if bytes.len() == 3 && bytes[0..2] == MAGIC_CAPABILITIES {
             // Flags this version does not know are ignored.
             let shards = bytes[2] >> CAP_SHARDS_SHIFT;
@@ -560,6 +570,22 @@ mod tests {
         assert_eq!(LossReport::decode(&[0xFF, 0x43, 0b01]), None);
         assert_eq!(ControlFrame::decode(&[0xFF, 0x43]), None);
         assert_eq!(ControlFrame::decode(&[0xFF, 0x43, 0b01, 0]), None);
+    }
+
+    #[test]
+    fn rlc_v1_has_a_separate_exact_versioned_offer() {
+        let offer = [0xff, 0x52, 1];
+        assert_eq!(ControlFrame::RlcV1.encode(), offer);
+        assert_eq!(ControlFrame::decode(&offer), Some(ControlFrame::RlcV1));
+        assert_eq!(LossReport::decode(&offer), None);
+        for invalid in [
+            &offer[..2],
+            &[0xff, 0x52, 0],
+            &[0xff, 0x52, 2],
+            &[0xff, 0x52, 1, 0],
+        ] {
+            assert_eq!(ControlFrame::decode(invalid), None);
+        }
     }
 
     #[test]

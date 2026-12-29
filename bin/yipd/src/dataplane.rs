@@ -66,6 +66,11 @@ const PEER_SHARDS_TTL_MS: u64 = 20_000;
 /// How many times an epoch sends `Capabilities` again, after its first tick,
 /// to a peer that has not said it received them. An older peer never will.
 const CAPS_RESENDS: u8 = 3;
+/// One RLC announcement and two spaced retries per active hybrid epoch.
+/// Even an announcement from the peer cannot acknowledge ours, so a lost
+/// announcement in one direction does not suppress the retries.
+const RLC_ANNOUNCEMENTS: u8 = 3;
+const RLC_RETRY_MS: u64 = 250;
 
 /// How often an epoch's keys step on the clock, before the per-session spread
 /// of [`crate::epoch::rekey_interval_for`] (96–120 s).
@@ -132,6 +137,8 @@ struct PeerCapabilities {
     shards: Option<u8>,
     /// Peer offer for this epoch. Only matching modes enable sliding repairs.
     codec: FecCodec,
+    /// The peer explicitly advertised RLC-v1 after matching hybrid offers.
+    rlc: bool,
 }
 
 /// The codec field offered by new sessions, RS by default.
@@ -141,6 +148,16 @@ static FEC_OFFER: AtomicU8 = AtomicU8::new(FecCodec::Rs.offer_flags());
 /// (opened), over every session (#570): `yip_rlnc_*` in the metrics.
 static RLNC_REPAIRS_SENT: AtomicU64 = AtomicU64::new(0);
 static RLNC_RECOVERED: AtomicU64 = AtomicU64::new(0);
+static RLC_REPAIRS_SENT: AtomicU64 = AtomicU64::new(0);
+static RLC_RECOVERED: AtomicU64 = AtomicU64::new(0);
+
+/// RLC-v1 repairs sent and authenticated recoveries, across all sessions.
+pub fn rlc_totals() -> (u64, u64) {
+    (
+        RLC_REPAIRS_SENT.load(Ordering::Relaxed),
+        RLC_RECOVERED.load(Ordering::Relaxed),
+    )
+}
 
 /// RLNC repairs sent and packets recovered by them, by this process.
 pub fn rlnc_totals() -> (u64, u64) {
@@ -725,6 +742,9 @@ pub struct DataPlane {
     caps_sent_ms: Option<u64>,
     /// The peer needs to hear that its `Capabilities` arrived.
     caps_reply_due: bool,
+    /// RLC announcements are independent of ratchet and shard negotiation.
+    rlc_sends: u8,
+    next_rlc_ms: u64,
     /// This epoch's local codec offer.
     fec_offer: FecCodec,
     /// Recent one-symbol objects sent, for RLNC repairs over them.
@@ -1274,6 +1294,8 @@ impl DataPlane {
             caps_sends: 0,
             caps_sent_ms: None,
             caps_reply_due: false,
+            rlc_sends: 0,
+            next_rlc_ms: 0,
             // Tests set `fec_offer` per data plane: a test that sets the
             // process-wide flag cannot leak into the others.
             #[cfg(not(test))]
@@ -1956,8 +1978,7 @@ impl DataPlane {
         self.caps = PeerCapabilities {
             ratchets: true,
             acked: true,
-            shards: self.caps.shards,
-            codec: self.caps.codec,
+            ..self.caps
         };
     }
 
@@ -1981,6 +2002,17 @@ impl DataPlane {
             && self.ratchet_supported
             && (self.caps_reply_due || self.capabilities_resend_due(now_ms))
             && (self.is_active(now_ms) || self.keepalive_due(now_ms))
+    }
+
+    /// Only shard zero sends the extension. An idle keepalive on its own
+    /// should never start the exchange or consume a retry.
+    fn rlc_announcement_due(&self, now_ms: u64) -> bool {
+        self.transport.fec_codec() == FecCodec::Hybrid
+            && self.shard.0 == 0
+            && self.rlc_sends < RLC_ANNOUNCEMENTS
+            && now_ms >= self.next_rlc_ms
+            && self.is_active(now_ms)
+            && self.carried_data()
     }
 
     /// Whether an idle session's keepalive is due.
@@ -2367,6 +2399,13 @@ impl DataPlane {
         if !rlnc_glue::worth_coding(n) {
             return false;
         }
+        // RLC can represent a consecutive Default window. A gap or any
+        // other class retains the existing RLNC mask and coefficients.
+        let header = if self.caps.rlc && class == FlowClass::Default {
+            header.prefer_rlc()
+        } else {
+            header
+        };
         // Seal again what is kept as plaintext (the pipeline's), once.
         for &m in &members[..n] {
             let needs_seal = self.rlnc_tx.get(m).is_some_and(|e| !e.sealed);
@@ -2406,8 +2445,13 @@ impl DataPlane {
         let wire_counter = rlnc_glue::with_phase(newest, newest_phase);
         self.queue_copy(&sym, wire_counter, class, now_ms);
         self.rlnc_scratch = sym.data;
-        self.transport.note_rlnc_repair();
-        RLNC_REPAIRS_SENT.fetch_add(1, Ordering::Relaxed);
+        if header.is_rlc() {
+            self.transport.note_rlc_repair();
+            RLC_REPAIRS_SENT.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.transport.note_rlnc_repair();
+            RLNC_REPAIRS_SENT.fetch_add(1, Ordering::Relaxed);
+        }
         true
     }
 
@@ -2843,7 +2887,7 @@ impl DataPlane {
         self.fec_offer != FecCodec::Rs && self.fec_offer == self.caps.codec
     }
 
-    /// Take an RLNC-v1 repair (#570): subtract the members kept, add the
+    /// Take a sliding RLC-v1 or RLNC-v1 repair. Subtract the members kept, add the
     /// rest to the decoder as unknowns, and deliver every member that
     /// determines, each opened under the AEAD and committed to the replay
     /// window like any packet.
@@ -2998,8 +3042,13 @@ impl DataPlane {
                     .fetch_add(1, Ordering::Relaxed);
             }
             if opened.is_ok() {
-                self.transport.note_rlnc_recovered();
-                RLNC_RECOVERED.fetch_add(1, Ordering::Relaxed);
+                if r.is_rlc {
+                    self.transport.note_rlc_recovered();
+                    RLC_RECOVERED.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.transport.note_rlnc_recovered();
+                    RLNC_RECOVERED.fetch_add(1, Ordering::Relaxed);
+                }
                 self.data_heard = true;
                 self.unanswered = None;
                 self.record_open(r.counter, &Opened::Current);
@@ -3204,12 +3253,24 @@ impl DataPlane {
                     }
                 };
 
-                // An RLNC-v1 repair carries its newest member's counter, not
-                // one of its own: it goes before the replay check, which
-                // would drop it, and the loss detector, which would take a
-                // lost member for seen (#570).
-                if sym.payload_id[0] == yip_transport::CODEC_RLNC_V1 {
-                    return self.on_rlnc_repair(&sym, wire_counter, now_ms);
+                // Both sliding repairs reuse the newest member's counter.
+                // Only authenticated recovered members enter the replay
+                // window or count as delivered in the loss detector.
+                match sym.payload_id[0] {
+                    yip_transport::CODEC_RLNC_V1 => {
+                        return self.on_rlnc_repair(&sym, wire_counter, now_ms);
+                    }
+                    yip_transport::CODEC_RLC_V1 => {
+                        // The peer may have received our announcement even
+                        // when its own announcement was lost.
+                        if self.transport.fec_codec() != FecCodec::Hybrid
+                            || class != FlowClass::Default
+                        {
+                            return Outcome::None;
+                        }
+                        return self.on_rlnc_repair(&sym, wire_counter, now_ms);
+                    }
+                    _ => {}
                 }
 
                 // Only the AEAD nonce carries the phase; everything else
@@ -3757,6 +3818,13 @@ impl DataPlane {
                 }
             }
 
+            ControlFrame::RlcV1 => {
+                if self.transport.fec_codec() == FecCodec::Hybrid {
+                    self.caps.rlc = true;
+                }
+                Outcome::None
+            }
+
             ControlFrame::Shards(count) => {
                 self.peer_shards = Some((count, now_ms));
                 Outcome::None
@@ -4040,6 +4108,12 @@ impl DataPlane {
                 codec: self.fec_offer,
             };
             return self.emit_control(&caps, now_ms);
+        }
+
+        if self.rlc_announcement_due(now_ms) {
+            self.rlc_sends += 1;
+            self.next_rlc_ms = now_ms.saturating_add(RLC_RETRY_MS);
+            return self.emit_control(&ControlFrame::RlcV1, now_ms);
         }
 
         // ── MTU black-hole check ───────────────────────────────────────────────

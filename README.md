@@ -417,7 +417,7 @@ Killing `yip-ctrl` leaves all existing tunnels and routes running undisturbed; w
 ## Comprehensive 6-Pillar Feature Showcase
 
 ### 1. Galois Field Proactive FEC
-- **Systematic Cauchy RS and optional RLNC**. Cauchy Reed-Solomon codes protect individual objects. Both peers can enable `fec_codec=rlnc` for sliding repairs or [`fec_codec=hybrid`](docs/02-configuration.md#using-rs-and-rlnc-in-one-tunnel) for short Realtime windows alongside systematic RS for bulk TCP. Both experimental modes spend the existing copy budget. RS remains the default.
+- **Reed-Solomon, RLC and RLNC**. Systematic Cauchy Reed-Solomon (RS) remains the default. Set [`fec_codec=hybrid`](docs/02-configuration.md#using-rs-rlc-and-rlnc-in-one-tunnel) on both peers to keep RS for bulk TCP, use RLC for consecutive Default packets and use RLNC for Realtime and sparse Default windows. The three share one repair budget.
 - **Poly-Vector SIMD Acceleration**: Hardware-accelerated matrix multiplication across AVX-512BW, Intel GFNI, AVX2, SSSE3, ARM NEON, and WebAssembly SIMD128.
 - **Adaptive Repair Scaling**: Real-time sliding window telemetry dynamically adjusts repair symbol overhead based on observed channel loss, eliminating goodput waste on clean links.
 - **Zero-Allocation Hot-Path Reassembly**: Pre-allocated contiguous object buffers and in-place Cauchy RS repair (`reconstruct_missing_sources`). In the `fec_reassemble` microbenchmark a clean single-packet object is delivered in about 117 ns and one lost packet of a 3-packet block is repaired in about 630 ns, with no heap allocation.

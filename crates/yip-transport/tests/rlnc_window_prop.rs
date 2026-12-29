@@ -1,4 +1,4 @@
-//! Property tests for sliding-window RLNC (#570): any erasures up to the
+//! Property tests for sliding-window RLNC and RLC (#570): any erasures up to the
 //! window decode, from as many repairs plus a small bounded overshoot (a
 //! random GF(256) matrix is singular about 0.4% of the time, so exactly `e`
 //! repairs for `e` losses would flake), and nothing decodes to wrong bytes.
@@ -143,6 +143,58 @@ proptest! {
         }
         prop_assert!(have.iter().all(|&h| h), "{} repairs left a loss", repairs);
         prop_assert_eq!(d.pending(), 0);
+    }
+
+    /// Recover a burst spanning any part of a consecutive RLC window,
+    /// including the whole window. Reparse the actual wire fields.
+    #[test]
+    fn rlc_consecutive_bursts_decode(
+        n in 2usize..=MAX_WINDOW,
+        stride in 1u8..=16,
+        key in any::<u16>(),
+        gap in 0usize..MAX_WINDOW,
+        burst in 1usize..=MAX_WINDOW,
+        len in 1usize..=1436,
+    ) {
+        let lost = gap % n..(gap % n + burst).min(n);
+        let newest = u64::try_from(n - 1).unwrap() * u64::from(stride);
+        let pid = [yip_transport::CODEC_RLC_V1, stride, 0xf0, u8::try_from(n).unwrap()];
+        let packets: Vec<_> = (0..n).map(|i| {
+            bytes(u64::try_from(i).unwrap(), len.saturating_sub(i).max(1), 42)
+        }).collect();
+        let src: Vec<_> = packets.iter().enumerate().map(|(i, p)| {
+            (p.as_slice(), source_meta(p.len(), i % 2 == 1, 2))
+        }).collect();
+        let mut decoder = WindowDecoder::new();
+        let mut missing = lost.clone().collect::<Vec<_>>();
+        let mut coded = Vec::new();
+        for step in 0..lost.len() + OVERSHOOT {
+            let oid = key.wrapping_add(u16::try_from(step).unwrap());
+            let h = RepairHeader::from_wire(newest, oid, pid).unwrap();
+            prop_assert_eq!(h.to_wire(), (oid, pid));
+            let meta = encode_repair(&h, &src, &mut coded).unwrap();
+            let _ = decoder.on_repair(&h, meta, &coded, 0, |counter| {
+                let i = usize::try_from(counter / u64::from(stride)).unwrap();
+                if missing.contains(&i) {
+                    Member::Missing
+                } else {
+                    Member::Known { meta: src[i].1, data: src[i].0 }
+                }
+            });
+            while let Some(r) = decoder.pop_recovered() {
+                let i = usize::try_from(r.counter / u64::from(stride)).unwrap();
+                prop_assert!(r.is_rlc);
+                prop_assert!(missing.contains(&i));
+                prop_assert_eq!(r.data.as_slice(), src[i].0);
+                prop_assert_eq!((r.phase, r.class), (i % 2 == 1, 2));
+                missing.retain(|&x| x != i);
+            }
+            if missing.is_empty() {
+                break;
+            }
+        }
+        prop_assert!(missing.is_empty());
+        prop_assert_eq!(decoder.pending(), 0);
     }
 
     /// Whatever the header fields, a parsed header names members within the

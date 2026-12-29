@@ -26,6 +26,22 @@ def read_run(directory, name):
     return shape, {r["profile"]: r for r in rows}
 
 
+def sliding_counts(row, mode, include_rlc):
+    """Count each coded copy once. Older reports only contain RLNC."""
+    sent, recovered = row["rlnc_repairs_sent"], row["rlnc_recovered"]
+    if sent is None or recovered is None or sent < 0 or recovered < 0:
+        raise ValueError(f"{row['profile']} lacks RLNC counters")
+    if include_rlc:
+        rlc_sent, rlc_recovered = row["rlc_repairs_sent"], row["rlc_recovered"]
+        if rlc_sent is None or rlc_recovered is None or rlc_sent < 0 or rlc_recovered < 0:
+            raise ValueError(f"{row['profile']} lacks RLC counters")
+        if mode != "hybrid" and (rlc_sent or rlc_recovered):
+            raise ValueError(f"{row['profile']} sent or recovered RLC packets in {mode} mode")
+        sent += rlc_sent
+        recovered += rlc_recovered
+    return sent, recovered
+
+
 def check(directory, prefix, mode="rlnc"):
     shape, rs = read_run(directory, f"{prefix}-rs")
     candidate_shape, candidate = read_run(directory, f"{prefix}-{mode}")
@@ -46,12 +62,14 @@ def check(directory, prefix, mode="rlnc"):
     print(f"|---|{sep}---:|---:|---:|---:|---:|")
     slower = []
     inactive = []
+    include_rlc = any(
+        "rlc_repairs_sent" in row or "rlc_recovered" in row
+        for run in (rs, candidate) for row in run.values()
+    )
     for p in PROFILES:
-        if rs[p]["rlnc_repairs_sent"] != 0 or rs[p]["rlnc_recovered"] != 0:
+        if sliding_counts(rs[p], "rs", include_rlc) != (0, 0):
             raise ValueError(f"{p} lacks an RS control")
-        sent, recovered = candidate[p]["rlnc_repairs_sent"], candidate[p]["rlnc_recovered"]
-        if sent is None or recovered is None or sent < 0 or recovered < 0:
-            raise ValueError(f"{p} lacks RLNC counters")
+        sent, recovered = sliding_counts(candidate[p], mode, include_rlc)
         main = f" {base[p]['throughput_mbps']:.1f} |" if base else ""
         before, after = rs[p]["throughput_mbps"], candidate[p]["throughput_mbps"]
         print(f"| {p} |{main} {before:.1f} | {after:.1f} | "
@@ -63,7 +81,7 @@ def check(directory, prefix, mode="rlnc"):
     if slower:
         print("Lower median goodput on " + ", ".join(slower), file=sys.stderr)
     if inactive:
-        print("No RLNC repairs sent on " + ", ".join(inactive), file=sys.stderr)
+        print("No sliding repairs sent on " + ", ".join(inactive), file=sys.stderr)
     return int(bool(slower or inactive))
 
 

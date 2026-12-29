@@ -18,8 +18,9 @@ pub mod rs_simd_kani;
 pub mod rlnc;
 pub use rlnc::{RlncDecoder, RlncEncoder};
 
+mod rlc;
 pub mod rlnc_window;
-pub use rlnc_window::{RepairHeader, WindowDecoder, CODEC_RLNC_V1};
+pub use rlnc_window::{RepairHeader, WindowDecoder, CODEC_RLC_V1, CODEC_RLNC_V1};
 
 pub mod classify;
 pub use classify::{is_pure_tcp_ack, is_tcp_handshake, Classifier, FlowKey, PolicyRule};
@@ -88,8 +89,9 @@ pub enum FecCodec {
     /// one-symbol objects ([`crate::rlnc_window`]). Only when both peers say
     /// they support it.
     Rlnc,
-    /// Per-class dispatch (#491). Realtime uses short sliding windows,
-    /// Default keeps RLNC-v1, and Bulk and Ack use RS-v1 throughout.
+    /// Per-class dispatch (#491). Realtime uses short RLNC windows.
+    /// Default uses RLC for consecutive sources when the peer supports
+    /// it, and RLNC otherwise. Bulk and Ack use RS throughout.
     Hybrid,
 }
 
@@ -219,7 +221,10 @@ pub struct Transport {
     /// Members of RLNC repairs recovered and opened, for
     /// [`Self::fec_recovered_count`].
     rlnc_recovered: u64,
-    /// Allocate the equation workspace only on the first RLNC repair.
+    /// RLC counters have the same lifetime and accounting as RLNC.
+    rlc_repairs_built: u64,
+    rlc_recovered: u64,
+    /// Both sliding codecs share the same bounded equation workspace.
     rlnc_rx: Option<Box<rlnc_window::WindowDecoder>>,
 }
 
@@ -258,6 +263,8 @@ impl Transport {
             fec_codec: FecCodec::Rs,
             rlnc_repairs_built: 0,
             rlnc_recovered: 0,
+            rlc_repairs_built: 0,
+            rlc_recovered: 0,
             rlnc_rx: None,
         }
     }
@@ -291,12 +298,28 @@ impl Transport {
         self.rlnc_repairs_built
     }
 
-    /// The RLNC repair decoder.
+    /// Count an RLC repair sent in place of a scheduled copy.
+    pub fn note_rlc_repair(&mut self) {
+        self.rlc_repairs_built = self.rlc_repairs_built.saturating_add(1);
+    }
+
+    /// Count an RLC recovery after the caller authenticates the packet.
+    pub fn note_rlc_recovered(&mut self) {
+        self.rlc_recovered = self.rlc_recovered.saturating_add(1);
+    }
+
+    /// RLC repairs sent since this transport started.
+    #[must_use]
+    pub fn rlc_repairs_built(&self) -> u64 {
+        self.rlc_repairs_built
+    }
+
+    /// The shared sliding-window decoder.
     pub fn rlnc_decoder_mut(&mut self) -> &mut rlnc_window::WindowDecoder {
         self.rlnc_rx.get_or_insert_default()
     }
 
-    /// The RLNC repair decoder, read only.
+    /// The shared sliding-window decoder, read only.
     #[must_use]
     pub fn rlnc_decoder(&self) -> &rlnc_window::WindowDecoder {
         static EMPTY: rlnc_window::WindowDecoder = rlnc_window::WindowDecoder::new();
@@ -716,6 +739,8 @@ impl Transport {
         self.copies_built = old.copies_built;
         self.rlnc_repairs_built = old.rlnc_repairs_built;
         self.rlnc_recovered = old.rlnc_recovered;
+        self.rlc_repairs_built = old.rlc_repairs_built;
+        self.rlc_recovered = old.rlc_recovered;
     }
 
     /// Current repair ratio for the `Bulk` class controller.
@@ -788,6 +813,7 @@ impl Transport {
             .symbols_encoded()
             .saturating_add(self.copies_built)
             .saturating_add(self.rlnc_repairs_built)
+            .saturating_add(self.rlc_repairs_built)
     }
 
     /// Total number of objects reconstructed via repair/parity shards across all classes.
@@ -798,6 +824,7 @@ impl Transport {
             .map(|r| r.recovered_count())
             .sum::<u64>()
             .saturating_add(self.rlnc_recovered)
+            .saturating_add(self.rlc_recovered)
     }
 
     /// Total number of objects dropped due to expiration or capacity eviction before decoding.
@@ -862,6 +889,24 @@ mod tests {
         next.adopt_controllers_from(&t);
         assert_eq!(next.rlnc_repairs_built(), 2);
         assert_eq!(next.fec_recovered_count(), 1);
+    }
+
+    #[test]
+    fn rlc_and_rlnc_counts_are_distinct_and_survive_rekey() {
+        let mut old = Transport::new(vec![], 1200);
+        old.note_rlc_repair();
+        old.note_rlc_repair();
+        old.note_rlnc_repair();
+        old.note_rlc_recovered();
+        assert_eq!(old.total_symbols_tx(), 3);
+        assert_eq!(old.fec_recovered_count(), 1);
+        let mut new = Transport::new(vec![], 1200);
+        new.adopt_controllers_from(&old);
+        assert_eq!(new.rlc_repairs_built(), 2);
+        assert_eq!(new.rlnc_repairs_built(), 1);
+        assert_eq!(new.total_symbols_tx(), 3);
+        assert_eq!(new.fec_recovered_count(), 1);
+        assert!(new.rlnc_rx.is_none());
     }
 
     fn tcp_with_flags(flags: u8, payload: usize) -> Vec<u8> {

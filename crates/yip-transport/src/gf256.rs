@@ -1,5 +1,5 @@
 //! GF(2^8) arithmetic (reducing polynomial 0x11D, primitive element 2) — the
-//! reusable field core for yip's Reed–Solomon FEC (and the future RLC codec).
+//! shared by Reed–Solomon, RLC and RLNC.
 #![forbid(unsafe_code)]
 
 /// Reducing polynomial x^8 + x^4 + x^3 + x^2 + 1, low 8 bits (0x11D & 0xFF).

@@ -1,9 +1,9 @@
-//! Sliding-window RLNC over one-symbol objects (RLNC-v1, #570).
+//! Sliding-window RLC and RLNC over one-symbol objects (#570).
 //!
 //! Almost every yip object is one symbol: a full 1400-byte inner packet seals
 //! to 1416 bytes, under the 1436-byte symbol of a converged 1500-byte path.
 //! Reed-Solomon over one source symbol can only make copies, so a copy
-//! protects the one packet it copies. RLNC-v1 codes *across* objects instead:
+//! protects the one packet it copies. Both sliding codecs code *across* objects:
 //! a repair symbol is a random linear combination, over GF(2^8), of up to
 //! [`MAX_WINDOW`] recent one-symbol ciphertexts of the same sender shard, and
 //! recovers any one of them that is lost (any `n` of them with `n` repairs,
@@ -16,13 +16,19 @@
 //! - `counter`: the wire counter of the newest member, so counter steering
 //!   sends the repair to the shard that holds its members. The repair takes
 //!   no counter of its own: a lost repair is not a gap in the peer's sequence.
-//! - `payload_id`: `[CODEC_RLNC_V1, mask]`, `mask` 24 bits. Bit `j` set means
+//! - RLNC-v1 `payload_id`: `[CODEC_RLNC_V1, mask]`, `mask` 24 bits. Bit `j` set means
 //!   the counter `newest - (j + 1) * stride` is a member.
-//! - `object_id`: `(stride - 1) << 12 | seed`, the stride of the sender's
+//! - RLNC-v1 `object_id`: `(stride - 1) << 12 | seed`, the stride of the sender's
 //!   counters (1..=16) and a 12-bit seed telling apart repairs over the same
 //!   members.
+//! - RLC-v1 `payload_id`: `[CODEC_RLC_V1, stride, 0xf0, count]`. Consecutive
+//!   symbols use RFC 8681's dense GF(256) coefficients (DT=15). `object_id`
+//!   is the 16-bit repair key. The first counter is implied by the newest
+//!   counter, stride and count, so yip needs no separate FECFRAME source IDs.
 //! - `object_size`: the members' coded [`source_meta`] (length, key phase,
 //!   class), combined with the same coefficients as their bytes.
+//!   For RLC the last three bytes are the coded Flow ID and length of the
+//!   RFC 8681 source prefix. The Flow ID packs the phase and class.
 //! - the symbol: the members' ciphertexts, zero-padded to the longest, coded.
 //!
 //! The coefficients are drawn from the header ([`RepairHeader::coefficients`]),
@@ -47,8 +53,9 @@ use crate::rlnc::{scale_row, splitmix32};
 use crate::rs::mul_add_row;
 use std::collections::VecDeque;
 
-/// Codec tag for RLNC-v1 in `payload_id[0]` (RS-v1 is `0x01`, `0x02` is kept
-/// for RLC).
+/// Codec tag for consecutive RLC windows in `payload_id[0]`.
+pub const CODEC_RLC_V1: u8 = 0x02;
+/// Codec tag for masked RLNC windows in `payload_id[0]`.
 pub const CODEC_RLNC_V1: u8 = 0x03;
 
 /// Most members one repair covers.
@@ -72,7 +79,7 @@ pub const ROW_TTL_MS: u64 = 1_000;
 /// Coded member metadata: `[len_hi, len_lo, phase | class << 1, 0]`.
 pub const META_LEN: usize = 4;
 
-/// Most distinct seeds: [`RepairHeader::seed`] has 12 bits.
+/// RLNC-v1 packs its seed in the low 12 bits of the object ID.
 pub const SEED_MASK: u16 = 0x0fff;
 
 const MASK_BITS: u32 = 0x00ff_ffff;
@@ -105,8 +112,9 @@ pub struct RepairHeader {
     mask: u32,
     /// Distance between two of the sender shard's counters (1..=16).
     stride: u8,
-    /// Tells apart repairs over the same members (12 bits).
+    /// RLNC seed or RLC repair key.
     seed: u16,
+    rlc: bool,
 }
 
 impl RepairHeader {
@@ -128,22 +136,28 @@ impl RepairHeader {
         self.stride
     }
 
-    /// Tells apart repairs over the same members (12 bits).
+    /// The 12-bit RLNC seed or 16-bit RLC repair key.
     #[must_use]
     pub fn seed(&self) -> u16 {
         self.seed
     }
 
-    /// A header for these fields, or `None` if the wire cannot carry them:
+    /// An RLNC header, or `None` if the wire cannot carry these fields:
     /// a stride outside `1..=16`, a mask past 24 bits or naming more than
     /// [`MAX_WINDOW`] members, a member below counter 0, or a seed past 12
     /// bits.
     #[must_use]
     pub fn new(newest: u64, mask: u32, stride: u64, seed: u16) -> Option<Self> {
+        if seed & !SEED_MASK != 0 {
+            return None;
+        }
+        Self::checked(newest, mask, stride, seed, false)
+    }
+
+    fn checked(newest: u64, mask: u32, stride: u64, seed: u16, rlc: bool) -> Option<Self> {
         if !(1..=MAX_STRIDE).contains(&stride)
             || mask & !MASK_BITS != 0
             || usize::try_from(mask.count_ones()).ok()? >= MAX_WINDOW
-            || seed & !SEED_MASK != 0
         {
             return None;
         }
@@ -156,12 +170,31 @@ impl RepairHeader {
             mask,
             stride: u8::try_from(stride).ok()?,
             seed,
+            rlc,
         })
+    }
+
+    /// Select RLC only if every stride slot is present and there are
+    /// at least two members. A mask with holes still needs RLNC.
+    #[must_use]
+    pub fn prefer_rlc(mut self) -> Self {
+        self.rlc = self.mask != 0 && self.mask.trailing_ones() == self.mask.count_ones();
+        self
+    }
+
+    /// Whether this repair uses the dense consecutive RLC format.
+    #[must_use]
+    pub fn is_rlc(&self) -> bool {
+        self.rlc
     }
 
     /// The `(object_id, payload_id)` that carry this header.
     #[must_use]
     pub fn to_wire(&self) -> (u16, [u8; 4]) {
+        if self.rlc {
+            let n = u8::try_from(self.len()).expect("bounded window");
+            return (self.seed, [CODEC_RLC_V1, self.stride, 0xf0, n]);
+        }
         let object_id = (u16::from(self.stride - 1) << 12) | self.seed;
         let m = self.mask.to_be_bytes();
         (object_id, [CODEC_RLNC_V1, m[1], m[2], m[3]])
@@ -171,12 +204,18 @@ impl RepairHeader {
     /// counter. `None` for any other codec or any field no sender writes.
     #[must_use]
     pub fn from_wire(newest: u64, object_id: u16, payload_id: [u8; 4]) -> Option<Self> {
-        if payload_id[0] != CODEC_RLNC_V1 {
-            return None;
+        match payload_id {
+            [CODEC_RLC_V1, stride, 0xf0, n] if (2..=MAX_WINDOW).contains(&usize::from(n)) => {
+                let mask = (1_u32 << (n - 1)) - 1;
+                Self::checked(newest, mask, u64::from(stride), object_id, true)
+            }
+            [CODEC_RLNC_V1, a, b, c] => {
+                let mask = u32::from_be_bytes([0, a, b, c]);
+                let stride = u64::from(object_id >> 12) + 1;
+                Self::new(newest, mask, stride, object_id & SEED_MASK)
+            }
+            _ => None,
         }
-        let mask = u32::from_be_bytes([0, payload_id[1], payload_id[2], payload_id[3]]);
-        let stride = u64::from(object_id >> 12) + 1;
-        Self::new(newest, mask, stride, object_id & SEED_MASK)
     }
 
     /// How many members the repair covers (1..=[`MAX_WINDOW`]).
@@ -207,11 +246,13 @@ impl RepairHeader {
         n + 1
     }
 
-    /// The members' coefficients, oldest first, all nonzero. Drawn from the
-    /// whole header, so two repairs over different members or seeds combine
-    /// them differently.
+    /// The members' coefficients, oldest first, all nonzero. RLC uses
+    /// the repair key alone. RLNC mixes the seed with the whole window.
     #[must_use]
     pub fn coefficients(&self) -> [u8; MAX_WINDOW] {
+        if self.rlc {
+            return crate::rlc::coefficients(self.seed, self.len());
+        }
         let [a, b, c, d, e, f, g, h] = self.newest.to_le_bytes();
         let mut s = u32::from_le_bytes([a, b, c, d])
             ^ u32::from_le_bytes([e, f, g, h]).rotate_left(16)
@@ -311,6 +352,12 @@ pub fn encode_repair(
         mul_add_row(c, data, &mut out[..data.len()]);
         mul_add_row(c, m, &mut meta);
     }
+    // Byte permutation commutes with the GF(256) sum. Put the three
+    // coded ADUI prefix bytes directly before the coded ciphertext.
+    if header.rlc {
+        let [hi, lo, flow, reserved] = meta;
+        meta = [reserved, flow, hi, lo];
+    }
     Some(meta)
 }
 
@@ -349,6 +396,9 @@ pub enum RepairOutcome {
 /// A member the decoder recovered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recovered {
+    /// True when the pivot row came from an RLC repair. A solution can
+    /// use both codecs, but is counted only once.
+    pub is_rlc: bool,
     /// Its plain counter.
     pub counter: u64,
     /// Its key phase.
@@ -368,6 +418,7 @@ struct Row {
     /// The column this row is solved for (its leading 1).
     pivot: usize,
     born_ms: u64,
+    is_rlc: bool,
 }
 
 impl Row {
@@ -462,6 +513,17 @@ impl WindowDecoder {
         if coded.is_empty() || coded.len() > MAX_CODED_LEN {
             return RepairOutcome::Malformed;
         }
+        // Restore the shared row layout before subtracting known
+        // members or combining an RLC equation with an RLNC equation.
+        let coded_meta = if header.rlc {
+            let [reserved, flow, hi, lo] = coded_meta;
+            if reserved != 0 {
+                return RepairOutcome::Malformed;
+            }
+            [hi, lo, flow, reserved]
+        } else {
+            coded_meta
+        };
         self.expire(now_ms);
         let mut counters = [0u64; MAX_WINDOW];
         let n = header.members(&mut counters);
@@ -496,6 +558,7 @@ impl WindowDecoder {
             sym,
             pivot: 0,
             born_ms: now_ms,
+            is_rlc: header.rlc,
         };
         for &(counter, c) in &unknown[..u] {
             let col = self.column_for(counter, &unknown[..u]);
@@ -609,6 +672,7 @@ impl WindowDecoder {
                     data.truncate(META_LEN + len);
                     data.drain(..META_LEN);
                     self.recovered.push_back(Recovered {
+                        is_rlc: row.is_rlc,
                         counter,
                         phase,
                         class,
@@ -953,6 +1017,115 @@ mod tests {
         let mut coded = Vec::new();
         let cm = encode_repair(h, &srcs, &mut coded).expect("codes");
         (cm, coded)
+    }
+
+    #[test]
+    fn rlc_only_covers_consecutive_sources_with_no_holes() {
+        for mask in [0, 0b10, 0b101, 0b110, 0x17fff ^ 1, 1 << 23] {
+            let original = RepairHeader::new(1024, mask, 4, 0xabc).unwrap();
+            assert_eq!(original.prefer_rlc(), original);
+            assert!(!original.is_rlc());
+        }
+        for n in 2..=16_u8 {
+            for stride in 1..=16_u8 {
+                let newest = u64::from(n - 1) * u64::from(stride);
+                let h = RepairHeader::new(newest, (1 << (n - 1)) - 1, u64::from(stride), 42)
+                    .unwrap()
+                    .prefer_rlc();
+                let pid = [0x02, stride, 0xf0, n];
+                assert!(h.is_rlc());
+                assert_eq!(h.to_wire(), (42, pid));
+                assert_eq!(RepairHeader::from_wire(newest, 42, pid), Some(h));
+                assert!(RepairHeader::from_wire(newest - 1, 42, pid).is_none());
+                let mut members = [0; MAX_WINDOW];
+                assert_eq!(h.members(&mut members), usize::from(n));
+                for i in 0..n {
+                    assert_eq!(members[usize::from(i)], u64::from(i) * u64::from(stride));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rlc_rejects_bad_density_count_stride_and_reserved_bits() {
+        for byte in 0..=u8::MAX {
+            let parse = |pid| RepairHeader::from_wire(255, 0, pid).is_some();
+            assert_eq!(parse([2, 1, 0xf0, byte]), (2..=16).contains(&byte));
+            assert_eq!(parse([2, byte, 0xf0, 2]), (1..=16).contains(&byte));
+            assert_eq!(parse([2, 1, byte, 2]), byte == 0xf0);
+        }
+        let header = RepairHeader::from_wire(3, 0xffff, [2, 1, 0xf0, 2]).unwrap();
+        assert_eq!(header.seed(), u16::MAX);
+        assert_eq!(header.to_wire(), (u16::MAX, [2, 1, 0xf0, 2]));
+        assert_eq!(header.coefficients()[..2], [52, 199]);
+        let mut d = WindowDecoder::new();
+        assert_eq!(
+            d.on_repair(&header, [1, 0, 0, 0], &[1], 0, |_| Member::Missing),
+            RepairOutcome::Malformed
+        );
+        assert_eq!(d.pending(), 0);
+    }
+
+    #[test]
+    fn rlc_adui_parity_matches_independent_gf256_vector() {
+        // RFC 8681 Appendix A starts key 1 with weights 37, 225, 177.
+        // Multiply the three Flow ID || length || ciphertext rows with
+        // polynomial 0x11d, padding the last two to the longest.
+        let source: [(&[u8], [u8; 4]); 3] = [
+            (&[0x10, 0x20, 0x55, 0x81], source_meta(4, true, 2)),
+            (&[0xff, 0x30], source_meta(2, false, 1)),
+            (&[7, 0xfe, 11], source_meta(3, true, 3)),
+        ];
+        let h = RepairHeader::from_wire(17, 1, [2, 3, 0xf0, 3]).unwrap();
+        let mut data = Vec::new();
+        let coded = encode_repair(&h, &source, &mut data).unwrap();
+        assert_eq!(coded, [0, 94, 0, 133]);
+        assert_eq!(data, [96, 226, 65, 82]);
+        let mut d = WindowDecoder::new();
+        let outcome = d.on_repair(&h, coded, &data, 0, |counter| match counter {
+            11 => Member::Known {
+                meta: source[0].1,
+                data: source[0].0,
+            },
+            14 | 17 => Member::Missing,
+            _ => panic!("wrong counter"),
+        });
+        assert_eq!(outcome, RepairOutcome::Pending);
+        assert_eq!(d.on_source(14, source[1].1, source[1].0), 1);
+        let r = d.pop_recovered().unwrap();
+        assert!(r.is_rlc);
+        assert_eq!((r.counter, r.phase, r.class), (17, true, 3));
+        assert_eq!(r.data, source[2].0);
+    }
+
+    #[test]
+    fn rlc_and_rlnc_equations_solve_together_and_count_each_pivot_once() {
+        let sources = [(10, ct(10, 213)), (11, ct(11, 500))];
+        let rlc = RepairHeader::new(11, 1, 1, 0).unwrap().prefer_rlc();
+        let rlnc = RepairHeader::new(11, 1, 1, 1).unwrap();
+        for (first, second) in [(rlc, rlnc), (rlnc, rlc)] {
+            let mut d = WindowDecoder::new();
+            let (cm, data) = code(&first, &sources);
+            assert_eq!(
+                d.on_repair(&first, cm, &data, 0, |_| Member::Missing),
+                RepairOutcome::Pending
+            );
+            let (cm, data) = code(&second, &sources);
+            assert_eq!(
+                d.on_repair(&second, cm, &data, 1, |_| Member::Missing),
+                RepairOutcome::Recovered(2)
+            );
+            let mut recovered = [d.pop_recovered().unwrap(), d.pop_recovered().unwrap()];
+            recovered.sort_by_key(|r| r.counter);
+            assert_eq!(recovered[0].is_rlc, first.is_rlc());
+            assert_eq!(recovered[1].is_rlc, second.is_rlc());
+            for (r, (counter, bytes)) in recovered.iter().zip(&sources) {
+                assert_eq!(r.counter, *counter);
+                assert_eq!(&r.data, bytes);
+            }
+            assert_eq!(d.recovered_total(), 2);
+            assert_eq!(d.pending(), 0);
+        }
     }
 
     #[test]

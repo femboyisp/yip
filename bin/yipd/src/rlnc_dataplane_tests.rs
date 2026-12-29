@@ -44,6 +44,17 @@ fn offer(enabled: bool) -> FecCodec {
 }
 
 fn pair_offers(a_offer: FecCodec, b_offer: FecCodec) -> (DataPlane, DataPlane) {
+    pair_with_hello_loss(a_offer, b_offer, false, false)
+}
+
+/// Drop only the extension in one or both directions. Dropping both gives
+/// the selection behavior of peers that predate the RLC extension.
+fn pair_with_hello_loss(
+    a_offer: FecCodec,
+    b_offer: FecCodec,
+    lose_a: bool,
+    lose_b: bool,
+) -> (DataPlane, DataPlane) {
     let (mut a, mut b) = test_dataplane_pair(TunnelMode::L3Tun, false);
     a.fec_offer = a_offer;
     b.fec_offer = b_offer;
@@ -58,15 +69,24 @@ fn pair_offers(a_offer: FecCodec, b_offer: FecCodec) -> (DataPlane, DataPlane) {
         }
     }
     for t in [10u64, 20, 30, 40, 50] {
-        tick_into(&mut a, &mut b, t);
-        tick_into(&mut b, &mut a, t);
+        tick_dropping_hello(&mut a, &mut b, t, lose_a);
+        tick_dropping_hello(&mut b, &mut a, t, lose_b);
     }
     (a, b)
 }
 
 /// Give `to` what `from`'s tick at `t` sends.
 fn tick_into(from: &mut DataPlane, to: &mut DataPlane, t: u64) {
+    tick_dropping_hello(from, to, t, false);
+}
+
+fn tick_dropping_hello(from: &mut DataPlane, to: &mut DataPlane, t: u64, lose: bool) {
+    let before = from.rlc_sends;
     let sent = from.tick(t).map(<[_]>::to_vec).unwrap_or_default();
+    if lose && before != from.rlc_sends {
+        assert_eq!(sent.len(), 1);
+        return;
+    }
     for dg in sent {
         let _ = to.on_udp_datagram(&dg.bytes, t);
     }
@@ -87,6 +107,7 @@ struct Run {
     lost: BTreeSet<u32>,
     got: BTreeSet<u32>,
     rlnc_repairs: u64,
+    rlc_repairs: u64,
     rs_copies: usize,
     /// Bytes of every datagram but the packets' own, sent (lost or not).
     extra_bytes: usize,
@@ -110,6 +131,7 @@ fn lossy_run(
         lost: BTreeSet::new(),
         got: BTreeSet::new(),
         rlnc_repairs: 0,
+        rlc_repairs: 0,
         rs_copies: 0,
         extra_bytes: 0,
     };
@@ -149,8 +171,9 @@ fn lossy_run(
         give(b, dg, last_t + 100, &mut run);
     }
     run.rlnc_repairs = a.transport.rlnc_repairs_built();
+    run.rlc_repairs = a.transport.rlc_repairs_built();
     run.rs_copies = usize::try_from(a.transport.total_symbols_tx()).unwrap()
-        - usize::try_from(run.rlnc_repairs).unwrap()
+        - usize::try_from(run.rlnc_repairs + run.rlc_repairs).unwrap()
         - usize::try_from(n).unwrap();
     run
 }
@@ -217,6 +240,7 @@ fn random_loss_run(
         lost: BTreeSet::new(),
         got: BTreeSet::new(),
         rlnc_repairs: 0,
+        rlc_repairs: 0,
         rs_copies: 0,
         extra_bytes: 0,
     };
@@ -253,8 +277,9 @@ fn random_loss_run(
         }
     }
     run.rlnc_repairs = a.transport.rlnc_repairs_built();
+    run.rlc_repairs = a.transport.rlc_repairs_built();
     run.rs_copies = usize::try_from(a.transport.total_symbols_tx()).unwrap()
-        - usize::try_from(run.rlnc_repairs).unwrap()
+        - usize::try_from(run.rlnc_repairs + run.rlc_repairs).unwrap()
         - usize::try_from(n).unwrap();
     run
 }
@@ -1081,7 +1106,7 @@ fn a_complete_window_refreshes_the_ring_only_for_a_valid_recent_repair() {
 }
 
 #[test]
-fn hybrid_matches_each_codec_on_its_class_at_the_same_cost() {
+fn hybrid_without_rlc_matches_each_codec_on_its_class_at_the_same_cost() {
     for bulk in [true, false] {
         for burst in [false, true] {
             let loss = Loss {
@@ -1090,12 +1115,14 @@ fn hybrid_matches_each_codec_on_its_class_at_the_same_cost() {
                 burst,
             };
             let ((rlnc, _), (rs, _)) = compare(400, 0.25, bulk, loss);
-            let (mut a, mut b) = pair_offers(FecCodec::Hybrid, FecCodec::Hybrid);
+            let (mut a, mut b) =
+                pair_with_hello_loss(FecCodec::Hybrid, FecCodec::Hybrid, true, true);
             let mixed = random_loss_run(&mut a, &mut b, 400, 0.25, bulk, loss);
             let expected = if bulk { &rs } else { &rlnc };
             assert_eq!(mixed.lost, expected.lost);
             assert_eq!(mixed.got, expected.got);
             assert_eq!(mixed.rlnc_repairs, expected.rlnc_repairs);
+            assert_eq!(mixed.rlc_repairs, 0);
             assert_eq!(mixed.rs_copies, expected.rs_copies);
             assert_eq!(mixed.extra_bytes, rs.extra_bytes);
             assert_eq!(
@@ -1175,6 +1202,7 @@ fn hybrid_combines_both_codecs_in_one_session_without_extra_copies() {
         assert!(repairs
             .iter()
             .all(|dg| dg.df_clear && dg.bytes.len() <= *originals.iter().max().unwrap()));
+        assert_eq!(a.transport.rlc_repairs_built(), 0);
         let rlnc = a.transport.rlnc_repairs_built();
         if matched {
             assert_eq!(rlnc, 23);
@@ -1269,4 +1297,201 @@ fn hybrid_latches_the_first_offer_without_reactivating_an_idle_ring() {
         assert_eq!(a.transport.fec_codec(), FecCodec::Hybrid);
         assert!(!a.rlnc_rx.is_active(later));
     }
+}
+
+fn repair_parts(
+    b: &DataPlane,
+    dg: &yip_io::poll::EgressDatagram,
+) -> (yip_transport::Symbol, u64, FlowClass) {
+    let frame = b.recv_codec.deframe_borrowed(&dg.bytes[1..]).unwrap();
+    wire_glue::frame_ref_to_symbol(&frame).unwrap()
+}
+
+/// Two sparse Default windows, two adjacent EF packets, Bulk copies and
+/// finally a consecutive Default run. Recover a loss from each kind of row
+/// and from a plain copy, with one and only one repair slot per packet.
+#[test]
+fn hybrid_uses_rlc_rlnc_and_rs_in_one_repair_budget() {
+    use yip_transport::{fec::CODEC_RS_V1, rlnc_window::RepairHeader, CODEC_RLC_V1, CODEC_RLNC_V1};
+    let (mut a, mut b) = pair_offers(FecCodec::Hybrid, FecCodec::Hybrid);
+    assert!(a.caps.rlc && b.caps.rlc);
+    a.transport.set_fec_repair_ratio(1.0);
+    a.set_df_clear(true);
+    let planned = a.transport.repair_symbols_planned();
+    let sent = a.transport.total_symbols_tx();
+    let mut repairs = Vec::new();
+    let mut got = BTreeSet::new();
+    let mut lengths = Vec::new();
+    for (id, dscp) in (1..).zip([0, 10, 0, 10, 46, 46, 10, 0, 0, 0, 0, 0]) {
+        let mut p = packet(id, 600);
+        p[1] = dscp << 2;
+        let group = a.on_tun_packet(&p, 1_000);
+        lengths.push(group[0].bytes.len());
+        repairs.extend_from_slice(&group[1..]);
+        if ![1, 2, 6, 9].contains(&id) {
+            assert_eq!(delivered(b.on_udp_datagram(&group[0].bytes, 1_001)), [p]);
+            assert!(got.insert(id));
+        }
+    }
+    a.take_copies(1_003, &mut repairs);
+    assert_eq!(a.transport.repair_symbols_planned() - planned, 12);
+    assert_eq!(a.transport.total_symbols_tx() - sent, 24);
+    assert_eq!(a.transport.rlc_repairs_built(), 4);
+    assert_eq!(a.transport.rlnc_repairs_built(), 3);
+    assert_eq!(repairs.len(), lengths.len());
+    assert!(repairs
+        .iter()
+        .all(|dg| dg.df_clear && dg.bytes.len() == lengths[0]));
+
+    // Take the contiguous rows first so an overlapping sparse equation
+    // cannot recover their missing packet before they arrive.
+    for (codec, expected) in [
+        (CODEC_RLC_V1, vec![9]),
+        (CODEC_RLNC_V1, vec![1, 6]),
+        (CODEC_RS_V1, vec![2]),
+    ] {
+        let mut recovered = Vec::new();
+        for dg in &repairs {
+            let (sym, wire, class) = repair_parts(&b, dg);
+            if sym.payload_id[0] != codec {
+                continue;
+            }
+            if codec != CODEC_RS_V1 {
+                let header = RepairHeader::from_wire(
+                    split_wire_counter(wire).0,
+                    sym.object_id,
+                    sym.payload_id,
+                )
+                .unwrap();
+                let dense = header.mask().count_ones() == header.mask().trailing_ones();
+                assert_eq!(header.is_rlc(), class == FlowClass::Default && dense);
+                assert!((2..=16).contains(&header.len()));
+            }
+            for p in delivered(b.on_udp_datagram(&dg.bytes, 1_005)) {
+                assert!(got.insert(packet_id(&p)));
+                recovered.push(packet_id(&p));
+            }
+        }
+        recovered.sort_unstable();
+        assert_eq!(recovered, expected, "codec {codec}");
+    }
+    assert_eq!(got, (1..=12).collect());
+    assert_eq!(b.transport.fec_recovered_count(), 4);
+}
+
+#[test]
+fn rlc_announcement_is_bounded_and_only_for_active_matched_hybrids() {
+    use FecCodec::{Hybrid, Rlnc, Rs};
+    let (mut idle, _) = test_dataplane_pair(TunnelMode::L3Tun, false);
+    idle.transport.set_fec_codec(Hybrid);
+    assert!(idle.is_active(0) && !idle.carried_data());
+    assert!(!idle.rlc_announcement_due(0));
+    for (local, remote) in [(Rs, Rs), (Rlnc, Rlnc), (Hybrid, Rs), (Hybrid, Rlnc)] {
+        let (mut a, b) = pair_offers(local, remote);
+        assert_eq!((a.rlc_sends, b.rlc_sends), (0, 0));
+        let _ = a.on_shared_control(1, &ControlFrame::RlcV1.encode(), 100);
+        assert!(!a.caps.rlc && !b.caps.rlc);
+    }
+    let (mut a, mut b) = pair_with_hello_loss(Hybrid, Hybrid, true, true);
+    assert_eq!(a.rlc_sends, 1);
+    assert!(!a.caps.rlc && !b.caps.rlc);
+    let next = a.next_rlc_ms;
+    assert!(!a.rlc_announcement_due(next - 1));
+    assert!(a.rlc_announcement_due(next));
+    a.shard = (1, 2);
+    assert!(!a.rlc_announcement_due(next));
+    a.shard = (0, 1);
+    tick_into(&mut a, &mut b, next);
+    assert!(b.caps.rlc && !a.caps.rlc);
+    assert_eq!(a.rlc_sends, 2);
+    assert_eq!(a.next_rlc_ms, next + 250);
+    tick_into(&mut a, &mut b, next + 250);
+    assert_eq!(a.rlc_sends, 3);
+    assert!(!a.rlc_announcement_due(next + 500));
+    // A dropped control leaves an outstanding gap. Use a loss-free epoch
+    // to distinguish one with prior activity that has since gone idle.
+    let (quiet, _) = pair_offers(Hybrid, Hybrid);
+    assert!(quiet.carried_data() && !quiet.is_active(100_000));
+    assert!(!quiet.rlc_announcement_due(100_000));
+}
+
+#[test]
+fn rlc_announcement_needs_an_authenticated_control_packet() {
+    let (mut a, mut b) = pair_with_hello_loss(FecCodec::Hybrid, FecCodec::Hybrid, true, true);
+    let hello = a.emit_control(&ControlFrame::RlcV1, 100).unwrap()[0]
+        .bytes
+        .clone();
+    let mut corrupted = hello.clone();
+    *corrupted.last_mut().unwrap() ^= 1;
+    let _ = b.on_udp_datagram(&corrupted, 100);
+    assert!(!b.caps.rlc);
+    let _ = b.on_udp_datagram(&hello, 101);
+    assert!(b.caps.rlc);
+}
+
+#[test]
+fn rlc_receipt_survives_asymmetric_announcement_loss() {
+    for preopened in [true, false] {
+        let (mut a, mut b) = pair_with_hello_loss(FecCodec::Hybrid, FecCodec::Hybrid, true, false);
+        assert!(a.caps.rlc && !b.caps.rlc);
+        let before = rlc_totals();
+        let (sent, repairs) = capture(&mut a, 2, 1_000);
+        assert_eq!(a.transport.rlc_repairs_built(), 1);
+        assert_eq!(a.transport.rlnc_repairs_built(), 0);
+        let repair = repairs
+            .iter()
+            .find(|dg| repair_parts(&b, dg).0.payload_id[0] == yip_transport::CODEC_RLC_V1)
+            .unwrap();
+        assert!(delivered(b.on_udp_datagram(&repair.bytes, 1_001)).is_empty());
+        assert_eq!(
+            late(&mut b, &sent[1], preopened, 1_002),
+            BTreeSet::from([1, 2])
+        );
+        assert_eq!(b.transport.fec_recovered_count(), 1);
+        assert!(late(&mut b, &sent[0], false, 1_003).is_empty());
+        let after = rlc_totals();
+        assert!(after.0 > before.0 && after.1 > before.1);
+
+        // The reverse direction stays on the previous hybrid's RLNC.
+        let _ = capture(&mut b, 2, 1_010);
+        assert_eq!(b.transport.rlc_repairs_built(), 0);
+        assert_eq!(b.transport.rlnc_repairs_built(), 1);
+    }
+}
+
+#[test]
+fn rlc_ignores_wrong_class_and_mode_and_authenticates_recovered_data() {
+    let (mut a, mut b) = pair_offers(FecCodec::Hybrid, FecCodec::Hybrid);
+    let (sent, repairs) = capture(&mut a, 2, 1_000);
+    assert_eq!(late(&mut b, &sent[1], false, 1_001), BTreeSet::from([2]));
+    let dg = repairs
+        .iter()
+        .find(|dg| repair_parts(&b, dg).0.payload_id[0] == yip_transport::CODEC_RLC_V1)
+        .unwrap();
+    let (mut sym, wire, class) = repair_parts(&b, dg);
+    a.queue_copy(&sym, wire, FlowClass::Realtime, 1_002);
+    let wrong_class = a.copy_out.pop().unwrap();
+    assert!(delivered(b.on_udp_datagram(&wrong_class.bytes, 1_002)).is_empty());
+
+    b.fec_offer = FecCodec::Rlnc;
+    b.caps.codec = FecCodec::Rlnc;
+    b.transport.set_fec_codec(FecCodec::Rlnc);
+    assert!(delivered(b.on_udp_datagram(&dg.bytes, 1_003)).is_empty());
+    b.fec_offer = FecCodec::Hybrid;
+    b.caps.codec = FecCodec::Hybrid;
+    b.transport.set_fec_codec(FecCodec::Hybrid);
+
+    // Re-frame an inconsistent equation. Solving it cannot supply a valid
+    // packet tag or consume the missing packet's replay slot.
+    sym.data[0] ^= 1;
+    a.queue_copy(&sym, wire, class, 1_004);
+    let corrupt = a.copy_out.pop().unwrap();
+    let errors = b.counters.ingress_open_errors.load(Ordering::Relaxed);
+    assert!(delivered(b.on_udp_datagram(&corrupt.bytes, 1_004)).is_empty());
+    assert_eq!(
+        b.counters.ingress_open_errors.load(Ordering::Relaxed),
+        errors + 1
+    );
+    assert_eq!(b.transport.fec_recovered_count(), 0);
+    assert_eq!(late(&mut b, &sent[0], false, 1_005), BTreeSet::from([1]));
 }

@@ -4307,7 +4307,17 @@ impl ShardedPair {
                                 pm.confirm_shard_epoch(peer_pk, *conn_tag, *direct, now_ms);
                             }
                             ShardMsg::SharedControl(c) => {
+                                let queued = pm.shard_msgs.len();
                                 let _ = pm.on_shared_control(c, now_ms);
+                                // A shard acts on the shared payload exactly once.
+                                // Rebroadcasts would multiply at every sync.
+                                assert!(
+                                    !pm.shard_msgs
+                                        .iter()
+                                        .skip(queued)
+                                        .any(|msg| matches!(msg, ShardMsg::SharedControl(_))),
+                                    "a receiving shard must not broadcast shared control again"
+                                );
                             }
                             ShardMsg::PeerRoamed { peer_pk, addr } => {
                                 pm.follow_roam(peer_pk, *addr)

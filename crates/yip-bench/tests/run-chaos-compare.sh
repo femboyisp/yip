@@ -485,7 +485,7 @@ mem_kb() {
     echo "$total"
 }
 
-# yip_counters: "<fec_tx> <fec_recovered> <fec_unrecoverable> <arq_retx> <dropped> <rlnc_tx> <rlnc_recovered>"
+# yip_counters: "<fec_tx> <fec_recovered> <fec_unrecoverable> <arq_retx> <dropped> <rlnc_tx> <rlnc_recovered> <rlc_tx> <rlc_recovered>"
 # summed over both daemons, read from their control sockets.
 yip_counters() {
     local sock text
@@ -501,11 +501,15 @@ yip_counters() {
         $1 == "yip_traffic_dropped_packets_total"  { drop += $2 }
         $1 == "yip_rlnc_repairs_sent_total"        { rtx += $2; tx_seen++ }
         $1 == "yip_rlnc_recovered_total"           { rrec += $2; rec_seen++ }
+        $1 == "yip_rlc_repairs_sent_total"         { ctx += $2; ctx_seen++ }
+        $1 == "yip_rlc_recovered_total"            { crec += $2; crec_seen++ }
         END {
             if (seen) printf "%d %d %d %d %d ", tx, rec, unrec, arq, drop
             else printf "N/A N/A N/A N/A N/A "
             # A baseline daemon predating #570 does not export either counter.
-            if (tx_seen == 2 && rec_seen == 2) printf "%d %d\n", rtx, rrec
+            if (tx_seen == 2 && rec_seen == 2) printf "%d %d ", rtx, rrec
+            else printf "N/A N/A "
+            if (ctx_seen == 2 && crec_seen == 2) printf "%d %d\n", ctx, crec
             else print "N/A N/A"
         }'
 }
@@ -552,13 +556,14 @@ prepare_profile() {
 }
 
 # run_end -> sets RUN_CPU (% of one core, all daemons), RUN_RSS_MB, RUN_HWM_MB,
-# and RUN_FEC_TX RUN_FEC_REC RUN_FEC_UNREC RUN_ARQ RUN_DROP RUN_RLNC_TX RUN_RLNC_REC (yip only).
+# and RUN_FEC_TX RUN_FEC_REC RUN_FEC_UNREC RUN_ARQ RUN_DROP RUN_RLNC_TX RUN_RLNC_REC RUN_RLC_TX RUN_RLC_REC (yip only).
 run_end() {
     local t1 ticks1 elapsed
     t1="$(date +%s.%N)"
     RUN_CPU="N/A"; RUN_RSS_MB="N/A"; RUN_HWM_MB="N/A"
     RUN_FEC_TX="N/A"; RUN_FEC_REC="N/A"; RUN_FEC_UNREC="N/A"; RUN_ARQ="N/A"; RUN_DROP="N/A"
     RUN_RLNC_TX="N/A"; RUN_RLNC_REC="N/A"
+    RUN_RLC_TX="N/A"; RUN_RLC_REC="N/A"
     if [ "${#RUN_PIDS[@]}" -gt 0 ]; then
         ticks1="$(cpu_ticks "${RUN_PIDS[@]}")"
         elapsed="$(awk -v a="$RUN_T0" -v b="$t1" 'BEGIN {print b - a}')"
@@ -578,18 +583,21 @@ run_end() {
             if [ "${a[5]}" != "N/A" ] && [ "${b[5]}" != "N/A" ]; then
                 RUN_RLNC_TX=$((b[5] - a[5])); RUN_RLNC_REC=$((b[6] - a[6]))
             fi
+            if [ "${a[7]}" != "N/A" ] && [ "${b[7]}" != "N/A" ]; then
+                RUN_RLC_TX=$((b[7] - a[7])); RUN_RLC_REC=$((b[8] - a[8]))
+            fi
         fi
     fi
 }
 
 # record <test> <mbps> <extra1> <extra2> <extra3>
-# One TSV row per run: contender profile test mbps x1 x2 x3 cpu rss hwm fec_tx fec_rec fec_unrec arq drop rlnc_tx rlnc_rec
+# One TSV row per run: contender profile test mbps x1 x2 x3 cpu rss hwm fec_tx fec_rec fec_unrec arq drop rlnc_tx rlnc_rec rlc_tx rlc_rec
 record() {
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
         "$CONTENDER_CANONICAL" "$PROFILE" "$1" "$2" "$3" "$4" "$5" \
         "$RUN_CPU" "$RUN_RSS_MB" "$RUN_HWM_MB" \
         "$RUN_FEC_TX" "$RUN_FEC_REC" "$RUN_FEC_UNREC" "$RUN_ARQ" "$RUN_DROP" \
-        "$RUN_RLNC_TX" "$RUN_RLNC_REC" >> "$RECORDS"
+        "$RUN_RLNC_TX" "$RUN_RLNC_REC" "$RUN_RLC_TX" "$RUN_RLC_REC" >> "$RECORDS"
 }
 
 # ── underlay check with yipd bert (#557) ──────────────────────────────────────
@@ -949,6 +957,8 @@ render_json() {
         printf ", \"cpu_pct\": %s, \"rss_mb\": %s, \"peak_rss_mb\": %s", num($8), num($9), num($10)
         printf ", \"fec_symbols_tx\": %s, \"fec_recovered_symbols\": %s, \"fec_unrecoverable_bursts\": %s, \"arq_retransmits\": %s, \"dropped_packets\": %s", num($11), num($12), num($13), num($14), num($15)
         printf ", \"rlnc_repairs_sent\": %s, \"rlnc_recovered\": %s", num($16), num($17)
+        if (ENVIRON["YIP_RLC_METRICS"] == "1")
+            printf ", \"rlc_repairs_sent\": %s, \"rlc_recovered\": %s", num($18), num($19)
         printf ", \"netem_valid\": %s}", (inv ? "false" : "true")
     }
     END { printf "\n  ],\n" }' "$RECORDS"

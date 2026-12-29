@@ -1,13 +1,20 @@
 #!/usr/bin/env bash
-# Run the #491 codec comparison with one release binary on Linux.
+# Run the #491 codec comparison on Linux. An optional second binary
+# compares the previous hybrid implementation in the RLNC-only slot.
 # Each run gets a private network and mount namespace.
 set -euo pipefail
-[[ $# == 1 && -x "$1" ]] || exit 2
+[[ $# == 1 || $# == 2 ]] && [[ -x "$1" ]] || exit 2
 bin=$(realpath "$1")
+reference=rlnc
+if [[ $# == 2 ]]; then
+    [[ -x "$2" && ${RECHECKS_ONLY:-0} != 1 ]] || exit 2
+    prior=$(realpath "$2")
+    reference=previous
+fi
 out=${OUT_DIR:-$(mktemp -d)}
 mkdir -p "$out"
 suite=crates/yip-bench/results/570
-export OUT_DIR="$out"
+export OUT_DIR="$out" YIP_RLC_METRICS=1
 echo "Writing results under $out"
 isolate() {
     unshare --user --map-root-user --net --mount --pid --fork --mount-proc \
@@ -26,16 +33,29 @@ if [[ ${RECHECKS_ONLY:-0} == 1 ]]; then
     done
     exit 0
 fi
-printf 'codec\tpps\tloss_pct\tseed\tmeasured_loss_pct\tdelivered\trlnc_sent\trlnc_recovered\tinvalid\n' >"$out/udp.tsv"
+select_mode() {
+    binary=$bin
+    codec=$1
+    if [[ "$1" == previous ]]; then
+        binary=$prior
+        codec=hybrid
+    fi
+}
+printf 'variant\tcodec\tpps\tloss_pct\tseed\tmeasured_loss_pct\tdelivered\trlnc_sent\trlnc_recovered\tinvalid\trlc_sent\trlc_recovered\n' >"$out/udp.tsv"
 udp() {
     echo "$1 $2 packets/s $3% loss seed $4"
-    isolate bash "$suite/udp.sh" "$bin" "$@" >>"$out/udp.tsv"
+    select_mode "$1"
+    row=$(isolate bash "$suite/udp.sh" "$binary" "$codec" "$2" "$3" "$4")
+    printf '%s\t%s\n' "$1" "$row" >>"$out/udp.tsv"
 }
-for codec in hybrid rs rlnc; do udp "$codec" 4000 10 57001; done
-for codec in rlnc hybrid rs; do udp "$codec" 2000 5 57001; done
-for codec in rs rlnc hybrid; do udp "$codec" 4000 5 57002; done
-for codec in hybrid rs rlnc; do udp "$codec" 2000 10 57002; done
-for codec in hybrid rlnc rs; do
-    echo "Capped profiles for $codec"
-    isolate bash "$suite/profiles.sh" final "$bin" "$codec" >"$out/final-$codec.log" 2>&1
+for mode in hybrid rs "$reference"; do udp "$mode" 4000 10 57001; done
+for mode in "$reference" hybrid rs; do udp "$mode" 2000 5 57001; done
+for mode in rs "$reference" hybrid; do udp "$mode" 4000 5 57002; done
+for mode in hybrid rs "$reference"; do udp "$mode" 2000 10 57002; done
+for mode in hybrid "$reference" rs; do
+    echo "Capped profiles for $mode"
+    select_mode "$mode"
+    export OUT_DIR="$out/$mode"
+    isolate bash "$suite/profiles.sh" final "$binary" "$codec" >"$out/final-$mode.log" 2>&1
+    cp "$OUT_DIR/final-$codec.json" "$out/final-$mode.json"
 done

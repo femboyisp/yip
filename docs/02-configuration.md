@@ -679,7 +679,7 @@ Parameters governing userspace Galois Field $GF(2^8)$ Cauchy Reed-Solomon erasur
 
 If none of these keys is set, the daemon keeps its built-in per-class defaults. You can change the preset and redundancy at run time through the control socket (`yipctl fec`).
 
-#### Using RS and RLNC in one tunnel
+#### Using RS, RLC and RLNC in one tunnel
 
 Add this line to **both** peer configurations and restart the daemons.
 
@@ -691,14 +691,18 @@ fec_codec=hybrid
 | --- | --- |
 | Realtime | RLNC over the target and up to seven earlier eligible Realtime packets. This works at voice and game packet rates without waiting for the next packet. |
 | Bulk | Systematic Cauchy Reed-Solomon per sealed object, including large TCP transfers. |
-| Default | RLNC over the target and up to 15 later eligible Default packets already available when the copy falls due. |
+| Default | Sliding-window RLC over 2–16 consecutive eligible packets from one sender shard. RLNC can skip gaps in that window and works with earlier hybrid peers. |
 | Pure ACKs, handshakes, retransmissions and multi-symbol objects | Existing RS path. |
 
 The classifier honors policy and DSCP first. For example, EF selects Realtime immediately. It also recognizes frequent small flows such as a 200-byte voice packet every 20 ms after four observations. A TCP flow with a moving average above 1,000 bytes enters Bulk.
 
-Both codecs share the same repair budget. A qualifying one-symbol packet's scheduled copy can become a coded repair of the same size. If the window lacks a second eligible member, the sender emits the usual RS copy. `fec_preset=off` still disables both. The original packet leaves immediately.
+All three codecs share one repair budget. The original packet leaves immediately. When a proactive copy falls due, the sender uses only packets already available. A repair replaces one copy of the same size. A window with only one member keeps its RS copy. `fec_preset=off` disables proactive repairs.
 
-The two experimental offers have distinct capability bits. An older peer, a configuration mismatch or a path without the required shard steering keeps RS. Use `yipd metrics` to inspect `yip_rlnc_repairs_sent_total` and `yip_rlnc_recovered_total`. See the [codec measurements](../crates/yip-bench/results/491/README.md) for the current limits.
+The `rlnc` and `hybrid` offers have distinct capability bits. A peer without the matching offer, or a path without the required shard steering, keeps RS. Once both peers agree on `hybrid`, each sender waits for an authenticated RLC announcement from its peer before using RLC. If that announcement never arrives, the sender keeps using RLNC for Default traffic. No extra setting is required.
+
+RLC uses the dense GF(256) coding algorithm from [RFC 8681](https://www.rfc-editor.org/rfc/rfc8681.html#section-3.6) in yip data frames. The wire format is specific to yip. Both sliding codecs feed a shared decoder, so an RLC repair can help finish a pending RLNC recovery.
+
+Use `yipd metrics` to check `yip_rlc_repairs_sent_total`, `yip_rlc_recovered_total` and the corresponding `yip_rlnc_*` counters. Each authenticated recovery counts once, under the codec that supplied its pivot row. See the [codec measurements](../crates/yip-bench/results/491/README.md) for the current limits.
 
 ---
 

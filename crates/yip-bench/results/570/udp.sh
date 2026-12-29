@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # From the repository root in a temporary Linux network namespace.
 # Arguments: yipd path, codec, offered packets per second, loss %, seed.
+# YIP_RLC_METRICS=1 appends RLC-v1 sent and recovered counts (N/A on older peers).
 set -euo pipefail
 [[ $# == 5 && ($2 == rs || $2 == rlnc || $2 == hybrid) ]] || exit 2
 YIPD=$1
@@ -28,13 +29,28 @@ sleep 0.2
 ip netns exec "$NS_YB" python3 "$tests/udp_tx.py" "$TUN_YA_IP" 5999 12000 "$3" 600 >&2
 wait "$receiver"
 netem_cell_end ba "$NS_YB" "$VYB" "$4" "${shape[*]}"
-sent="$("$YIPD" metrics --control "$YIP_CTL_B" | awk '$1=="yip_rlnc_repairs_sent_total" {print $2}')"
-recovered="$("$YIPD" metrics --control "$YIP_CTL_A" | awk '$1=="yip_rlnc_recovered_total" {print $2}')"
+read_counters() {
+    "$YIPD" metrics --control "$1" | awk -v suffix="$2" '
+        $1 == "yip_rlnc_" suffix { sliding = $2 }
+        $1 == "yip_rlc_" suffix { rlc = $2 }
+        END { print (sliding == "" ? "N/A" : sliding), (rlc == "" ? "N/A" : rlc) }'
+}
+read -r sent rlc_sent <<<"$(read_counters "$YIP_CTL_B" repairs_sent_total)"
+read -r recovered rlc_recovered <<<"$(read_counters "$YIP_CTL_A" recovered_total)"
 read -r received _ <"$TMPDIR_TEST/udp.txt"
-printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$2" "$3" "$4" "$5" "$NETEM_CELL_LOSS" "${received#received=}" "$sent" "$recovered" "$NETEM_CELL_WHY"
-[[ "$NETEM_CELL_VALID" == true && "$sent" =~ ^[0-9]+$ && "$recovered" =~ ^[0-9]+$ ]]
-if [[ $2 != rs ]]; then
-    ((sent > 0 && recovered > 0))
-else
-    ((sent == 0 && recovered == 0))
+printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' "$2" "$3" "$4" "$5" "$NETEM_CELL_LOSS" "${received#received=}" "$sent" "$recovered" "$NETEM_CELL_WHY"
+if [[ ${YIP_RLC_METRICS:-0} == 1 ]]; then
+    printf '\t%s\t%s' "$rlc_sent" "$rlc_recovered"
 fi
+printf '\n'
+[[ "$NETEM_CELL_VALID" == true && "$sent" =~ ^[0-9]+$ && "$recovered" =~ ^[0-9]+$ ]]
+if [[ $rlc_sent == N/A && $rlc_recovered == N/A ]]; then
+    rlc_sent=0
+    rlc_recovered=0
+fi
+[[ "$rlc_sent" =~ ^[0-9]+$ && "$rlc_recovered" =~ ^[0-9]+$ ]]
+case "$2" in
+    hybrid) ((sent + rlc_sent > 0 && recovered + rlc_recovered > 0)) ;;
+    rlnc) ((sent > 0 && recovered > 0 && rlc_sent == 0 && rlc_recovered == 0)) ;;
+    rs) ((sent == 0 && recovered == 0 && rlc_sent == 0 && rlc_recovered == 0)) ;;
+esac

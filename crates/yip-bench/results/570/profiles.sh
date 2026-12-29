@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run from the repository root in an isolated network namespace. Use
 # absolute paths for the release binaries for each mode.
+# Export YIP_RLC_METRICS=1 to include RLC-v1 counters separately in JSON.
 set -euo pipefail
 out=${OUT_DIR:-$(mktemp -d)}
 mkdir -p "$out"

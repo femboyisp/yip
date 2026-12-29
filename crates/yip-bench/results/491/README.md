@@ -1,10 +1,15 @@
-# Combining RLNC and RS in one tunnel
+# Combining RS, RLC and RLNC in one tunnel
 
 This covers the codec selection and GFNI experiment from #491 on top of
-#570. The [configuration guide](../../../../docs/02-configuration.md#using-rs-and-rlnc-in-one-tunnel)
+#570. The [configuration guide](../../../../docs/02-configuration.md#using-rs-rlc-and-rlnc-in-one-tunnel)
 shows how to opt in. RS is still the default.
 
-## What the hybrid does
+The original comparisons below measured the first hybrid version with RS
+and RLNC. The RLC extension adds a separate authenticated announcement
+for consecutive Default windows. An older hybrid peer retains the
+behavior measured here.
+
+## Original hybrid behavior
 
 The old RLNC capability is bit 2 of the existing authenticated offer. Hybrid
 has its own bit 3. Both peers have to select the same mode. A mismatched
