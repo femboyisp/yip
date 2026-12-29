@@ -733,17 +733,18 @@ impl PeerManager {
             // The peer just looked us up: its Init is on the way (#568).
             PathAction::Probe(_) if self.nat_answer_wait(idx, now_ms) => {}
             PathAction::Probe(addr) => {
-                self.nat_note_own_start(idx);
                 if let Some(dgs) = self.begin_handshake(idx, addr, false, now_ms) {
+                    self.nat_note_own_start(idx);
                     self.tick_egress.extend(dgs);
                 }
             }
             PathAction::Relay => {
-                if !self.take_server_budget(idx, now_ms, false) {
+                if !self.has_server_budget(idx, now_ms, false) {
                     return; // paced; still Relaying, so asked again next pass
                 }
                 let server = self.server_addr();
                 if let Some(dgs) = self.begin_handshake(idx, server, true, now_ms) {
+                    self.charge_server_budget(false);
                     self.tick_egress.extend(dgs);
                 }
             }
