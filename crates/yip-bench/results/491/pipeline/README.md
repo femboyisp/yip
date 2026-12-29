@@ -105,12 +105,13 @@ Each trial ran on a single Linux host with two endpoint namespaces and a
 netem wire. Both daemons used one shard, the threaded pipeline with one
 worker, and the default RS codec. Both IP layers used the same family.
 Each direction had 5 ms of delay, no capacity limit and the indicated
-random loss. Two UDP flows each offered 1 Gbit/s of 1,200-byte datagrams
+random loss. Two UDP flows each targeted 1 Gbit/s of 1,200-byte datagrams
 over four seconds. The receiver counted intact unique datagrams including
 late arrivals. `wire_mbps` counts forward traffic before simulated loss,
 including tunnel overhead and repairs. `cpu_pct` sums CPU time of both
 daemon processes during the send interval, where 100% equals one core.
-Ping measures a separate 100 Hz ICMP stream through the tunnel.
+An ICMP probe targets 100 Hz through the tunnel. The measured send count
+appears in `ping_tx` and can fall short of that rate under load.
 
 The [raw rows](udp.tsv) add the build identifier, exit code and
 `yip0` drop counts from the runner's `udp-link` diagnostics. The counts
