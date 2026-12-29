@@ -101,19 +101,23 @@ fn setup_peer_manager_pair() -> (PeerManager, PeerManager, SocketAddr, SocketAdd
     let ep_a: SocketAddr = "127.0.0.1:21001".parse().unwrap();
     let ep_b: SocketAddr = "127.0.0.1:21002".parse().unwrap();
 
+    let kem = yip_crypto::PqKemAlgorithm::MlKem768;
+    let (ek_a, _) = yip_crypto::derive_pq_keypair(&kp_a.private, kem);
+    let (ek_b, _) = yip_crypto::derive_pq_keypair(&kp_b.private, kem);
+
     let peer_b_cfg = PeerConfig {
         public_key: kp_b.public,
         endpoint: Some(ep_b),
         alias: None,
         kem: None,
-        pq_public_key: None,
+        pq_public_key: Some(ek_b.as_bytes().to_vec()),
     };
     let peer_a_cfg = PeerConfig {
         public_key: kp_a.public,
         endpoint: Some(ep_a),
         alias: None,
         kem: None,
-        pq_public_key: None,
+        pq_public_key: Some(ek_a.as_bytes().to_vec()),
     };
 
     let mut pm_a = PeerManager::new(

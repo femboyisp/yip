@@ -207,6 +207,47 @@ mostly on the return path. RS recorded none. Hybrid delivered 67.26
 versus 71.63 Mbit/s on IPv4 and 65.98 versus 67.87 on IPv6. Each cell
 has one observation. These checks do not establish a stable ranking.
 
+## Retrying startup gaps after a shorter RTT sample
+
+[Twenty paired UDP measurements](retry-timing.tsv) compare `base` (97ffc4e)
+and `updated` (e9ee569) on the same Linux host. The latter advances
+outstanding NACKs after a shorter RTT estimate and batches pipeline
+counters. The binary predates the base-branch refresh. These trials
+exclude the separate TUN changes in #641, #643 and #644.
+
+Both ends used hybrid, one shard and two flows, 1,200-byte datagrams,
+5 ms delay each way and no wire cap. Inner and outer IP versions match.
+Rows at 200 Mbit/s give medians and total missing counts over three
+3-second trials per build (seeds 57011–57013). The 2,000 Mbit/s rows
+are single 4-second trials per build (57011). The run order alternates
+across IP families and seeds. Before each trial a two-second sample
+measured fewer than two busy CPU cores. This is still a shared host.
+
+| Target Mbit/s | IP | Injected loss | Base delivered Mbit/s | Updated delivered Mbit/s | Base missing | Updated missing | Sent per build |
+|---|---|---|---:|---:|---:|---:|---:|
+| 200 | 4 | 10% | 199.30 | 199.49 | 16 | 2 | 187,500 |
+| 200 | 6 | 10% | 199.48 | 199.49 | 19 | 2 | 187,500 |
+| 2,000 | 4 | 0% | 1,986.10 | 1,985.49 | 0 | 0 | 833,332 |
+| 2,000 | 6 | 0% | 1,986.65 | 1,984.85 | 0 | 0 | 833,332 |
+| 2,000 | 4 | 10% | 1,979.26 | 1,975.26 | 338 | 471 | 833,332 |
+| 2,000 | 6 | 10% | 1,987.52 | 1,981.06 | 2,069 | 2,036 | 833,332 |
+
+All wire checks passed. The [interface and gap diagnostics](retry-timing-diagnostics.txt)
+show no endpoint interface drops. No UDP buffer errors, duplicates or
+corruption were recorded. The earlier a48627d sweep above had substantial
+sender drops, so cross-sweep differences cannot be credited to this change.
+All four updated misses at 200 Mbit/s were in the first 1% of a flow.
+At 2,000 Mbit/s the updated build missed more IPv4 packets and slightly
+fewer IPv6 packets. It used 2,686 and 2,710 Mbit/s on the forward wire
+respectively with 10% injected loss. Neither trial established zero
+residual loss or delivery at the rate of a capped 2 Gbit/s link.
+
+Use the UDP commands below with `YIP_UDP_GAPS=1` and the seeds, rate,
+family, scenario and duration in each TSV row. The two binaries had
+SHA-256 digests `e947da2284c3c0ed2561c4a0972184348a385af941280b8b66f2df694a764591`
+and `0335c433eebd6bd1eef621fee5b4a05988231ad6605d1fd653ca31c0272eaf7a`
+in base and updated order.
+
 ## Measured binaries
 
 | Trial name | SHA-256 of local release executable |
