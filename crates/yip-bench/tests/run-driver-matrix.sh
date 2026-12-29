@@ -278,7 +278,7 @@ measure_iperf_tcp() {
 
 # ── iperf3 UDP measurement helper (returns 1, printing nothing, if every attempt fails)
 measure_iperf_udp() {
-    local ns_srv="$1" srv_ip="$2" ns_cli="$3" v6_flag="" srv_pid out mbps loss cpu_pct cpu_eff
+    local ns_srv="$1" srv_ip="$2" ns_cli="$3" v6_flag="" srv_pid out measured mbps loss cpu_pct cpu_eff
     if [ -z "$srv_ip" ]; then
         echo "N/A N/A N/A N/A"
         return
@@ -306,32 +306,18 @@ measure_iperf_udp() {
         done
         sample_cpu_start
         out="$(timeout 30 ip netns exec "$ns_cli" iperf3 -c "$srv_ip" $v6_flag -u \
-            -b 2000M -l 1184 --connect-timeout 10000 -t "$IPERF_DURATION" -J 2>/dev/null || true)"
+            -b 2000M -l 1184 --connect-timeout 10000 -t "$IPERF_DURATION" -J 2>/dev/null)" || out=""
         read -r cpu_pct _ <<< "$(sample_cpu_end)"
         kill -9 "$srv_pid" 2>/dev/null || true
         wait "$srv_pid" 2>/dev/null || true
         ip netns exec "$ns_srv" killall -9 iperf3 2>/dev/null || true
         ip netns exec "$ns_cli" killall -9 iperf3 2>/dev/null || true
 
-        if [ -n "$out" ]; then
-            if command -v jq >/dev/null 2>&1; then
-                mbps="$(echo "$out" | jq -r '.end.sum_received.bits_per_second // .end.sum.bits_per_second // empty' 2>/dev/null || true)"
-                loss="$(echo "$out" | jq -r '.end.sum_received.lost_percent // .end.sum.lost_percent // empty' 2>/dev/null || true)"
-            else
-                mbps="$(echo "$out" | grep -oP '"bits_per_second":\s*[0-9.]+' | tail -1 | grep -oP '[0-9.]+' || true)"
-                loss="$(echo "$out" | grep -oP '"lost_percent":\s*[0-9.]+' | tail -1 | grep -oP '[0-9.]+' || true)"
-            fi
-            if [ -n "$mbps" ] && [ "$mbps" != "null" ] && [ "$(awk "BEGIN {print ($mbps > 0)}")" = "1" ]; then
-                mbps="$(awk "BEGIN {printf \"%.1f\", $mbps / 1000000}")"
-                if [ -n "$loss" ] && [ "$loss" != "null" ]; then
-                    loss="$(awk "BEGIN {printf \"%.1f\", $loss}")"
-                else
-                    loss="0.0"
-                fi
-                cpu_eff="$(calc_cpu_efficiency "$cpu_pct" "$mbps")"
-                echo "$mbps $loss $cpu_pct $cpu_eff"
-                return
-            fi
+        if [ -n "$out" ] && measured="$(python3 "$SCRIPT_DIR/iperf_udp.py" <<< "$out")"; then
+            read -r mbps loss <<< "$measured"
+            cpu_eff="$(calc_cpu_efficiency "$cpu_pct" "$mbps")"
+            echo "$mbps $loss $cpu_pct $cpu_eff"
+            return
         fi
         sleep 0.3
     done
