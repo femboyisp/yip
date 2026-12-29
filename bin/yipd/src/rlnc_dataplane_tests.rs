@@ -1804,6 +1804,14 @@ fn hybrid_adaptive_default_preserves_bulk_history_and_earned_budget() {
         assert!(a.retx.was_retransmitted(gap));
         assert_eq!(a.retx_reserved, protected);
         assert_eq!(a.retx_budget - protected, 1);
+        // A repeat exactly one RTT later may consume the last five
+        // unreserved units, leaving ordinary traffic's share untouched.
+        a.earn_retx(2, 2);
+        a.transport.set_symbol_size(316);
+        let sent = request_gap(&mut a, &mut b, high, vec![gap], 130);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(a.retx_budget, protected);
+        assert_eq!(a.retx_reserved, protected);
     }
 }
 
@@ -1883,11 +1891,207 @@ fn hybrid_adaptive_default_recovers_the_refill_before_rate_detection() {
 }
 
 #[test]
+fn hybrid_adaptive_default_recovers_a_new_burst_after_idle() {
+    for pipeline in [false, true] {
+        let (mut a, mut b) = pair_offers(FecCodec::Hybrid, FecCodec::Hybrid);
+        a.transport.clear_fec_repair_floor();
+        a.rtt.reset();
+        let send = |a: &mut DataPlane, id, t| {
+            let p = adaptive_packet(id, 1_000);
+            if pipeline {
+                a.prepare_outbound_item(&p, 0, t).unwrap();
+            } else {
+                assert_eq!(a.on_tun_packet(&p, t).len(), 1);
+            }
+        };
+        // Slow packets have already consumed the initial 50 tokens of
+        // history. The same session now carries a fast burst after idle.
+        for id in 0..50 {
+            send(&mut a, id, 100 + 10 * u64::from(id));
+        }
+        let first = a.session.send_counter();
+        for id in 0..128 {
+            let t = 800 + u64::from(id / 20);
+            send(&mut a, 50 + id, t);
+            if id == 0 {
+                assert!(!a.transport.retain_sliding_default());
+            }
+            if id == 59 {
+                assert!(!a.transport.fast_sliding_default());
+                assert!(!a.transport.can_slide_retry(1, t));
+            }
+        }
+        let gaps = vec![first + 1, first + 59];
+        let retry = request_gap(&mut a, &mut b, first + 127, gaps, 816);
+        assert_eq!(retry.len(), 2);
+        for (dg, id) in retry.iter().zip([51, 109]) {
+            assert_eq!(
+                delivered(b.on_udp_datagram(&dg.bytes, 817)),
+                [adaptive_packet(id, 1_000)]
+            );
+        }
+    }
+}
+
+#[test]
+fn hybrid_adaptive_default_tail_feedback_needs_headroom_and_a_recent_lossy_source() {
+    let (mut a, _) = pair_offers(FecCodec::Hybrid, FecCodec::Hybrid);
+    a.transport.clear_fec_repair_floor();
+    a.rtt.reset();
+    let first = a.session.send_counter();
+    for id in 0..64 {
+        let _ = a.on_tun_packet(&adaptive_packet(id, 1_000), 100);
+    }
+    a.rtt.on_feedback(first + 63, 110);
+    assert!(a.transport.can_slide_retry(1_016, 110));
+    assert!(!a.tail_feedback_due(110), "clean burst");
+    a.transport.observe_loss(FlowClass::Default, 0.1);
+    let _ = a.on_tun_packet(&adaptive_packet(64, 1_000), 110);
+    assert!(!a.tail_feedback_due(119));
+    a.note_ingress(&adaptive_packet(900, 1_000), 119);
+    assert!(a.tail_feedback_due(120));
+    // One full RTT for the report and NACK, 5 ms detection grace,
+    // another RTT for the retry. Do not probe beyond the deadline.
+    assert!(a.tail_feedback_due(185));
+    assert!(!a.tail_feedback_due(186));
+    a.feedback_interval_ms = 37;
+    assert!(!a.tail_feedback_due(121));
+    assert!(a.tail_feedback_due(122));
+    a.retx_budget = a.retx_reserved + RETX_COST_PER_SYMBOL;
+    assert!(a.tail_feedback_due(122));
+    a.retx_budget -= 1;
+    assert!(!a.tail_feedback_due(122));
+    a.retx_budget += 1;
+    a.transport.set_queue_standing(true);
+    assert!(!a.tail_feedback_due(122));
+    a.transport.set_queue_standing(false);
+    assert!(!a.tail_feedback_due(122), "stale credit");
+}
+
+#[test]
+fn hybrid_adaptive_default_tail_gap_survives_two_lost_reports() {
+    for early_tick in [false, true] {
+        let (mut a, mut b) = pair_offers(FecCodec::Hybrid, FecCodec::Hybrid);
+        a.pin_symbol_size();
+        a.transport.clear_fec_repair_floor();
+        a.transport.set_sliding_default(true);
+        a.transport.observe_loss(FlowClass::Default, 0.1);
+        a.rtt.reset();
+        // A report just before the burst starts the normal 30 ms cadence.
+        assert!(a.emit_feedback_into_scratch(99));
+        let _ = b.on_udp_datagram(&a.tick_scratch[0].bytes, 104);
+        let first = a.session.send_counter();
+        for id in 0..80 {
+            let p = adaptive_packet(id, 1_000);
+            let dgs = a.on_tun_packet(&p, 100);
+            // Drop the last original and every coded repair. No higher
+            // counter has reached b yet, so it cannot see the final gap.
+            if id < 79 {
+                assert_eq!(delivered(b.on_udp_datagram(&dgs[0].bytes, 105)), [p]);
+            }
+        }
+        a.take_copies(104, &mut Vec::new());
+        assert!(!b.has_outstanding_repairs());
+        assert!(b.emit_feedback_into_scratch(105));
+        let _ = a.on_udp_datagram(&b.tick_scratch[0].bytes, 110);
+        assert_eq!(a.rtt.srtt_ms(), Some(10));
+        assert!(!a.retx.was_retransmitted(first + 79));
+
+        // Skip the early tick in the control run. Drop the first two
+        // reports after the burst and deliver the third on a 5 ms path.
+        let t = if early_tick { 110 } else { 130 };
+        for at in [t, t + 30] {
+            assert!(a.tick(at).is_some());
+            assert!(a.tick(at + 10).is_none(), "a single early report");
+        }
+        let at = t + 60;
+        let report = a.tick(at).unwrap();
+        let _ = b.on_udp_datagram(&report[0].bytes, at + 5);
+        assert!(b.has_outstanding_repairs());
+        assert!(b.tick_feedback(at + 9).is_none());
+        let nack = b.tick_feedback(at + 10).unwrap();
+        match a.on_udp_datagram(&nack[0].bytes, at + 15) {
+            Outcome::Send(retry) if early_tick => {
+                assert_eq!(retry.len(), 1);
+                assert_eq!(
+                    delivered(b.on_udp_datagram(&retry[0].bytes, at + 20)),
+                    [adaptive_packet(79, 1_000)]
+                );
+            }
+            Outcome::None if !early_tick => {}
+            _ => panic!("unexpected tail repair with early tick {early_tick}"),
+        }
+        assert_eq!(a.retx.was_retransmitted(first + 79), early_tick);
+    }
+}
+
+#[test]
+fn hybrid_adaptive_default_can_retry_a_lost_startup_copy() {
+    for pipeline in [false, true] {
+        for queued in [false, true] {
+            let (mut a, mut b) = pair_offers(FecCodec::Hybrid, FecCodec::Hybrid);
+            a.transport.clear_fec_repair_floor();
+            a.transport.set_sliding_default(true);
+            a.transport.observe_loss(FlowClass::Default, 0.1);
+            a.transport.set_queue_standing(queued);
+            a.rtt.reset();
+            a.take_copies(99, &mut Vec::new());
+            let send = |a: &mut DataPlane, id, t| {
+                let p = adaptive_packet(id, 1_000);
+                if pipeline {
+                    a.prepare_outbound_item(&p, 0, t).unwrap();
+                    0
+                } else {
+                    a.on_tun_packet(&p, t).len() - 1
+                }
+            };
+            let first = a.session.send_counter();
+            let mut copies = 0;
+            for id in 0..80 {
+                let t = if id < 64 { 100 } else { 101 };
+                copies += send(&mut a, id, t);
+                // The first source and the first rate refill in a queue
+                // both owe ordinary copies, before any adaptive credit.
+                if id == 0 || (queued && id == 64) {
+                    assert!(a.copy_line.is_pending(first + u64::from(id)));
+                    assert!(!a.transport.can_slide_retry(1, t));
+                }
+            }
+            let mut tail = Vec::new();
+            a.take_copies(104, &mut tail);
+            copies += tail.len();
+            assert!(copies >= 50);
+            assert!(a.transport.rlc_repairs_built() > 0);
+            let mut gaps = vec![first];
+            let mut high = first + 79;
+            if queued {
+                assert_eq!(copies, 55);
+                gaps.push(first + 64);
+                assert!(request_gap(&mut a, &mut b, high, gaps.clone(), 111).is_empty());
+                for id in 80..96 {
+                    send(&mut a, id, 112);
+                }
+                high += 16;
+            }
+            let retry = request_gap(&mut a, &mut b, high, gaps.clone(), 122);
+            assert_eq!(retry.len(), gaps.len());
+            for (dg, id) in retry.iter().zip([0, 64]) {
+                assert_eq!(
+                    delivered(b.on_udp_datagram(&dg.bytes, 123)),
+                    [adaptive_packet(id, 1_000)]
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn hybrid_adaptive_default_recovers_queued_startup_only_with_fresh_credit() {
     for pipeline in [false, true] {
         let (mut a, mut b) = pair_offers(FecCodec::Hybrid, FecCodec::Hybrid);
         a.transport.clear_fec_repair_floor();
         a.rtt.reset();
+        a.earn_retx(u32::MAX, 0);
         a.transport.set_queue_standing(true);
         let send = |a: &mut DataPlane, id, t| {
             let p = adaptive_packet(id, 1_000);
@@ -1909,10 +2113,11 @@ fn hybrid_adaptive_default_recovers_queued_startup_only_with_fresh_credit() {
         assert!(request_gap(&mut a, &mut b, first + 299, gaps.clone(), 124).is_empty());
         assert!(!a.rtt.queue_standing());
         assert!(!a.transport.can_slide_retry(1, 124));
-        let reserved = a.retx_reserved;
         for id in 300..316 {
             send(&mut a, id, 125);
         }
+        let reserved = a.retx_reserved;
+        assert_eq!(reserved, RETX_BUDGET_MAX - 16 * RETX_EARN_PER_SYMBOL);
         let retry = request_gap(&mut a, &mut b, first + 315, gaps, 135);
         assert_eq!(retry.len(), 2);
         assert_eq!(a.retx_reserved, reserved);
@@ -1989,19 +2194,25 @@ fn hybrid_adaptive_default_keeps_syn_copies_on_the_right_worker_packet() {
 }
 
 #[test]
-fn hybrid_pipeline_requires_both_rlc_and_a_steerable_peer() {
+fn hybrid_requires_both_rlc_and_a_steerable_peer() {
     for (rlc, shards) in [(true, 1), (false, 1), (true, 4), (false, 4)] {
-        let (mut a, _) = pair_offers(FecCodec::Hybrid, FecCodec::Hybrid);
-        a.transport.clear_fec_repair_floor();
-        a.caps.rlc = rlc;
-        a.caps.shards = Some(shards);
-        assert_eq!(a.rlnc_send_ok(100), shards == 1);
-        for id in 0..64 {
-            a.prepare_outbound_item(&adaptive_packet(id, 300), 0, 100)
-                .unwrap();
+        for pipeline in [false, true] {
+            let (mut a, _) = pair_offers(FecCodec::Hybrid, FecCodec::Hybrid);
+            a.transport.clear_fec_repair_floor();
+            a.caps.rlc = rlc;
+            a.caps.shards = Some(shards);
+            assert_eq!(a.rlnc_send_ok(100), shards == 1);
+            for id in 0..64 {
+                let packet = adaptive_packet(id, 300);
+                if pipeline {
+                    a.prepare_outbound_item(&packet, 0, 100).unwrap();
+                } else {
+                    let _ = a.on_tun_packet(&packet, 100);
+                }
+            }
+            assert_eq!(a.transport.fast_sliding_default(), rlc && shards == 1);
+            assert_eq!(a.transport.retain_sliding_default(), rlc && shards == 1);
         }
-        assert_eq!(a.transport.fast_sliding_default(), rlc && shards == 1);
-        assert_eq!(a.transport.retain_sliding_default(), rlc && shards == 1);
     }
 }
 
@@ -2027,6 +2238,24 @@ fn hybrid_adaptive_default_credits_worker_completions_once() {
     assert_eq!(a.retx_reserved, reserve + 50 * RETX_EARN_PER_SYMBOL);
     a.finish_tun(101, &mut out);
     assert_eq!(a.retx_budget, budget + 128 * RETX_EARN_PER_SYMBOL);
+    // A source without its own repair still belongs to the active
+    // window once loss is observed. Worker completions must keep it.
+    a.transport.observe_loss_at(FlowClass::Default, 0.01, 102);
+    let counter = a.session.send_counter();
+    let before = out.len();
+    a.on_tun_into(&adaptive_packet(129, 300), 102, &mut out);
+    a.finish_tun(102, &mut out);
+    assert_eq!(out.len(), before + 1);
+    assert!(a.transport.default_sliding_source());
+    assert!(a.rlnc_tx.get(counter).is_some());
+    // A floor disables adaptive sliding, but its scheduled copy still
+    // needs the original in the coding window.
+    a.transport.set_fec_repair_ratio(1.0);
+    let copied = a.session.send_counter();
+    a.on_tun_into(&adaptive_packet(130, 300), 103, &mut out);
+    a.finish_tun(103, &mut out);
+    assert!(!a.transport.default_sliding_source());
+    assert!(a.rlnc_tx.get(copied).is_some());
 }
 
 #[test]
@@ -2040,9 +2269,40 @@ fn hybrid_adaptive_default_reserve_survives_saturation() {
     assert_eq!(a.retx_reserved, ordinary + 10 * RETX_EARN_PER_SYMBOL);
     a.earn_retx(u32::MAX, 0);
     assert_eq!(a.retx_reserved, RETX_BUDGET_MAX);
+    a.retx.put(777, vec![1], FlowClass::Bulk, 1, 100);
     a.earn_retx(200, 200);
     assert_eq!(a.retx_budget, RETX_BUDGET_MAX);
     assert_eq!(a.retx_reserved, RETX_BUDGET_MAX);
+
+    let deadline = 100 + RETX_BUFFER_TTL_MS;
+    a.retx.put(778, vec![2], FlowClass::Realtime, 1, deadline);
+    a.earn_retx(200, 200);
+    assert_eq!(a.retx_reserved, RETX_BUDGET_MAX);
+    a.retx
+        .put_sliding_default(779, vec![3], 1, deadline + 1, false);
+    assert!(!a.retx.is_empty());
+    a.earn_retx(200, 200);
+    assert_eq!(
+        a.retx_reserved,
+        RETX_BUDGET_MAX - 200 * RETX_EARN_PER_SYMBOL
+    );
+    a.earn_retx(u32::MAX, u32::MAX);
+    assert_eq!(a.retx_budget, RETX_BUDGET_MAX);
+    assert_eq!(a.retx_reserved, RETX_BUDGET_MAX - RETX_BUDGET_START);
+}
+
+#[test]
+fn hybrid_adaptive_default_only_replaces_overflowing_credit() {
+    let (mut a, _) = pair_offers(FecCodec::Hybrid, FecCodec::Hybrid);
+    a.retx_budget = RETX_BUDGET_MAX - 15;
+    a.retx_reserved = a.retx_budget;
+    // Two ordinary and eight fast sends earn 4 + 16 units. Eleven of
+    // the fast units fit directly, so just five displace stale credit.
+    a.earn_retx(10, 8);
+    assert_eq!(a.retx_budget, RETX_BUDGET_MAX);
+    assert_eq!(a.retx_reserved, RETX_BUDGET_MAX - 16);
+    a.earn_retx(3, 0);
+    assert_eq!(a.retx_reserved, RETX_BUDGET_MAX - 10);
 }
 
 #[test]

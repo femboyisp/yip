@@ -195,6 +195,15 @@ to the original UDP output. Use `bash run.sh --header` for the new schema.
   at both ends. Receivers allow two seconds of inactivity before exiting.
   This counts eventual delivery. The ping samples measure concurrent
   round trips. Application latency percentiles are unmeasured.
+- Set `YIP_UDP_GAPS=1` to log each flow's missing sequence ranges to
+  stderr after the drain. Flow and sequence numbers start at zero.
+  For example, `count=500 runs=2 0..3 499..500` marks the first three
+  packets and the last packet missing. The probe shows up to eight
+  initial runs and the final run. An ellipsis marks omitted runs.
+  The same flag logs per-interface receive and transmit drop counters
+  before and after each trial. Subtract the two readings on the same
+  interface to distinguish TUN drops from underlay drops. The TSV
+  schema stays the same.
 - `offered_mbps` uses the first sender start and last sender completion.
   `goodput_mbps` counts unique intact bytes through the later of send
   completion and last unique delivery. `wire_mbps` uses that same interval
@@ -250,8 +259,8 @@ saturation. The reverse seed is one above the forward seed. Repeat
 the 200 Mbit/s random 10% pair with seeds 57012 and 57013. The TSV files
 preserve run order. Each row adds a trial name to the runner output.
 The runner exits 65 on a failed wire check, 66 when no UDP traffic gets
-through and 77 when contender setup fails. Retain the failures when
-reporting results.
+through, 67 on duplicate or corrupt application payloads and 77 when
+contender setup fails. Retain the failures when reporting results.
 
 For the TCP comparison, run from the repository root on a Linux host
 with CPUs 3 through 5 available. The final command returns 1 on the

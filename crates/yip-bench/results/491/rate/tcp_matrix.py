@@ -23,6 +23,20 @@ VARIANTS = (
 ).split()
 
 
+def sliding_activity(variant, row):
+    if variant not in ("rs", "hybrid"):
+        return "-"
+    counts = [row.get(f"{direction}_{codec}_{event}", "")
+              for direction in ("ba", "ab")
+              for event in ("sent", "recovered")
+              for codec in ("rlc", "rlnc")]
+    if not all(value.isdecimal() for value in counts):
+        return "unknown"
+    if variant == "rs":
+        return "unexpected" if any(map(int, counts)) else "off"
+    return "active" if any(map(int, counts[:2])) else "inactive"
+
+
 def trial(args, fields, variant, family, cc, loss):
     tool = "yip" if variant in ("hybrid", "rs") else variant
     env = dict(os.environ, FAMILY=family, TCP_CC=cc, SCENARIO=loss,
@@ -41,6 +55,7 @@ def trial(args, fields, variant, family, cc, loss):
     result = subprocess.run([*TCP, tool, args.yipd], env=env, stdout=subprocess.PIPE, text=True)
     # Never fill sender_cc with the request when there is no verified result.
     row = expected
+    sliding = "-"
     status = "unavailable" if result.returncode == 77 else "failed"
     if result.returncode in (0, 65):
         status = "invalid"
@@ -49,10 +64,13 @@ def trial(args, fields, variant, family, cc, loss):
         actual = dict(zip(fields, values))
         if len(values) == len(fields) and expected.items() <= actual.items():
             row = actual
+            sliding = sliding_activity(variant, row)
             if (result.returncode == 0 and row["sender_cc"] == cc
+                    and sliding not in ("unexpected", "unknown")
                     and row["ba_invalid"] == row["ab_invalid"] == "-"):
                 status = "ok"
-    return dict(variant=variant, requested_cc=cc, status=status, exit_code=result.returncode, **row)
+    return dict(variant=variant, requested_cc=cc, status=status, exit_code=result.returncode,
+                sliding=sliding, **row)
 
 
 def matrix():
@@ -67,7 +85,7 @@ def matrix():
     if not args.yipd.is_file() or not os.access(args.yipd, os.X_OK):
         parser.error("expected an executable yipd")
     fields = subprocess.check_output([*TCP, "--header"], text=True).rstrip().split("\t")
-    prefix = ["variant", "requested_cc", "status", "exit_code"]
+    prefix = ["variant", "requested_cc", "status", "exit_code", "sliding"]
     output = csv.DictWriter(sys.stdout, prefix + fields, delimiter="\t", lineterminator="\n")
     output.writeheader()
     failed = False
@@ -95,12 +113,15 @@ def summary():
     print(f"One {first['duration_s']} s trial per cell, {first['flows']} streams, {cap}, "
           f"{first['delay_ms']} ms one-way delay, seed {first['seed']}. "
           "The raw TSV includes both loss directions and capacity drops.\n")
-    print("| Inner IP | Requested CC | Loss each way | Variant | Status | Sender CC | Mbit/s | Retransmits |")
-    print("|---|---|---|---|---|---|---:|---:|")
+    print("Sliding activity tracks repairs sent in the data direction. "
+          "Any sliding traffic in either direction invalidates the RS control.\n")
+    print("| Inner IP | Requested CC | Loss each way | Variant | Status | Sender CC | Sliding | Mbit/s | Retransmits |")
+    print("|---|---|---|---|---|---|---|---:|---:|")
     for row in rows:
         stats = f"{row['rx_mbps']} | {row['tcp_retransmits']}" if row["status"] == "ok" else "— | —"
         print(f"| IPv{row['family']} | {row['requested_cc']} | {row['scenario']}% | "
-              f"{row['variant']} | {row['status']} | {row['sender_cc'] or '—'} | {stats} |")
+              f"{row['variant']} | {row['status']} | {row['sender_cc'] or '—'} | "
+              f"{row.get('sliding', 'unmeasured')} | {stats} |")
 
 
 if __name__ == "__main__":

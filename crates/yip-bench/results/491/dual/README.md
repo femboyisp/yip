@@ -216,6 +216,16 @@ receiver bytes over receiver time, TCP retransmissions and sender RTT.
 The congestion control belongs to the inner TCP flows. Comparing TCP
 goodput does not establish lossless UDP delivery.
 
+For YIP, the matrix now records RLC and RLNC repairs sent and packets
+recovered at each end. Each count is the change since warmup. The `ba`
+columns cover B to A, the data direction. The `ab` columns cover the
+return path. The counters include all tunnel traffic during the trial.
+Any sliding activity in either direction invalidates the RS control.
+An `inactive` hybrid trial sent no sliding repairs from B. This can be
+expected on clean paths. The trial still measures goodput but cannot
+show a gain from forward sliding repairs. The earlier CUBIC results
+above predate these counters in the TCP report.
+
 ```bash
 FLOWS=4 SECONDS_PER_TRIAL=10 WIRE_MBIT=100 \
   python3 -B "$run/tcp_matrix.py" "$bin" > tcp.tsv

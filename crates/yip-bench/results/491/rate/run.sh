@@ -18,7 +18,9 @@ if [[ $1 != --inner ]]; then
     fi
     # Both setups use subordinate identities inside the namespace.
     if [[ $1 == n2n || $1 == netbird ]]; then opts+=(--map-auto); fi
-    exec unshare "${opts[@]}" bash "$0" --inner "$@"
+    # Parse one snapshot. Re-reading a file being edited can repeat a
+    # sender loop mid-trial and overwrite the original sequence counts.
+    exec unshare "${opts[@]}" bash -c "$(<"$0")" "$0" --inner "$@"
 fi
 shift
 [[ $$ == 1 && $EUID == 0 && $(ip link show | grep -c '^[0-9]') == 1 ]] || exit 2
@@ -186,20 +188,25 @@ senders=()
 endpoint() {
     local -a files=(/proc/net/snmp /proc/net/dev)
     if [[ -e /proc/net/snmp6 ]]; then files+=(/proc/net/snmp6); fi
-    ip netns exec "$1" awk '
+    ip netns exec "$1" awk -v details="${YIP_UDP_GAPS:-0}" -v point="$2" '
         /^Udp:/ && !u++ { for(i=2;i<=NF;i++) f[$i]=i; next }
         /^Udp:/ { rx=$(f["RcvbufErrors"]); tx=$(f["SndbufErrors"]) }
         /^Udp6RcvbufErrors/ { rx+=$2 }
         /^Udp6SndbufErrors/ { tx+=$2 }
         FILENAME=="/proc/net/dev" && /:/ && !/^[[:space:]]*lo:/ {
+            dev=$1
             sub(/^[^:]+:/,"")
             dropped+=$4+$12
+            if (details == 1) {
+                sub(/:.*/, "", dev)
+                printf "udp-link %s dev=%s rx_drop=%s tx_drop=%s\n",point,dev,$4,$12 > "/dev/stderr"
+            }
         }
         END { print rx+0,tx+0,dropped+0 }
     ' "${files[@]}"
 }
-read -r rx_a tx_a dropped_a <<<"$(endpoint "$NS_A")"
-read -r rx_b tx_b dropped_b <<<"$(endpoint "$NS_B")"
+read -r rx_a tx_a dropped_a <<<"$(endpoint "$NS_A" receiver-before)"
+read -r rx_b tx_b dropped_b <<<"$(endpoint "$NS_B" sender-before)"
 netem_cell_begin ab "$NS_A" "$VETH_A"
 netem_cell_begin ba "$NS_B" "$VETH_B"
 start_counts=$(netem_path_counts "$NS_B" "$VETH_B")
@@ -236,6 +243,11 @@ after=$(ticks)
 kill -INT "$ping_pid" 2>/dev/null || true
 wait "$ping_pid" || true
 for pid in "${receivers[@]}"; do wait "$pid"; done
+if [[ ${YIP_UDP_GAPS:-0} == 1 ]]; then
+    for ((i=0;i<flows;i++)); do
+        sed -n "s/^udp-gaps /udp-gaps flow=$i /p" "$TMPDIR_TEST/listen-$i" >&2
+    done
+fi
 read -r total start finish < <(awk '{n+=$1; if(!s || $2<s)s=$2; if($3>e)e=$3}END{printf "%d %.0f %.0f\n",n,s,e}' "$TMPDIR_TEST"/sent-*)
 read -r good dup bad last recvbuf first final opening next rest < <(awk '
     NF != 10 { exit 1 }
@@ -244,8 +256,8 @@ read -r good dup bad last recvbuf first final opening next rest < <(awk '
 ' "$TMPDIR_TEST"/received-*)
 ((total == count*flows && finish>start))
 end_counts=$(netem_path_counts "$NS_B" "$VETH_B")
-read -r ra ta da <<<"$(endpoint "$NS_A")"
-read -r rb tb db <<<"$(endpoint "$NS_B")"
+read -r ra ta da <<<"$(endpoint "$NS_A" receiver-after)"
+read -r rb tb db <<<"$(endpoint "$NS_B" sender-after)"
 netem_cell_end ab "$NS_A" "$VETH_A" "$loss" "${drop[*]}"
 rev_loss=$NETEM_CELL_LOSS
 rev_packets=$NETEM_CELL_PACKETS
@@ -281,3 +293,6 @@ fields=(
 # An ICMP proxy can answer even when no UDP service is reachable.
 # Keep the diagnostic row, but exclude it from throughput comparisons.
 ((good>0)) || exit 66
+# Retain the row for diagnosis, but never accept a duplicated or
+# corrupted application stream as a successful tunnel comparison.
+((dup == 0 && bad == 0)) || exit 67

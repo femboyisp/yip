@@ -80,6 +80,7 @@ pub struct RetxBuffer {
     max: usize,
     ttl_ms: u64,
     plaintext_count: usize,
+    arq_count: usize,
 }
 
 impl RetxBuffer {
@@ -93,6 +94,7 @@ impl RetxBuffer {
             max: max.max(1),
             ttl_ms,
             plaintext_count: 0,
+            arq_count: 0,
         }
     }
 
@@ -109,6 +111,13 @@ impl RetxBuffer {
     /// Whether the buffer is empty.
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
+    }
+
+    /// Only entries eligible for ordinary ARQ reserve retry credit.
+    /// The same FIFO can also contain deferred copies of other classes.
+    #[must_use]
+    pub fn has_arq_history(&self) -> bool {
+        self.arq_count != 0
     }
 
     /// Store a sent object.  If the buffer is already at capacity the oldest
@@ -166,6 +175,7 @@ impl RetxBuffer {
 
     fn remove(&mut self, counter: u64) -> Option<Vec<u8>> {
         let old = self.map.remove(&counter)?;
+        self.arq_count -= usize::from(old.class.params().arq);
         if old.is_plaintext {
             self.plaintext_count -= 1;
         }
@@ -191,6 +201,8 @@ impl RetxBuffer {
             }
             self.plaintext_count -= usize::from(existing.is_plaintext);
             self.plaintext_count += usize::from(entry.is_plaintext);
+            self.arq_count -= usize::from(existing.class.params().arq);
+            self.arq_count += usize::from(entry.class.params().arq);
             return Some(std::mem::replace(existing, entry).recycle());
         }
 
@@ -205,6 +217,7 @@ impl RetxBuffer {
         }
 
         self.plaintext_count += usize::from(entry.is_plaintext);
+        self.arq_count += usize::from(entry.class.params().arq);
         self.map.insert(counter, entry);
         if timely {
             self.timely.push_back(counter);
@@ -267,12 +280,27 @@ impl RetxBuffer {
     /// deadline and respect the original entry's expiry.
     #[must_use]
     pub fn default_retry_timely(&self, counter: u64, now_ms: u64, rtt_ms: u64) -> bool {
+        self.default_retry_in_window(counter, now_ms, 0, rtt_ms)
+    }
+
+    /// Check a probe or retry against the original send time. Packets
+    /// received in the opposite direction cannot restart this timer.
+    #[must_use]
+    pub fn default_retry_in_window(
+        &self,
+        counter: u64,
+        now_ms: u64,
+        min_age_ms: u64,
+        needed_ms: u64,
+    ) -> bool {
         self.map.get(&counter).is_some_and(|entry| {
-            let age = now_ms.saturating_sub(entry.inserted_ms);
+            let Some(age) = now_ms.checked_sub(entry.inserted_ms) else {
+                return false;
+            };
             entry.default_retries.is_some_and(|n| n > 0)
-                && now_ms >= entry.inserted_ms
+                && age >= min_age_ms
                 && age <= self.ttl_ms
-                && u128::from(age.saturating_add(rtt_ms))
+                && u128::from(age.saturating_add(needed_ms))
                     <= FlowClass::Default.params().deadline.as_millis()
         })
     }
@@ -542,6 +570,27 @@ mod tests {
     }
 
     #[test]
+    fn only_live_arq_records_reserve_retry_credit() {
+        let mut b = RetxBuffer::new(3, 100);
+        b.put(1, vec![0], FlowClass::Realtime, 1, 0);
+        b.put_sliding_default(2, vec![0], 2, 0, false);
+        assert!(!b.has_arq_history());
+        b.put_plaintext(2, vec![0], FlowClass::Bulk, 2, 1);
+        assert!(b.has_arq_history());
+        b.put(2, vec![0], FlowClass::Ack, 2, 2);
+        assert!(!b.has_arq_history());
+        b.put(3, vec![0], FlowClass::Bulk, 3, 3);
+        b.put(4, vec![0], FlowClass::Bulk, 4, 4);
+        assert_eq!(b.arq_count, 2);
+        b.put_sliding_default(3, vec![0], 3, 5, true);
+        assert_eq!(b.arq_count, 2);
+        b.put(5, vec![0], FlowClass::Default, 5, 104);
+        assert_eq!(b.arq_count, 1);
+        b.put(6, vec![0], FlowClass::Realtime, 6, 105);
+        assert!(!b.has_arq_history());
+    }
+
+    #[test]
     fn duplicate_put_updates_plaintext_count_accurately() {
         let mut b = RetxBuffer::new(10, 2_000_000);
         // Overwriting a ciphertext entry with a plaintext entry must increment plaintext_count
@@ -614,6 +663,11 @@ mod tests {
         assert_eq!(b.len(), MAX_TIMELY);
         assert!(b.get(1, 100).is_none());
         assert!(!b.default_retry_timely(2, 99, 1));
+        assert!(b.default_retry_timely(2, 100, 1));
+        assert!(!b.default_retry_in_window(2, 109, 10, 25));
+        assert!(b.default_retry_in_window(2, 110, 10, 25));
+        assert!(b.default_retry_in_window(2, 175, 10, 25));
+        assert!(!b.default_retry_in_window(2, 176, 10, 25));
         assert!(b.default_retry_timely(2, 190, 10));
         assert!(!b.default_retry_timely(2, 191, 10));
         for t in [110, 120, 130] {

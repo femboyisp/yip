@@ -1,12 +1,14 @@
 """Run with python3 -B test_tcp.py. All reports are synthetic."""
 
+from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import tcp_matrix
-from tcp_metrics import metrics
+from tcp_metrics import COUNTERS, metrics, sliding_deltas
 
 
 def trial(cc="cubic", family=4):
@@ -92,14 +94,39 @@ class TcpMetrics(unittest.TestCase):
                 metrics(report, *args)
 
 
+class SlidingRepairs(unittest.TestCase):
+    def test_distinct_senders_and_recoveries_after_warmup(self):
+        with tempfile.TemporaryDirectory() as name:
+            directory = Path(name)
+
+            def snapshot(file, values):
+                text = "# HELP ignored\n" + "".join(
+                    f"{key} {value}\n" for key, value in zip(COUNTERS, values)
+                )
+                (directory / file).write_text(text)
+
+            snapshot("before-b", [50, 80, 90, 40])
+            snapshot("before-a", [80, 10, 80, 20])
+            snapshot("after-b", [54, 88, 92, 41])
+            snapshot("after-a", [83, 17, 80, 26])
+            self.assertEqual(sliding_deltas("yip", directory), (4, 8, 0, 6, 3, 7, 2, 1))
+            self.assertEqual(sliding_deltas("wireguard", directory), ("-",) * 8)
+            for values in ([83, 17, 80], [83, 17, 79, 26], ["-", 17, 80, 26]):
+                snapshot("after-a", values)
+                with self.assertRaises(ValueError):
+                    sliding_deltas("yip", directory)
+
+
 class TcpMatrix(unittest.TestCase):
     @patch.dict("os.environ", {}, clear=True)
     @patch("tcp_matrix.sys.stderr")
     @patch("tcp_matrix.subprocess.run")
     def test_checks_the_requested_cell_and_preserves_invalid_rows(self, run, _stderr):
         fields = ("tool family outer sender_cc scenario wire_mbit flows duration_s "
-                  "delay_ms seed ba_invalid ab_invalid rx_mbps").split()
-        row = "yip 6 4 bbr 10 100 4 10 5 58201 - - 73.9".replace(" ", "\t")
+                  "delay_ms seed ba_invalid ab_invalid rx_mbps ba_rlc_sent ba_rlnc_sent "
+                  "ba_rlc_recovered ba_rlnc_recovered ab_rlc_sent ab_rlnc_sent "
+                  "ab_rlc_recovered ab_rlnc_recovered").split()
+        row = "yip 6 4 bbr 10 100 4 10 5 58201 - - 73.9 0 0 0 0 0 0 0 0".replace(" ", "\t")
         for code, text, status in (
             (0, row, "ok"),
             (65, row, "invalid"),
@@ -116,6 +143,21 @@ class TcpMatrix(unittest.TestCase):
                 self.assertEqual(cell["rx_mbps"], "73.9")
             if code == 77:
                 self.assertNotIn("sender_cc", cell)
+
+        for variant, changed, count, status, sliding in (
+            ("rs", "ba_rlc_sent", "0", "ok", "off"),
+            ("rs", "ba_rlnc_sent", "7", "invalid", "unexpected"),
+            ("rs", "ab_rlc_recovered", "7", "invalid", "unexpected"),
+            ("hybrid", "ab_rlc_sent", "7", "ok", "inactive"),
+            ("hybrid", "ba_rlnc_sent", "7", "ok", "active"),
+            ("hybrid", "ba_rlc_sent", "7", "ok", "active"),
+            ("hybrid", "ba_rlc_sent", "-", "invalid", "unknown"),
+        ):
+            values = row.split("\t")
+            values[fields.index(changed)] = count
+            run.return_value = subprocess.CompletedProcess([], 0, stdout="\t".join(values))
+            cell = tcp_matrix.trial(SimpleNamespace(yipd="yipd"), fields, variant, "6", "bbr", "10")
+            self.assertEqual((cell["status"], cell["sliding"]), (status, sliding))
 
 
 if __name__ == "__main__":

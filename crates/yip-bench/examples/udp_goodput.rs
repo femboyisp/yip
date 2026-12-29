@@ -93,6 +93,35 @@ impl Delivered {
         }
     }
 
+    /// Summarize consecutive missing sequences after the drain. Keep both
+    /// ends visible even when there are millions of isolated gaps.
+    fn gap_summary(&self) -> String {
+        use std::fmt::Write;
+        let mut ranges = String::new();
+        let mut first = 0;
+        let mut runs = 0usize;
+        let mut last = None;
+        for group in self.seen.chunk_by(|a, b| a == b) {
+            let end = first + group.len();
+            if !group[0] {
+                runs += 1;
+                if runs <= 8 {
+                    write!(ranges, " {first}..{end}").unwrap();
+                } else {
+                    last = Some((first, end));
+                }
+            }
+            first = end;
+        }
+        if let Some((start, end)) = last {
+            if runs > 9 {
+                ranges.push_str(" ...");
+            }
+            write!(ranges, " {start}..{end}").unwrap();
+        }
+        format!("count={} runs={runs}{ranges}", self.seen.len())
+    }
+
     fn edge_losses(&self) -> (usize, usize) {
         let width = self.seen.len() / 100;
         let missing = |s: &[bool]| s.iter().filter(|b| !**b).count();
@@ -138,6 +167,9 @@ fn receive(socket: UdpSocket, count: usize) -> io::Result<()> {
             Err(e) => return Err(e),
         }
     }
+    if std::env::var("YIP_UDP_GAPS").is_ok_and(|v| v == "1") {
+        eprintln!("udp-gaps {}", delivered.gap_summary());
+    }
     let (first, final_part) = delivered.edge_losses();
     let [opening, next, rest] = delivered.startup_losses();
     println!(
@@ -178,6 +210,37 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gaps_show_leading_middle_and_trailing_losses_after_drain() {
+        let mut d = Delivered::new(9);
+        assert_eq!(d.gap_summary(), "count=9 runs=1 0..9");
+        d.seen.fill(true);
+        assert_eq!(d.gap_summary(), "count=9 runs=0");
+        for i in [0, 1, 3, 5, 6, 7, 8] {
+            d.seen[i] = false;
+        }
+        assert_eq!(d.gap_summary(), "count=9 runs=3 0..2 3..4 5..9");
+        d.seen[3] = true;
+        assert_eq!(d.gap_summary(), "count=9 runs=2 0..2 5..9");
+    }
+
+    #[test]
+    fn gap_output_stays_bounded_and_keeps_the_last_run() {
+        let mut d = Delivered::new(21);
+        for i in (1..21).step_by(2) {
+            d.seen[i] = true;
+        }
+        assert_eq!(
+            d.gap_summary(),
+            "count=21 runs=11 0..1 2..3 4..5 6..7 8..9 10..11 12..13 14..15 ... 20..21"
+        );
+        d.seen.truncate(17);
+        assert_eq!(
+            d.gap_summary(),
+            "count=17 runs=9 0..1 2..3 4..5 6..7 8..9 10..11 12..13 14..15 16..17"
+        );
+    }
+
     #[test]
     fn count_missing_ends_per_flow() {
         let mut d = Delivered::new(250);

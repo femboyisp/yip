@@ -859,16 +859,30 @@ fit the current MTU and leave a full smoothed RTT before the packet's
 100 ms deadline. At most three retries are allowed, spaced by at least
 one RTT. One eighth of eligible source bytes pays for these retries,
 with a 32 KiB burst limit and the existing session budget as an outer
-bound. Ordinary ARQ keeps its initial and earned credit, so a fully
-reserved budget can suppress Default retries.
+bound. Ordinary ARQ keeps priority for as long as it has packets in
+history. Once those packets expire, new high-rate earnings that would
+overflow the full budget can replace up to 256 symbols of stale credit.
+The total budget stays capped at 16,384 symbols.
 
-The first 50 eligible packets can pass before the sender detects a high
-packet rate. It keeps the unprotected ones in spare slots for at most
-100 ms. These packets earn no retry credit. If the rate stays low,
-they expire without triggering retries. A fast sender keeps recent
-sources for the first 100 ms, then keeps them only while responding
-to loss. Completed worker batches earn credit exactly once, even when
-the last packets finish after the TUN read loop ends.
+The sender retains packets during rate detection, including the first
+50 tokens and refills consumed during the first 10 ms of a burst. A
+scheduled copy can itself be lost or coded with other missing packets,
+so these sources remain eligible for a selective retry too.
+After an idle gap of at least 10 ms, the first isolated packet
+from a full bucket skips this extra work once the initial 50 are spent.
+These tentative entries earn no retry credit. A fast sender keeps recent
+sources for its first 100 ms, then keeps them only while responding to
+loss. A standing queue blocks retries and erases accumulated byte credit.
+Only fresh earnings after the queue clears can recover a packet that
+still meets the deadline. Completed worker batches earn credit exactly
+once, even when the last packets finish after the TUN read loop ends.
+
+A lost final packet becomes visible when the receiver sees a higher
+counter. After a fast, lossy Default stream goes quiet, the sender can
+advance one periodic feedback report to a third of its usual interval
+(10 ms without jitter). This requires fresh retry credit and time for
+the report, gap detection and retry. Any intervening control packet
+already advances the counter and cancels the early report.
 
 ---
 

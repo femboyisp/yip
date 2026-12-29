@@ -624,20 +624,25 @@ impl SlidingCredit {
 
     pub(crate) fn plan(&mut self, ordinary: u32, len: usize, now_ms: u64) -> u32 {
         self.decay(now_ms);
+        let last_ms = self.pace.refilled_ms;
         let low_rate = self.pace.take(1, now_ms);
         if now_ms >= self.fast_until_ms {
             self.retry_bytes = 0;
             self.bytes = 0.0;
             if low_rate {
-                // The detector can refill while the first burst is still
-                // arriving. Cover the initial 50 tokens plus at most nine
-                // refills of five within that same 10 ms. Idle traffic
-                // cannot restart this window or earn retry credit.
-                if self.warm_until_ms == 0 {
-                    self.warm_until_ms = now_ms.saturating_add(u64::from(DUPLICATE_BURST_MS));
+                // Cover the first 50 tokens even on a slow start. After
+                // an idle gap, watch one burst interval for a fresh drain.
+                // Skip the first packet from a full bucket so isolated
+                // packets stay cheap. Refills cannot extend the interval.
+                let burst_ms = u64::from(DUPLICATE_BURST_MS);
+                if self.warm_until_ms == 0 || now_ms.saturating_sub(last_ms) >= burst_ms {
+                    self.warm_until_ms = now_ms.saturating_add(burst_ms);
                 }
-                self.retain =
-                    (self.startup_left > 0 || now_ms < self.warm_until_ms) && ordinary == 0;
+                let draining =
+                    now_ms < self.warm_until_ms && self.pace.tokens + 1.0 < self.pace.burst;
+                // An ordinary copy may be coded with other packets or lost.
+                // Its source can still need a retry once fast traffic pays.
+                self.retain = self.startup_left > 0 || draining;
                 self.startup_left = self.startup_left.saturating_sub(1);
                 return ordinary;
             }
@@ -654,11 +659,10 @@ impl SlidingCredit {
             self.bytes = 0.0;
             self.retry_bytes = 0;
             // Feedback may clear a standing queue while these sources
-            // are still timely. Keep uncovered startup packets in spare
+            // are still timely. Keep startup packets in spare
             // history. Only fresh unqueued traffic can pay for a retry.
-            let copies = u32::from(low_rate && ordinary > 0);
-            self.retain = copies == 0 && now_ms < self.warm_until_ms;
-            return copies;
+            self.retain = now_ms < self.warm_until_ms;
+            return u32::from(low_rate && ordinary > 0);
         }
         self.fast = true;
         self.member = self.rate > 0.0;
@@ -1641,7 +1645,7 @@ mod tests {
         assert_eq!(credit.plan(1, 1_000, 100), 0);
         assert_eq!(credit.plan(0, 1_000, 101), 0);
         assert_eq!(credit.plan(1, 1_000, 101), 1);
-        assert!(!credit.retain);
+        assert!(credit.retain && !credit.can_retry(1, 101));
     }
 
     #[test]
@@ -1650,7 +1654,7 @@ mod tests {
         credit.observe(0.5, 100);
         for _ in 0..50 {
             assert_eq!(credit.plan(1, 1_000, 100), 1);
-            assert!(!credit.retain);
+            assert!(credit.retain && !credit.can_retry(1, 100));
         }
         let mut original = 0;
         let mut repairs = 0;
@@ -1716,6 +1720,48 @@ mod tests {
     }
 
     #[test]
+    fn sliding_rearms_at_one_full_burst_interval() {
+        let mut credit = SlidingCredit::default();
+        for _ in 0..50 {
+            credit.plan(0, 1_000, 100);
+        }
+        credit.plan(0, 1_000, 110);
+        assert!(!credit.retain);
+        credit.plan(0, 1_000, 110);
+        assert!(credit.retain);
+        assert!(!credit.can_retry(1, 110));
+    }
+
+    #[test]
+    fn sliding_rearms_only_for_a_draining_bucket_after_idle() {
+        let mut credit = SlidingCredit::default();
+        for _ in 0..64 {
+            credit.plan(0, 1_000, 100);
+        }
+        assert!(credit.can_retry(1_000, 100));
+        for now in [200, 220, 240, 260] {
+            assert_eq!(credit.plan(0, 1_000, now), 0);
+            assert!(!credit.retain && !credit.can_retry(1, now));
+        }
+        // A new burst under a queue can keep startup packets, but
+        // cannot spend pre-idle credit or earn any while queued.
+        credit.set_queue_standing(true);
+        assert_eq!(credit.plan(1, 1_000, 260), 1);
+        assert!(credit.retain && !credit.can_retry(1, 260));
+        for _ in 2..64 {
+            assert_eq!(credit.plan(0, 1_000, 260), 0);
+            assert!(credit.retain && !credit.member);
+        }
+        credit.set_queue_standing(false);
+        assert!(!credit.can_retry(1, 261));
+        for _ in 0..8 {
+            assert_eq!(credit.plan(0, 1_000, 261), 0);
+        }
+        assert!(credit.take_retry(1_000, 261));
+        assert!(!credit.can_retry(1, 261));
+    }
+
+    #[test]
     fn sliding_queue_between_sends_discards_old_credit() {
         let mut credit = SlidingCredit::default();
         for _ in 0..64 {
@@ -1733,15 +1779,17 @@ mod tests {
     }
 
     #[test]
-    fn sliding_queued_startup_keeps_only_uncovered_sources_without_credit() {
+    fn sliding_queued_startup_keeps_sources_without_earning_credit() {
         let mut credit = SlidingCredit {
             queued: true,
             ..SlidingCredit::default()
         };
         for now in [100, 110, 199, 200] {
-            // A copy owed under the ordinary policy keeps its own slot.
+            // The copy is still sent. Only a fast flow after the queue
+            // clears can pay for another attempt within the deadline.
             assert_eq!(credit.plan(1, 1_000, now), 1);
-            assert!(!credit.retain);
+            assert_eq!(credit.retain, now < 200);
+            assert!(!credit.can_retry(1, now));
             for _ in 0..64 {
                 assert_eq!(credit.plan(0, 1_000, now), 0);
                 assert_eq!(credit.retain, now < 200);

@@ -4,7 +4,7 @@
 set -euo pipefail
 
 if [[ ${BASH_SOURCE[0]} == "$0" && ${1:-} == --header ]]; then
-    printf '%s\n' 'tool family outer sender_cc scenario wire_mbit flows duration_s delay_ms seed rx_mbps rx_bytes rx_seconds tx_bytes tcp_retransmits mean_rtt_ms max_rtt_ms ba_loss_pct ba_packets ba_tbf_drops ba_outside_drops ba_invalid ab_loss_pct ab_packets ab_tbf_drops ab_outside_drops ab_invalid' | tr ' ' '\t'
+    printf '%s\n' 'tool family outer sender_cc scenario wire_mbit flows duration_s delay_ms seed rx_mbps rx_bytes rx_seconds tx_bytes tcp_retransmits mean_rtt_ms max_rtt_ms ba_rlc_sent ba_rlnc_sent ba_rlc_recovered ba_rlnc_recovered ab_rlc_sent ab_rlnc_sent ab_rlc_recovered ab_rlnc_recovered ba_loss_pct ba_packets ba_tbf_drops ba_outside_drops ba_invalid ab_loss_pct ab_packets ab_tbf_drops ab_outside_drops ab_invalid' | tr ' ' '\t'
     exit 0
 fi
 
@@ -46,6 +46,15 @@ for _ in {1..100}; do
 done
 [[ -n $listener ]] || { echo 'iperf3 listener unavailable' >&2; exit 66; }
 
+# Capture both ends after warmup. A can protect return traffic even if
+# B never sends a sliding repair for the measured data direction.
+snapshot() {
+    if [[ $tool == yip ]]; then
+        "$YIPD" metrics --control "$YIP_CTL_B" >"$TMPDIR_TEST/$1-b"
+        "$YIPD" metrics --control "$YIP_CTL_A" >"$TMPDIR_TEST/$1-a"
+    fi
+}
+snapshot before
 netem_cell_begin ab "$NS_A" "$VETH_A"
 netem_cell_begin ba "$NS_B" "$VETH_B"
 if ! timeout "$((duration+45))" ip netns exec "$NS_B" iperf3 "-$family" \
@@ -68,8 +77,9 @@ record_direction() {
 }
 record_direction ba "$NS_B" "$VETH_B"
 record_direction ab "$NS_A" "$VETH_A"
+snapshot after
 stats=$(python3 "$(dirname "${BASH_SOURCE[0]}")/tcp_metrics.py" "$cc" "$family" "$TUN_B_IP" "$TUN_A_IP" \
-    "$flows" "$duration" <"$TMPDIR_TEST/client.json") || exit 66
+    "$flows" "$duration" "$tool" "$TMPDIR_TEST" <"$TMPDIR_TEST/client.json") || exit 66
 printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' \
     "$tool" "$family" "$outer" "$cc" "$scenario" "$cap" "$flows" "$duration" "$delay" "$seed" "$stats"
 printf '\t%s' "${directions[@]}"

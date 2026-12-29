@@ -901,8 +901,10 @@ pub struct DataPlane {
     /// Counters the peer has already reported missing, so a repeated NACK is
     /// not counted as fresh loss. Bounded to `SENT_LOG_CAPACITY`.
     reported_missing: BTreeSet<u64>,
-    /// Bare losses reported but not yet counted against sent traffic.
+    /// Delayed bare losses awaiting a window of sent packets on this path.
     bare_lost: u32,
+    /// The current queue has a separate loss estimate and pending count.
+    queued_bare_lost: u32,
     /// Remaining retransmission budget, in `RETX_COST_PER_SYMBOL` units.
     retx_budget: u32,
     /// The part earned by ordinary traffic, including the full starting burst.
@@ -1373,6 +1375,7 @@ impl DataPlane {
             gap_feedback_interval_ms: MIN_GAP_FEEDBACK_INTERVAL_MS,
             reported_missing: BTreeSet::new(),
             bare_lost: 0,
+            queued_bare_lost: 0,
             retx_budget: RETX_BUDGET_START,
             retx_reserved: RETX_BUDGET_START,
             last_loss_seen_ms: None,
@@ -1469,6 +1472,8 @@ impl DataPlane {
                 self.transport.set_sliding_default(false);
                 self.retx.clear_sliding_default();
                 self.rtt.reset();
+                self.bare_lost = 0;
+                self.refresh_bulk_protection();
                 self.detector.set_retry_ms(NACK_RETRY_DEFAULT_MS);
                 self.detector.reset_reorder();
             }
@@ -1491,7 +1496,14 @@ impl DataPlane {
         self.retx.clear_sliding_default();
         match config.parity_floor_pct() {
             Some(pct) => self.transport.set_fec_repair_ratio(f32::from(pct) / 100.0),
-            None => self.transport.clear_fec_repair_floor(),
+            None => {
+                // Fresh controllers have no pending loss history. Restore
+                // the live path's backoff before another window can open.
+                self.transport.clear_fec_repair_floor();
+                self.bare_lost = 0;
+                self.queued_bare_lost = 0;
+                self.refresh_bulk_protection();
+            }
         }
         // `off` is a ceiling of zero (#560), not a floor loss can raise.
         if config.is_off() {
@@ -1623,6 +1635,8 @@ impl DataPlane {
         }
         self.detector.adopt_reorder_from(&old.detector);
         self.transport.adopt_controllers_from(&old.transport);
+        // The cloned controllers may describe a different path.
+        self.refresh_bulk_protection();
         // The loss runs carry over; copies owed under the old keys do not.
         self.copy_line.adopt_from(&mut old.copy_line);
         old.copy_out.clear();
@@ -2159,15 +2173,27 @@ impl DataPlane {
     /// flow may spend only its own share, even when a feedback report
     /// names its missing packets before Bulk. Ordinary ARQ can spend both.
     fn earn_retx(&mut self, symbols: u32, fast: u32) {
-        let ordinary = symbols.saturating_sub(fast);
-        self.retx_budget = self
+        let ordinary = symbols
+            .saturating_sub(fast)
+            .saturating_mul(RETX_EARN_PER_SYMBOL);
+        let funded = self
             .retx_budget
-            .saturating_add(symbols.saturating_mul(RETX_EARN_PER_SYMBOL))
+            .saturating_add(ordinary)
             .min(RETX_BUDGET_MAX);
-        self.retx_reserved = self
-            .retx_reserved
-            .saturating_add(ordinary.saturating_mul(RETX_EARN_PER_SYMBOL))
-            .min(self.retx_budget);
+        self.retx_reserved = self.retx_reserved.saturating_add(ordinary).min(funded);
+        let fresh = fast.min(symbols).saturating_mul(RETX_EARN_PER_SYMBOL);
+        let room = RETX_BUDGET_MAX - funded;
+        self.retx_budget = funded + fresh.min(room);
+
+        // A long queued period can fill the entire budget with ordinary
+        // credit. Once that history is gone, let otherwise discarded
+        // earnings replace at most one startup allowance of stale credit.
+        // Neither the total budget nor the byte limit increases.
+        const FLOOR: u32 = RETX_BUDGET_MAX - RETX_BUDGET_START;
+        let replaceable = self.retx_reserved.saturating_sub(FLOOR);
+        if !self.retx.has_arq_history() {
+            self.retx_reserved -= fresh.saturating_sub(room).min(replaceable);
+        }
     }
 
     /// An object went to the peer owing `copies` copies: schedule them on the
@@ -3777,11 +3803,16 @@ impl DataPlane {
                     );
                 }
 
-                // A window may name losses from earlier ones; carry what
-                // exceeds it rather than discard the evidence.
-                self.bare_lost = self.bare_lost.saturating_add(missing_bare);
-                let lost = self.bare_lost.min(sent_bare);
-                self.bare_lost -= lost;
+                // A late NACK can name more bare losses than this window sent.
+                // Charge the remainder only to windows of the same estimate.
+                let pending = if self.rtt.queue_standing() {
+                    &mut self.queued_bare_lost
+                } else {
+                    &mut self.bare_lost
+                };
+                *pending = pending.saturating_add(missing_bare);
+                let lost = (*pending).min(sent_bare);
+                *pending -= lost;
                 self.transport
                     .observe_unprotected(FlowClass::Bulk, lost, sent_bare);
 
@@ -4162,6 +4193,42 @@ impl DataPlane {
         Some(&self.tick_scratch)
     }
 
+    /// A lost last packet leaves no gap until a higher counter arrives.
+    /// Bring one report forward after a lossy Default burst, leaving room
+    /// for another attempt if that report is lost too. Any intervening
+    /// control advances the counter and disarms this early report.
+    fn tail_feedback_due(&self, now_ms: u64) -> bool {
+        // Use the session's existing jitter. The last packet must have
+        // qualified for a coded window, so clean links keep their cadence.
+        if !self.transport.default_sliding_source()
+            || self.retx_budget.saturating_sub(self.retx_reserved) < RETX_COST_PER_SYMBOL
+        {
+            return false;
+        }
+        let Some(last) = self
+            .session
+            .send_counter()
+            .checked_sub(self.session.stride())
+        else {
+            return false;
+        };
+        let Some(len) = self.sent_log.get_len(last) else {
+            return false;
+        };
+        // The report, detector grace and NACK precede the full RTT
+        // reserved for the retry itself. This spends no retry credit.
+        self.transport.can_slide_retry(len, now_ms)
+            && self.rtt.srtt_ms().is_some_and(|rtt| {
+                let needed = rtt.saturating_mul(2).saturating_add(BASE_REORDER_GRACE_MS);
+                self.retx.default_retry_in_window(
+                    last,
+                    now_ms,
+                    self.feedback_interval_ms / 3,
+                    needed,
+                )
+            })
+    }
+
     /// Periodic tick: emit a feedback `Control` packet if enough time has elapsed,
     /// and drive the periodic diagnostic logs.
     ///
@@ -4289,7 +4356,9 @@ impl DataPlane {
         // ── periodic feedback emission ─────────────────────────────────────────
         let since_feedback = now_ms.saturating_sub(self.last_feedback_ms);
         let quiet = !self.is_active(now_ms) && since_feedback < self.keepalive_gap();
-        if !self.keepalive_wanted && (since_feedback < self.feedback_interval_ms || quiet) {
+        let periodic_due =
+            since_feedback >= self.feedback_interval_ms || self.tail_feedback_due(now_ms);
+        if !self.keepalive_wanted && (!periodic_due || quiet) {
             // Check if PLPMTUD has an in-band probe to emit between feedback ticks
             let (probing, probe) = if self.symbol_pinned {
                 (None, None)
@@ -4912,12 +4981,20 @@ impl DataPlane {
         // its grace instead of NACKing packets that were only overtaken.
         self.detector
             .set_round_trip(self.rtt.min_ms(), self.rtt.srtt_ms());
+        self.refresh_bulk_protection();
+    }
+
+    fn refresh_bulk_protection(&mut self) {
         let long_path = self.rtt.min_ms().is_some_and(|m| m >= PROACTIVE_MIN_RTT_MS);
         self.transport
             .set_proactive(long_path && self.rtt.has_headroom());
         let too_long = self.too_long_to_repair();
         self.transport.set_too_long_to_repair(too_long);
-        self.transport.set_queue_standing(self.rtt.queue_standing());
+        let queued = self.rtt.queue_standing();
+        self.transport.set_queue_standing(queued);
+        if !queued {
+            self.queued_bare_lost = 0;
+        }
     }
 
     /// Construct and seal a `ControlFrame::Feedback` packet into `tick_scratch`.
@@ -5365,6 +5442,117 @@ mod tests {
         assert_eq!(same.rtt.min_ms(), Some(40));
         other.adopt_path_state(&mut old);
         assert_eq!(other.rtt.min_ms(), None);
+    }
+
+    fn establish_long_queued_path(a: &mut DataPlane) {
+        a.rtt.on_send(1, 0);
+        a.on_feedback_rtt(1, 200);
+        a.rtt.on_send(2, 201);
+        a.on_feedback_rtt(2, 461);
+        assert!(a.rtt.queue_standing());
+        assert!(a.too_long_to_repair());
+        // The newest sample detects the queue before the smoothed RTT
+        // turns off proactive copies.
+        assert!(a.transport.bulk_proactive());
+    }
+
+    fn assert_sliding_retry(a: &mut DataPlane, expected: bool) {
+        a.transport.set_fec_codec(FecCodec::Hybrid);
+        a.transport.set_sliding_default(true);
+        for _ in 0..64 {
+            a.transport.plan_encode_with_class(500, FlowClass::Default);
+        }
+        assert_eq!(a.transport.fast_sliding_default(), expected);
+        assert_eq!(a.transport.can_slide_retry(500, 1), expected);
+    }
+
+    #[test]
+    fn hybrid_queue_state_follows_the_path_across_rekey_and_roam() {
+        let (mut old, mut same) = dataplane_pair(TunnelMode::L3Tun, false);
+        let (mut other, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        establish_long_queued_path(&mut old);
+        same.peer_addr = old.peer_addr;
+        other.peer_addr = "198.51.100.9:9".parse().unwrap();
+        same.adopt_path_state(&mut old);
+        assert_sliding_retry(&mut same, false);
+        other.adopt_path_state(&mut old);
+        same.set_peer_addr(other.peer_addr);
+        for dp in [&mut same, &mut other] {
+            assert_sliding_retry(dp, true);
+            assert!(!dp.transport.bulk_proactive());
+            // Heavy loss alone cannot force copies on an unmeasured path.
+            dp.transport
+                .observe_unprotected(FlowClass::Bulk, 100, 1_000);
+            assert!(dp.transport.bulk_raw_loss() > 0.05);
+            assert!(!dp.transport.bulk_proactive());
+        }
+    }
+
+    #[test]
+    fn hybrid_queue_state_survives_an_adaptive_controller_reset() {
+        let (mut a, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        establish_long_queued_path(&mut a);
+        a.bare_lost = 3;
+        a.queued_bare_lost = 5;
+        a.apply_fec_config(&yip_proto::control::FecConfig::default());
+        assert_eq!((a.bare_lost, a.queued_bare_lost), (0, 0));
+        assert!(a.transport.bulk_proactive());
+        assert_sliding_retry(&mut a, false);
+
+        a.rtt.on_send(3, 462);
+        a.on_feedback_rtt(3, 662);
+        assert!(!a.rtt.queue_standing());
+        assert_sliding_retry(&mut a, true);
+    }
+
+    #[test]
+    fn delayed_queue_losses_do_not_restart_copies_after_drain() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.transport.observe_unprotected(FlowClass::Bulk, 0, 10_000);
+        for c in 1..=100 {
+            a.sent_log.insert(c, FlowClass::Bulk, 1000);
+            a.sent_log.mark_bare(c);
+        }
+        a.rtt.on_send(34, 0);
+        feed_report(&mut a, &mut b, 34, vec![], 100);
+        let clean = a.transport.bulk_raw_loss();
+        assert!(!a.transport.bulk_proactive());
+
+        // Only one new bare packet. The gaps are from the previous window.
+        a.rtt.on_send(35, 101);
+        feed_report(&mut a, &mut b, 35, (2..33).collect(), 231);
+        assert!(a.rtt.queue_standing());
+        assert_eq!(a.queued_bare_lost, 30);
+
+        a.rtt.on_send(100, 232);
+        feed_report(&mut a, &mut b, 100, vec![], 332);
+        assert!(!a.rtt.queue_standing());
+        assert_eq!(a.queued_bare_lost, 0);
+        assert!(a.transport.bulk_raw_loss() <= clean);
+        assert!(!a.transport.bulk_proactive());
+    }
+
+    #[test]
+    fn delayed_path_losses_wait_for_an_unqueued_window() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        for c in 1..=100 {
+            a.sent_log.insert(c, FlowClass::Bulk, 1000);
+            a.sent_log.mark_bare(c);
+        }
+        a.rtt.on_send(34, 0);
+        feed_report(&mut a, &mut b, 34, vec![], 100);
+        let clean = a.transport.bulk_raw_loss();
+        feed_report(&mut a, &mut b, 34, (2..18).collect(), 101);
+
+        a.rtt.on_send(66, 102);
+        feed_report(&mut a, &mut b, 66, vec![], 232);
+        assert!(a.rtt.queue_standing());
+        assert_eq!(a.transport.bulk_raw_loss(), clean);
+
+        a.rtt.on_send(100, 233);
+        feed_report(&mut a, &mut b, 100, vec![], 333);
+        assert!(!a.rtt.queue_standing());
+        assert!(a.transport.bulk_raw_loss() > clean);
     }
 
     /// #522: the controller learns from the round trips whether a queue stands,
