@@ -1,0 +1,7 @@
+trial	tool	loss	target_mbps	offered_mbps	goodput_mbps	wire_mbps	sent	missing	duplicates	corrupt	residual_pct	measured_pct	problems	rlc_rlnc_sent	rx_bytes	cpu_pct	ping_rx	ping_ms	flows	seed	seconds	delay_ms	ping_tx	reverse_pct	reverse_packets	reverse_problems	receiver_udp_rx_err	receiver_udp_tx_err	receiver_link_drop	sender_udp_rx_err	sender_udp_tx_err	sender_link_drop	first_one_pct_missing	last_one_pct_missing
+pair10a-base	yip	10	200	199.92	184.34	274.39	62500	4772	0	0	7.63520	10.071	-	10779,2896	14680064	162.93	284	10.878	2	57011	3	5	287	9.767	1628	-	0	0	0	0	0	0	11	42
+pair10a-candidate	yip	10	200	199.85	199.44	277.12	62500	22	0	0	0.03520	10.072	-	14147,1843	14680064	162.88	284	10.993	2	57011	3	5	286	8.739	1007	-	0	0	0	0	0	0	22	0
+pair10b-candidate	yip	10	200	199.84	199.36	277.26	62500	45	0	0	0.07200	9.974	-	14094,1850	14680064	154.54	281	11.246	2	57012	3	5	283	11.008	972	-	0	0	0	0	0	0	45	0
+pair10b-base	yip	10	200	199.88	184.23	272.96	62500	4796	0	0	7.67360	9.983	-	11489,1895	14680064	146.92	286	10.745	2	57012	3	5	290	11.159	1640	-	0	0	0	0	0	0	44	52
+pair10c-base	yip	10	200	199.82	183.95	272.88	62500	4865	0	0	7.78400	10.195	-	11051,2049	14680064	170.84	288	10.715	2	57013	3	5	291	9.784	1666	-	0	0	0	0	0	0	60	39
+pair10c-candidate	yip	10	200	199.41	198.91	278.75	62500	31	0	0	0.04960	10.198	-	14649,1999	14680064	157.53	279	11.436	2	57013	3	5	282	9.627	1018	-	0	0	0	0	0	0	31	0
