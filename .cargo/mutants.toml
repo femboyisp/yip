@@ -664,6 +664,10 @@ exclude_re = [
     #     - `schedule` `self.next_id += 1` -> `*=`: every copy gets the same id,
     #       and taking due copies off the line spins until the 120 s timeout.
     "bin/yipd/src/copy_line\\.rs:.*replace \\+= with \\*= in CopyLine::schedule",
+    # 78. Kani bounded-model-checking harnesses (#611): compiled only under
+    #     `#[cfg(kani)]`, never under `cargo test`, so every mutant in them is
+    #     dead code to cargo-mutants; verified by `.github/workflows/kani.yml`.
+    "in kani_proofs::",
 ]
 
 skip_calls = ["reserve"]
