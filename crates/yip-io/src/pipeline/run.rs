@@ -93,6 +93,10 @@ impl Threads {
         for w in &self.wakers {
             w.wake();
         }
+        // A reader waiting for a free slot may be parked off its fd.
+        for h in &self.handles {
+            h.thread().unpark();
+        }
         let mut first = Ok(());
         for h in self.handles.drain(..) {
             let r = h
@@ -284,6 +288,7 @@ struct Ordered {
     in_cur: Option<(Box<Batch>, usize)>,
     // outbound
     tun_free: Tx,
+    tun_reader: std::thread::Thread,
     tun_in: Rx,
     out_order: InOrder,
     out_seq: u64,
@@ -313,6 +318,7 @@ impl Ordered {
     /// keep a reserve, give the rest to the TUN reader.
     fn take_written<D: Dispatch>(&mut self, d: &mut D) -> io::Result<bool> {
         let mut any = false;
+        let mut returned = false;
         while let Some(mut b) = self.udp_written.pop() {
             any = true;
             while let Some(bytes) = b.take_spare() {
@@ -329,7 +335,13 @@ impl Ordered {
                 self.out_stash.push(b);
             } else {
                 put(&self.tun_free, b, "TUN reader free ring full")?;
+                returned = true;
             }
+        }
+        // Publish the slots before waking. One notification covers the
+        // entire group, even if the reader has not parked yet.
+        if returned {
+            self.tun_reader.unpark();
         }
         if any {
             d.recycle(&mut self.pool);
@@ -657,14 +669,16 @@ pub fn run_pipeline<D: Dispatch>(
         put(&tun_free, Batch::new(), "TUN reader free ring full")?;
     }
     let (tun_in_tx, tun_in) = ring();
-    threads.handles.push(spawn_tun_reader(
+    let reader = spawn_tun_reader(
         tun_fd,
         vnet_hdr,
         tun_free_rx,
         tun_in_tx,
         wake.clone(),
         stop.clone(),
-    ));
+    );
+    let tun_reader = reader.thread().clone();
+    threads.handles.push(reader);
 
     let (udp_writer, udp_writer_rx) = ring();
     let (udp_written_tx, udp_written) = ring();
@@ -735,6 +749,7 @@ pub fn run_pipeline<D: Dispatch>(
         in_seq: 0,
         in_cur: None,
         tun_free,
+        tun_reader,
         tun_in,
         out_order: InOrder::new(),
         out_seq: 0,
@@ -971,46 +986,103 @@ mod tests {
         }
     }
 
-    /// No scheduler or clocks are needed. Keep the TUN reader full, a
-    /// finished outbound slot waiting for release, and a worker result
-    /// carrying inbound feedback. Simulate the worker between passes.
-    #[test]
-    fn a_tun_backlog_yields_to_worker_results_and_feedback() {
-        let (reader, tun_in) = ring();
-        let (to_worker, plans) = ring();
-        let (results, outbound_back) = ring();
-        let (incoming, inbound_back) = ring();
-        let (udp_writer, writes) = ring();
+    fn test_stage() -> Ordered {
         let wake = Waker::new().unwrap();
-        let mut stage = Ordered {
+        Ordered {
             wake: wake.clone(),
             stop: Stop::new(),
             work: Arc::new(PassThrough),
-            workers: vec![WorkerEnds {
-                inbound_to: ring().0,
-                inbound_back,
-                outbound_to: to_worker,
-                outbound_back,
-                wake: wake.clone(),
-            }],
+            workers: Vec::new(),
             udp_free: ring().0,
             udp_in: ring().1,
             in_order: InOrder::new(),
             in_seq: 1,
             in_cur: None,
             tun_free: ring().0,
-            tun_in,
+            tun_reader: std::thread::current(),
+            tun_in: ring().1,
             out_order: InOrder::new(),
             out_seq: 1,
             out_stash: Vec::new(),
-            udp_writer,
+            udp_writer: ring().0,
             udp_writer_wake: wake.clone(),
             udp_written: ring().1,
             fb: Vec::new(),
             pool: Vec::new(),
             tun: TunOut::new(1, ring().0, wake, ring().1),
             tun_drained: Vec::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn returning_tun_slots_wakes_the_reader_even_before_it_parks() {
+        let mut stage = test_stage();
+        let (written, done) = ring();
+        stage.udp_written = done;
+        let (free, slots) = ring();
+        stage.tun_free = free;
+        let mut d = Echo::new(UNSPECIFIED);
+
+        // The first two completions replenish only the feedback reserve.
+        for _ in 0..OUT_RESERVE {
+            written.push(Batch::new()).unwrap();
+        }
+        assert!(stage.take_written(&mut d).unwrap());
+        assert!(slots.is_empty());
+
+        // Use a fresh thread with no previous wake token. Make the gap
+        // between checking the ring and parking cover the whole return.
+        let returned = Arc::new(AtomicBool::new(false));
+        let flag = returned.clone();
+        let (ready, started) = std::sync::mpsc::channel();
+        let (received, result) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            assert!(slots.is_empty());
+            ready.send(()).unwrap();
+            while !flag.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            std::thread::park_timeout(Duration::from_secs(10));
+            received.send(()).unwrap();
+            for seq in 0..2 {
+                assert_eq!(slots.pop().unwrap().seq, seq);
+            }
+            assert!(slots.is_empty());
+        });
+        stage.tun_reader = reader.thread().clone();
+        started.recv_timeout(Duration::from_secs(3)).unwrap();
+        for seq in 0..2 {
+            let mut b = Batch::new();
+            b.seq = seq;
+            written.push(b).unwrap();
+        }
+        let taken = stage.take_written(&mut d);
+        returned.store(true, Ordering::Release);
+        assert!(taken.unwrap());
+        result.recv_timeout(Duration::from_secs(3)).unwrap();
+        reader.join().unwrap();
+    }
+
+    /// No scheduler or clocks are needed. Keep the TUN reader full, a
+    /// finished outbound slot waiting for release, and a worker result
+    /// carrying inbound feedback. Simulate the worker between passes.
+    #[test]
+    fn a_tun_backlog_yields_to_worker_results_and_feedback() {
+        let mut stage = test_stage();
+        let (reader, tun_in) = ring();
+        let (to_worker, plans) = ring();
+        let (results, outbound_back) = ring();
+        let (incoming, inbound_back) = ring();
+        let (udp_writer, writes) = ring();
+        stage.tun_in = tun_in;
+        stage.udp_writer = udp_writer;
+        stage.workers.push(WorkerEnds {
+            inbound_to: ring().0,
+            inbound_back,
+            outbound_to: to_worker,
+            outbound_back,
+            wake: stage.wake.clone(),
+        });
 
         let backlog = SLOTS_PER_DIRECTION - OUT_RESERVE - 1;
         for index in 0..backlog {
@@ -2125,6 +2197,28 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_wakes_a_reader_waiting_for_a_slot() {
+        let stop = Stop::new();
+        let waiting = stop.clone();
+        let reader = std::thread::spawn(move || {
+            // Model the window after observing an empty ring and reading
+            // the old stop flag. Use a long timeout to detect a lost wake.
+            let start = Instant::now();
+            std::thread::park_timeout(Duration::from_secs(10));
+            assert!(start.elapsed() < Duration::from_secs(5));
+            assert!(waiting.stopped());
+            Ok(())
+        });
+        let mut threads = Threads {
+            handles: vec![reader],
+            wakers: Vec::new(),
+            stop,
+        };
+        threads.finish().unwrap();
+        assert!(threads.handles.is_empty());
+    }
+
+    #[test]
     fn stop_returns_promptly() {
         let rig = Rig::new();
         let echo = Echo::new(rig.peer.local_addr().unwrap());
@@ -2291,6 +2385,7 @@ mod tests {
             in_seq: 0,
             tun_in: tun_in_rx,
             tun_free: tun_free_tx,
+            tun_reader: std::thread::current(),
             out_order: InOrder::new(),
             out_seq: 0,
             udp_writer: udp_out_tx,

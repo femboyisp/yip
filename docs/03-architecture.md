@@ -539,6 +539,11 @@ pass. The stage can start that pass immediately. Completed batches still leave i
 sequence order, and feedback follows the data already assigned to workers. The
 limit counts batches, so it does not guarantee a time bound on a loaded host.
 
+After the UDP writer finishes a group of outbound batches, the ordered stage
+replenishes the two slots reserved for feedback and returns the rest to the
+TUN reader. It wakes the reader once per group of returned slots. If the
+reader has already used every slot, it can resume as soon as one comes back.
+
 The peer manager runs the reorder timers during its periodic tick. The first
 drain after each tick checks every established peer for packets the timers
 released. Further drain calls skip that scan until another tick runs. Drivers

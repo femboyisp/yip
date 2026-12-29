@@ -6,6 +6,57 @@ slots and retransmission rules are unchanged. This sets a bound on the
 number of packets ahead of the next check. A busy machine can still take
 arbitrarily long to process a batch.
 
+## Waking a TUN reader that ran out of slots
+
+The ordered stage returns completed slots after reserving two for feedback.
+It now calls `unpark` once if it returned any slots in that pass. The reader
+still spins briefly before parking for up to 500 µs. A notification that
+arrives just before it parks also lets it resume.
+
+This [local scheduling probe](slot-return.tsv) used a real pipeline TUN
+reader on a nonblocking Unix datagram pair, with one slot and VNET headers
+off. Each iteration queued one 1,200-byte datagram, slept for 50 µs and then
+timed the interval from pushing the free slot until the driver observed
+the output batch. It checked every sequence number and payload. Both arms
+used the same executable and the same `park_timeout` fallback. Only the
+notification differed. The production ring is much larger, and the probe
+does not exercise encryption, UDP or a physical link. These times cannot
+tell us how often a real tunnel exhausts the ring or how many drops it avoids.
+
+Each process ran 600 iterations, alternating in groups of four (off, on,
+on, off). Discarding the first 40 left 280 samples per arm per trial.
+The table reports microseconds using the zero-based sorted sample index
+`floor((n - 1) * percentile / 100)`. All 3,000 packets arrived intact and
+in order. Times include scheduling delays on a shared host running builds.
+
+| Trial | No wake p50 | Wake p50 | No wake p95 | Wake p95 |
+|---:|---:|---:|---:|---:|
+| 1 | 469.79 | 23.84 | 788.07 | 29.26 |
+| 2 | 469.75 | 20.00 | 518.61 | 30.04 |
+| 3 | 468.69 | 24.78 | 624.37 | 98.09 |
+| 4 | 468.49 | 24.77 | 578.85 | 57.54 |
+| 5 | 469.27 | 24.74 | 576.07 | 33.53 |
+
+Measured on Linux 6.18.66_1, AMD Ryzen 5 7640U (12 logical CPUs), Rust
+1.100.1, x86_64, no CPU pinning, on 2307627 plus this wakeup change.
+The timing loop ran as a standalone Cargo release binary linking this
+checkout's `yip-io`. Its SHA-256 was
+`0ac619c8215dccb7e89ef2e48e9ce70b699983135c369b2c7b5ed3e3c1f5084b`.
+It resolved libc 0.2.192, rustc-hash 2.1.5, crossbeam-utils 0.8.23,
+socket2 0.5.10, io-uring 0.7.17, bitflags 2.13.2 and cfg-if 1.0.5.
+The same loop is now a manual test. Run it from this checkout using the
+workspace lockfile, which pins libc 0.2.191 and rustc-hash 2.1.3.
+The TSV adds a trial number before each sample's three output columns.
+
+```sh
+for trial in 1 2 3 4 5; do
+    cargo test --locked --release -p yip-io --lib tun_slot_return_latency \
+        -- --ignored --nocapture > "slot-return-$trial.log" || exit 1
+done
+```
+
+The end-to-end UDP measurements below predate this notification.
+
 ## Repeated empty drains
 
 The ordered stage asks for packets held past a reorder deadline on every

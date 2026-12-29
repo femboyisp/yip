@@ -54,14 +54,14 @@ impl Stop {
 
 /// `poll` timeout while a reader's fd has nothing to read.
 const IDLE_POLL_MS: libc::c_int = 10;
-/// Busy spins before a waiting thread starts sleeping.
+/// Busy spins before a waiting thread starts parking.
 const SPINS: u32 = 64;
-/// Sleep per wait step once spinning is over (bounded, so `stop` is seen fast).
+/// Maximum wait per step once spinning is over.
 const SNOOZE: Duration = Duration::from_micros(500);
 /// Source address stamped on packets read from the TUN device.
 const TUN_SRC: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
 
-/// Spin briefly, then sleep in short bounded steps.
+/// Spin briefly, then park in short bounded steps.
 struct Backoff(u32);
 
 impl Backoff {
@@ -74,7 +74,10 @@ impl Backoff {
             self.0 += 1;
             std::hint::spin_loop();
         } else {
-            std::thread::sleep(SNOOZE);
+            // A slot returned between the failed pop and this call leaves
+            // an unpark token. The timeout also serves standalone readers
+            // and rings whose producers do not send notifications.
+            std::thread::park_timeout(SNOOZE);
         }
     }
 }
@@ -274,6 +277,8 @@ impl TunFill<'_> {
 
 /// TUN reader: reads, `split_gro`s and ACK-compresses exactly as
 /// [`crate::poll::drain_tun`] does, filling slots in arrival order.
+/// Unpark the returned handle's thread after replenishing `free` to
+/// resume a stalled reader without waiting for the backoff timeout.
 pub fn spawn_tun_reader(
     tun_fd: RawFd,
     vnet_hdr: bool,
@@ -877,6 +882,73 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "manual timing of slot returns under forced backpressure (#491)"]
+    fn tun_slot_return_latency() {
+        use std::os::unix::net::UnixDatagram;
+
+        let (writer, tun) = UnixDatagram::pair().unwrap();
+        tun.set_nonblocking(true).unwrap();
+        writer.set_nonblocking(true).unwrap();
+        let (replenish, free) = ring();
+        let (out, got) = ring();
+        let wake = Waker::new().unwrap();
+        let stop = Stop::new();
+        let handle = spawn_tun_reader(
+            tun.as_raw_fd(),
+            false,
+            free,
+            out,
+            wake.clone(),
+            stop.clone(),
+        );
+        let mut slot = Batch::new();
+        let mut samples = [Vec::new(), Vec::new()];
+
+        // ABBA order. Withhold the only slot until after the packet arrives.
+        for i in 0..600_u64 {
+            let notify = matches!(i % 4, 1 | 2);
+            let mut payload = [0u8; 1200];
+            payload[..8].copy_from_slice(&i.to_be_bytes());
+            assert_eq!(writer.send(&payload).unwrap(), payload.len());
+            std::thread::sleep(Duration::from_micros(50));
+            let start = Instant::now();
+            replenish.push(slot).unwrap();
+            if notify {
+                handle.thread().unpark();
+            }
+            slot = loop {
+                if let Some(slot) = got.pop() {
+                    break slot;
+                }
+                wake.wait(10, || !got.is_empty()).unwrap();
+                assert!(start.elapsed() < Duration::from_secs(3));
+            };
+            let elapsed = start.elapsed().as_nanos();
+            assert_eq!(slot.packet(0), payload);
+            assert_eq!(slot.count, 1);
+            assert_eq!(slot.seq, i);
+            if i >= 40 {
+                samples[usize::from(notify)].push(elapsed);
+            }
+            println!("{i}\t{notify}\t{elapsed}");
+        }
+        stop.stop();
+        handle.thread().unpark();
+        handle.join().unwrap().unwrap();
+        for (id, s) in samples.iter_mut().enumerate() {
+            s.sort_unstable();
+            let p = |n: usize| s[(s.len() - 1) * n / 100];
+            eprintln!(
+                "wake {id} n={} median_ns={} p95_ns={} p99_ns={}",
+                s.len(),
+                p(50),
+                p(95),
+                p(99)
+            );
+        }
+    }
+
+    #[test]
     fn tun_reader_continues_a_split_super_packet_into_the_next_batch() {
         const SEG: usize = 100;
         const SEGS: usize = 100;
@@ -898,7 +970,9 @@ mod tests {
         frame.extend_from_slice(&ipv4_tcp(1000, &payload));
 
         let (rd, wr) = pipe();
-        let (free_tx, free_rx) = free_ring(4);
+        // Only one slot. Continuing the split requires a slot return
+        // while the reader still holds the rest of the super-packet.
+        let (free_tx, free_rx) = free_ring(1);
         let (out_tx, out_rx) = ring();
         let wake = Waker::new().unwrap();
         let stop = Stop::new();
@@ -908,8 +982,23 @@ mod tests {
         let n = unsafe { libc::write(wr, frame.as_ptr().cast(), frame.len()) };
         assert_eq!(usize::try_from(n).unwrap(), frame.len());
 
-        let got = collect(&out_rx, &free_tx, &wake, SEGS, Duration::from_secs(10));
+        let mut got = collect(
+            &out_rx,
+            &free_tx,
+            &wake,
+            BATCH_PACKETS,
+            Duration::from_secs(5),
+        );
+        h.thread().unpark();
+        got.extend(collect(
+            &out_rx,
+            &free_tx,
+            &wake,
+            SEGS - BATCH_PACKETS,
+            Duration::from_secs(5),
+        ));
         stop.stop();
+        h.thread().unpark();
         join_within(h, Duration::from_secs(1)).unwrap();
         close(rd);
         close(wr);
