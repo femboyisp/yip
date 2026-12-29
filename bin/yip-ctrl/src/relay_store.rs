@@ -2915,6 +2915,12 @@ mod tests {
             delta.upserts[0].obf_psks_hex,
             vec![psk2.clone(), psk1.clone()]
         );
+        // Delta page budget accounts for non-empty obf_psks_json: a budget
+        // big enough for network_id + chain_json alone falls back to snapshot.
+        let chain_len = delta.upserts[0].chain_hex[0].len() + 4;
+        let tight_delta =
+            op_relay_manifest_page(&c, "r1", snap1.rev, None, 32 + chain_len).unwrap();
+        assert!(tight_delta.full_snapshot);
 
         // Clearing obf_psks_hex also works as a PSK-only update.
         let req3 = roots(&id, rs1);

@@ -670,13 +670,22 @@ mod tests {
         }
 
         let mut rd = RootsDir::new(&dir);
-        let (d, _) = scan_commit(&mut rd);
+        let (d, st) = scan_commit(&mut rd);
+        assert_eq!(st.files, 2);
+        assert_eq!(st.parsed, 2);
         assert_eq!(
             d.obf_upsert,
             vec![([0xaa; 16], vec![yip_obf::derive_key(&[0x11; 32])])]
         );
         assert!(d.obf_remove.is_empty());
         assert!(d.errors.is_empty());
+
+        // Unchanged directory fast path reports both .roots and .obf-psk files.
+        let (d_same, st_same) = scan_commit(&mut rd);
+        assert!(st_same.dir_unchanged);
+        assert_eq!(st_same.files, 2);
+        assert_eq!(st_same.parsed, 0);
+        assert!(d_same.upsert.is_empty() && d_same.obf_upsert.is_empty());
 
         // Rotate to primary=k2, grace=k1 via atomic rename.
         let tmp = dir.join(format!(".{A}.obf-psk.tmp"));

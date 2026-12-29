@@ -2938,11 +2938,39 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(&psk_path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
+            // Re-writing identical content at 0600 is a no-op; broad mode or
+            // changed content forces a rewrite back to 0600.
+            let body = format!("{psk1}\n{psk2}\n");
+            let name = format!("{}{OBF_PSK_SUFFIX}", hex16(&net));
+            assert!(!write_private_atomic(&dir, &name, &body).unwrap());
+            fs::set_permissions(&psk_path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(write_private_atomic(&dir, &name, &body).unwrap());
+            assert_eq!(
+                fs::metadata(&psk_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
         }
 
-        // Clearing obf_psks_hex removes the .obf-psk file.
-        let m2 = RelayManifest {
+        // Duplicate removal in removals list records obf_removed once, and
+        // full snapshot cleans up orphan .obf-psk files.
+        let orphan_net = [0xee; 16];
+        let orphan_psk = dir.join(format!("{}{OBF_PSK_SUFFIX}", hex16(&orphan_net)));
+        fs::write(&orphan_psk, format!("{psk1}\n")).unwrap();
+        let m_dup = RelayManifest {
             rev: 2,
+            upserts: vec![],
+            removals: vec![hex16(&net), hex16(&net)],
+            ..m1.clone()
+        };
+        let applied_dup = apply_manifest(&dir, &m_dup).unwrap();
+        assert_eq!(applied_dup.obf_removed, vec![net, orphan_net]);
+        assert!(!psk_path.exists());
+        assert!(!orphan_psk.exists());
+
+        // Re-apply with keys, then clear obf_psks_hex to remove .obf-psk.
+        let _ = apply_manifest(&dir, &m1).unwrap();
+        let m2 = RelayManifest {
+            rev: 3,
             upserts: vec![entry(&net, &[rs])],
             ..m1
         };

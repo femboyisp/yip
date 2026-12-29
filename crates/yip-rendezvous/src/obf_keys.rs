@@ -583,7 +583,7 @@ impl ObfKeyRing {
         let b = hash.as_bytes();
         let idx = (u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as usize)
             % UNKNOWN_RATE_SLOTS;
-        let tag = u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]) | 1;
+        let tag = u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]).max(1);
         if self.rate_slots[idx].tag != tag {
             if !self.allow_global_unknown_scan(now_ms) {
                 return false;
@@ -793,16 +793,141 @@ mod tests {
                 .deobfuscate_udp(junk_src, None, b"not-a-valid-packet-at-all", 100)
                 .is_none());
         }
-        // Even a valid packet from junk_src is throttled at t=100 until refill.
-        assert!(ring.deobfuscate_udp(junk_src, None, &env, 100).is_none());
-        // After UNKNOWN_SCAN_REFILL_MS, junk_src gets a token again and decodes.
+        // Even a valid packet from junk_src must not run a trial scan at t=100
+        // (or right before refill at UNKNOWN_SCAN_REFILL_MS - 1).
         assert!(ring
-            .deobfuscate_udp(junk_src, None, &env, 100 + UNKNOWN_SCAN_REFILL_MS)
-            .is_some());
+            .deobfuscate_udp(junk_src, None, &env, 100)
+            .and_then(|d| d.used_key)
+            .is_none());
+        assert!(ring
+            .deobfuscate_udp(junk_src, None, &env, 100 + UNKNOWN_SCAN_REFILL_MS - 1)
+            .and_then(|d| d.used_key)
+            .is_none());
+        // After UNKNOWN_SCAN_REFILL_MS, junk_src gets a token again and decodes.
+        assert_eq!(
+            ring.deobfuscate_udp(junk_src, None, &env, 100 + UNKNOWN_SCAN_REFILL_MS)
+                .and_then(|d| d.used_key),
+            Some(k_a)
+        );
         // Known source never touches the unknown-source limiter.
         for _ in 0..20 {
             assert!(ring.deobfuscate_udp(known, None, &env, 100).is_some());
         }
+    }
+
+    #[test]
+    fn ring_accessors_cache_eviction_sweep_and_tls_global_rate_limit() {
+        let psk_g = [0x01; 32];
+        let psk_a1 = [0x11; 32];
+        let psk_a2 = [0x12; 32];
+        let psk_b = [0x22; 32];
+        let k_g = yip_obf::derive_key(&psk_g);
+        let k_a1 = yip_obf::derive_key(&psk_a1);
+        let k_a2 = yip_obf::derive_key(&psk_a2);
+        let k_b = yip_obf::derive_key(&psk_b);
+
+        // Empty ring accessors.
+        let mut ring = ObfKeyRing::new(None);
+        assert!(!ring.is_active());
+        assert_eq!(ring.global_key(), None);
+        assert_eq!(ring.network_count(), 0);
+        assert_eq!(ring.network_keys(&NET_A), None);
+
+        // Global-only ring accessors & outbound_key_for(_, None).
+        let mut global_ring = ObfKeyRing::new(Some(k_g));
+        assert!(global_ring.is_active());
+        assert_eq!(global_ring.global_key(), Some(k_g));
+        let src_g: SocketAddr = "198.51.100.5:5000".parse().unwrap();
+        global_ring.remember_src(src_g, k_a1, None, 100);
+        // Wrong cached key for None network must fall back to global key.
+        assert_eq!(global_ring.outbound_key_for(src_g, None), Some(k_g));
+        global_ring.remember_src(src_g, k_g, None, 100);
+        assert_eq!(global_ring.outbound_key_for(src_g, None), Some(k_g));
+        // TLS global-only fast path.
+        let tls_env_g = obf_msg(&psk_g, &crate::Message::RegChallengeReq);
+        assert_eq!(
+            global_ring
+                .deobfuscate_tls_frame(&tls_env_g, 100)
+                .map(|(_, k, _)| k),
+            Some(k_g)
+        );
+
+        // Multi-network ring: set/rotate/remove preserves other networks' src_cache.
+        ring.set_network_keys(NET_A, vec![k_a1]);
+        ring.set_network_keys(NET_B, vec![k_b]);
+        assert!(ring.is_active());
+        assert_eq!(ring.network_count(), 2);
+        assert_eq!(ring.network_keys(&NET_A), Some(&[k_a1][..]));
+        let src_a: SocketAddr = "198.51.100.11:5000".parse().unwrap();
+        let src_b: SocketAddr = "198.51.100.12:5000".parse().unwrap();
+        ring.remember_src(src_a, k_a1, Some(NET_A), 1_000);
+        ring.remember_src(src_b, k_b, Some(NET_B), 1_000);
+
+        // Rotating NET_A to [k_a2] evicts src_a but keeps src_b cached.
+        ring.set_network_keys(NET_A, vec![k_a2]);
+        assert!(!ring.src_cache.contains_key(&src_a));
+        assert!(ring.src_cache.contains_key(&src_b));
+
+        // Removing NET_A keeps NET_B and src_b intact, and clears NET_A.
+        ring.remember_src(src_a, k_a2, Some(NET_A), 1_000);
+        ring.remove_network_keys(&NET_A);
+        assert_eq!(ring.network_count(), 1);
+        assert_eq!(ring.network_keys(&NET_A), None);
+        assert!(!ring.src_cache.contains_key(&src_a));
+        assert!(ring.src_cache.contains_key(&src_b));
+
+        // sweep() keeps entries at exact SRC_CACHE_TTL_MS and evicts at +1 ms.
+        ring.sweep(1_000 + SRC_CACHE_TTL_MS);
+        assert!(ring.src_cache.contains_key(&src_b));
+        ring.sweep(1_000 + SRC_CACHE_TTL_MS + 1);
+        assert!(!ring.src_cache.contains_key(&src_b));
+
+        // TLS multi-network trial scan + global unknown-scan burst & refill.
+        let tls_env_b = obf_msg(&psk_b, &crate::Message::RegChallengeReq);
+        for _ in 0..GLOBAL_UNKNOWN_SCAN_BURST {
+            assert_eq!(
+                ring.deobfuscate_tls_frame(&tls_env_b, 100)
+                    .map(|(_, k, n)| (k, n)),
+                Some((k_b, Some(NET_B)))
+            );
+        }
+        // Exhausted at t=100 and right before refill.
+        assert!(ring.deobfuscate_tls_frame(&tls_env_b, 100).is_none());
+        assert!(ring
+            .deobfuscate_tls_frame(&tls_env_b, 100 + GLOBAL_UNKNOWN_SCAN_REFILL_MS - 1)
+            .is_none());
+        // Refills at GLOBAL_UNKNOWN_SCAN_REFILL_MS.
+        assert!(ring
+            .deobfuscate_tls_frame(&tls_env_b, 100 + GLOBAL_UNKNOWN_SCAN_REFILL_MS)
+            .is_some());
+    }
+
+    #[test]
+    fn record_src_respects_max_src_cache_and_sweeps_expired_entries() {
+        let k = yip_obf::derive_key(&[0x33; 32]);
+        let mut ring = ObfKeyRing::new(None);
+        for i in 0..MAX_SRC_CACHE {
+            let a = (i >> 16) as u8;
+            let b = ((i >> 8) & 0xff) as u8;
+            let c = (i & 0xff) as u8;
+            let addr = SocketAddr::from(([10, a, b, c], 5000));
+            ring.remember_src(addr, k, Some(NET_A), 10);
+        }
+        assert_eq!(ring.src_cache.len(), MAX_SRC_CACHE);
+
+        // Updating an existing key still succeeds at capacity.
+        let existing = SocketAddr::from(([10, 0, 0, 0], 5000));
+        ring.remember_src(existing, k, Some(NET_A), 20);
+        assert_eq!(ring.src_cache.get(&existing).unwrap().last_ms, 20);
+
+        // Inserting a brand-new key while all entries are fresh is refused.
+        let extra = SocketAddr::from(([198, 51, 100, 1], 5000));
+        ring.remember_src(extra, k, Some(NET_A), 20);
+        assert!(!ring.src_cache.contains_key(&extra));
+
+        // Once old entries expire, record_src sweeps and admits the new entry.
+        ring.remember_src(extra, k, Some(NET_A), 20 + SRC_CACHE_TTL_MS + 1);
+        assert!(ring.src_cache.contains_key(&extra));
     }
 
     #[cfg(unix)]
@@ -825,6 +950,20 @@ mod tests {
 
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(read_obf_psk_file(&p).is_ok());
+
+        // Exact 512-byte file is accepted; 513-byte file is rejected.
+        let key_line = format!("{}\n", "aa".repeat(32));
+        let pad_512 = format!("#{}\n{key_line}", "x".repeat(512 - key_line.len() - 2));
+        assert_eq!(pad_512.len(), 512);
+        std::fs::write(&p, &pad_512).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(read_obf_psk_file(&p).is_ok());
+
+        let pad_513 = format!("{pad_512}\n");
+        assert_eq!(pad_513.len(), 513);
+        std::fs::write(&p, &pad_513).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(read_obf_psk_file(&p).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
