@@ -21,8 +21,10 @@ use crate::ctrl_client::decode_hex;
 pub enum Refusal {
     /// No signature, from a node that pinned a key.
     Unsigned,
-    /// No key pinned to verify with, and `control_require_signed_map=true`.
+    /// No key pinned for required verification or controller grants.
     NoPin,
+    /// A full replacement of a managed snapshot omitted its grants.
+    MissingIngress,
     /// A signature that is malformed or does not verify under the pinned
     /// key (for another key, mesh, node or stream, or over other contents).
     BadSignature,
@@ -45,10 +47,11 @@ impl std::fmt::Display for Refusal {
                 f.write_str("unsigned frame (a controller older than this node must be upgraded)")
             }
             Self::NoPin => f.write_str(
-                "no controller key is pinned to verify it, and control_require_signed_map=true: \
+                "controller grants and control_require_signed_map=true require a pinned key. \
                  set control_public=<hex> to the key yip-ctrl serve prints at startup \
                  (`netmap signing key: <hex>`)",
             ),
+            Self::MissingIngress => f.write_str("managed snapshot omitted ingress policy"),
             Self::BadSignature => f.write_str("signature does not verify under the pinned key"),
             Self::BadRotation => f.write_str("key rotation does not verify under the pinned key"),
             Self::OutOfOrder { want, got } => write!(f, "frame {got} out of order (want {want})"),
@@ -84,7 +87,7 @@ impl NetmapTrust {
         frame: &NetmapFrame,
     ) -> Result<Option<VerifyingKey>, Refusal> {
         let Some(pin) = self.pin else {
-            return if self.require_signed {
+            return if self.require_signed || frame.delta.ingress.is_some() {
                 Err(Refusal::NoPin)
             } else {
                 Ok(None)
@@ -209,6 +212,7 @@ pub(crate) mod testkit {
             keepalive: false,
             relays: None,
             dns: None,
+            ingress: None,
         }
     }
 
@@ -416,6 +420,20 @@ mod tests {
     }
 
     #[test]
+    fn receiving_grants_require_the_pinned_key_even_on_a_legacy_connection() {
+        let mut d = delta(3, true);
+        d.ingress = Some(Vec::new());
+        let mut f = signed(&key(1), IDS, 0, 0, d);
+        assert_eq!(trust(None).check("nonce", 0, 0, &f), Err(Refusal::NoPin));
+        assert_eq!(trust(Some(1)).check("nonce", 0, 0, &f), Ok(None));
+        f.delta.ingress = None;
+        assert_eq!(
+            trust(Some(1)).check("nonce", 0, 0, &f),
+            Err(Refusal::BadSignature)
+        );
+    }
+
+    #[test]
     fn with_require_signed_an_unpinned_node_refuses_every_frame() {
         let strict = NetmapTrust {
             require_signed: true,
@@ -514,6 +532,7 @@ mod tests {
             ),
             (Refusal::BadRevision, "goes back"),
             (Refusal::NoSnapshot, "full snapshot"),
+            (Refusal::MissingIngress, "ingress policy"),
         ] {
             let s = r.to_string();
             assert!(s.contains(want), "{s}");

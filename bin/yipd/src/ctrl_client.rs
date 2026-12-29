@@ -1019,6 +1019,10 @@ fn stream_sync_once(
                 return false;
             }
         };
+        if let Err(why) = saver.cache.check_ingress(&frame.delta) {
+            refused = Some(why);
+            return false;
+        }
         seq += 1;
         rev = next_rev(rev, &frame.delta);
         last_rev.store(rev, Ordering::Relaxed);
@@ -1136,6 +1140,7 @@ fn relays_only(rev: u64, relays: Vec<yip_proto::ctrl::RelayEndpoint>) -> NetmapD
         keepalive: false,
         relays: Some(relays),
         dns: None,
+        ingress: None,
     }
 }
 
@@ -1307,6 +1312,7 @@ mod tests {
             keepalive: false,
             relays: None,
             dns: None,
+            ingress: None,
         };
         let peer: yip_proto::ctrl::CtrlPeer = serde_json::from_str(&format!(
             r#"{{"node_id":"n","public_key":"{}","sign_pubkey":"{}","ipv6":"fd00::2/128"}}"#,
@@ -1430,6 +1436,7 @@ mod tests {
             keepalive: false,
             relays: None,
             dns: None,
+            ingress: None,
         }
     }
 
@@ -1758,6 +1765,7 @@ mod tests {
             keepalive: false,
             relays: None,
             dns: None,
+            ingress: None,
         };
         let d2 = NetmapDelta {
             rev: 2,
@@ -1769,6 +1777,7 @@ mod tests {
             keepalive: false,
             relays: None,
             dns: None,
+            ingress: None,
         };
         let s1 = format!("{}\n", serde_json::to_string(&d1).unwrap());
         let s2 = format!("{}\n", serde_json::to_string(&d2).unwrap());

@@ -597,6 +597,7 @@ fn keepalive_delta(rev: u64) -> NetmapDelta {
         keepalive: true,
         relays: None,
         dns: None,
+        ingress: None,
     }
 }
 
@@ -960,6 +961,43 @@ async fn handle_connection(
                 .await
             {
                 Ok(rev) => write_json(&mut stream, 200, &format!(r#"{{"revision":{rev}}}"#)).await,
+                Err(e) => {
+                    let (st, m) = map_store_error(e);
+                    write_error(&mut stream, st, &m).await
+                }
+            }
+        }
+
+        ("PUT", ["v1", "admin", "meshes", mesh_id, "policy"]) => {
+            if let Err((st, m)) = check_admin_auth(&req.headers, &state.admin_token) {
+                return write_error(&mut stream, st, &m).await;
+            }
+            let policy = match yip_proto::policy::Policy::parse(&req.body) {
+                Ok(v) => v,
+                Err(e) => return write_error(&mut stream, 400, &e).await,
+            };
+            match state
+                .store
+                .update_mesh_policy((*mesh_id).to_string(), policy)
+                .await
+            {
+                Ok(rev) => write_json(&mut stream, 200, &format!(r#"{{"revision":{rev}}}"#)).await,
+                Err(e) => {
+                    let (st, m) = map_store_error(e);
+                    write_error(&mut stream, st, &m).await
+                }
+            }
+        }
+
+        ("GET", ["v1", "admin", "meshes", mesh_id, "policy"]) => {
+            if let Err((st, m)) = check_admin_auth(&req.headers, &state.admin_token) {
+                return write_error(&mut stream, st, &m).await;
+            }
+            match state.store.get_mesh_policy((*mesh_id).to_string()).await {
+                Ok(policy) => {
+                    let body = serde_json::to_string(&policy).unwrap_or_else(|_| "null".into());
+                    write_json(&mut stream, 200, &body).await
+                }
                 Err(e) => {
                     let (st, m) = map_store_error(e);
                     write_error(&mut stream, st, &m).await

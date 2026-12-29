@@ -433,6 +433,7 @@ mod tests {
             keepalive: false,
             relays: None,
             dns: None,
+            ingress: None,
         }
     }
 

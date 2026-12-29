@@ -25,6 +25,10 @@ use yip_proto::ctrl::{
     UpdateRoutesRequest, UpdateVisibilityRequest,
 };
 
+use yip_proto::policy::Policy;
+
+mod grants;
+
 use crate::ipam::{allocate_ipv6, Ipv4Pool, Ipv6Pool};
 use crate::presence::PresenceHub;
 use crate::relay_hub::RelayHub;
@@ -152,6 +156,16 @@ enum StoreCmd {
         req: UpdateVisibilityRequest,
         reply: oneshot::Sender<Result<u64, StoreError>>,
     },
+    UpdateMeshPolicy {
+        mesh_id: String,
+        policy: Policy,
+        reply: oneshot::Sender<Result<u64, StoreError>>,
+    },
+    GetMeshPolicy {
+        mesh_id: String,
+        reply: oneshot::Sender<Result<Option<Policy>, StoreError>>,
+    },
+
     UpdateMeshDns {
         mesh_id: String,
         dns: CtrlDnsConfig,
@@ -533,6 +547,37 @@ impl StoreHandle {
             .map_err(|_| StoreError::Internal("store writer dropped".into()))??;
         self.presence.notify_revision(&mesh_id, rev);
         Ok(rev)
+    }
+
+    pub async fn update_mesh_policy(
+        &self,
+        mesh_id: String,
+        policy: Policy,
+    ) -> Result<u64, StoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::UpdateMeshPolicy {
+                mesh_id: mesh_id.clone(),
+                policy,
+                reply,
+            })
+            .await
+            .map_err(|_| StoreError::Internal("store writer closed".into()))?;
+        let rev = rx
+            .await
+            .map_err(|_| StoreError::Internal("store writer dropped".into()))??;
+        self.presence.notify_revision(&mesh_id, rev);
+        Ok(rev)
+    }
+
+    pub async fn get_mesh_policy(&self, mesh_id: String) -> Result<Option<Policy>, StoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::GetMeshPolicy { mesh_id, reply })
+            .await
+            .map_err(|_| StoreError::Internal("store writer closed".into()))?;
+        rx.await
+            .map_err(|_| StoreError::Internal("store writer dropped".into()))?
     }
 
     pub async fn update_mesh_dns(
@@ -997,6 +1042,17 @@ fn dispatch_cmd(conn: &Connection, presence: &PresenceHub, relay_hub: &RelayHub,
         } => {
             let _ = reply.send(op_update_visibility(conn, &mesh_id, req));
         }
+        StoreCmd::UpdateMeshPolicy {
+            mesh_id,
+            policy,
+            reply,
+        } => {
+            let _ = reply.send(grants::update(conn, &mesh_id, policy));
+        }
+        StoreCmd::GetMeshPolicy { mesh_id, reply } => {
+            let _ = reply.send(load_mesh_policy(conn, &mesh_id));
+        }
+
         StoreCmd::UpdateMeshDns {
             mesh_id,
             dns,
@@ -1373,6 +1429,9 @@ fn op_enroll_node(
         .map_err(|e| StoreError::Internal(format!("increment ticket: {e}")))?;
     }
 
+    if let Some(policy) = load_mesh_policy(&tx, &mesh_id)? {
+        grants::check_capacity(&tx, &mesh_id, &policy)?;
+    }
     let revision = bump_revision(&tx, &mesh_id, "upsert", &node_id, &pubkey_hex)?;
     tx.commit()
         .map_err(|e| StoreError::Internal(format!("commit enroll: {e}")))?;
@@ -1772,9 +1831,16 @@ fn op_build_presence_delta(
     if !visible {
         return Ok(None);
     }
-    let Some(peer) = load_node_peer(conn, presence, mesh_id, target_node_id, now_unix())? else {
+    let Some(mut peer) = load_node_peer(conn, presence, mesh_id, target_node_id, now_unix())?
+    else {
         return Ok(None);
     };
+    if let Some(policy) = load_mesh_policy(conn, mesh_id)? {
+        let viewer = grants::viewer(conn, presence, mesh_id, viewer_node_id)?;
+        if !grants::project(&policy, &viewer, &mut peer, &mut Vec::new())? {
+            return Ok(None);
+        }
+    }
     Ok(Some(NetmapDelta {
         rev,
         full_snapshot: false,
@@ -1785,7 +1851,22 @@ fn op_build_presence_delta(
         keepalive: false,
         relays: None,
         dns: None,
+        ingress: None,
     }))
+}
+
+fn visibility_changed(
+    conn: &Connection,
+    mesh_id: &str,
+    since_rev: u64,
+) -> Result<bool, StoreError> {
+    let since_rev = i64::try_from(since_rev)
+        .map_err(|_| StoreError::BadRequest("revision exceeds controller storage".into()))?;
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM revision_log WHERE mesh_id = ?1 AND rev > ?2 AND kind = 'visibility')",
+        params![mesh_id, since_rev],
+        |row| row.get(0),
+    ).map_err(|e| StoreError::Internal(e.to_string()))
 }
 
 pub(crate) fn op_compute_sync_deltas(
@@ -1817,25 +1898,31 @@ pub(crate) fn op_compute_sync_deltas(
     let (self_ipv4, self_ipv6) =
         self_addrs.ok_or_else(|| StoreError::Unauthorized("node removed from mesh".into()))?;
 
-    // Determine whether we must send a full snapshot:
-    // - Initial sync (`since_rev == 0`), OR
-    // - A visibility change occurred after `since_rev`.
-    let visibility_changed: bool = if since_rev > 0 && since_rev < current_rev {
-        conn.query_row(
-            "SELECT 1 FROM revision_log WHERE mesh_id = ?1 AND rev > ?2 AND kind = 'visibility' LIMIT 1",
-            params![mesh_id, since_rev as i64],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional()
-        .map_err(|e| StoreError::Internal(e.to_string()))?
-        .is_some()
-    } else {
-        false
+    // An up-to-date viewer still needs to see visibility read errors.
+    // A zero base requests a full snapshot even on a new mesh.
+    let initial_or_reset = match (since_rev, since_rev.cmp(&current_rev)) {
+        (0, _) | (_, std::cmp::Ordering::Greater) => true,
+        (_, std::cmp::Ordering::Equal) => {
+            let _ = mesh_allows_all(conn, mesh_id)?;
+            return Ok(Vec::new());
+        }
+        (_, std::cmp::Ordering::Less) => false,
     };
-
-    let pruned = since_rev > 0 && since_rev < current_rev && log_gap(conn, mesh_id, since_rev)?;
-    if since_rev == 0 || since_rev > current_rev || visibility_changed || pruned {
-        let visible = op_list_nodes(conn, presence, mesh_id, Some(viewer_node_id))?;
+    // Membership, addresses and route changes can change grants in
+    // both directions. Ship peers and rules in a single signed snapshot.
+    let policy = load_mesh_policy(conn, mesh_id)?;
+    if initial_or_reset
+        || policy.is_some()
+        || visibility_changed(conn, mesh_id, since_rev)?
+        || log_gap(conn, mesh_id, since_rev)?
+    {
+        let mut visible = op_list_nodes(conn, presence, mesh_id, Some(viewer_node_id))?;
+        let ingress = if let Some(policy) = policy {
+            let viewer = grants::viewer(conn, presence, mesh_id, viewer_node_id)?;
+            Some(grants::snapshot(&policy, &viewer, &mut visible)?)
+        } else {
+            None
+        };
         return Ok(vec![NetmapDelta {
             rev: current_rev,
             full_snapshot: true,
@@ -1846,15 +1933,10 @@ pub(crate) fn op_compute_sync_deltas(
             keepalive: false,
             relays: relay_reconcile::published_relays(conn, mesh_id)?,
             dns: load_mesh_dns(conn, mesh_id)?,
+            ingress,
         }]);
     }
 
-    // A current viewer still needs to see a visibility read error without
-    // scanning peer_visibility when there are no incremental revisions to send.
-    let _ = mesh_allows_all(conn, mesh_id)?;
-    if since_rev >= current_rev {
-        return Ok(Vec::new());
-    }
     let (allow_all, allowed_set) = load_visibility(conn, mesh_id, viewer_node_id)?;
 
     // Incremental delta projection for revisions in (since_rev, current_rev].
@@ -1934,6 +2016,7 @@ pub(crate) fn op_compute_sync_deltas(
         } else {
             None
         },
+        ingress: None,
     }])
 }
 
@@ -2007,6 +2090,9 @@ fn op_update_routes(
         params![mesh_id, node_id, r4_json, r6_json],
     )
     .map_err(|e| StoreError::Internal(e.to_string()))?;
+    if let Some(policy) = load_mesh_policy(&tx, mesh_id)? {
+        grants::check_capacity(&tx, mesh_id, &policy)?;
+    }
     let rev = bump_revision(&tx, mesh_id, "upsert", node_id, &pubkey_hex)?;
     tx.commit()
         .map_err(|e| StoreError::Internal(e.to_string()))?;
@@ -2726,6 +2812,115 @@ mod tests {
         );
         let admin = rx.try_recv().expect("admin reply").expect("admin list");
         assert_eq!(admin.len(), 5);
+    }
+
+    #[test]
+    fn policy_updates_filter_snapshots_and_presence_and_bind_immutable_ids() {
+        let c = mem();
+        let presence = PresenceHub::new();
+        for (n, id) in [(1_u8, "a"), (2, "b"), (3, "c")] {
+            c.execute(
+                "INSERT INTO nodes (mesh_id,node_id,pubkey_hex,sign_pubkey_hex,ipv4,ipv6,created_at)
+                 VALUES ('m',?1,?2,?2,?3,?4,0)",
+                params![id, hex_encode(&[n;32]), format!("10.20.0.{n}/24"), format!("fd00::{n}/128")],
+            ).unwrap();
+        }
+        c.execute(
+            "UPDATE nodes SET routes_v4_json = ?1 WHERE node_id='b'",
+            [r#"["172.16.0.0/16","10.99.0.0/16"]"#],
+        )
+        .unwrap();
+        let view = |id, since| op_compute_sync_deltas(&c, &presence, "m", id, since).unwrap();
+        let event = |id, other| op_build_presence_delta(&c, &presence, "m", id, other, 10).unwrap();
+        assert_eq!(view("a", 0)[0].upsert_peers.len(), 2);
+        assert!(view("a", 0)[0].ingress.is_none());
+        assert_eq!(
+            policy_edge_access(&c, "m", "a", "b", 443).unwrap(),
+            Some(false)
+        );
+        assert!(policy_edge_access(&c, "unknown", "a", "b", 443).is_err());
+        let policy = Policy::parse(
+            br#"{
+            "identities":{"a":{"user":"alice"},"b":{"tags":["web"]}},
+            "grants":[{"src":["user:alice"],"dst":["tag:web"],"ip":["tcp:443"],"oidc":true},
+                      {"src":["node:a"],"dst":["172.16.1.0/24"],"ip":["udp:53"],"route_via":true}]
+        }"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            grants::update(&c, "other", policy.clone()),
+            Err(StoreError::NotFound(_))
+        ));
+        let rev = grants::update(&c, "m", policy).unwrap();
+        assert_eq!(
+            policy_edge_access(&c, "m", "a", "b", 443).unwrap(),
+            Some(true)
+        );
+        assert_eq!(policy_edge_access(&c, "m", "a", "b", 80).unwrap(), None);
+        assert_eq!(policy_edge_access(&c, "m", "b", "a", 443).unwrap(), None);
+        let a = view("a", 0).remove(0);
+        assert_eq!(a.rev, rev);
+        assert!(a.full_snapshot);
+        assert_eq!(a.upsert_peers.len(), 1);
+        assert_eq!(a.upsert_peers[0].node_id, "b");
+        assert_eq!(a.upsert_peers[0].routes_v4, ["172.16.1.0/24"]);
+        assert_eq!(a.ingress, Some(vec![]));
+        assert_eq!(
+            event("a", "b").unwrap().upsert_peers[0].routes_v4,
+            ["172.16.1.0/24"]
+        );
+        assert!(event("a", "c").is_none());
+        assert!(event("c", "a").is_none());
+        assert!(view("c", 0)[0].upsert_peers.is_empty());
+        let b = view("b", 0).remove(0);
+        assert_eq!(b.upsert_peers.len(), 1);
+        assert_eq!(b.upsert_peers[0].node_id, "a");
+        let rules = b.ingress.unwrap();
+        assert!(rules.iter().all(|r| r.source == [1; 32]));
+        assert!(rules
+            .iter()
+            .any(|r| r.destination == "10.20.0.2/32".parse().unwrap()
+                && r.service == "tcp:443".parse().unwrap()));
+        assert!(rules
+            .iter()
+            .any(|r| r.destination == "172.16.1.0/24".parse().unwrap()
+                && r.service == "udp:53".parse().unwrap()));
+        // The receiver limit is inclusive. An extra rule must fail closed.
+        let mut at_limit = vec![rules[0]; yip_proto::policy::MAX_INGRESS_RULES - rules.len()];
+        let policy = load_mesh_policy(&c, "m").unwrap().unwrap();
+        let viewer = grants::viewer(&c, &presence, "m", "b").unwrap();
+        let mut sender = grants::viewer(&c, &presence, "m", "a").unwrap();
+        assert!(grants::project(&policy, &viewer, &mut sender, &mut at_limit).unwrap());
+        assert_eq!(at_limit.len(), yip_proto::policy::MAX_INGRESS_RULES);
+        assert!(grants::project(&policy, &viewer, &mut sender, &mut at_limit).is_err());
+        assert!(view("b", rev).is_empty());
+        // A grant set that would overflow the receiving snapshot rolls
+        // back, leaving the previous revision and edge decision intact.
+        let too_many = serde_json::json!({"grants":[{"src":["*"],"dst":["*"],
+            "ip":vec!["tcp:443";3000]}]});
+        let oversized = Policy::parse(too_many.to_string().as_bytes()).unwrap();
+        assert!(matches!(
+            grants::update(&c, "m", oversized),
+            Err(StoreError::BadRequest(_))
+        ));
+        assert!(view("b", rev).is_empty());
+        assert_eq!(
+            policy_edge_access(&c, "m", "a", "b", 443).unwrap(),
+            Some(true)
+        );
+        // Changes to the routes or identities refresh both halves atomically.
+        let tx = c.unchecked_transaction().unwrap();
+        let next = bump_revision(&tx, "m", "upsert", "b", "").unwrap();
+        tx.commit().unwrap();
+        assert!(view("b", rev)[0].full_snapshot);
+        let deny = grants::update(&c, "m", Policy::default()).unwrap();
+        assert!(deny > next);
+        let changed = view("b", next).remove(0);
+        assert!(changed.full_snapshot);
+        assert_eq!(changed.ingress, Some(vec![]));
+        assert!(changed.upsert_peers.is_empty());
+        assert!(event("a", "b").is_none());
+        assert_eq!(op_list_nodes(&c, &presence, "m", None).unwrap().len(), 3);
     }
 
     #[test]

@@ -1,0 +1,18 @@
+{
+  "identities": {
+    "laptop": {"user": "alice", "groups": ["ops"], "tags": ["client"]},
+    "web": {"tags": ["service"]},
+    "router": {"tags": ["gateway"]}
+  },
+  "grants": [
+    {"src": ["group:ops"], "dst": ["tag:service"], "ip": ["tcp:443"], "ssh": true},
+    {"src": ["tag:service"], "dst": ["node:laptop"], "ip": ["tcp:32768-60999"]},
+    {"src": ["user:alice"], "dst": ["10.20.2.0/24"], "ip": ["udp:53"], "route_via": true}
+  ],
+  "tests": [
+    {"src": "laptop", "dst": "web", "ip": "ssh", "allow": true},
+    {"src": "laptop", "dst": "web", "ip": "tcp:443", "allow": true},
+    {"src": "web", "dst": "laptop", "ip": "tcp:443", "allow": false},
+    {"src": "laptop", "dst": "10.20.2.4", "ip": "udp:53", "route_via": true, "allow": true}
+  ]
+}

@@ -313,6 +313,7 @@ pub struct MetricsRegistry {
     tx_packets: AtomicU64,
     rx_packets: AtomicU64,
     dropped_packets: AtomicU64,
+    ingress_denied: AtomicU64,
     // FEC
     fec_tx_symbols: AtomicU64,
     fec_recovered_symbols: AtomicU64,
@@ -383,6 +384,7 @@ impl MetricsRegistry {
             tx_packets: AtomicU64::new(0),
             rx_packets: AtomicU64::new(0),
             dropped_packets: AtomicU64::new(0),
+            ingress_denied: AtomicU64::new(0),
             fec_tx_symbols: AtomicU64::new(0),
             fec_recovered_symbols: AtomicU64::new(0),
             arq_retransmits: AtomicU64::new(0),
@@ -525,6 +527,11 @@ impl MetricsRegistry {
     pub fn record_rx(&self, bytes: u64, packets: u64) {
         self.rx_bytes.fetch_add(bytes, Ordering::Relaxed);
         self.rx_packets.fetch_add(packets, Ordering::Relaxed);
+    }
+
+    /// An authenticated inner packet was denied by the ingress policy.
+    pub fn record_ingress_denied(&self) {
+        self.ingress_denied.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Record dropped packets.
@@ -949,6 +956,13 @@ impl MetricsRegistry {
         out.push_str("# HELP yip_traffic_dropped_packets_total Packets and datagrams that delivered nothing, among them unroutable or filtered packets, datagrams that did not open, FEC symbols the receiver did not need (a repair or copy after its packet was already delivered), symbols of a packet not yet complete, packets held for reordering, and loss reports that set off no resend\n");
         out.push_str("# TYPE yip_traffic_dropped_packets_total counter\n");
         let _ = writeln!(out, "yip_traffic_dropped_packets_total {dropped_packets}");
+        out.push_str("# HELP yip_ingress_denied_total Authenticated packets denied by the receiving policy\n");
+        out.push_str("# TYPE yip_ingress_denied_total counter\n");
+        let _ = writeln!(
+            out,
+            "yip_ingress_denied_total {}",
+            self.ingress_denied.load(Ordering::Relaxed)
+        );
 
         let spsc_drops = crate::sharding::SPSC_QUEUE_DROPS.load(Ordering::Relaxed);
         out.push_str("# HELP yip_spsc_queue_drops_total Total datagrams dropped due to cross-shard ring buffer overflow\n");
@@ -1687,6 +1701,7 @@ mod tests {
     fn test_prometheus_rendering_format() {
         let registry = MetricsRegistry::new();
         registry.record_tx(1500, 3);
+        registry.record_ingress_denied();
         registry.record_handshake_success();
         registry.record_rekey();
 
@@ -1694,6 +1709,7 @@ mod tests {
         assert!(rendered.contains("# HELP yip_traffic_tx_bytes_total Total bytes transmitted"));
         assert!(rendered.contains("# TYPE yip_traffic_tx_bytes_total counter"));
         assert!(rendered.contains("yip_traffic_tx_bytes_total 1500"));
+        assert!(rendered.contains("yip_ingress_denied_total 1"));
         assert!(rendered.contains("yip_crypto_handshakes_total 1"));
         assert!(rendered.contains("yip_crypto_rekeys_total 1"));
         assert!(rendered.ends_with('\n'));
