@@ -34,6 +34,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener};
+use std::num::NonZeroUsize;
 use std::os::fd::{AsRawFd, RawFd};
 use std::time::Instant;
 
@@ -668,16 +669,13 @@ impl Carriers {
             let Some(listener) = self.listener.as_ref() else {
                 return;
             };
-            let (tcp, from) = match listener.accept() {
-                Ok(a) => a,
-                Err(e) => match e.kind() {
-                    io::ErrorKind::WouldBlock => return,
-                    io::ErrorKind::Interrupted => continue,
-                    _ => {
-                        eprintln!("carrier: TLS accept failed: {e}");
-                        return;
-                    }
-                },
+            let (tcp, from) = match accept_pending(|| listener.accept()) {
+                Ok(Some(conn)) => conn,
+                Ok(None) => return,
+                Err(e) => {
+                    eprintln!("carrier: TLS accept failed: {e}");
+                    return;
+                }
             };
             // A TLS peer we accept from (it has the smaller key), by IP.
             if !self.slots.values().any(|s| s.accepts(from.ip())) {
@@ -820,6 +818,21 @@ impl Carriers {
     }
 }
 
+/// Retry an interrupted accept. Only WouldBlock means the nonblocking
+/// listener has no more pending connections.
+fn accept_pending<T>(mut accept: impl FnMut() -> io::Result<T>) -> io::Result<Option<T>> {
+    loop {
+        match accept() {
+            Ok(conn) => return Ok(Some(conn)),
+            Err(e) => match e.kind() {
+                io::ErrorKind::WouldBlock => return Ok(None),
+                io::ErrorKind::Interrupted => continue,
+                _ => return Err(e),
+            },
+        }
+    }
+}
+
 /// Read complete frames until the stream would block or exhausts this
 /// poll's byte allowance. A partial frame stays with its stream.
 fn read_frames(
@@ -832,10 +845,12 @@ fn read_frames(
     let mut remaining = TLS_READ_BUDGET;
     while remaining != 0 {
         let limit = remaining.min(scratch.len());
-        let n = read(&mut scratch[..limit])?;
-        if n == 0 {
+        // WANT_READ and WANT_WRITE yield the poll thread. Only a positive
+        // read can advance the frame reader and consume the budget.
+        let Some(n) = NonZeroUsize::new(read(&mut scratch[..limit])?) else {
             return Ok(false);
-        }
+        };
+        let n = n.get();
         remaining -= n;
         reader.push(&scratch[..n]);
         while let Some(bytes) = FrameReader::next(reader)? {
@@ -853,6 +868,12 @@ fn read_frames(
 mod tests {
     use super::*;
 
+    impl Carriers {
+        pub(crate) fn quic_proven(&self, addr: SocketAddr) -> bool {
+            self.quic.is_proven(addr)
+        }
+    }
+
     fn pk(b: u8) -> [u8; 32] {
         [b; 32]
     }
@@ -868,6 +889,42 @@ mod tests {
             bytes: vec![byte; 100],
             df_clear: false,
         }
+    }
+
+    #[test]
+    fn tls_accept_retries_interrupts_and_distinguishes_idle_from_failure() {
+        use io::ErrorKind::{ConnectionAborted, Interrupted, WouldBlock};
+        let mut accepts = [
+            Err(io::Error::from(Interrupted)),
+            Ok(42),
+            Err(io::Error::from(WouldBlock)),
+            Err(io::Error::from(ConnectionAborted)),
+        ]
+        .into_iter();
+        let mut accept = || accepts.next().expect("unexpected extra accept");
+        assert_eq!(accept_pending(&mut accept).unwrap(), Some(42));
+        assert_eq!(accept_pending(&mut accept).unwrap(), None);
+        assert_eq!(
+            accept_pending(accept).unwrap_err().kind(),
+            ConnectionAborted
+        );
+    }
+
+    #[test]
+    fn tls_read_yields_immediately_when_the_stream_would_block() {
+        let mut reader = FrameReader::default();
+        let mut rx = Vec::new();
+        let src = "127.0.0.1:443".parse().unwrap();
+        let mut reads = 0;
+        let more = read_frames(&mut reader, &mut [0; 32], src, &mut rx, |_| {
+            reads += 1;
+            assert_eq!(reads, 1, "a blocked read must wait for the next poll");
+            Ok(0)
+        })
+        .unwrap();
+        assert_eq!(reads, 1);
+        assert!(!more);
+        assert!(rx.is_empty());
     }
 
     #[test]
@@ -1028,6 +1085,25 @@ mod tests {
         c.set_route(pk(1), Some(ep), TransportMode::RawUdp, now);
         assert!(!c.quic_accepting());
         assert_eq!(c.kind_to(ep), None);
+    }
+
+    #[test]
+    fn quic_admission_counts_only_current_quic_routes_even_behind_one_nat() {
+        let mut c = carriers(9);
+        let now = Instant::now();
+        let first: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let second: SocketAddr = "192.0.2.1:444".parse().unwrap();
+        let moved: SocketAddr = "192.0.2.2:443".parse().unwrap();
+        c.set_route(pk(1), Some(first), TransportMode::Quic, now);
+        c.set_route(pk(2), Some(second), TransportMode::Quic, now);
+        assert_eq!(c.quic.peer_ips(), &[first.ip(), second.ip()]);
+
+        c.set_route(pk(2), Some(second), TransportMode::Tls, now);
+        assert_eq!(c.quic.peer_ips(), &[first.ip()]);
+        c.set_route(pk(1), Some(moved), TransportMode::Quic, now);
+        assert_eq!(c.quic.peer_ips(), &[moved.ip()]);
+        c.set_route(pk(1), None, TransportMode::RawUdp, now);
+        assert!(c.quic.peer_ips().is_empty());
     }
 
     #[test]

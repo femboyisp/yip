@@ -1238,6 +1238,16 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    impl QuicEndpoint {
+        pub(crate) fn peer_ips(&self) -> &[IpAddr] {
+            &self.peer_ips
+        }
+
+        pub(crate) fn is_proven(&self, addr: SocketAddr) -> bool {
+            self.conns.iter().any(|c| c.peer_addr == addr && c.proven)
+        }
+    }
+
     /// An empty socket ends the drain at the first receive: it does not
     /// spin to the bound on would-block.
     #[test]
@@ -1491,6 +1501,11 @@ mod tests {
         assert!(!pair.client.has_conn_to(target));
         assert!(!pair.client.is_up_to(target));
         assert!(pair.client.live_conn(target).is_none());
+        pair.round();
+        assert!(
+            pair.client.any_conn_to(target),
+            "retain the closing connection until QUIC finishes draining"
+        );
         pair.run(1_000);
         assert!(!pair.client.any_conn_to(target));
         assert_eq!(pair.client.conn_count(), 0);

@@ -182,6 +182,40 @@ fn switch(nodes: &mut [Node], a: usize, b: usize, t: TransportMode) {
 }
 
 #[test]
+fn only_authenticated_inner_traffic_proves_an_accepted_quic_connection() {
+    let mut nodes = mesh(2);
+    nodes.sort_by_key(|n| n.public);
+    let mut now_ms = 0;
+    // Configure at startup so the QUIC handshake runs before the first
+    // TUN packet triggers the inner handshake.
+    for n in &mut nodes {
+        n.pm.init_peer_transport(0, TransportMode::Quic).unwrap();
+    }
+    pump(&mut nodes, &mut now_ms, 20);
+    let client = nodes[0].ep;
+    let server = nodes[1].ep;
+    let accepted = nodes[1].pm.carriers.as_ref().unwrap();
+    assert!(accepted.is_up(&nodes[0].public));
+    assert!(!accepted.quic_proven(client));
+
+    // The carrier delivers the datagram, but the inner protocol drops it.
+    let drops = |n: &Node| n.pm.metrics.snapshot(&[]).traffic.dropped_packets;
+    let before = drops(&nodes[1]);
+    nodes[0].pm.carrier_pending.push(EgressDatagram {
+        dst: server,
+        bytes: vec![0xff; 80],
+        fate: 0,
+        df_clear: false,
+    });
+    pump(&mut nodes, &mut now_ms, 5);
+    assert_eq!(drops(&nodes[1]), before + 1);
+    assert!(!nodes[1].pm.carriers.as_ref().unwrap().quic_proven(client));
+
+    assert!(ping(&mut nodes, 0, 1, &mut now_ms));
+    assert!(nodes[1].pm.carriers.as_ref().unwrap().quic_proven(client));
+}
+
+#[test]
 fn a_pair_moves_udp_to_quic_to_tls_and_traffic_flows() {
     let mut nodes = mesh(2);
     let mut now_ms = 0;
