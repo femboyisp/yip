@@ -34,6 +34,10 @@ struct Node {
 /// `n` nodes, each listing every other as a static peer at its loopback
 /// endpoint, with carriers bound there. No session yet.
 fn mesh(n: usize) -> Vec<Node> {
+    mesh_with_kem(n, yip_crypto::PqKemAlgorithm::MlKem768)
+}
+
+fn mesh_with_kem(n: usize, kem: yip_crypto::PqKemAlgorithm) -> Vec<Node> {
     let kps: Vec<_> = (0..n).map(|_| yip_crypto::generate_keypair()).collect();
     let eps: Vec<_> = (0..n).map(|_| free_loopback()).collect();
     for kp in &kps {
@@ -47,10 +51,7 @@ fn mesh(n: usize) -> Vec<Node> {
             let peers: Vec<PeerConfig> = (0..n)
                 .filter(|&j| j != i)
                 .map(|j| {
-                    let (ek, _) = yip_crypto::derive_pq_keypair(
-                        &kps[j].private,
-                        yip_crypto::PqKemAlgorithm::MlKem768,
-                    );
+                    let (ek, _) = yip_crypto::derive_pq_keypair(&kps[j].private, kem);
                     PeerConfig {
                         public_key: kps[j].public,
                         endpoint: Some(eps[j]),
@@ -69,6 +70,7 @@ fn mesh(n: usize) -> Vec<Node> {
                 None,
                 false,
             );
+            pm.set_kem(kem);
             let carriers =
                 crate::carrier::Carriers::new(kps[i].public, eps[i], "www.apple.com").unwrap();
             pm.enable_carriers(carriers);
@@ -657,4 +659,106 @@ fn reload_swaps_two_endpoints_in_either_config_order() {
         assert_eq!(carriers.kind_to(first), None);
         assert_eq!(carriers.kind_to(second), Some(TransportMode::Quic));
     }
+}
+
+#[test]
+fn mixed_quic_large_init_and_retry_respect_the_datagram_limit() {
+    use ed25519_dalek::{Signer as _, SigningKey};
+    use yip_membership::cert::cert_signing_body;
+
+    let mut nodes = mesh_with_kem(3, yip_crypto::PqKemAlgorithm::MlKem1024);
+    let mut now = 0;
+    let idx = idx_of(&nodes[0], &nodes[1]);
+    let other = idx_of(&nodes[0], &nodes[2]);
+    let dst = nodes[1].ep;
+    let udp = nodes[2].ep;
+    let pm = &mut nodes[0].pm;
+    pm.init_peer_transport(idx, TransportMode::Quic).unwrap();
+    let ca = test_ca();
+    let sign = SigningKey::from_bytes(&[233; 32]);
+    let mut cert = mk_cert(&ca, pm.local_pub, sign.verifying_key().to_bytes());
+    cert.tags
+        .push((yip_membership::TAG_PQ_ENCAPS_KEY, vec![0x42; 1568]));
+    cert.ca_sig = ca.sign(&cert_signing_body(&cert)).to_bytes();
+    pm.membership = Some(Membership::new(
+        vec![ca.verifying_key().to_bytes()],
+        TEST_NET,
+        cert,
+        sign.to_bytes(),
+        empty_roots(),
+        vec![dst],
+    ));
+    let check = |dgs: &[EgressDatagram], dst, size| {
+        let mut r = yip_wire::fragment::HandshakeReassembler::new();
+        let mut complete = None;
+        for dg in dgs.iter().filter(|d| d.dst == dst) {
+            assert!(
+                dg.bytes.len() <= size,
+                "fragment too large: {} > {size}",
+                dg.bytes.len()
+            );
+            if let Some(whole) = r.process_datagram_from(None, &dg.bytes).unwrap() {
+                complete = Some(whole);
+            }
+        }
+        let bytes = complete.expect("all fragments arrived");
+        assert_eq!(bytes[0], PacketType::HandshakeInit as u8);
+        assert!(bytes.len() > 3000);
+    };
+    check(
+        &pm.begin_handshake(idx, dst, false, now).unwrap(),
+        dst,
+        1162,
+    );
+    let raw = pm.begin_handshake(other, udp, false, now).unwrap();
+    assert_eq!(raw[0].bytes.len(), 1400, "UDP remains independent");
+    check(&raw, udp, 1400);
+    now += HANDSHAKE_RETRY_MS + 1;
+    let retried = pm.tick(now).unwrap();
+    check(retried, dst, 1162);
+    check(retried, udp, 1400);
+}
+
+#[test]
+fn mixed_quic_routes_a_translated_client_and_its_cookie_on_quic() {
+    let mut nodes = mesh_with_kem(2, yip_crypto::PqKemAlgorithm::MlKem1024);
+    nodes.sort_by_key(|n| n.public);
+    let mut now = 0;
+    for n in &mut nodes {
+        n.pm.init_peer_transport(0, TransportMode::Quic).unwrap();
+    }
+    // The accepting peer knows the configured port, but the client's
+    // packets and all QUIC replies travel through a different NAT port.
+    let configured = nodes[0].ep;
+    let translated = SocketAddr::from(([127, 0, 0, 1], 12001));
+    nodes[0].ep = translated;
+    nodes[1].pm.set_handshake_cookie_threshold(0);
+    pump(&mut nodes, &mut now, 25);
+    assert!(!nodes[1]
+        .pm
+        .carriers
+        .as_ref()
+        .unwrap()
+        .quic_proven(translated));
+    assert!(ping(&mut nodes, 0, 1, &mut now));
+    assert!(ping(&mut nodes, 1, 0, &mut now));
+    assert_eq!(nodes[1].pm.peers[0].endpoint, Some(configured));
+    let c = nodes[1].pm.carriers.as_ref().unwrap();
+    assert!(c.quic_proven(translated));
+    assert!(c.is_up(&nodes[0].public));
+    assert_eq!(take_raw_from_costume(&mut nodes), 0, "including the cookie");
+    let before = established_tag(&nodes[1].pm, 0).unwrap();
+    // The accepting side must be able to initiate a fresh flight too.
+    nodes[1].pm.peers[0]
+        .state
+        .as_established_mut()
+        .unwrap()
+        .trigger_rekey();
+    pump(&mut nodes, &mut now, 60);
+    assert_ne!(established_tag(&nodes[1].pm, 0).unwrap(), before);
+    assert!(ping(&mut nodes, 1, 0, &mut now));
+    assert_eq!(take_raw_from_costume(&mut nodes), 0);
+    let client = nodes[0].public;
+    nodes[1].pm.remove_peer(&client).unwrap();
+    assert!(!nodes[1].pm.carriers.as_ref().unwrap().is_up(&client));
 }

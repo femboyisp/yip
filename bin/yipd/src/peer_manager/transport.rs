@@ -213,6 +213,17 @@ impl PeerManager {
         }
     }
 
+    /// The peer manager fragments Inits before handing them to the
+    /// carrier. A HandshakeFrag cannot be split a second time in QUIC.
+    pub(super) fn peer_handshake_limit(&self, idx: usize) -> usize {
+        let max = super::handshake_frag_len_for(self.max_egress_len);
+        if self.carriers.is_some() && self.peer_transport_at(idx) == TransportMode::Quic {
+            max.min(crate::quic::QUIC_DATAGRAM_BUDGET)
+        } else {
+            max
+        }
+    }
+
     /// The FEC symbol size of a new session with peer `idx`, and whether it
     /// keeps it for life. A QUIC peer's is QUIC's, pinned, as `run_quic`
     /// pins it; every other peer gets the node's.
@@ -264,7 +275,7 @@ impl PeerManager {
             .as_mut()
             .is_some_and(|c| c.ingest_udp(now, src, dg, &mut wire));
         if took {
-            self.deliver_carrier_inbound(now_ms, out, &mut tun);
+            self.deliver_carrier_inbound(now_ms, out, &mut tun, &mut wire);
         } else {
             if self
                 .carriers
@@ -290,12 +301,14 @@ impl PeerManager {
     }
 
     /// Feed what the carriers received to the inner protocol; decoded inner
-    /// packets go to `tun`, yip egress to `out` (not yet on its carriers).
+    /// packets go to `tun`, direct QUIC replies to `wire`, and remaining
+    /// yip egress to `out` for the ordinary carrier pass.
     fn deliver_carrier_inbound(
         &mut self,
         now_ms: u64,
         out: &mut Vec<EgressDatagram>,
         tun: &mut Vec<Vec<u8>>,
+        wire: &mut Vec<EgressDatagram>,
     ) {
         let mut inbound: Vec<Inbound> = Vec::new();
         if let Some(c) = self.carriers.as_mut() {
@@ -303,11 +316,22 @@ impl PeerManager {
         }
         for d in inbound {
             self.ingress_carrier = d.via;
+            let start = out.len();
             let disp = self.on_udp(d.src, &d.bytes, now_ms);
             collect_out(disp, tun, out);
-            if d.via == TransportMode::Quic && self.take_proven_sender().is_some() {
-                if let Some(c) = self.carriers.as_mut() {
-                    c.prove_quic(d.src);
+            if let Some(handle) = d.quic_handle {
+                let proven = self.take_proven_sender();
+                let c = self.carriers.as_mut().expect("carried ingress");
+                if let Some(peer) = proven {
+                    c.prove_quic(handle, &peer);
+                }
+                // Only replies to this datagram go back on its connection.
+                // Keep all other output for the usual egress pass.
+                if out.len() > start {
+                    let now = Instant::now();
+                    for reply in out.extract_if(start.., |reply| reply.dst == d.src) {
+                        c.send_quic(now, &reply, Some(handle), wire);
+                    }
                 }
             }
         }
@@ -340,7 +364,7 @@ impl PeerManager {
             c.poll(now, &mut wire);
         }
         let mut tun = std::mem::take(&mut self.carrier_tun);
-        self.deliver_carrier_inbound(now_ms, out, &mut tun);
+        self.deliver_carrier_inbound(now_ms, out, &mut tun, &mut wire);
         self.carrier_tun = tun;
         self.carrier_egress(now, out, start);
         out.append(&mut wire);

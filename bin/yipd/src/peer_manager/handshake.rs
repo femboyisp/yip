@@ -196,7 +196,7 @@ impl PeerManager {
         self.peers[idx].missing_pq_key_logged = false;
         self.peers[idx].handshake_fail_streak = 0;
         self.peers[idx].handshake_fail_backoff_until_ms = None;
-        let frag_len = handshake_frag_len_for(self.max_egress_len);
+        let frag_len = self.peer_handshake_limit(idx);
         let pkts = handshake_packets(&init_pkt, frag_len, &mut self.junk_rng);
         let mut dgs_init = Vec::with_capacity(pkts.len());
         for pkt in pkts {
@@ -624,7 +624,7 @@ impl PeerManager {
         if let PeerSessionState::Handshaking(h) = &mut self.peers[idx].state {
             h.version_ms = now_ms;
         }
-        let frag_len = handshake_frag_len_for(self.max_egress_len);
+        let frag_len = self.peer_handshake_limit(idx);
         self.egress.clear();
         for p in handshake_packets(&pkt, frag_len, &mut self.junk_rng) {
             self.egress.push(EgressDatagram {

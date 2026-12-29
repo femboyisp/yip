@@ -862,7 +862,7 @@ impl PeerManager {
         // Sent again: its answer no longer times a round trip (#558).
         r.hs.last_sent_ms = now_ms;
         let init = r.hs.init_pkt.clone();
-        let frag_len = super::handshake_frag_len_for(self.max_egress_len);
+        let frag_len = self.peer_handshake_limit(idx);
         super::handshake_packets(&init, frag_len, &mut self.junk_rng)
             .into_iter()
             .filter_map(|p| self.relay_wrap(idx, p))

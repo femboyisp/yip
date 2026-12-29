@@ -123,6 +123,7 @@ pub(crate) struct Inbound {
     pub(crate) src: SocketAddr,
     pub(crate) bytes: Vec<u8>,
     pub(crate) via: TransportMode,
+    pub(crate) quic_handle: Option<quinn_proto::ConnectionHandle>,
 }
 
 /// The QUIC and TLS carriers of one node (see the module docs).
@@ -313,8 +314,12 @@ impl Carriers {
     }
 
     /// The inner peer authenticated a datagram on this QUIC connection.
-    pub(crate) fn prove_quic(&mut self, addr: SocketAddr) {
-        self.quic.prove(addr);
+    pub(crate) fn prove_quic(&mut self, handle: quinn_proto::ConnectionHandle, peer: &[u8; 32]) {
+        if let Some(&addr) = self.by_peer.get(peer) {
+            if self.kind_to(addr) == Some(TransportMode::Quic) {
+                self.quic.prove(handle, Some(addr));
+            }
+        }
     }
 
     /// Give quinn a UDP datagram from `src` if it may be QUIC; `true` if
@@ -351,6 +356,38 @@ impl Carriers {
         into.append(&mut self.inbound);
     }
 
+    /// Send a reply over the original connection even if its observed
+    /// address differs from the peer's configured socket address.
+    pub(crate) fn send_quic(
+        &mut self,
+        now: Instant,
+        d: &EgressDatagram,
+        reply: Option<quinn_proto::ConnectionHandle>,
+        out: &mut Vec<EgressDatagram>,
+    ) {
+        let result = match reply {
+            Some(handle) => self.quic.reply_on(handle, &d.bytes, now, &mut self.pkts),
+            None => self
+                .quic
+                .send_yip_datagram(d.dst, &d.bytes, now, &mut self.pkts),
+        };
+        if let Err(e) = result {
+            self.dropped += 1;
+            if let QuicSendError::Datagram(cause) = e {
+                eprintln!(
+                    "carrier: QUIC refused a {}-byte datagram ({cause}); dropped",
+                    d.bytes.len()
+                );
+            }
+        }
+        out.extend(self.pkts.drain(..).map(|p| EgressDatagram {
+            fate: d.fate,
+            dst: p.dst,
+            bytes: p.bytes,
+            df_clear: false,
+        }));
+    }
+
     /// Move the datagrams in `out[start..]` addressed to costume peers onto
     /// their carriers. QUIC packets join `out`; TLS frames are queued on
     /// their streams and written.
@@ -379,28 +416,7 @@ impl Carriers {
             };
             match route.kind {
                 TransportMode::Quic => {
-                    match self
-                        .quic
-                        .send_yip_datagram(d.dst, &d.bytes, now, &mut self.pkts)
-                    {
-                        Ok(()) => {}
-                        Err(QuicSendError::NoConnection) => self.dropped += 1,
-                        Err(QuicSendError::Datagram(cause)) => {
-                            self.dropped += 1;
-                            eprintln!(
-                                "carrier: QUIC refused a {}-byte datagram ({cause}); dropped",
-                                d.bytes.len()
-                            );
-                        }
-                    }
-                    for p in self.pkts.drain(..) {
-                        out.push(EgressDatagram {
-                            fate: d.fate,
-                            dst: p.dst,
-                            bytes: p.bytes,
-                            df_clear: false,
-                        });
-                    }
+                    self.send_quic(now, &d, None, out);
                 }
                 TransportMode::Tls => {
                     if self.queue_tls(&route.pubkey, &d.bytes) {
@@ -477,11 +493,12 @@ impl Carriers {
         let mut newly_up = Vec::new();
         self.quic
             .drive(now, &mut self.pkts, &mut recv, &mut newly_up);
-        for (src, bytes) in recv {
+        for (handle, src, bytes) in recv {
             self.inbound.push(Inbound {
                 src,
                 bytes: bytes.to_vec(),
                 via: TransportMode::Quic,
+                quic_handle: Some(handle),
             });
         }
         let pkts = std::mem::take(&mut self.pkts);
@@ -865,6 +882,7 @@ fn read_frames(
                 src,
                 bytes,
                 via: TransportMode::Tls,
+                quic_handle: None,
             });
         }
     }

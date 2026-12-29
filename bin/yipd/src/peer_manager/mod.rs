@@ -5543,6 +5543,13 @@ impl PeerManager {
         peer_shards: Option<u8>,
     ) -> Box<DataPlane> {
         let (symbol_size, pinned) = self.dp_symbol(idx);
+        // The carrier knows the actual outer endpoint. Future inner data
+        // and timers must continue to use the peer's configured route.
+        let peer_addr = if self.carriers.is_some() && self.peer_transport_at(idx).is_costume() {
+            self.peers[idx].endpoint.unwrap_or(peer_addr)
+        } else {
+            peer_addr
+        };
         let mut dp = Box::new(DataPlane::new(
             established,
             conn_tag,
@@ -8260,7 +8267,6 @@ impl PeerManager {
         self.tick_egress.clear();
         self.tick_owners.clear();
         self.last_tick_ms = now_ms;
-        let frag_len = handshake_frag_len_for(self.max_egress_len);
 
         // In multi-core sharded mode, non-zero worker shards ONLY drive DataPlane
         // session ticks (ARQ feedback / cover) for established sessions. Handshake initiation,
@@ -8572,6 +8578,7 @@ impl PeerManager {
                                 }
                             }
                         }
+                        let frag_len = self.peer_handshake_limit(i);
                         let pkts =
                             handshake_packets(&handshaking.init_pkt, frag_len, &mut self.junk_rng);
                         for pkt in pkts {
