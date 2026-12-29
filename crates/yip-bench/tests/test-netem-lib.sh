@@ -55,6 +55,20 @@ grep -q '^NETEM_WIRE=1$' "$chaos" || fail "run-chaos-compare.sh does not link it
 grep -q 'read -r ns dev <<<"$(netem_where $pair)"' "$chaos" || fail "apply_profile does not shape on the wire"
 ! grep -nE '^ +make_pair "\$NS_[A-Z]+" .*_IP"$' "$TESTS_DIR/contenders-lib.sh" || fail "a make_pair failure is ignored"
 grep -q 'netem_wire_link "$NS_A" e0 "$NS_B" e0' "$TESTS_DIR/run-high-rtt.sh" || fail "run-high-rtt.sh has no wire"
+echo "==> run-high-rtt.sh: reject malformed settings before starting a tunnel"
+if err="$(TCP_INTERVALS=2 bash "$TESTS_DIR/run-high-rtt.sh" /bin/false 2>&1)"; then
+    fail "TCP_INTERVALS=2 accepted"
+fi
+[[ $err == *"TCP_INTERVALS must be 0 or 1"* ]] || fail "TCP_INTERVALS=2: $err"
+for setting in NETEM_SEED VETH_NETEM_LIMIT; do
+    for value in 0 08 1.2 -1 1000000000; do
+        if err="$(env NETEM_SEED= VETH_NETEM_LIMIT= TCP_INTERVALS=0 "$setting=$value" \
+            bash "$TESTS_DIR/run-high-rtt.sh" /bin/false 2>&1)"; then
+            fail "$setting=$value accepted"
+        fi
+        [[ $err == *"$setting must be a positive decimal"* ]] || fail "$setting=$value: $err"
+    done
+done
 list="$(bash "$chaos" --list-profiles)"
 [ "$(wc -l <<<"$list")" = 11 ] || fail "--list-profiles: $list"
 grep -qP '^starlink\t1\t-\tdelay 20ms 6ms distribution normal loss gemodel 0.7576% 75% 100% 0%\trate 100mbit' <<<"$list" || fail "--list-profiles starlink: $list"
