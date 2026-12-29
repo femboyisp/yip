@@ -6485,4 +6485,14 @@ mod tests {
             assert_eq!((routes, epochs), if again { (0, 1) } else { (1, 0) });
         }
     }
+
+    #[test]
+    fn shard_for_addr_hashes_fd00_and_non_fd_distinctly() {
+        // fd00::/8 hashes octets[1..9] (low byte = octet[8] = 1 -> shard 1);
+        // non-fd00 hashes octets[8..16] (low byte = octet[15] = 2 -> shard 2).
+        let mesh = Ipv6Addr::new(0xfd00, 0, 0, 0, 0x0100, 0, 0, 0x0002);
+        let non_mesh = Ipv6Addr::new(0xfe80, 0, 0, 0, 0x0100, 0, 0, 0x0002);
+        assert_eq!(shard_for_addr(mesh, 4), 1);
+        assert_eq!(shard_for_addr(non_mesh, 4), 2);
+    }
 }

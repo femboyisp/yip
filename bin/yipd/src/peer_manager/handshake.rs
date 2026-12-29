@@ -3263,4 +3263,41 @@ mod tests {
             PeerSessionState::Handshaking(_)
         ));
     }
+
+    #[test]
+    fn direct_init_is_dropped_for_established_relayed_peer_without_prior_init() {
+        let kp_a = yip_crypto::generate_keypair();
+        let kp_b = yip_crypto::generate_keypair();
+        let ep_a: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let peer_a = PeerConfig::new(kp_a.public, Some(ep_a));
+        let mut pm_b = PeerManager::new(
+            kp_b.private,
+            kp_b.public,
+            &[peer_a],
+            TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+        let payload = crate::handshake::frame_init_payload(&[]);
+        let (_hs, init1) =
+            HandshakeState::start_initiator(&kp_a.private, &kp_b.public, &payload).unwrap();
+        let _ = pm_b.handle_handshake_init(ep_a, &init1, 1_000);
+        assert!(matches!(
+            pm_b.peers[0].state,
+            PeerSessionState::Established(_)
+        ));
+        // Simulate an established relayed peer where this node initiated the
+        // relayed handshake (so `last_accepted_init_ts` is `None`).
+        pm_b.peers[0].relay = true;
+        pm_b.peers[0].last_accepted_init_ts = None;
+
+        let (_hs2, init2) =
+            HandshakeState::start_initiator(&kp_a.private, &kp_b.public, &payload).unwrap();
+        let out = pm_b.handle_handshake_init(ep_a, &init2, 2_000);
+        assert!(
+            matches!(out, DispatchOut::None),
+            "direct Init must be dropped for an established relayed peer"
+        );
+    }
 }

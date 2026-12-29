@@ -668,6 +668,12 @@ exclude_re = [
     #     `#[cfg(kani)]`, never under `cargo test`, so every mutant in them is
     #     dead code to cargo-mutants; verified by `.github/workflows/kani.yml`.
     "kani_proofs::",
+    # 79. Equivalent mutant in `SpscConsumer::drain_batch`: when
+    #     `ring_len(head, tail) == max`, `<` vs `<=` only refreshes
+    #     `cached_head` from `self.inner.head` (Acquire) before
+    #     `available.min(max)` clamps `to_drain` to `max`; observable drained
+    #     items and count are identical.
+    "crates/yip-io/src/spsc\\.rs:.*replace < with <= in SpscConsumer<T, CAP>::drain_batch",
 ]
 
 skip_calls = ["reserve"]
