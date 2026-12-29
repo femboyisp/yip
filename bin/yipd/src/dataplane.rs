@@ -3069,7 +3069,9 @@ impl DataPlane {
 
                 // Under queue pressure let TCP see the drop instead of refilling
                 // the bottleneck with a retransmission and its extra copies.
-                let congested = now_ms < self.overflow_until_ms;
+                if now_ms < self.overflow_until_ms {
+                    return Outcome::None;
+                }
                 for &missing_counter in &report.missing {
                     if self
                         .retx
@@ -3088,7 +3090,7 @@ impl DataPlane {
                     else {
                         continue;
                     };
-                    if !cls.params().arq || congested {
+                    if !cls.params().arq {
                         continue;
                     }
                     if is_plaintext
@@ -5706,10 +5708,22 @@ mod tests {
     }
 
     #[test]
-    fn queue_pressure_allows_the_first_nack_even_at_time_zero() {
+    fn queue_pressure_releases_owed_copies_but_skips_new_retransmissions() {
         let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
-        stock_retx(&mut a, 2, 0);
+        stock_retx(&mut a, 4, 0);
+        // Zero means no pause, even at the start of the clock.
         assert_eq!(feed_report(&mut a, &mut b, 1, vec![0], 0), 1);
+        assert!(!a.retx_scratch.is_empty());
+        assert!(a.copy_line.is_pending(0));
+        let budget = a.retx_budget;
+        a.overflow_until_ms = 2_000;
+        assert_eq!(feed_report(&mut a, &mut b, 3, vec![2], ONE_COPY), 0);
+        assert!(a.retx_scratch.is_empty());
+        assert_eq!(a.retx_budget, budget);
+        assert_eq!(a.arq_retx_count, 1);
+        assert_eq!(a.copy_out.len(), 1);
+        assert_eq!(a.copy_out[0].fate, 1);
+        assert!(a.copy_line.is_empty());
     }
 
     #[test]
