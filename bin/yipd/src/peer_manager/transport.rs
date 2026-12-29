@@ -152,13 +152,17 @@ impl PeerManager {
         if !matches!(self.peers[idx].state, PeerSessionState::Idle) {
             self.drop_session(idx, now_ms);
         }
-        if let Some(ep) = endpoint {
+        self.start_carrier_handshake(idx, now_ms);
+        self.peer_stats_dirty = true;
+        Ok(())
+    }
+
+    fn start_carrier_handshake(&mut self, idx: usize, now_ms: u64) {
+        if let Some(ep) = self.peers[idx].endpoint {
             if let Some(dgs) = self.begin_handshake(idx, ep, false, now_ms) {
                 self.carrier_pending.extend(dgs);
             }
         }
-        self.peer_stats_dirty = true;
-        Ok(())
     }
 
     /// Carry peer `idx` per its transport from the start (config `[peer]`
@@ -195,8 +199,17 @@ impl PeerManager {
         let t = self.peer_transport_at(idx);
         let pubkey = self.peers[idx].pubkey;
         let endpoint = self.peers[idx].endpoint;
-        if let Some(c) = self.carriers.as_mut() {
-            c.set_route(pubkey, endpoint, t, Instant::now());
+        let Some(c) = self.carriers.as_mut() else {
+            return;
+        };
+        c.set_route(pubkey, endpoint, t, Instant::now());
+        // Established sessions already follow the configured endpoint.
+        // A cold Init has its own retry target and can carry a cookie for
+        // the old address. Start fresh without clearing pending_tun.
+        if matches!(self.peers[idx].state, PeerSessionState::Handshaking(_)) {
+            let now_ms = self.last_tick_ms;
+            self.peers[idx].state = PeerSessionState::Idle;
+            self.start_carrier_handshake(idx, now_ms);
         }
     }
 

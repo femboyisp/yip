@@ -234,17 +234,10 @@ impl Carriers {
         Ok(())
     }
 
-    /// Carry peer `pubkey`, at `endpoint`, over `kind` from now on. Its old
-    /// carrier, if any, is torn down: the QUIC connection closed, or the TLS
-    /// stream dropped. `kind` UDP (or no endpoint) leaves the peer to the
-    /// raw path.
-    pub(crate) fn set_route(
-        &mut self,
-        pubkey: [u8; 32],
-        endpoint: Option<SocketAddr>,
-        kind: TransportMode,
-        now: Instant,
-    ) {
+    /// Release the address and its connection before reassigning routes.
+    /// A reload detaches all moving peers before the first install. Each
+    /// subsequent `set_route` refreshes admission from the remaining routes.
+    pub(crate) fn detach_route(&mut self, pubkey: [u8; 32], now: Instant) {
         if let Some(old_addr) = self.by_peer.remove(&pubkey) {
             if let Some(old) = self.routes.remove(&old_addr) {
                 match old.kind {
@@ -257,6 +250,20 @@ impl Carriers {
                 }
             }
         }
+    }
+
+    /// Carry peer `pubkey`, at `endpoint`, over `kind` from now on. Its old
+    /// carrier, if any, is torn down: the QUIC connection closed, or the TLS
+    /// stream dropped. `kind` UDP (or no endpoint) leaves the peer to the
+    /// raw path.
+    pub(crate) fn set_route(
+        &mut self,
+        pubkey: [u8; 32],
+        endpoint: Option<SocketAddr>,
+        kind: TransportMode,
+        now: Instant,
+    ) {
+        self.detach_route(pubkey, now);
         if let (true, Some(ep)) = (kind.is_costume(), endpoint) {
             self.routes.insert(ep, Route { pubkey, kind });
             self.by_peer.insert(pubkey, ep);

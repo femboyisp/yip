@@ -6396,12 +6396,18 @@ impl PeerManager {
         }
 
         // 2. Update existing peers and add new peers
-        // Every alias that changes is free before any is set: it can move to
-        // another peer, or two can swap, in whichever order the config lists
-        // the peers.
+        // Free all changing aliases and carrier routes first. During
+        // an endpoint swap, removing B's old route after installing A
+        // there would remove A's new route and its pending Init too.
         let mut old_aliases: HashMap<[u8; 32], String> = HashMap::new();
         for new_peer in &new_config.peers {
             if let Some(idx) = self.index_of_pubkey(&new_peer.public_key) {
+                if self.peers[idx].endpoint != new_peer.endpoint {
+                    self.discard_pending_handshake(idx);
+                    if let Some(c) = self.carriers.as_mut() {
+                        c.detach_route(new_peer.public_key, std::time::Instant::now());
+                    }
+                }
                 let p = &mut self.peers[idx];
                 if p.alias.as_deref() != configured_alias(new_peer) {
                     if let Some(old) = p.alias.take() {
@@ -6444,15 +6450,10 @@ impl PeerManager {
                     self.dial_candidates.remove(&new_peer.public_key);
                     self.dir_endpoints.remove(&new_peer.public_key);
                 }
-                let mut changed = false;
-                if self.peers[idx].endpoint != new_peer.endpoint {
-                    // The configured endpoint itself changed: a QUIC/TLS
-                    // peer's carrier follows it (#565).
-                    self.discard_pending_handshake(idx);
+                let endpoint_changed = self.peers[idx].endpoint != new_peer.endpoint;
+                let mut changed = endpoint_changed;
+                if endpoint_changed {
                     self.set_endpoint_unpinned(idx, new_peer.endpoint);
-                    if self.peer_transport_at(idx).is_costume() {
-                        self.refresh_peer_route(idx);
-                    }
                     if let Some(ep) = new_peer.endpoint {
                         self.point_at_configured_endpoint(idx, ep);
                     } else {
@@ -6462,7 +6463,6 @@ impl PeerManager {
                             self.peers[idx].path.reset(0);
                         }
                     }
-                    changed = true;
                 }
                 let alias = configured_alias(new_peer);
                 if self.peers[idx].alias.as_deref() == alias {
@@ -6502,10 +6502,17 @@ impl PeerManager {
                     .get(&new_peer.public_key)
                     .copied()
                     .unwrap_or(self.transport_mode);
+                // A successful transport switch installs its own route
+                // and starts a handshake with the updated settings.
+                let mut refresh_route =
+                    endpoint_changed && self.peer_transport_at(idx).is_costume();
                 if want != self.peer_transport_at(idx) {
                     let now_ms = self.last_tick_ms;
                     match self.apply_peer_transport(idx, want, now_ms) {
-                        Ok(()) => changed = true,
+                        Ok(()) => {
+                            changed = true;
+                            refresh_route = false;
+                        }
                         Err(e) => {
                             let pk = crate::config::hex_encode(&new_peer.public_key);
                             let note = format!("peer {pk} transport not changed: {e}");
@@ -6513,6 +6520,9 @@ impl PeerManager {
                             skipped.push(note);
                         }
                     }
+                }
+                if refresh_route {
+                    self.refresh_peer_route(idx);
                 }
                 if changed {
                     updated_peers += 1;

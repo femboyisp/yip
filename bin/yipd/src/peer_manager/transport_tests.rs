@@ -554,3 +554,107 @@ fn status_on_a_node_wide_quic_node_is_quic_not_direct_udp() {
     a.drop_session(0, 0);
     assert_eq!(a.peer_stats()[0].transport, "None");
 }
+
+/// Apply already parsed peer blocks through the same path as a live reload.
+fn reload_carriers(pm: &mut PeerManager, peers: &[([u8; 32], SocketAddr, TransportMode)]) {
+    use crate::config::{hex_encode, Config};
+    use std::fmt::Write;
+    let mut text = format!(
+        "device=yip0\nlisten=127.0.0.1:443\nlocal_private={}\nlocal_public={}\n",
+        hex_encode(&pm.local_priv),
+        hex_encode(&pm.local_pub),
+    );
+    for (pk, ep, mode) in peers {
+        writeln!(
+            text,
+            "[peer]\npublic_key={}\nendpoint={ep}\ntransport={}",
+            hex_encode(pk),
+            mode.as_str()
+        )
+        .unwrap();
+    }
+    let config = Config::parse(&text).unwrap();
+    let report = pm.apply_reload("yipd.conf".into(), &config, Vec::new(), Vec::new());
+    assert!(report.skipped.is_empty(), "{report:?}");
+    assert_eq!(report.updated_peers, peers.len(), "{report:?}");
+}
+
+#[test]
+fn reload_restarts_a_carried_handshake_without_losing_its_queued_packet() {
+    let mut nodes = mesh(2);
+    nodes.sort_by_key(|n| n.public);
+    let pk = nodes[1].public;
+    let new = nodes[1].ep;
+    let old = "192.0.2.99:1234".parse().unwrap();
+    nodes[1]
+        .pm
+        .init_peer_transport(0, TransportMode::Quic)
+        .unwrap();
+    let pm = &mut nodes[0].pm;
+    pm.point_at_configured_endpoint(0, old);
+    pm.set_peer_transport(&pk, TransportMode::Quic).unwrap();
+    let PeerSessionState::Handshaking(h) = &pm.peers[0].state else {
+        panic!("expected the switch to start the handshake");
+    };
+    let old_init = h.init_pkt.clone();
+    let packet = ipv6_pkt_to(node_addr(&pk));
+    let mut out = Vec::new();
+    Dispatch::on_tun(pm, &packet, 0, &mut out);
+    assert!(out.is_empty());
+    assert!(pm.carrier_pending.iter().any(|d| d.dst == old));
+
+    reload_carriers(pm, &[(pk, new, TransportMode::Quic)]);
+    let PeerSessionState::Handshaking(h) = &pm.peers[0].state else {
+        panic!("expected an in-flight handshake on the new route");
+    };
+    assert_eq!(h.target, new);
+    assert_ne!(h.init_pkt, old_init);
+    assert!(!pm.carrier_pending.is_empty());
+    assert!(pm.carrier_pending.iter().all(|d| d.dst == new));
+    assert_eq!(pm.peers[0].pending_tun, std::slice::from_ref(&packet));
+    // Inspect the retry before carrier encapsulation. No other TUN packet
+    // arrives to restart the handshake or drain the original packet.
+    let mut now_ms = HANDSHAKE_RETRY_MS;
+    let retry = pm.tick(now_ms).expect("handshake retry");
+    assert!(retry.iter().all(|d| d.dst == new));
+    pump(&mut nodes, &mut now_ms, 125);
+    assert_eq!(nodes[1].tun, [packet]);
+    assert_eq!(transport_shown(&nodes[0], &nodes[1]), "QUIC");
+    assert_eq!(take_raw_from_costume(&mut nodes), 0);
+}
+
+#[test]
+fn reload_swaps_two_endpoints_in_either_config_order() {
+    for reverse in [false, true] {
+        let mut nodes = mesh(3);
+        let quic = nodes[1].public;
+        let tls = nodes[2].public;
+        let first = nodes[1].ep;
+        let second = nodes[2].ep;
+        let pm = &mut nodes[0].pm;
+        pm.set_peer_transport(&quic, TransportMode::Quic).unwrap();
+        pm.set_peer_transport(&tls, TransportMode::Tls).unwrap();
+        let mut peers = [
+            (quic, second, TransportMode::Quic),
+            (tls, first, TransportMode::Tls),
+        ];
+        if reverse {
+            peers.reverse();
+        }
+        reload_carriers(pm, &peers);
+        let carriers = pm.carriers.as_ref().unwrap();
+        for (pk, endpoint, mode) in peers {
+            assert_eq!(carriers.kind_to(endpoint), Some(mode));
+            let peer = &pm.peers[pm.index_of_pubkey(&pk).unwrap()];
+            let PeerSessionState::Handshaking(h) = &peer.state else {
+                panic!("expected an in-flight handshake");
+            };
+            assert_eq!(h.target, endpoint);
+            assert!(pm.carrier_pending.iter().any(|d| d.dst == endpoint));
+        }
+        pm.remove_peer(&tls).unwrap();
+        let carriers = pm.carriers.as_ref().unwrap();
+        assert_eq!(carriers.kind_to(first), None);
+        assert_eq!(carriers.kind_to(second), Some(TransportMode::Quic));
+    }
+}
