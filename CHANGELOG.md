@@ -12,6 +12,7 @@ All notable changes to this project are documented here, following
 - **Bounded loss recovery on fast hybrid links (#570, #491).** A negotiated hybrid sender can protect several Default packets with one repair and selectively retry a missing packet within its 100 ms deadline. Bulk retransmissions have priority. Packets completed by a crypto worker at the end of a burst now earn the same retransmit credit as packets completed inline.
 - **Faster `yipctl status` on large meshes (`bin/yipd`, #621).** The daemon counts peers directly without collecting statistics for each one.
 - **Faster sync in restricted meshes (`bin/yip-ctrl`, #622).** Full snapshots read only visible peers. A presence update checks visibility for the affected peer alone.
+- **Faster configuration loading (`bin/yipd`, #623).** Checking peer aliases for duplicates now takes one pass over the peers.
 
 ### Fixed
 - **Earlier retries after RTT changes (#522, #491).** Outstanding loss reports use a newly learned shorter interval. Rekeying keeps the retry timing and reordering grace only on the same path. The pipeline also updates traffic and symbol counters once per planned batch.
