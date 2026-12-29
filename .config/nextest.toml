@@ -13,9 +13,10 @@ leak-timeout = "5s"
 
 [profile.mutants]
 fail-fast = true
-# Kill infinite-loop mutants in ~30 s instead of waiting out the full mutant
-# suite timeout, while still giving constant_time_tests room to finish.
-slow-timeout = { period = "15s", terminate-after = 2, grace-period = "5s" }
+# Kill infinite-loop mutants in ~60 s instead of waiting out the full mutant
+# suite timeout, while giving slow baseline tests (e.g. large-directory
+# membership digests on contended CI runners) room to finish.
+slow-timeout = { period = "30s", terminate-after = 2, grace-period = "5s" }
 
 [[profile.mutants.overrides]]
 filter = 'binary(constant_time_tests)'

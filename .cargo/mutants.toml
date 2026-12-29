@@ -667,7 +667,7 @@ exclude_re = [
     # 78. Kani bounded-model-checking harnesses (#611): compiled only under
     #     `#[cfg(kani)]`, never under `cargo test`, so every mutant in them is
     #     dead code to cargo-mutants; verified by `.github/workflows/kani.yml`.
-    "in kani_proofs::",
+    "kani_proofs::",
 ]
 
 skip_calls = ["reserve"]
