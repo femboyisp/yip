@@ -84,19 +84,12 @@ impl Authority {
         let mut next = state.clone();
         next.apply(entry, &[self.ca], &self.network, now)
             .map_err(|e| StoreError::Internal(e.into()))?;
-        let tmp = self.directory.join("revoked.tmp");
-        let persist = || -> std::io::Result<()> {
-            let mut file = std::fs::File::create(&tmp)?;
-            file.write_all(&next.journal())?;
-            file.sync_all()?;
-            std::fs::rename(tmp, self.directory.join("revoked.bin"))?;
+        publish(&self.directory, &mut state, next, |_directory| {
             #[cfg(unix)]
-            std::fs::File::open(&self.directory)?.sync_all()?;
+            std::fs::File::open(_directory)?.sync_all()?;
             Ok(())
-        };
-        persist().map_err(|e| StoreError::Internal(format!("write revocation journal: {e}")))?;
-        *state = next;
-        Ok(())
+        })
+        .map_err(|e| StoreError::Internal(format!("write revocation journal: {e}")))
     }
 
     /// Re-attest old cutoffs under the current delegation on reconnect.
@@ -132,6 +125,24 @@ impl Authority {
     }
 }
 
+/// Rename publishes the journal to the CA. Even if the directory sync
+/// fails, future updates must include every cutoff the CA can already see.
+/// The caller still gets the error and can retry before removing the node.
+fn publish(
+    directory: &Path,
+    state: &mut Revocations,
+    next: Revocations,
+    sync_directory: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let tmp = directory.join("revoked.tmp");
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(&next.journal())?;
+    file.sync_all()?;
+    std::fs::rename(tmp, directory.join("revoked.bin"))?;
+    *state = next;
+    sync_directory(directory)
+}
+
 fn read_grant(dir: &Path) -> Result<Delegation, String> {
     let bytes = std::fs::read(dir.join("delegation.bin"))
         .map_err(|e| format!("read revocation delegation: {e}"))?;
@@ -142,6 +153,55 @@ fn read_grant(dir: &Path) -> Result<Delegation, String> {
 mod tests {
     use super::*;
     use ed25519_dalek::Signer;
+
+    #[test]
+    fn published_cutoffs_survive_directory_sync_failure_and_the_next_write() {
+        let directory =
+            std::env::temp_dir().join(format!("yip-ctrl-sync-failure-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let key = SigningKey::from_bytes(&[2; 32]);
+        let issuer = SigningKey::from_bytes(&[3; 32]);
+        let roots = [issuer.verifying_key().to_bytes()];
+        let network = [4; 16];
+        let mut grant = Delegation {
+            network,
+            delegate: key.verifying_key().to_bytes(),
+            valid_from: 1,
+            valid_until: 100,
+            signature: [0; 64],
+        };
+        grant.signature = issuer.sign(&grant.signing_bytes()).to_bytes();
+        let add = |state: &Revocations, id| {
+            let mut next = state.clone();
+            let notice =
+                Revocation::issue(grant.clone(), &key, [id; 32], [id; 32], 10, 10).unwrap();
+            assert!(next.apply(notice, &roots, &network, 10).unwrap());
+            next
+        };
+        let mut state = Revocations::default();
+        let first = add(&state, 1);
+        // Failure before publication must leave the old state alone.
+        let tmp = directory.join("revoked.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(publish(&directory, &mut state, first.clone(), |_| Ok(())).is_err());
+        assert!(state.journal().is_empty());
+        std::fs::remove_dir(tmp).unwrap();
+
+        let failed = publish(&directory, &mut state, first, |_| {
+            Err(std::io::Error::other("directory sync failed"))
+        });
+        assert_eq!(failed.unwrap_err().to_string(), "directory sync failed");
+        let file = directory.join("revoked.bin");
+        assert_eq!(state.journal(), std::fs::read(&file).unwrap());
+        let second = add(&state, 2);
+        publish(&directory, &mut state, second, |_| Ok(())).unwrap();
+        let bytes = std::fs::read(&file).unwrap();
+        let reopened = Revocations::restore(&bytes, &roots, &network, 101).unwrap();
+        for id in [1, 2] {
+            assert!(reopened.denies(&[id; 32], &[id; 32], 10));
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn reopening_a_journal_keeps_cutoffs_and_only_refreshes_a_longer_grant() {

@@ -98,7 +98,9 @@ printf 'Authorization: Bearer %s\n' "$(cat "$token_file")" |
 The response reports the mesh revision. The controller writes the
 journal before publishing the removal. If a later database operation
 fails, the durable cutoff still applies. Retry the removal and check
-the journal on both the controller and CA hosts.
+the journal on both the controller and CA hosts. If the controller
+publishes the journal but cannot sync the directory, it reports the
+failure and keeps the published cutoffs in all subsequent updates.
 
 A reconnect at the current revision receives a signed update containing
 the notices even when no peers have changed. This lets a peer forward
@@ -109,9 +111,13 @@ peers in the same update. It drops affected sessions and forwards
 the notice over established tunnels. Three initial pushes are spaced
 250 ms apart. Later version summaries let a peer ask for notices it
 missed. Peers keep accepted cutoffs beside the certificate in
-`<cert>.revocations`. A failure to persist is logged and leaves the
-in-memory cutoff in force. On reconnect the controller can attest an
-old cutoff under a new delegation without moving that cutoff.
+`<cert>.revocations`. A background writer saves the latest complete journal
+while the daemon enforces the cutoffs in memory. It logs a failed save and
+retries every five seconds. On orderly shutdown the daemon waits for the
+writer and makes a final attempt to save any pending cutoffs. After a
+crash or persistent storage failure the local file can lag until the
+controller or another peer resends the notices. On reconnect the controller
+can attest an old cutoff under a new delegation without moving that cutoff.
 
 ## Limits and verification
 

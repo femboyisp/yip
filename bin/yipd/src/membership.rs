@@ -56,6 +56,7 @@ pub(crate) fn clock_skew_secs() -> u64 {
 /// `tick_digest` — pure gossip-chattiness control, unrelated to cert clocks.
 const GOSSIP_INTERVAL_MS: u64 = 5_000;
 mod revocations;
+mod revocations_journal;
 
 /// Max encoded size of a `GossipMsg::Records` reply holding more than one
 /// record, so that its control frame fits the path MTU
@@ -2742,6 +2743,71 @@ mod tests {
     }
 
     #[test]
+    fn a_stalled_journal_does_not_delay_eviction_and_shutdown_saves_the_latest_notices() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        use yip_membership::revocation::{Delegation, Revocation, Revocations};
+        let ca = ca_key(1);
+        let net = [7; 16];
+        let (mut m, _) = fresh_membership(&ca, net, 10);
+        let key = ca_key(2);
+        let mut grant = Delegation {
+            network: net,
+            delegate: key.verifying_key().to_bytes(),
+            valid_from: 490,
+            valid_until: 600,
+            signature: [0; 64],
+        };
+        grant.signature = ca.sign(&grant.signing_bytes()).to_bytes();
+
+        let timeout = Duration::from_secs(10);
+        let (attempt, attempts) = mpsc::channel();
+        let (release, stalled) = mpsc::channel();
+        let mut first = true;
+        m.revocations.writer = Some(
+            revocations_journal::JournalWriter::spawn(Duration::from_secs(60), move |bytes| {
+                attempt.send(bytes.to_vec()).unwrap();
+                if std::mem::take(&mut first) {
+                    stalled.recv_timeout(timeout).unwrap();
+                    return Err(std::io::Error::other("stalled write"));
+                }
+                Ok(())
+            })
+            .unwrap(),
+        );
+
+        for id in [20, 30, 40] {
+            let (peer, _) = fresh_membership(&ca, net, id);
+            let record = own_record(&peer);
+            let member = record.cert.member_pubkey;
+            let signer = record.cert.member_sign_pubkey;
+            assert!(m.ingest_record(record.clone(), 500));
+            m.remember_admission(&record.cert);
+            let notice = Revocation::issue(grant.clone(), &key, member, signer, 500, 500).unwrap();
+            assert!(m.accept_revocations([notice], 500));
+            if id == 20 {
+                let started = attempts.recv_timeout(timeout).unwrap();
+                assert_eq!(started, m.revocations.set.journal());
+            }
+            // PeerManager can tear down the session while the first save
+            // is still blocked. A later notice must never block on its lock.
+            assert_eq!(m.take_revoked_peers(), [member].into_iter().collect());
+            m.forget_admission(&member);
+            assert!(!m.verify_cert(&record.cert, &member, 500));
+        }
+        assert!(attempts.try_recv().is_err());
+        release.send(()).unwrap();
+        drop(m);
+        let saved = attempts.recv_timeout(timeout).unwrap();
+        assert!(attempts.try_recv().is_err());
+        let journal =
+            Revocations::restore(&saved, &[ca.verifying_key().to_bytes()], &net, 700).unwrap();
+        for id in [20, 30, 40] {
+            assert!(journal.denies(&[id; 32], &[0; 32], 500));
+        }
+    }
+
+    #[test]
     fn delegated_revocations_reach_gossip_peers_and_survive_restart() {
         use yip_membership::revocation::{Delegation, Revocation};
         let ca = ca_key(1);
@@ -2842,6 +2908,8 @@ mod tests {
                 signing: signer
             }]
         );
+        // Shutdown flushes the latest accepted snapshot before a restart.
+        drop(offline);
         let (mut restarted, _) = fresh_membership(&ca, net, 20);
         restarted.load_revocations(&path).unwrap();
         assert!(!restarted.verify_cert(&record.cert, &member, 700));

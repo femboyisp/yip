@@ -1,16 +1,19 @@
 //! Apply controller and peer notices through the same CA verification path.
 
+use super::revocations_journal::JournalWriter;
 use super::Membership;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 use yip_membership::revocation::{Revocation, Revocations, MAX_REVOCATIONS};
 use yip_membership::{Cert, GossipMsg};
 
 #[derive(Debug, Default)]
 pub(super) struct PeerRevocations {
-    pub(super) set: Revocations,
-    path: Option<PathBuf>,
+    pub(super) set: Arc<Revocations>,
+    pub(super) writer: Option<JournalWriter>,
     // A handshake may precede a gossip record. Remember the certificate
     // it actually admitted, including when a key is later re-enrolled.
     admitted: BTreeMap<[u8; 32], ([u8; 32], u64)>,
@@ -23,13 +26,6 @@ pub(super) struct PeerRevocations {
 impl PeerRevocations {
     pub(super) fn denies(&self, cert: &Cert) -> bool {
         self.set.denies_cert(cert)
-    }
-
-    fn save(&self) -> io::Result<()> {
-        let Some(path) = &self.path else {
-            return Ok(());
-        };
-        crate::peer_manager::write_private_atomic(path, &self.set.journal())
     }
 }
 
@@ -59,20 +55,25 @@ impl Membership {
     pub(crate) fn load_revocations(&mut self, cert: &Path) -> io::Result<()> {
         let mut path = cert.as_os_str().to_owned();
         path.push(".revocations");
-        self.revocations.path = Some(PathBuf::from(&path));
-        let file = match std::fs::File::open(path) {
-            Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        let path = PathBuf::from(path);
+        let restored = match std::fs::File::open(&path) {
+            Ok(file) => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(io::Error::other)?
+                    .as_secs();
+                let bytes = Revocations::read_journal(file)?;
+                Revocations::restore(&bytes, &self.ca_pubkeys, &self.network_id, now)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Revocations::default(),
             Err(e) => return Err(e),
         };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(io::Error::other)?
-            .as_secs();
-        let bytes = Revocations::read_journal(file)?;
-        self.revocations.set =
-            Revocations::restore(&bytes, &self.ca_pubkeys, &self.network_id, now)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let writer = JournalWriter::spawn(Duration::from_secs(5), move |bytes| {
+            crate::peer_manager::write_private_journal(&path, bytes)
+        })?;
+        self.revocations.set = Arc::new(restored);
+        self.revocations.writer = Some(writer);
         Ok(())
     }
 
@@ -83,11 +84,12 @@ impl Membership {
     ) -> bool {
         let mut changed = false;
         for notice in notices.into_iter().take(MAX_REVOCATIONS) {
-            if self
-                .revocations
-                .set
-                .apply(notice.clone(), &self.ca_pubkeys, &self.network_id, now)
-                != Ok(true)
+            if Arc::make_mut(&mut self.revocations.set).apply(
+                notice.clone(),
+                &self.ca_pubkeys,
+                &self.network_id,
+                now,
+            ) != Ok(true)
             {
                 continue;
             }
@@ -117,8 +119,8 @@ impl Membership {
             }
             self.evict(&node);
         }
-        if let Err(e) = self.revocations.save() {
-            eprintln!("yipd: cannot persist accepted revocations: {e}");
+        if let Some(writer) = &self.revocations.writer {
+            writer.queue(&self.revocations.set);
         }
         true
     }

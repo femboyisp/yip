@@ -110,7 +110,7 @@ pub struct ScheduledDatagram {
 mod bert;
 mod cert_renewal;
 mod cookie_limit;
-pub(crate) use cert_renewal::{save_cert, write_private_atomic};
+pub(crate) use cert_renewal::{save_cert, write_private_atomic, write_private_journal};
 mod gossip;
 mod handshake;
 mod nat;
