@@ -480,13 +480,17 @@ copy (checked byte for byte). For each run it records:
 
 Before each profile it flushes `ip tcp_metrics` (the namespaces also set
 `tcp_no_metrics_save=1`) and runs a short warm-up transfer, so one profile's
-congestion state doesn't carry into the next. Each iperf3 cell is the median
-of `REPEATS` runs (default 1, so by default every cell is a single sample).
+congestion state doesn't carry into the next. Each iperf3 cell reports the
+median of successful repetitions out of `REPEATS` (default 1). A repetition
+can make up to three attempts. Markdown shows the count for incomplete
+cells, such as `2716.5 (1/3)` or `N/A (0/3)`. The JSON contains `valid_runs`
+and `attempted_runs` per iperf3 cell. Daemon counters cover all repetitions.
 
 It prints a Markdown summary and writes JSON with `OUTPUT_JSON`. Throughput is
 reported, not asserted. The run fails only if:
 
 - yip does not start, or its metrics can't be read;
+- any yip iperf3 repetition fails after its retries;
 - a contender named in `CONTENDERS` fails to start (`all` skips absent ones);
 - tc rejects a profile;
 - yip's scp copy times out;

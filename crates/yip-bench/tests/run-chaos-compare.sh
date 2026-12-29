@@ -128,7 +128,7 @@
 # Each contender's namespaces set net.ipv4.tcp_no_metrics_save=1, and each
 # profile starts with `ip tcp_metrics flush` and a short warm-up transfer, so
 # one profile's cwnd/ssthresh does not carry into the next. Each iperf3 cell
-# is the median of REPEATS runs (default 1: a single sample).
+# reports the median of successful runs and flags incomplete sets.
 #
 # ── Environment ─────────────────────────────────────────────────────────────
 #   CONTENDERS="yip wireguard"  any of the contenders-lib.sh names, or "all"
@@ -281,6 +281,10 @@ fi
 STREAMS="${STREAMS:-1 4 8}"
 IPERF_DURATION="${IPERF_DURATION:-10}"
 REPEATS="${REPEATS:-1}"
+if [[ ! "$REPEATS" =~ ^[1-9][0-9]*$ ]]; then
+    echo "[error] REPEATS must be a positive integer" >&2
+    exit 2
+fi
 WARMUP_SECONDS="${WARMUP_SECONDS:-2}"
 TCP_CC="${TCP_CC:-cubic}"
 IPERF_STREAMS=1
@@ -518,8 +522,9 @@ run_begin() {
 
 # median of the numbers given (N/A if none)
 median() {
-    printf '%s\n' "$@" | { grep -E '^[0-9.]+$' || true; } | sort -n | awk '{v[NR] = $1} END {
-        if (NR == 0) print "N/A"; else if (NR % 2) print v[(NR + 1) / 2]; else printf "%.12g\n", (v[NR / 2] + v[NR / 2 + 1]) / 2 }'
+    if [ "$#" = 0 ]; then echo "N/A"; return; fi
+    printf '%s\n' "$@" | sort -n | awk '{v[NR] = $1} END {
+        if (NR % 2) print v[(NR + 1) / 2]; else printf "%.12g\n", (v[NR / 2] + v[NR / 2 + 1]) / 2 }'
 }
 
 # prepare_profile: clear TCP metrics and run a short warm-up transfer.
@@ -560,6 +565,7 @@ run_end() {
 
 # record <test> <mbps> <extra1> <extra2> <extra3>
 # One TSV row per run: contender profile test mbps x1 x2 x3 cpu rss hwm fec_tx fec_rec fec_unrec arq drop
+# For iperf, x1 is retransmit %, x2 valid repetitions and x3 attempted repetitions.
 record() {
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
         "$CONTENDER_CANONICAL" "$PROFILE" "$1" "$2" "$3" "$4" "$5" \
@@ -717,18 +723,19 @@ for CONTENDER in $CONTENDERS; do
             samples=(); retxs=()
             for _ in $(seq 1 "$REPEATS"); do
                 read -r m r <<< "$(measure_iperf "$SRV_NS" "$SRV_IP" "$CLI_NS" "$N")"
-                # measure_iperf's "no result after three attempts".
-                if [ "$CONTENDER_CANONICAL" = "yip" ] && [ "$m" = "N/A" ]; then
+                # Only a complete pair contributes to either median.
+                if [[ "$m" =~ ^[0-9]+([.][0-9]+)?$ && "$r" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+                    samples+=("$m"); retxs+=("$r")
+                elif [ "$CONTENDER_CANONICAL" = "yip" ]; then
                     echo "[error] [yip] [$PROFILE] iperf3 -P $N gave no result" >&2
                     cat "$LOG_A" "$LOG_B" >&2 || true
                     BENCH_FAILED=true; FAIL_REASONS+=("yip/$PROFILE: iperf3 -P $N gave no result")
                 fi
-                samples+=("$m"); retxs+=("$r")
             done
             run_end
             MBPS="$(median "${samples[@]}")"; RETX="$(median "${retxs[@]}")"
-            record "iperf-P$N" "$MBPS" "$RETX" "N/A" "N/A"
-            say "iperf3 -P $N" "[$CONTENDER_CANONICAL] [$PROFILE] iperf3 -P $N: ${MBPS} Mbit/s retx=${RETX}% cpu=${RUN_CPU}% rss=${RUN_RSS_MB}MB fec_rec=${RUN_FEC_REC} unrec=${RUN_FEC_UNREC} arq=${RUN_ARQ}"
+            record "iperf-P$N" "$MBPS" "$RETX" "${#samples[@]}" "$REPEATS"
+            say "iperf3 -P $N" "[$CONTENDER_CANONICAL] [$PROFILE] iperf3 -P $N: ${MBPS} Mbit/s retx=${RETX}% valid=${#samples[@]}/$REPEATS cpu=${RUN_CPU}% rss=${RUN_RSS_MB}MB fec_rec=${RUN_FEC_REC} unrec=${RUN_FEC_UNREC} arq=${RUN_ARQ}"
             sleep 0.5
         done
 
@@ -777,17 +784,22 @@ for CONTENDER in $CONTENDERS; do
 done
 
 # ── summaries ─────────────────────────────────────────────────────────────────
-# field <contender> <profile> <test> <column(1-based)>
+# field <contender> <profile> <test> <column(1-based)> from the Markdown rows
 field() {
     awk -F'\t' -v c="$1" -v p="$2" -v t="$3" -v col="$4" \
-        '$1 == c && $2 == p && $3 == t { v = $col } END { print (v == "" ? "N/A" : v) }' "$RECORDS"
+        '$1 == c && $2 == p && $3 == t { v = $col } END { print (v == "" ? "N/A" : v) }' "$TMPDIR_TEST/markdown.tsv"
 }
 
 render_md() {
+    # Label partial medians in every table. Keep the original values numeric for JSON.
+    awk -F'\t' 'BEGIN { OFS = FS }
+        $3 ~ /^iperf-/ && $6 < $7 { $4 = $4 " (" $6 "/" $7 ")" }
+        { print }' "$RECORDS" > "$TMPDIR_TEST/markdown.tsv"
     echo "## Chaos degradation benchmark"
     echo ""
     echo "Contenders: ${CONTENDERS}. iperf3 ${IPERF_DURATION}s per run, ${TCP_CC}; scp ${SCP_SIZE_MB} MB."
     echo "Profiles shape both underlay directions (delays are one-way). See run-chaos-compare.sh for the exact tc parameters."
+    echo "Each iperf3 cell shows the median of successful runs out of $REPEATS. Incomplete cells show (valid/attempted)."
     echo ""
     local p c n hdr sep
     hdr="| contender | ping loss % | RTT ms |"; sep="|---|---|---|"
@@ -850,6 +862,10 @@ render_md() {
                     get_contender_info "$c" || continue
                     c="$CONTENDER_CANONICAL"
                     [ -n "${STARTED[$c]:-}" ] || continue
+                    if [ -n "${NETEM_INVALID[$c/$p]:-}" ]; then
+                        echo "| $base | $p | $c | - | INVALID | - | - | - | - |"
+                        continue
+                    fi
                     local per_c="N/A"
                     [ "$c" = yip ] && per_c="${per:-N/A}"
                     echo "| $base | $p | $c | $per_c | $(field "$c" "$p" "iperf-P$first_n" 4) | $(field "$c" "$p" "iperf-P$first_n" 11) | $(field "$c" "$p" "iperf-P$first_n" 12) | $(field "$c" "$p" "iperf-P$first_n" 13) | $(field "$c" "$p" "iperf-P$first_n" 14) |"
@@ -866,13 +882,13 @@ render_md() {
     echo ""
     echo "CPU is the contender's daemons' CPU time over the run as % of one core (N/A: in-kernel, no daemon)."
     echo "RSS is their resident memory at the end of the run, peak RSS the high-water mark during that run (reset before each run); FEC/ARQ columns are yipd counter deltas over the run, both daemons summed."
-    echo "Each iperf3 cell is the median of ${REPEATS} run(s); with 1 it is a single sample."
+    echo "The daemon counters cover all repetitions, including failed attempts."
     echo ""
     echo "| contender | profile | test | Mbit/s | CPU % | RSS MB | peak RSS MB | FEC symbols tx | FEC recovered | FEC unrecoverable | ARQ retx | dropped |"
     echo "|---|---|---|---|---|---|---|---|---|---|---|---|"
     awk -F'\t' -v invalid=" $(invalid_list) " '$3 != "ping" {
         if (index(invalid, " " $1 "/" $2 " ")) { printf "| %s | %s | %s | INVALID | - | - | - | - | - | - | - | - |\n", $1, $2, $3; next }
-        printf "| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n", $1, $2, $3, $4, $8, $9, $10, $11, $12, $13, $14, $15 }' "$RECORDS"
+        printf "| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n", $1, $2, $3, $4, $8, $9, $10, $11, $12, $13, $14, $15 }' "$TMPDIR_TEST/markdown.tsv"
     echo ""
 }
 
@@ -917,6 +933,7 @@ render_json() {
             printf ", \"throughput_mbps\": %s, \"transfer_time_s\": %s, \"integrity\": %s", num($4), num($5), str($6)
         } else {
             printf ", \"throughput_mbps\": %s, \"tcp_retx_pct\": %s", num($4), num($5)
+            printf ", \"valid_runs\": %s, \"attempted_runs\": %s", num($6), num($7)
         }
         printf ", \"cpu_pct\": %s, \"rss_mb\": %s, \"peak_rss_mb\": %s", num($8), num($9), num($10)
         printf ", \"fec_symbols_tx\": %s, \"fec_recovered_symbols\": %s, \"fec_unrecoverable_bursts\": %s, \"arq_retransmits\": %s, \"dropped_packets\": %s", num($11), num($12), num($13), num($14), num($15)

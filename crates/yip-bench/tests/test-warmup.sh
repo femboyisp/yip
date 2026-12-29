@@ -280,4 +280,45 @@ while read -r pid; do
     if kill -0 "$pid" 2>/dev/null; then fail "leaked iperf3 server $pid"; fi
 done < "$TEMP_DIR/servers"
 
+echo "==> chaos sweep repetition counts"
+cp "$TESTS_DIR/run-chaos-compare.sh" "$TEMP_DIR/"
+cat >> "$TEMP_DIR/contenders-lib.sh" <<'SH'
+start_contender() { :; }
+stop_contender() { :; }
+verify_isolation() { :; }
+clean_netns() { :; }
+netem_begin() { :; }
+netem_end() {
+    if [ "$PROFILE" = loss-1 ]; then NETEM_INVALID["$CONTENDER_CANONICAL/$PROFILE"]=1; fi
+}
+SH
+# Each call represents one repetition after any internal retries. The first
+# stream count has only a middle sample, the second has none, the third all.
+cat >> "$TEMP_DIR/measure-lib.sh" <<'SH'
+measure_iperf() {
+    echo "$4" >> "$FAKE_DIR/repeats"
+    case "$4:$(wc -l < "$FAKE_DIR/repeats")" in
+        1:2|1:11) echo "2716.5 0.01" ;;
+        8:7) echo "300 0.03" ;;
+        8:8) echo "100 0.01" ;;
+        8:9) echo "200 0.02" ;;
+        *) echo "N/A N/A" ;;
+    esac
+}
+SH
+OUTPUT_MD="$TEMP_DIR/chaos.md" CONTENDERS=wireguard PROFILES="corrupt-1 loss-1" STREAMS="1 4 8" REPEATS=3 \
+    UL_ROUNDS=0 WARMUP_SECONDS=0 BERT_CHECK=0 SCP_SIZE_MB=0 \
+    run bash "$TEMP_DIR/run-chaos-compare.sh" "$TEMP_DIR/bin/yipd"
+[ "$RC" = 0 ] || fail "chaos sweep with missing contender samples"
+grep -Fq 'valid=1/3' "$OUT" || fail "console omitted partial sample count"
+grep -Fq '| 2716.5 (1/3) | N/A (0/3) | 200 |' "$TEMP_DIR/chaos.md" || fail "wrong chaos medians or counts"
+grep -Fq '| iperf-P1 | 2716.5 (1/3) |' "$TEMP_DIR/chaos.md" || fail "daemon table hid partial sample count"
+grep -Fq '| 1 | corrupt-1 | wireguard | N/A | 2716.5 (1/3) |' "$TEMP_DIR/chaos.md" || fail "pair table hid partial sample count"
+grep -Fq '| 1 | loss-1 | wireguard | - | INVALID |' "$TEMP_DIR/chaos.md" || fail "pair table leaked invalid measurements"
+jq -e '[.results[] | select(.netem_valid and (.test | startswith("iperf-"))) |
+    [.throughput_mbps, .tcp_retx_pct, .valid_runs, .attempted_runs]] ==
+    [[2716.5,0.01,1,3],[null,null,0,3],[200,0.02,3,3]]' "$OUTPUT_JSON" >/dev/null || fail "wrong chaos JSON"
+jq -e '.results[] | select(.profile == "loss-1" and .test == "iperf-P1") |
+    .throughput_mbps == null and .valid_runs == null and .attempted_runs == null' "$OUTPUT_JSON" >/dev/null || fail "invalid chaos data in JSON"
+
 echo "ALL TESTS PASSED!"
