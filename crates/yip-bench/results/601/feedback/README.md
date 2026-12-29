@@ -43,6 +43,22 @@ queues still limit parity and shorten the receiver's wait for repairs
 at every RTT. The earlier capped and shallow comparisons used the
 previous pause rule.
 
+### Follow-up on loss during a standing queue
+
+The pause now uses only loss measured outside a standing queue. A clean
+run while the queue stands can turn off proactive copies even on a
+previously lossy path. Using that lower estimate for the pause could
+also block retransmissions for two seconds.
+
+The regression test compares two paths with a 100 ms minimum RTT. Each
+reports 50 clean bare packets while queued, then 32 consecutive gaps.
+The sender pauses on the low-loss path and retransmits all 32 packets
+on the path with 10% earlier loss. A separate test lowers the measured
+minimum RTT during a pause to 39, 40 or 41 ms. Only the 39 ms sample
+resumes repairs immediately. Run both cases with
+`cargo test -p yipd --lib queue_pressure_`. The capped comparisons below
+predate this correction.
+
 ### Reproducing the short-path comparison
 
 The [runner](reproduce-loss.sh) uses private Linux user, mount, PID and

@@ -2991,7 +2991,7 @@ impl DataPlane {
                     && self.overflow_until_ms == 0
                     && self.long_path()
                     && self.rtt.queue_rising()
-                    && self.transport.bulk_raw_loss() < LOW_PATH_LOSS
+                    && self.transport.bulk_unqueued_loss() < LOW_PATH_LOSS
                 {
                     self.overflow_until_ms = now_ms.saturating_add(OVERFLOW_COOLDOWN_MS);
                     self.refresh_bulk_protection();
@@ -6020,23 +6020,64 @@ mod tests {
 
     #[test]
     fn queue_pressure_resumes_repair_when_a_shorter_path_is_learned() {
-        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
-        stock_retx(&mut a, 72, 0);
-        a.rtt.on_send(1, 0);
-        feed_report(&mut a, &mut b, 1, vec![], 40);
-        a.rtt.on_send(66, 41);
-        assert_eq!(feed_report(&mut a, &mut b, 66, (2..34).collect(), 86), 0);
-        assert_eq!(a.overflow_until_ms, 2_086);
+        for (startup, floor, resume) in [
+            (40, 10, true),
+            (100, 39, true),
+            (100, 40, false),
+            (100, 41, false),
+        ] {
+            let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+            stock_retx(&mut a, 72, 0);
+            a.rtt.on_send(1, 0);
+            feed_report(&mut a, &mut b, 1, vec![], startup);
+            a.rtt.on_send(66, startup + 1);
+            let at = 2 * startup + 6;
+            assert_eq!(feed_report(&mut a, &mut b, 66, (2..34).collect(), at), 0);
+            assert_eq!(a.overflow_until_ms, at + 2_000);
 
-        // Startup delay inflated the floor. Smoothed RTT still signals a
-        // queue, but we can now repair a fresh gap within a short RTT.
-        a.rtt.on_send(68, 87);
-        let resent = feed_report(&mut a, &mut b, 68, vec![67], 97);
-        assert_eq!(a.rtt.min_ms(), Some(10));
-        assert!(a.rtt.queue_standing());
-        assert!(a.bulk_queue_standing());
-        assert_eq!(a.overflow_until_ms, 0);
-        assert_eq!(resent, 1);
+            // The smoothed RTT still signals a queue. A fresh gap gets
+            // repaired in this report only if the new floor is below 40 ms.
+            a.rtt.on_send(68, at + 1);
+            let resent = feed_report(&mut a, &mut b, 68, vec![67], at + 1 + floor);
+            assert_eq!(a.rtt.min_ms(), Some(floor));
+            assert!(a.rtt.queue_standing());
+            assert!(a.bulk_queue_standing());
+            assert_eq!(
+                a.overflow_until_ms,
+                if resume { 0 } else { at + 2_000 },
+                "{floor} ms"
+            );
+            assert_eq!(resent, usize::from(resume), "{floor} ms");
+        }
+    }
+
+    #[test]
+    fn queue_pressure_uses_loss_before_the_queue_for_the_repair_pause() {
+        for (lost, pause) in [(0, true), (196, false)] {
+            let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+            stock_retx(&mut a, 86, 0);
+            a.rtt.on_send(1, 0);
+            feed_report(&mut a, &mut b, 1, vec![], 100);
+            // With the initial four losses in 400, the second path has 10% loss.
+            a.transport
+                .observe_unprotected(FlowClass::Bulk, lost, 1_600);
+
+            // Fifty clean bare packets during a standing queue stop proactive
+            // copies on either path. The unqueued loss histories still differ.
+            for c in 2..=51 {
+                a.sent_log.mark_bare(c);
+            }
+            a.rtt.on_send(51, 101);
+            feed_report(&mut a, &mut b, 51, vec![], 231);
+            assert!(a.rtt.queue_standing());
+            assert_eq!(a.transport.bulk_raw_loss(), 0.0);
+
+            a.rtt.on_send(85, 232);
+            let resent = feed_report(&mut a, &mut b, 85, (52..84).collect(), 362);
+            assert!(a.rtt.queue_rising());
+            assert_eq!(a.overflow_until_ms, if pause { 2_362 } else { 0 });
+            assert_eq!(resent, if pause { 0 } else { 32 });
+        }
     }
 
     #[test]

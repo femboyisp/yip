@@ -378,10 +378,15 @@ impl AdaptiveController {
         seen.1 *= scale;
     }
 
+    /// Loss on bare packets reported while the path was free of queues.
+    pub(crate) fn unqueued_loss(&self) -> f64 {
+        self.raw_loss.0 / self.raw_loss.1
+    }
+
     /// Estimated loss rate of the link before any recovery. While a queue
     /// stands, no more than it was before (see [`Self::set_queue_standing`]).
     pub fn raw_loss(&self) -> f64 {
-        let raw = self.raw_loss.0 / self.raw_loss.1;
+        let raw = self.unqueued_loss();
         if self.queue_standing && self.queued_loss.1 >= RAW_LOSS_MIN_WEIGHT {
             let queued = self.queued_loss.0 / self.queued_loss.1;
             if queued < LOSS_ENDED {

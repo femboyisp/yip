@@ -415,6 +415,14 @@ impl Transport {
         self.controllers[class_index(FlowClass::Bulk)].raw_loss()
     }
 
+    /// Bulk loss before recovery, using only feedback outside standing queues.
+    /// A run of clean reports during a queue can lower [`Self::bulk_raw_loss`]
+    /// and stop proactive copies without changing this estimate.
+    #[must_use]
+    pub fn bulk_unqueued_loss(&self) -> f64 {
+        self.controllers[class_index(FlowClass::Bulk)].unqueued_loss()
+    }
+
     /// Whether the Bulk class is protecting every object up front (copies
     /// sent with each packet) rather than relying on ARQ.
     #[must_use]
@@ -1040,6 +1048,21 @@ mod tests {
             t.observe_unprotected(FlowClass::Bulk, 200, 1_000);
             assert_eq!(t.bulk_raw_loss() > clean, raises);
         }
+    }
+
+    #[test]
+    fn bulk_unqueued_loss_survives_clean_reports_during_a_queue() {
+        let mut t = Transport::new(vec![], 1200);
+        t.observe_unprotected(FlowClass::Bulk, 196, 1_600);
+        assert_eq!(t.bulk_unqueued_loss(), 0.1);
+        t.set_queue_standing(true);
+        t.observe_unprotected(FlowClass::Bulk, 0, 50);
+        assert_eq!(t.bulk_raw_loss(), 0.0);
+        assert_eq!(t.bulk_unqueued_loss(), 0.1);
+        t.set_queue_standing(false);
+        t.observe_unprotected(FlowClass::Bulk, 0, 2_000);
+        assert_eq!(t.bulk_unqueued_loss(), 0.05);
+        assert_eq!(t.bulk_raw_loss(), t.bulk_unqueued_loss());
     }
 
     /// The switch reaches the bulk class: once loss is seen, every bulk object
