@@ -2200,13 +2200,20 @@ mod tests {
     fn shutdown_wakes_a_reader_waiting_for_a_slot() {
         let stop = Stop::new();
         let waiting = stop.clone();
+        let (ready, started) = std::sync::mpsc::channel();
         let reader = std::thread::spawn(move || {
-            // Model the window after observing an empty ring and reading
-            // the old stop flag. Use a long timeout to detect a lost wake.
-            let start = Instant::now();
-            std::thread::park_timeout(Duration::from_secs(10));
-            assert!(start.elapsed() < Duration::from_secs(5));
-            assert!(waiting.stopped());
+            // Shutdown can race with the first park after reading the old
+            // stop flag. Spurious wakes must not extend the deadline.
+            assert!(!waiting.stopped());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            ready.send(()).unwrap();
+            loop {
+                std::thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
+                assert!(Instant::now() < deadline, "shutdown failed to wake reader");
+                if waiting.stopped() {
+                    break;
+                }
+            }
             Ok(())
         });
         let mut threads = Threads {
@@ -2214,6 +2221,7 @@ mod tests {
             wakers: Vec::new(),
             stop,
         };
+        started.recv_timeout(Duration::from_secs(3)).unwrap();
         threads.finish().unwrap();
         assert!(threads.handles.is_empty());
     }
