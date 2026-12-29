@@ -854,7 +854,7 @@ async fn serve_signer(coord_addr: SocketAddr, signer: Arc<SignerState>) -> std::
         let mut vault = signer
             .vault
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .map_err(|_| std::io::Error::other("nonce vault mutex poisoned"))?;
         let batch = vault
             .preprocess_batch(signer.key_package.signing_share(), 16)
             .map_err(std::io::Error::other)?;

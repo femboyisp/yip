@@ -102,14 +102,26 @@ unsafe impl<T: Send, const CAP: usize> Send for RingBuffer<T, CAP> {}
 // and single consumer threads without data races.
 unsafe impl<T: Send, const CAP: usize> Sync for RingBuffer<T, CAP> {}
 
+/// Number of items currently in an SPSC ring given wrapping `head` and `tail`.
+#[inline]
+const fn ring_len(head: usize, tail: usize) -> usize {
+    head.wrapping_sub(tail)
+}
+
+/// Slot index in `[0, CAP)` for a wrapping sequence counter (`CAP` power of two).
+#[inline]
+const fn slot_index<const CAP: usize>(seq: usize) -> usize {
+    seq & (CAP - 1)
+}
+
 impl<T, const CAP: usize> Drop for RingBuffer<T, CAP> {
     fn drop(&mut self) {
         if std::mem::needs_drop::<T>() {
             let head = self.head.load(Ordering::Relaxed);
             let tail = self.tail.load(Ordering::Relaxed);
-            let count = head.wrapping_sub(tail);
+            let count = ring_len(head, tail);
             for i in 0..count {
-                let idx = tail.wrapping_add(i) & (CAP - 1);
+                let idx = slot_index::<CAP>(tail.wrapping_add(i));
                 // SAFETY:
                 // These items were pushed but never popped or dropped.
                 // We have exclusive &mut self access during Drop.
@@ -197,15 +209,15 @@ impl<T, const CAP: usize> SpscProducer<T, CAP> {
     pub fn push(&self, item: T) -> Result<(), T> {
         let head = self.inner.head.load(Ordering::Relaxed);
         let mut tail = self.cached_tail.get();
-        if head.wrapping_sub(tail) >= CAP {
+        if ring_len(head, tail) >= CAP {
             tail = self.inner.tail.load(Ordering::Acquire);
             self.cached_tail.set(tail);
-            if head.wrapping_sub(tail) >= CAP {
+            if ring_len(head, tail) >= CAP {
                 return Err(item);
             }
         }
 
-        let idx = head & (CAP - 1);
+        let idx = slot_index::<CAP>(head);
         // SAFETY:
         // 1. We confirmed that `head.wrapping_sub(tail) < CAP`, so slot `idx` is unoccupied.
         // 2. The previous occupant of slot `idx` (if any) was read by the consumer before
@@ -243,7 +255,7 @@ impl<T, const CAP: usize> SpscConsumer<T, CAP> {
             }
         }
 
-        let idx = tail & (CAP - 1);
+        let idx = slot_index::<CAP>(tail);
         // SAFETY:
         // 1. `head != tail`, so there is at least one published element at sequence `tail`.
         // 2. The producer wrote to slot `idx` before advancing `head` with Release ordering,
@@ -267,12 +279,12 @@ impl<T, const CAP: usize> SpscConsumer<T, CAP> {
 
         let tail = self.inner.tail.load(Ordering::Relaxed);
         let mut head = self.cached_head.get();
-        if head.wrapping_sub(tail) < max {
+        if ring_len(head, tail) < max {
             head = self.inner.head.load(Ordering::Acquire);
             self.cached_head.set(head);
         }
 
-        let available = head.wrapping_sub(tail);
+        let available = ring_len(head, tail);
         let to_drain = available.min(max);
         if to_drain == 0 {
             return 0;
@@ -280,7 +292,7 @@ impl<T, const CAP: usize> SpscConsumer<T, CAP> {
 
         out.reserve(to_drain);
         for i in 0..to_drain {
-            let idx = tail.wrapping_add(i) & (CAP - 1);
+            let idx = slot_index::<CAP>(tail.wrapping_add(i));
             // SAFETY:
             // Slot `idx` was written by the producer before `head` was published with Release,
             // which synchronizes with our Acquire load. It has not yet been popped.
@@ -312,13 +324,15 @@ impl<T, const CAP: usize> Drop for SpscConsumer<T, CAP> {
 #[cfg(kani)]
 #[allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 pub mod kani_proofs {
+    use super::{ring_len, slot_index};
+
     #[kani::proof]
     #[kani::unwind(10)]
     pub fn verify_spsc_ring_index_arithmetic() {
         const CAP: usize = 8;
         let head: usize = kani::any();
         let tail: usize = kani::any();
-        let count = head.wrapping_sub(tail);
+        let count = ring_len(head, tail);
         kani::assume(count <= CAP);
 
         kani::cover!(head < tail, "head wrapped past usize::MAX");
@@ -326,25 +340,25 @@ pub mod kani_proofs {
         kani::cover!(count == CAP, "full ring");
         kani::cover!(count > 0 && count < CAP, "partially filled ring");
 
-        let push_idx = head & (CAP - 1);
-        let pop_idx = tail & (CAP - 1);
+        let push_idx = slot_index::<CAP>(head);
+        let pop_idx = slot_index::<CAP>(tail);
         assert!(push_idx < CAP);
         assert!(pop_idx < CAP);
 
         if count < CAP {
             // The push slot must not collide with any currently occupied slot.
             for i in 0..count {
-                let occupied = tail.wrapping_add(i) & (CAP - 1);
+                let occupied = slot_index::<CAP>(tail.wrapping_add(i));
                 assert!(occupied < CAP);
                 assert_ne!(push_idx, occupied);
             }
             let next_head = head.wrapping_add(1);
-            assert_eq!(next_head.wrapping_sub(tail), count + 1);
+            assert_eq!(ring_len(next_head, tail), count + 1);
         }
 
         if count > 0 {
             let next_tail = tail.wrapping_add(1);
-            assert_eq!(head.wrapping_sub(next_tail), count - 1);
+            assert_eq!(ring_len(head, next_tail), count - 1);
         }
     }
 }
