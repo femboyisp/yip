@@ -1,0 +1,13 @@
+variant	codec	pps	loss_pct	seed	measured_loss_pct	delivered	rlnc_sent	rlnc_recovered	invalid	rlc_sent	rlc_recovered
+hybrid	hybrid	4000	10	57001	9.939	12000	1163	149	-	10833	1067
+rs	rs	4000	10	57001	9.947	11878	0	0	-	0	0
+previous	hybrid	4000	10	57001	9.942	12000	11992	1204	-	N/A	N/A
+previous	hybrid	2000	5	57001	5.159	12000	11998	620	-	N/A	N/A
+hybrid	hybrid	2000	5	57001	5.158	12000	1118	65	-	10871	548
+rs	rs	2000	5	57001	5.157	11965	0	0	-	0	0
+rs	rs	4000	5	57002	4.885	11968	0	0	-	0	0
+previous	hybrid	4000	5	57002	4.885	12000	11999	577	-	N/A	N/A
+hybrid	hybrid	4000	5	57002	4.883	12000	1170	76	-	10829	516
+hybrid	hybrid	2000	10	57002	9.788	11995	1151	120	-	10819	1053
+rs	rs	2000	10	57002	9.802	11877	0	0	-	0	0
+previous	hybrid	2000	10	57002	9.784	11994	11959	1170	-	N/A	N/A

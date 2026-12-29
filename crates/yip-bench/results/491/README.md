@@ -4,6 +4,9 @@ This covers the codec selection and GFNI experiment from #491 on top of
 #570. The [configuration guide](../../../../docs/02-configuration.md#using-rs-rlc-and-rlnc-in-one-tunnel)
 shows how to opt in. RS is still the default.
 
+See the [three-codec trials](rlc/README.md) for the RLC release build,
+its delivery results and the three profiles below the RS baseline.
+
 The original comparisons below measured the first hybrid version with RS
 and RLNC. The RLC extension adds a separate authenticated announcement
 for consecutive Default windows. An older hybrid peer retains the
