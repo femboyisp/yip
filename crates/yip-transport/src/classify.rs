@@ -113,10 +113,11 @@ impl Classifier {
         // 3. heuristic: observe this packet, then consult flow history
         if p.key.proto == 6 || p.key.proto == 17 {
             let canonical = p.key.canonical();
-            self.flows.observe(&canonical, inner.len(), now_ms);
-            self.young_tcp =
-                p.key.proto == 6 && self.flows.packets(&canonical) <= YOUNG_TCP_PACKETS;
-            if let Some(class) = self.flows.classify(&canonical) {
+            let (packets, class) = self
+                .flows
+                .observe_and_classify(&canonical, inner.len(), now_ms);
+            self.young_tcp = p.key.proto == 6 && packets <= YOUNG_TCP_PACKETS;
+            if let Some(class) = class {
                 return class;
             }
         }

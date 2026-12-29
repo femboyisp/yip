@@ -2174,6 +2174,11 @@ impl DataPlane {
     /// copy line, and build any copies now due.
     fn object_sent(&mut self, counter: u64, copies: u32, now_ms: u64) {
         self.copy_line.on_sent(1);
+        // Even a bare packet can release an older copy or need to wake the
+        // sender for an already framed one. An idle line has neither.
+        if copies == 0 && self.copy_line.is_empty() && self.copy_out.is_empty() {
+            return;
+        }
         for now in self.copy_line.schedule(counter, copies, false, now_ms) {
             self.emit_copy(now, now_ms);
         }
@@ -2380,7 +2385,9 @@ impl DataPlane {
         copy_oid: Option<u16>,
         now_ms: u64,
     ) {
-        if !self.rlnc_send_ok(now_ms) {
+        let eligible = copy_oid.is_some()
+            || (class == FlowClass::Default && self.transport.default_sliding_source());
+        if !eligible || !self.rlnc_send_ok(now_ms) {
             return;
         }
         let phase = self.sent_wire_counter(counter) & PHASE_BIT != 0;
@@ -2393,8 +2400,7 @@ impl DataPlane {
             class,
             bytes,
             sealed,
-            copy_oid.is_some()
-                || (class == FlowClass::Default && self.transport.default_sliding_source()),
+            eligible,
             copy_oid.filter(|_| self.transport.retain_sliding_default()),
             symbol_size,
             now_ms,
@@ -6611,6 +6617,31 @@ mod tests {
             0,
             "a copy is not a retransmission"
         );
+    }
+
+    #[test]
+    fn bare_sends_keep_pending_and_framed_copy_hints() {
+        let (mut a, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        let hint = Arc::new(AtomicU64::new(u64::MAX));
+        a.share_copy_hint(Arc::clone(&hint));
+        a.object_sent(0, 0, 100);
+        assert_eq!(hint.load(Ordering::Relaxed), u64::MAX);
+
+        stock_retx(&mut a, 1, 100);
+        a.object_sent(0, 1, 100);
+        assert_eq!(hint.swap(u64::MAX, Ordering::Relaxed), 100 + ONE_COPY);
+        a.object_sent(1, 0, 101);
+        assert_eq!(hint.swap(u64::MAX, Ordering::Relaxed), 100 + ONE_COPY);
+
+        // The copy comes due on a packet that owes no copy of its own.
+        a.object_sent(2, 0, 100 + ONE_COPY);
+        assert_eq!(hint.swap(u64::MAX, Ordering::Relaxed), 0);
+        assert!(a.copy_line.is_empty());
+        assert_eq!(a.copy_out.len(), 1);
+        // The manager may consume its hint before draining that frame.
+        a.object_sent(3, 0, 101 + ONE_COPY);
+        assert_eq!(hint.load(Ordering::Relaxed), 0);
+        assert_eq!(a.copy_out.len(), 1);
     }
 
     /// #522: only a packet owing a copy, or of an ARQ class, is kept for
