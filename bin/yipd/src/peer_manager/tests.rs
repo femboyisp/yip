@@ -5173,6 +5173,61 @@ fn rendezvous_traffic_is_paced_and_reaches_every_peer() {
     );
 }
 
+/// A synchronized resume must spread periodic interface reads across ticks
+/// on both the handshake shard and the data-only shards.
+#[test]
+fn local_mtu_refreshes_are_bounded_and_reach_every_active_peer() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static READS: AtomicUsize = AtomicUsize::new(0);
+    let count = MTU_REFRESHES_PER_TICK * 2 + 1;
+    for shard in [0, 1] {
+        let local = generate_keypair();
+        let configs: Vec<_> = (1..=u8::try_from(count).unwrap())
+            .map(|n| peer_cfg(n, &format!("192.0.2.{n}:7000")))
+            .collect();
+        let mut pm = PeerManager::new(
+            local.private,
+            local.public,
+            &configs,
+            TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+        pm.set_num_shards(2);
+        pm.set_shard_id(shard);
+        let now = 2 * yip_transport::plpmtu::REPROBE_INTERVAL_MS;
+        for (i, peer) in pm.peers.iter_mut().enumerate() {
+            let mut dp = fake_established_dataplane(
+                u64::try_from(i + 1).unwrap(),
+                configs[i].endpoint.unwrap(),
+            );
+            dp.set_local_mtu_lookup(|_| {
+                READS.fetch_add(1, Ordering::Relaxed);
+                Ok(1100) // below the first probe tier, immediately at the ceiling
+            });
+            let _ = dp.tick(1);
+            let _ = dp.on_tun_packet(&dummy_tun_pkt(), now);
+            peer.state = PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(
+                Box::new(dp),
+                now,
+            )));
+        }
+        assert_eq!(READS.swap(0, Ordering::Relaxed), count);
+        for (tick, expected) in [MTU_REFRESHES_PER_TICK, MTU_REFRESHES_PER_TICK, 1, 0]
+            .into_iter()
+            .enumerate()
+        {
+            let _ = pm.tick(now + u64::try_from(tick).unwrap() * 10);
+            assert_eq!(
+                READS.swap(0, Ordering::Relaxed),
+                expected,
+                "shard {shard} tick {tick}"
+            );
+        }
+    }
+}
+
 /// #388: an idle established peer is ticked at most every IDLE_PEER_TICK_MS,
 /// skipped in between without touching its `Peer`, and woken by traffic.
 #[test]

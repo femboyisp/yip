@@ -2,6 +2,7 @@
 # Run from the repository root, in an isolated network namespace as root.
 # One fresh IPv6 tunnel per trial. Print one JSON record on stdout.
 # Usage: bash trial.sh path-to-yipd random|burst loss-percent trial-number
+# SHORT=1 sends 128 KiB and checks the clean path's startup wire budget.
 # Set SEED for paired netem runs. The same seed fixes the sequence of
 # drop decisions, while the traffic offered to netem can still differ.
 set -euo pipefail
@@ -101,7 +102,9 @@ fec >"$tmp/start.json"
 start="$(wire_bytes)"
 netem_cell_begin ab "$a" va
 netem_cell_begin ba "$b" vb
-ip netns exec "$a" iperf3 -c 10.9.0.2 -P 1 -C cubic -t "${SECS:-10}" -J > "$tmp/iperf.json"
+length=(-t "${SECS:-10}")
+if [[ ${SHORT:-0} == 1 ]]; then length=(-n 128K); fi
+ip netns exec "$a" iperf3 -c 10.9.0.2 -P 1 -C cubic "${length[@]}" -J > "$tmp/iperf.json"
 end="$(wire_bytes)"
 fec > "$tmp/end.json"
 netem_cell_end ab "$a" va "$3" "${shape[*]}"
@@ -133,4 +136,11 @@ print(json.dumps(dict(pattern=pattern, percent=int(loss), trial=int(trial),
     too_big=int(drops), packets=int(packets), measured_pct=float(measured),
     ab_check=ab, ba_check=ba, raw_loss_pct=b["bulk_raw_loss_pct"],
     proactive=b["bulk_proactive"], **delta)))
+if os.environ.get("SHORT") == "1" and int(loss) == 0:
+    delivered = iperf["sum_received"]["bytes"]
+    if delivered != 128 * 1024 or ab != "-" or ba != "-" or int(drops):
+        sys.exit("invalid clean startup trial or oversized local send")
+    # One copy plus headers and control traffic fits within 2.5x.
+    if not delivered <= int(sent) <= 2.5 * delivered:
+        sys.exit(f"startup wire budget failed: {sent} bytes for {delivered} delivered")
 PY

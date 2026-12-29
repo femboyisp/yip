@@ -17,8 +17,11 @@ test verdicts. In each run all 80 full-size pings arrived.
 | [After, io_uring](ipv6-after-uring.txt) | 0 | 0 |
 
 On Linux the daemon now uses the local interface MTU to bound the search.
-An active path at this ceiling rechecks the local interface every 15 seconds
+An active path at this ceiling can recheck the local interface after 15 seconds
 so that an MTU increase can reopen the search without a change of address.
+Each shard performs at most 16 periodic lookups per tick. The next tick
+can serve the peers that are still due. New destinations and local send
+refusals bypass this limit.
 If the lookup fails on a new path the full ladder stays available.
 Each shard remembers its last 64 non-feedback controls, so recent failed
 probes leave no false data losses in the FEC estimate. Feedback remains a
@@ -105,13 +108,12 @@ protection flags through completion so that a later packet in the batch
 cannot overwrite them.
 
 Even when TCP never retransmitted, a tunnel repair could delay a cumulative
-ACK by another round trip during slow start. On a long path with proactive
-protection and no standing queue, the planner now requests two copies
-during the first 256 packets of a TCP flow. The existing duplicate budget
-still limits their rate. Bare feedback and packet-count probes continue to
-measure loss. The extra timer-driven probes resume after startup. A short
-transfer on a new long path can cost more until the sender has enough
-samples to tell that the path is clean.
+ACK by another round trip during slow start. The initial fix requested
+two copies during the first 256 packets of a TCP flow on a long path
+with proactive protection and no standing queue. The duplicate budget
+limited their rate. The measurements below used that policy. The
+[short-transfer check](#short-transfers-on-a-fresh-path) shows why the
+revised sender waits for observed loss before requesting the second copy.
 
 ## Paired startup measurements
 
@@ -208,3 +210,32 @@ header. Its count rose from zero to one. The larger probe now fit, all
 72 full-size pings arrived and neither endpoint reported a local oversize
 drop. With the refresh included, the 2,000-peer [plain](mesh-plain.txt)
 and [obfuscated](mesh-obf.txt) checks also passed.
+
+## Short transfers on a fresh path
+
+The 1% initial loss estimate was enough to trigger two copies before any
+loss report arrived. A fresh path now starts with one proactive copy
+and keeps the packet-count probes. Timer-driven probes resume after
+startup. An unprotected packet loss or a gap reported after recovery can
+enable extra startup protection.
+Loss while a queue stands cannot enable it.
+
+Each trial delivered 128 KiB over a fresh lossless IPv6 tunnel at 62 ms RTT.
+Median forward wire traffic fell 33% across three trials per build.
+All six passed both netem checks and had zero oversize drops.
+
+| Build | Wire bytes, median (range) | Wire bytes per delivered byte |
+|---|---:|---:|
+| [Before, 5536db5](short-before.jsonl) | 455,026 (454,855–461,397) | 3.472 |
+| [After](short-after.jsonl) | 304,866 (302,577–307,353) | 2.326 |
+
+Run the same trial with the following command in the isolated environment
+above. The clean short test fails above 2.5 wire bytes per delivered byte,
+allowing one copy plus headers and control traffic. The previous build
+exceeded the budget in all three runs.
+
+```bash
+for trial in 1 2 3; do
+  SHORT=1 bash crates/yip-bench/results/522/trial.sh "$YIPD" random 0 "$trial"
+done
+```

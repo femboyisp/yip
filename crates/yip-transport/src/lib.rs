@@ -1240,6 +1240,7 @@ mod tests {
     fn startup_protection_follows_the_packet_through_async_sealing() {
         let mut t = Transport::new(vec![], 1448);
         t.set_proactive(true);
+        t.observe_unprotected(FlowClass::Bulk, 1, 100);
         let data = tcp_with_flags(0x18, 1200);
         let class = t.classify(&data, false, 1);
         assert_eq!(class, FlowClass::Bulk);
@@ -1260,6 +1261,7 @@ mod tests {
     fn startup_copies_end_and_leave_the_regular_probes_intact() {
         let mut t = Transport::new(vec![], 1448);
         t.set_proactive(true);
+        t.observe_unprotected(FlowClass::Bulk, 1, 100);
         let data = tcp_with_flags(0x18, 1200);
         for i in 1..=257 {
             let class = t.classify(&data, false, i);

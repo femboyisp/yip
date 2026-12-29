@@ -3351,12 +3351,22 @@ impl DataPlane {
     /// feedback packet was built (the caller must send it to the peer).
     /// Returns `None` if no feedback interval has elapsed.
     pub fn tick(&mut self, now_ms: u64) -> Option<&[yip_io::poll::EgressDatagram]> {
+        self.tick_with_mtu_budget(now_ms, &mut 1)
+    }
+
+    /// Peer managers share a periodic lookup budget across all sessions
+    /// visited on one dispatch. Standalone sessions can always refresh.
+    pub(crate) fn tick_with_mtu_budget(
+        &mut self,
+        now_ms: u64,
+        refreshes_left: &mut usize,
+    ) -> Option<&[yip_io::poll::EgressDatagram]> {
         // Before anything that may return early: an idle session's keys step
         // on the clock whatever it sends.
         self.step_keys(now_ms);
         self.refresh_egress_df_clear();
         // Also before: an interface too narrow for the data must not wait.
-        self.check_local_mtu(now_ms);
+        self.check_local_mtu(now_ms, refreshes_left);
         if self.tun_drained.len() > DRAINED_SCRATCH_CAP {
             self.tun_drained.truncate(DRAINED_SCRATCH_CAP);
             self.tun_drained.shrink_to_fit();
@@ -3963,7 +3973,7 @@ impl DataPlane {
     /// symbol size to fit it at once. Without fragmentation a larger datagram
     /// cannot leave this host at all, so this needs no probing and cannot be
     /// forged (RFC 8899 §4.4). Refusals are looked at once a second at most.
-    fn check_local_mtu(&mut self, now_ms: u64) {
+    fn check_local_mtu(&mut self, now_ms: u64, refreshes_left: &mut usize) {
         if !self.local_mtu_enabled || self.symbol_pinned {
             return;
         }
@@ -3980,13 +3990,21 @@ impl DataPlane {
         let new_addr = self.local_mtu_for != Some(dst);
         let elapsed = now_ms.saturating_sub(self.local_mtu_read_ms);
         let due = self.local_mtu_pending && elapsed >= LOCAL_MTU_MIN_INTERVAL_MS;
-        // A newly larger interface produces no send error. At the local
-        // ceiling recheck it instead of sending an oversized periodic probe.
-        let refresh = elapsed >= yip_transport::plpmtu::REPROBE_INTERVAL_MS
-            && self.recent_data(now_ms)
-            && self.plpmtu.at_local_ceiling();
-        if !(new_addr || due || refresh) || dst.ip().is_unspecified() {
+        if dst.ip().is_unspecified() {
             return;
+        }
+        // A larger interface produces no send error. Spread these synchronous
+        // lookups across ticks, leaving deferred peers due. A new route or a
+        // send refusal must still be handled even if the budget is exhausted.
+        if !new_addr && !due {
+            if *refreshes_left == 0
+                || elapsed < yip_transport::plpmtu::REPROBE_INTERVAL_MS
+                || !self.recent_data(now_ms)
+                || !self.plpmtu.at_local_ceiling()
+            {
+                return;
+            }
+            *refreshes_left -= 1;
         }
         self.local_mtu_for = Some(dst);
         self.local_mtu_read_ms = now_ms;
@@ -4019,6 +4037,10 @@ impl DataPlane {
         // fits in less. Bound them before deciding whether to cut data.
         self.plpmtu.set_probe_ceiling(fit);
         let from = self.transport.symbol_size();
+        // Avoid scanning the sent log on a refresh when all symbols fit.
+        if from <= fit {
+            return false;
+        }
         // Nothing to do while no datagram can be larger than the interface
         // takes: a 1448-byte symbol size on a 1500-byte IPv4 link carries
         // 1416-byte objects at most, which fit.
@@ -4065,6 +4087,11 @@ impl DataPlane {
             self.bh.suspect_sym = 0;
         }
         self.bh_enabled = on;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_local_mtu_lookup(&mut self, lookup: fn(SocketAddr) -> std::io::Result<u32>) {
+        self.local_mtu_lookup = lookup;
     }
 
     /// Whether the black-hole and local MTU checks are on, and where the
@@ -8226,7 +8253,7 @@ mod tests {
         let (mut a, _) = dataplane_pair(TunnelMode::L3Tun, false);
         a.set_peer_addr("[2001:db8::2]:51820".parse().unwrap());
         a.local_mtu_lookup = |_| Ok(1492);
-        a.check_local_mtu(0);
+        a.check_local_mtu(0, &mut 0);
         for now in [1000, 2000] {
             let (id, target, _) = a.plpmtu.on_tick(now).unwrap();
             assert_eq!(a.plpmtu.on_ack(id, target), Some(target));
@@ -8236,12 +8263,16 @@ mod tests {
         a.local_mtu_lookup = mtu_1500;
         let interval = yip_transport::plpmtu::REPROBE_INTERVAL_MS;
         a.last_traffic_ms = interval - 1;
-        a.check_local_mtu(interval - 1);
+        let mut budget = 1;
+        a.check_local_mtu(interval - 1, &mut budget);
         assert!(a.plpmtu.at_local_ceiling(), "before the refresh interval");
-        a.check_local_mtu(2 * interval);
+        a.check_local_mtu(2 * interval, &mut budget);
         assert!(a.plpmtu.at_local_ceiling(), "idle path");
         a.last_traffic_ms = 2 * interval;
-        a.check_local_mtu(2 * interval);
+        a.check_local_mtu(2 * interval, &mut 0);
+        assert!(a.plpmtu.at_local_ceiling(), "deferred until the next tick");
+        a.check_local_mtu(2 * interval + 1, &mut budget);
+        assert_eq!(budget, 0);
         assert_eq!(a.plpmtu.candidate_symbol_size(), Some(1416));
     }
 
@@ -8326,7 +8357,7 @@ mod tests {
         let _ = a.tick(20);
         assert_eq!(a.transport.symbol_size(), 1448, "nothing refused yet");
         yip_io::local_mtu::note_too_big(a.peer_addr);
-        let _ = a.tick(2_000);
+        let _ = a.tick_with_mtu_budget(2_000, &mut 0);
         assert_eq!(a.transport.symbol_size(), 1386);
     }
 

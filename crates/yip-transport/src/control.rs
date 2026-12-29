@@ -108,6 +108,8 @@ pub struct AdaptiveController {
     too_long_to_repair: bool,
     /// See [`Self::set_queue_standing`].
     queue_standing: bool,
+    /// Loss reported off a standing queue, excluding the initial prior.
+    observed_loss: bool,
     /// Like `raw_loss`, over the packets reported since the queue built up.
     queued_loss: (f64, f64),
 }
@@ -177,6 +179,7 @@ impl AdaptiveController {
             proactive: false,
             too_long_to_repair: false,
             queue_standing: false,
+            observed_loss: false,
             queued_loss: (0.0, 0.0),
         }
     }
@@ -283,6 +286,7 @@ impl AdaptiveController {
         self.prev_loss = 0.0;
         self.loss_velocity = 0.0;
         self.initialized = false;
+        self.observed_loss = false;
         self.raw_loss = RAW_LOSS_PRIOR;
         self.raw_loss_decayed_ms = None;
     }
@@ -300,6 +304,8 @@ impl AdaptiveController {
     /// Applies a velocity boost when a sharp loss surge is detected.
     pub fn observe_loss(&mut self, loss_fraction: f32) {
         let loss = loss_fraction.clamp(0.0, 1.0);
+        // A gap despite protection is evidence even before a bare probe is lost.
+        self.observed_loss |= !self.queue_standing && loss > 0.0;
         let velocity = if self.initialized {
             loss - self.prev_loss
         } else {
@@ -364,6 +370,7 @@ impl AdaptiveController {
         let seen = if self.queue_standing {
             &mut self.queued_loss
         } else {
+            self.observed_loss |= lost > 0;
             &mut self.raw_loss
         };
         seen.0 += f64::from(lost.min(sent));
@@ -481,15 +488,14 @@ impl AdaptiveController {
             // wire cost grows with throughput.
             let mut refused = false;
             if (self.proactive || forced) && self.raw_loss() >= PROACTIVE_MIN_LOSS {
-                // A repair can take an extra RTT and end slow start early.
-                // Spend the same bounded copy budget on a second copy for
-                // the first flights only while the path has headroom.
+                // Avoid timed holes in slow start even on a fresh path. The
+                // 1% prior buys one copy. Only observed loss warrants two.
                 let opening = tcp_startup && !self.queue_standing;
                 let (want, probe_interval) = if self.raw_loss() >= PROACTIVE_DOUBLE_LOSS {
                     let want = 2 - u32::from(self.queue_standing);
                     (want, PROBE_INTERVAL_HIGH_LOSS)
                 } else {
-                    (1 + u32::from(opening), PROBE_INTERVAL)
+                    (1 + u32::from(opening && self.observed_loss), PROBE_INTERVAL)
                 };
                 self.since_probe += 1;
                 // Keep count-based samples and feedback during startup.
@@ -795,6 +801,34 @@ mod tests {
     }
 
     #[test]
+    fn tcp_startup_requires_loss_outside_a_queue_for_an_extra_copy() {
+        let mut c = AdaptiveController::new_for(FlowClass::Bulk.params());
+        c.set_proactive(true);
+        // No timed holes or second copies during the first flights.
+        // Keep the regular count-based probe to measure the raw loss.
+        for n in 1..=u64::from(PROBE_INTERVAL) {
+            let copies = c.next_repair_count_for(1, n, true);
+            assert_eq!(
+                copies,
+                u32::from(n < u64::from(PROBE_INTERVAL)),
+                "packet {n}"
+            );
+        }
+        let now = u64::from(PROBE_INTERVAL) + 1;
+        c.set_queue_standing(true);
+        c.observe_loss(0.05);
+        c.observe_unprotected(5, 100);
+        c.set_queue_standing(false);
+        assert_eq!(c.next_repair_count_for(1, now, true), 1);
+        c.observe_unprotected(1, 100);
+        assert_eq!(c.next_repair_count_for(1, now, true), 2);
+        c.reset();
+        assert_eq!(c.next_repair_count_for(1, now, true), 1, "new path");
+        c.observe_loss(0.01);
+        assert_eq!(c.next_repair_count_for(1, now, true), 2, "residual loss");
+    }
+
+    #[test]
     fn startup_respects_the_path_and_the_copy_budget() {
         let mut c = AdaptiveController::new_for(FlowClass::Bulk.params());
         assert_eq!(c.next_repair_count_for(1, 0, true), 0);
@@ -802,6 +836,7 @@ mod tests {
         c.set_queue_standing(true);
         assert_eq!(c.next_repair_count_for(1, 0, true), 1);
         c.set_queue_standing(false);
+        c.observe_unprotected(1, 100);
         let doubled = (0..400)
             .filter(|_| c.next_repair_count_for(1, 0, true) == 2)
             .count();

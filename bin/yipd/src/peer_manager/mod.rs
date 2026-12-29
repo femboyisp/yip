@@ -144,6 +144,9 @@ const INIT_REFRESH_FIRST_GAP_MS: u64 = BOOT_FLOOR_MARGIN_MS - HANDSHAKE_RETRY_MS
 /// ticked at most this often, instead of on every event-loop pass. Its timers
 /// (keepalive, rekey schedule, MTU probes) run on second-scale deadlines.
 const IDLE_PEER_TICK_MS: u64 = 1_000;
+/// Synchronous interface lookups per event-loop pass for periodic MTU
+/// refreshes. At a 10 ms tick, 2,000 peers fit within the 2 s active window.
+const MTU_REFRESHES_PER_TICK: usize = 16;
 /// How often the relay peer pass ([`PeerManager::relay_carrying_mask`] and
 /// [`PeerManager::announce_relay_vias`]) walks every peer (#455). `tick`
 /// runs every 10-50 ms; the pass needs far less: found bits live for
@@ -8012,6 +8015,7 @@ impl PeerManager {
     }
 
     fn tick_dispatch(&mut self, now_ms: u64) -> Option<&[EgressDatagram]> {
+        let mut mtu_refreshes_left = MTU_REFRESHES_PER_TICK;
         self.tick_egress.clear();
         self.tick_owners.clear();
         self.last_tick_ms = now_ms;
@@ -8043,7 +8047,10 @@ impl PeerManager {
                                 conn_tag: epochs.conn_tag(),
                             });
                         }
-                        if let Some(pkts) = epochs.current_mut().tick(now_ms) {
+                        if let Some(pkts) = epochs
+                            .current_mut()
+                            .tick_with_mtu_budget(now_ms, &mut mtu_refreshes_left)
+                        {
                             if relay {
                                 let owned: Vec<Vec<u8>> =
                                     pkts.iter().map(|d| d.bytes.clone()).collect();
@@ -8231,7 +8238,10 @@ impl PeerManager {
                     log_blackhole_fallback(epochs.current_mut());
                     self.set_path_mtu_checks(i, relay, epochs.current_mut());
                     self.drive_rekey_schedule(i, relay, &mut epochs, now_ms);
-                    if let Some(pkts) = epochs.current_mut().tick(now_ms) {
+                    if let Some(pkts) = epochs
+                        .current_mut()
+                        .tick_with_mtu_budget(now_ms, &mut mtu_refreshes_left)
+                    {
                         if relay {
                             // Relay-reached peer: re-wrap each datagram through
                             // the server. Copy bytes out (borrow ends) then wrap.
