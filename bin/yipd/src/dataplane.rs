@@ -305,7 +305,9 @@ const LOW_PATH_LOSS: f64 = 0.02;
 // One burst can otherwise drive successive rounds of NACKs while TCP
 // is still reducing its window. Count new gaps in one shard's sequence.
 const OVERFLOW_COOLDOWN_MS: u64 = 2_000;
-const OVERFLOW_RUN: u32 = 16;
+// Shorter runs also occur during natural bursts on a lossy path. A
+// two-second pause is costly there, so require half a feedback page.
+const OVERFLOW_RUN: u32 = 32;
 
 // NACK repeat interval before the path's round trip is known, and its floor.
 const NACK_RETRY_DEFAULT_MS: u64 = 100;
@@ -5639,11 +5641,11 @@ mod tests {
 
     #[test]
     fn queue_pressure_uses_the_shards_sequence_and_its_own_timing() {
-        for (high, drain) in [(73, true), (74, false)] {
+        for (high, drain) in [(141, true), (142, false)] {
             let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
             a.set_shard(1, 4);
             b.set_shard(0, 4);
-            for c in (5..=73).step_by(4) {
+            for c in (5..=141).step_by(4) {
                 a.sent_log.insert(c, FlowClass::Bulk, 1000);
             }
             a.rtt.on_send(5, 0);
@@ -5651,7 +5653,7 @@ mod tests {
             a.rtt.on_send(9, 101);
             feed_report(&mut a, &mut b, 9, vec![], 208);
             assert!(a.rtt.queue_rising());
-            let missing = (9..73).step_by(4).collect();
+            let missing = (13..141).step_by(4).collect();
             feed_report(&mut a, &mut b, high, missing, 210);
             assert_eq!(a.overflow_until_ms > 210, drain);
         }
@@ -5662,25 +5664,26 @@ mod tests {
         // The initial loss estimate includes four losses in 400. A
         // further 36 in 1,600 brings it to exactly two percent.
         for (missing, step, delay, lost, pause) in [
-            (16, 1, 5, 1, true),
-            (15, 1, 5, 1, false),
-            (16, 2, 5, 1, false),
-            (16, 1, 4, 1, false),
-            (16, 1, 5, 36, false),
-            (16, 1, 5, 35, true),
-            (16, 1, 210, 36, false),
+            (32, 1, 5, 1, true),
+            (31, 1, 5, 1, false),
+            (16, 1, 5, 1, false),
+            (32, 2, 5, 1, false),
+            (32, 1, 4, 1, false),
+            (32, 1, 5, 36, false),
+            (32, 1, 5, 35, true),
+            (32, 1, 210, 36, false),
             (1, 1, 210, 1, false),
         ] {
             let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
-            stock_retx(&mut a, 40, 0);
+            stock_retx(&mut a, 72, 0);
             a.rtt.on_send(1, 0);
             feed_report(&mut a, &mut b, 1, vec![], 100);
             a.transport.observe_unprotected(FlowClass::Bulk, lost, 1600);
             let at = 201 + delay;
             let old = a.bulk_repair_ratio();
-            a.rtt.on_send(34, 101);
+            a.rtt.on_send(66, 101);
             let gaps = (0..missing).map(|i| 2 + i * step).collect();
-            let resent = feed_report(&mut a, &mut b, 34, gaps, at);
+            let resent = feed_report(&mut a, &mut b, 66, gaps, at);
             assert_eq!(resent == 0, pause, "{missing}/{step}/{delay}/{lost}");
             if !pause {
                 assert_eq!(a.overflow_until_ms, 0);
@@ -5692,24 +5695,24 @@ mod tests {
             assert!(!a.transport.bulk_proactive());
             assert_eq!(a.overflow_until_ms, at + 2_000);
             // A retry of the same gaps cannot extend the cooldown.
-            a.rtt.on_send(35, at + 5);
+            a.rtt.on_send(67, at + 5);
             assert_eq!(
-                feed_report(&mut a, &mut b, 35, (2..18).collect(), at + 110),
+                feed_report(&mut a, &mut b, 67, (2..34).collect(), at + 110),
                 0
             );
             assert_eq!(a.overflow_until_ms, at + 2_000);
             a.retx
-                .put(36, vec![0xA5; 1000], FlowClass::Bulk, 37, at + 1_800);
-            a.rtt.on_send(37, at + 1_899);
-            assert_eq!(feed_report(&mut a, &mut b, 37, vec![36], at + 1_999), 0);
+                .put(68, vec![0xA5; 1000], FlowClass::Bulk, 69, at + 1_800);
+            a.rtt.on_send(69, at + 1_899);
+            assert_eq!(feed_report(&mut a, &mut b, 69, vec![68], at + 1_999), 0);
             assert!(!a.transport.bulk_proactive());
             let baseline = a.transport.bulk_raw_loss();
             a.transport.observe_unprotected(FlowClass::Bulk, 80, 100);
             assert_eq!(a.transport.bulk_raw_loss(), baseline);
-            a.rtt.on_send(38, at + 1_900);
-            assert_eq!(feed_report(&mut a, &mut b, 38, vec![36], at + 2_000), 1);
+            a.rtt.on_send(70, at + 1_900);
+            assert_eq!(feed_report(&mut a, &mut b, 70, vec![68], at + 2_000), 1);
             assert!(a.transport.bulk_proactive());
-            assert!(a.copy_line.is_pending(36));
+            assert!(a.copy_line.is_pending(68));
             a.transport.observe_unprotected(FlowClass::Bulk, 80, 100);
             assert!(a.transport.bulk_raw_loss() > baseline);
         }
