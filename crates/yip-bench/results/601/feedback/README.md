@@ -40,7 +40,8 @@ still apply. More bursts during a pause leave its deadline unchanged.
 A new sample below 40 ms ends the pause in time to repair gaps in
 that same report. Shorter paths keep their usual retry budget. Standing
 queues still limit parity and shorten the receiver's wait for repairs
-at every RTT. The capped and shallow results below predate these changes.
+at every RTT. The earlier capped and shallow comparisons used the
+previous pause rule.
 
 ### Reproducing the short-path comparison
 
@@ -81,6 +82,85 @@ Its forward (data) and reverse fields give measured loss percentage,
 packet count and validation failures separated by colons. A dash means
 the direction passed. The runner returns a failure if either direction
 is invalid. Keep those rows for diagnosis and exclude them from comparisons.
+
+### Short-path measurements
+
+[Forty trials](short-path.tsv) compare two loss models at 10 ms nominal RTT
+on a shared Linux host. Each cell is a single five-second IPv4 CUBIC run
+in receiver Mbit/s with seed 60101. Use the commands above with
+`DURATION=5` and restrict the loop to that seed. The TSV replaces
+the executable path with the revision. Batch drops happen at the
+endpoints. Packet drops happen on the bridge after segmentation.
+All 40 packet-loss direction checks passed. Endpoint rows have no
+per-packet loss check.
+
+Compare `6302366` and `6cbd27d` with their base `757cf46`.
+A later pass paired the 40 ms rule in `a17c8ce` with the updated
+base `8893d83`. Both passes used the same runner. The revisions,
+test order and machine load differ across passes. A matching seed
+does not remove those differences.
+
+| Loss | Pipeline | Streams | 757cf46 | 6302366 | 6cbd27d | 8893d83 | a17c8ce |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Batch | on | 1 | 847.0 | 30.1 | 35.3 | 887.6 | 873.6 |
+| Batch | on | 4 | 2837.0 | 118.6 | 197.7 | 3008.6 | 2853.6 |
+| Batch | off | 1 | 910.3 | 106.5 | 26.8 | 957.1 | 915.6 |
+| Batch | off | 4 | 2373.8 | 261.3 | 216.8 | 2415.8 | 2542.4 |
+| Packet | on | 1 | 625.0 | 631.6 | 660.3 | 662.8 | 669.2 |
+| Packet | on | 4 | 2135.1 | 2034.2 | 2161.2 | 1975.5 | 2245.7 |
+| Packet | off | 1 | 790.6 | 660.1 | 671.8 | 766.1 | 744.4 |
+| Packet | off | 4 | 1558.2 | 1490.4 | 1574.3 | 1593.1 | 1641.8 |
+
+| Revision | Executable SHA-256 |
+| --- | --- |
+| 757cf46 | `9182db3706492bff4ff32d0fb9e2ab98340c46216b33ae6c002adf305ecdb87b` |
+| 6302366 | `d3c0fc1798ef311e7210fc7c17577e9560809265a72b3edcbc928bed4a6e43d1` |
+| 6cbd27d | `e53e8c9c7e4e78da65f5ebd0aea8ff55a4ef3102c6ced63df2192c8686e8ba2c` |
+| 8893d83 | `a4d9e07604e24951fad96048dcf57fe1dbe9c65bce4434c6a512c7b92a49e5a8` |
+| a17c8ce | `ec864f270456f718d4b5ede24dbee4afb8e14089075255e4e153736e0ca91a92` |
+
+The first two candidates stalled on batch loss with the pipeline
+both on and off. The 40 ms rule brought those four rates within 6%
+of the newer base. With the pipeline on, single-stream sender TCP
+retransmissions under batch loss were 121 on `6302366`, 51 on
+`6cbd27d` and one on each build in the later pass. The corresponding
+four-stream counts were 3,641, 666, three and four.
+
+With individual drops and the pipeline on, the latest build reached
+669.2 and 2,245.7 Mbit/s versus 662.8 and 1,975.5 on its base.
+With the pipeline off, single-stream throughput fell from 766.1 to
+744.4 Mbit/s. These short runs cannot establish a sustained gain,
+predict a public WAN result or resolve the shallow-queue gap below.
+
+### Capped recheck with the 40 ms rule
+
+[Raw capped results](short-path-capped.jsonl) use the same two release
+binaries as the later pass above. The five profiles ran in the order
+shown with main first and one tunnel per build. Earlier profiles can
+affect later ones. Each entry gives reported Mbit/s on `8893d83`
+→ `a17c8ce` with independent impairment draws. Use the capped
+procedure below with `IPERF_DURATION=5` and `PING_COUNT=12`.
+There was one trial per cell. All 20 directional checks passed.
+The capped harness prefers receiver goodput but can fall back to sender
+throughput. The report does not distinguish the two. It estimates the
+retransmission share using one TCP segment per 1,400 sent bytes.
+
+| Profile | P1, Mbit/s | P4, Mbit/s |
+| --- | ---: | ---: |
+| rate-50mbit | 36.3 → 37.6 | 36.3 → 38.8 |
+| lte | 20.1 → 19.9 | 22.5 → 25.4 |
+| starlink | 63.2 → 54.6 | 53.3 → 69.7 |
+| wifi-lossy | 13.0 → 11.5 | 11.7 → 13.5 |
+| metro-congested | 5.0 → 4.4 | 5.2 → 5.0 |
+
+Throughput rose in five cells and fell in five. With one stream, only
+the 50 Mbit/s profile improved. On LTE the estimated TCP retransmission
+percentage rose from 0.7% to 10.8% at nearly the same goodput. The
+largest increase was on four-stream Starlink, from 53.3 to 69.7 Mbit/s.
+Single-stream Starlink fell from 63.2 to 54.6 Mbit/s. Both congested
+metro cells fell. These short observations warrant
+repeated trials with matched impairments. They do not replace the
+earlier ten-second comparison or the shallow-queue measurements.
 
 ## Capped comparison
 
