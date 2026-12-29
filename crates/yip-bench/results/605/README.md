@@ -9,8 +9,13 @@ in a running tunnel. They also show where loss remains.
 
 ## Mobile engine with a Linux daemon
 
-The [54 session counts](mobile.tsv) come from instrumented builds of the
-[mobile interoperability test](https://github.com/femboyisp/yip-client/blob/1a9a5a96a83c724ad492cd1a4b00c8d7775ace32/crates/yip-core/tests/yipd_interop_tests.rs).
+The [54 session counts](mobile.tsv) come from instrumented versions of the
+[client v2](https://github.com/femboyisp/yip-client/blob/79277950b3256f4c36a974270ed431c4bcae56a9/crates/yip-core/tests/yipd_interop_tests.rs)
+and [client v3](https://github.com/femboyisp/yip-client/blob/6a4e232210d44364190fb6ccdc7b4f0362dae1cb/crates/yip-core/tests/yipd_interop_tests.rs)
+interoperability tests. The diagnostic builds used local YIP dependencies
+and logged app sequence numbers, send timing and session changes. They
+counted unique arrivals after checking the payload bytes. A passing stock
+test alone allows up to 50 missing packets in each direction.
 The test used private TUN devices and loopback UDP with no injected loss.
 Each session sent 4,000 numbered 600-byte payloads in each direction
 with 2 ms pacing. Each version and build ran the pipeline in auto, on
@@ -39,6 +44,37 @@ script](https://github.com/femboyisp/yip/tree/76043aa3e471aca6871b0487e6fd7778af
 used 32 pairs per loss setting, starting at seed 62001. All 192 completed.
 At 10% loss, median time to first encrypted data was 12.98 ms for v2
 and 13.91 ms for v3. The 95th percentile was about two seconds for both.
+
+### Repeating the mobile delivery check
+
+[mobile_rekey.py](mobile_rekey.py) runs the same nine sessions per build
+with strict checks. Supply a local Git checkout of yip-client containing
+the chosen commit and a matching Linux yipd executable. The host needs
+Python 3, Git, tar, the client Rust toolchain, iproute2, TUN and permission
+to create unprivileged user and network namespaces. Run from this folder
+as a regular user. Choose fresh output paths.
+
+```sh
+python3 mobile_rekey.py "$CLIENT" "$V2_YIPD" --rev 79277950 > v2-repeat.tsv
+python3 mobile_rekey.py "$CLIENT" "$V3_YIPD" --rev 1a9a5a96 > v3-repeat.tsv
+python3 test_mobile_rekey.py
+```
+
+The runner exports the selected client commit to a temporary directory,
+instruments only the test there and builds with Cargo's locked dependencies.
+The v3 example uses the later client revision that pins the v3 crates.
+Neither example adds the historical engine timing traces. A repeat checks
+delivery under the same workload. Build digests, timing and rotation counts
+can differ from the archive.
+
+Each session gets a fresh network, PID and mount namespace, with at most
+three sessions at once. The test checks that auto and on actually use four
+workers and off uses none. It requires at least two completed rekeys and
+all 4,000 intact, distinct payloads per direction. Any loss, duplicate,
+unexpected sequence, mode mismatch, timeout or failed test makes the runner
+exit nonzero. The TSV records both missing counts, the client commit and
+the executable digests. `NA` means no complete observation was available.
+The last command above tests the result checks offline.
 
 ## Daemon to daemon
 
