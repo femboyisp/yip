@@ -1,0 +1,11 @@
+idle_rss_kib=9832
+https://first.test
+first_https_ms=1510
+https://second.test
+second_https_ms=344
+acme=tls-alpn-01
+https://pass.test
+sni_passthrough=ok
+policy_update=ok
+other_tenant_after_outage=ok
+route_removal=ok

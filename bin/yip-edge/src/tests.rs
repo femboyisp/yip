@@ -108,9 +108,14 @@ async fn stale_policy_never_opens_an_expired_route() {
         tx.send(send).unwrap();
         async move { reply.await.unwrap() }
     }));
+    // Keep the simulated lease clock independent of certificate timers.
+    let active = Route {
+        mode: Mode::Tls,
+        ..route()
+    };
     let start = Instant::now();
     let initial = polls.recv().await.unwrap();
-    initial.send(Ok(vec![route()])).unwrap();
+    initial.send(Ok(vec![active.clone()])).unwrap();
     let second = polls.recv().await.unwrap();
     assert_eq!(start.elapsed(), Duration::from_secs(1));
     let current = edge.site("app.test").unwrap();
@@ -127,14 +132,14 @@ async fn stale_policy_never_opens_an_expired_route() {
     advance(Duration::from_secs(2)).await;
     assert_eq!(sent.elapsed(), LEASE);
     let changes = edge.sites.subscribe();
-    slow.send(Ok(vec![route()])).unwrap();
+    slow.send(Ok(vec![active.clone()])).unwrap();
     let fresh = polls.recv().await.unwrap();
     assert!(
         !changes.has_changed().unwrap(),
         "published a stale snapshot"
     );
     assert!(edge.site("app.test").is_none());
-    fresh.send(Ok(vec![route()])).unwrap();
+    fresh.send(Ok(vec![active])).unwrap();
     let _next = polls.recv().await.unwrap();
     assert!(edge.site("app.test").is_some());
     task.abort();

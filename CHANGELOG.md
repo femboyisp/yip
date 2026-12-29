@@ -5,11 +5,11 @@ All notable changes to this project are documented here, following
 
 ## [Unreleased]
 
-### Added
-- [HTTPS ingress over a mesh](bin/yip-edge/README.md) (#376). An administrator can reserve a name for an enrolled origin and edge. The origin activates it with `yip expose`. The edge supports ACME, SNI passthrough and policy-required OIDC through a local provider proxy.
-
 ### Changed
 - **Faster sync in restricted meshes (`bin/yip-ctrl`, #622).** Full snapshots read only visible peers. A presence update checks visibility for the affected peer alone.
+
+### HTTPS ingress
+- **[Controller-managed domains](bin/yip-edge/README.md) (#376).** An administrator can reserve a name for an enrolled origin and edge. The origin activates it with `yip expose`. The edge supports ACME, SNI passthrough and policy-required OIDC through a local provider proxy.
 
 ### Fixed
 - **Container Images of 0.3.0 (`packaging`, `.github/workflows`).** The release run built and tested the images but could not push them: the skopeo image it pins had been deleted from quay.io. The pin is now one that stays, pull requests read every image archive with it, and the new `publish-images.yml` pushes the archives of a finished release run. The signature of the 0.3.0 images names that workflow; `docs/01-getting-started.md` has the command to verify them, and the one for later releases.
