@@ -6585,6 +6585,12 @@ impl PeerManager {
         }
     }
 
+    /// Count all known peers without collecting their telemetry for a status request.
+    #[must_use]
+    pub(crate) fn peer_count(&self) -> usize {
+        self.peers.len()
+    }
+
     /// Retrieve summary status telemetry for all known peers.
     pub fn peer_stats(&self) -> Vec<PeerStats> {
         let now_s = now_secs();

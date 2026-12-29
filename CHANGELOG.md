@@ -9,6 +9,7 @@ All notable changes to this project are documented here, following
 - **Optional sliding-window repairs (#570, #491).** Enable `fec_codec=hybrid` on both peers to combine systematic RS for Bulk, RLC for consecutive Default packets and RLNC for Realtime or sparse windows. Earlier hybrid peers keep using RLNC for Default traffic. The `yip_rlc_*` and `yip_rlnc_*` counters report repairs and recoveries separately. The existing `fec_codec=rlnc` option and default `rs` behavior are unchanged.
 
 ### Changed
+- **Faster `yipctl status` on large meshes (`bin/yipd`, #621).** The daemon counts peers directly without collecting statistics for each one.
 - **Faster sync in restricted meshes (`bin/yip-ctrl`, #622).** Full snapshots read only visible peers. A presence update checks visibility for the affected peer alone.
 
 ### Fixed
