@@ -2578,6 +2578,7 @@ version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "serde_json",
+ "yip-crypto",
  "yip-dns",
  "yip-membership",
  "yip-obf",
@@ -2598,6 +2599,7 @@ dependencies = [
  "libc",
  "loom",
  "rustc-hash",
+ "socket2 0.5.10",
 ]
 
 [[package]]
@@ -2638,6 +2640,7 @@ version = "0.3.0"
 dependencies = [
  "blake3",
  "ed25519-dalek",
+ "getrandom 0.4.3",
  "subtle",
  "yip-membership",
  "yip-proto",

@@ -54,7 +54,72 @@ pub(super) enum InitVerdict {
     Fresh,
 }
 
+/// Limit per-fragment padding so a reassembled request can fund every
+/// envelope of the reply. Applied in both obfuscation paths.
+pub(super) const REPLY_FRAGMENT_PAD_MAX: usize = 24;
+
 impl PeerManager {
+    /// Charge the full response against the reassembled Init before
+    /// committing peer state. The Init budget excludes all fragment and
+    /// relay headers, and any outer cookie or obfuscation padding.
+    pub(super) fn handshake_reply_fits(
+        &self,
+        reply_len: usize,
+        init_len: usize,
+        relayed: bool,
+    ) -> bool {
+        use yip_wire::fragment::FRAGMENT_HEADER_LEN;
+        let limit = handshake_frag_len_for_path(self.max_egress_len, relayed);
+        let mut overhead = if relayed {
+            usize::try_from(relay::RELAY_SEND_OVERHEAD).expect("fits usize")
+        } else {
+            0
+        };
+        if self.obf_key.is_some() {
+            overhead += yip_obf::MIN_ENVELOPE;
+        }
+        if reply_len <= limit {
+            let mut wire = reply_len + overhead;
+            if self.obf_key.is_some() {
+                wire = wire.max(OBF_MTU_BUDGET);
+            }
+            return wire <= init_len;
+        }
+        if limit < FRAGMENT_HEADER_LEN + 64 {
+            return false;
+        }
+        // The type byte is replaced by a header on each fragment.
+        let payload = reply_len - 1;
+        let count = payload.div_ceil(limit - FRAGMENT_HEADER_LEN);
+        if self.obf_key.is_some() {
+            overhead += REPLY_FRAGMENT_PAD_MAX;
+        }
+        count <= 64 && payload + count * (FRAGMENT_HEADER_LEN + overhead) <= init_len
+    }
+
+    /// Split a new or cached response before applying relay encapsulation.
+    pub(super) fn emit_handshake_reply(
+        &mut self,
+        idx: usize,
+        dst: SocketAddr,
+        resp_pkt: &[u8],
+        relayed: bool,
+    ) {
+        let limit = handshake_frag_len_for_path(self.max_egress_len, relayed);
+        for bytes in handshake_packets(resp_pkt, limit) {
+            self.push_rekey_egress(
+                idx,
+                EgressDatagram {
+                    fate: 0,
+                    dst,
+                    bytes,
+                    df_clear: true,
+                },
+                relayed,
+            );
+        }
+    }
+
     /// Start a fresh initiator handshake toward `target` for peer `idx`,
     /// returning the framed egress datagram(s) to send (relay-wrapped when
     /// `via_relay`), the real `HandshakeInit` always last. Transitions the
@@ -65,10 +130,8 @@ impl PeerManager {
     /// direct (`!via_relay`), the Init is preceded by a burst of `Jc ∈
     /// [JUNK_BURST_MIN, JUNK_BURST_MAX]` junk datagrams (`build_junk`) to the
     /// same `target`, so the flow no longer opens with a countable "2
-    /// packets then data" — junk never touches Noise/session state. Relay-path
-    /// junk is out of scope (Task 3) — the relay path always returns exactly
-    /// one datagram. With `obf_key: None` this returns exactly one datagram
-    /// (the Init), byte-identical to pre-Task-3 behavior.
+    /// packets then data" — junk never touches Noise/session state. Relay and
+    /// unobfuscated direct paths send only the Init fragments.
     ///
     /// The caller is responsible for only invoking this on a peer that is not
     /// already `Handshaking`/`Established`.
@@ -92,6 +155,26 @@ impl PeerManager {
     ) -> Option<Vec<EgressDatagram>> {
         let pubkey = self.peers[idx].pubkey;
         let kem = self.peers[idx].kem;
+        let frag_len = handshake_frag_len_for_path(self.max_egress_len, via_relay);
+        // Even the shortest v3 Init needs at least two relay datagrams.
+        // Skip framing and key lookup entirely once the window is full.
+        if via_relay && !self.has_server_budget(idx, now_ms, false, 2) {
+            return None;
+        }
+        // Present our CA-signed membership cert as msg1's Noise payload so the
+        // responder can admit us by cert (2c). Empty when membership is None —
+        // byte-identical to 2a/2b.
+        let cert = self
+            .membership
+            .as_ref()
+            .map(Membership::own_cert_bytes)
+            .unwrap_or_default();
+        let payload = crate::handshake::member_payload(kem, &cert, None).ok()?;
+        let init_len = 1 + kem.flight_1_base_len() + payload.len() + yip_wire::cookie::MAC1_LEN;
+        let packets = handshake_packet_count(init_len, frag_len)?;
+        if via_relay && !self.has_server_budget(idx, now_ms, false, packets) {
+            return None;
+        }
         let remote_pq_ek = self.peers[idx]
             .pq_public_key
             .as_deref()
@@ -146,18 +229,6 @@ impl PeerManager {
         {
             return None;
         }
-        // Present our CA-signed membership cert as msg1's Noise payload so the
-        // responder can admit us by cert (2c). Empty when membership is None —
-        // byte-identical to 2a/2b.
-        let cert = self
-            .membership
-            .as_ref()
-            .map(Membership::own_cert_bytes)
-            .unwrap_or_default();
-        // #34: frame the msg1 payload as [ts || cert] so the responder can
-        // reject stale replays (Task 3 adds the freshness gate; this task
-        // only establishes the wire format).
-        let payload = crate::handshake::frame_init_payload(&cert);
         let start_res = HandshakeState::start_initiator_with_kem_and_pq_ek(
             &self.local_priv,
             &pubkey,
@@ -196,8 +267,7 @@ impl PeerManager {
         self.peers[idx].missing_pq_key_logged = false;
         self.peers[idx].handshake_fail_streak = 0;
         self.peers[idx].handshake_fail_backoff_until_ms = None;
-        let frag_len = handshake_frag_len_for(self.max_egress_len);
-        let pkts = handshake_packets(&init_pkt, frag_len, &mut self.junk_rng);
+        let pkts = handshake_packets(&init_pkt, frag_len);
         let mut dgs_init = Vec::with_capacity(pkts.len());
         for pkt in pkts {
             if via_relay {
@@ -213,10 +283,12 @@ impl PeerManager {
                 });
             }
         }
-        if dgs_init.is_empty() {
+        if dgs_init.len() != usize::try_from(packets).expect("bounded packet count") {
             return None;
         }
         if via_relay {
+            // #608: only a successfully built and wrapped flight costs budget.
+            self.charge_server_budget(false, packets);
             self.peers[idx].relay = true;
         } else {
             // Direct/Punch probe: route this peer's traffic (and the
@@ -242,9 +314,7 @@ impl PeerManager {
             target,
             via_relay,
         }));
-        // Direct-path junk burst (Task 3): obfuscation on, not relayed. The
-        // relay path keeps its single-datagram shape — relay-path junk would
-        // need a different (RelaySend) envelope and is out of scope here.
+        // Direct-path junk precedes the entire Init fragment train.
         if emit_junk && !via_relay && self.obf_key.is_some() {
             let jc = self.junk_rng.gen_range(JUNK_BURST_MIN, JUNK_BURST_MAX);
             let jc = usize::try_from(jc).expect("JUNK_BURST_MAX fits usize");
@@ -654,7 +724,7 @@ impl PeerManager {
         hs.rebuilt_ms = now_ms;
         let frag_len = handshake_frag_len_for(self.max_egress_len);
         self.egress.clear();
-        for p in handshake_packets(&pkt, frag_len, &mut self.junk_rng) {
+        for p in handshake_packets(&pkt, frag_len) {
             self.egress.push(EgressDatagram {
                 fate: 0,
                 dst: src,
@@ -940,6 +1010,9 @@ impl PeerManager {
             self.note_short_init(dg.len(), min_len, now_ms);
             return DispatchOut::None;
         }
+        if dg.len() > min_len + 2 + crate::handshake::MAX_INIT_CERT_LEN {
+            return DispatchOut::None;
+        }
         // #566: an Init echoing a cookie valid for its source is judged by
         // that cookie: past the load gate, limited per source by
         // `cookie_sources` (already spent above), and never by the
@@ -990,17 +1063,20 @@ impl PeerManager {
             .as_ref()
             .map(Membership::own_cert_bytes)
             .unwrap_or_default();
+        if cert.len() > crate::handshake::MAX_INIT_CERT_LEN {
+            return DispatchOut::None;
+        }
         let mut resp_payload = crate::handshake::frame_resp_payload(&cert, Some(src));
         // The field must not cost an obfuscated msg2 its padding: past
         // `OBF_MTU_BUDGET` it gets none, and a padded handshake is what tells
         // the network key's wrapping apart (#472). It goes only when it is
-        // what takes the padding away (a PQ cert with an IPv6 address); a
+        // what takes the padding away (e.g. a routed cert and IPv6 address); a
         // cert too large to be padded anyway keeps it, as it costs nothing.
         if self.obf_key.is_some() {
             let pad = |len: usize| {
                 obf_pad_max(
                     PacketType::HandshakeResp as u8,
-                    crate::handshake::resp_pkt_len(len),
+                    crate::handshake::resp_pkt_len(len, self.default_kem),
                 )
             };
             let bare = crate::handshake::frame_resp_payload(&cert, None);
@@ -1015,6 +1091,13 @@ impl PeerManager {
                 }
                 resp_payload = bare;
             }
+        }
+        if !self.handshake_reply_fits(
+            crate::handshake::resp_pkt_len(resp_payload.len(), self.default_kem),
+            dg.len(),
+            false,
+        ) {
+            return DispatchOut::None;
         }
         let started = HandshakeState::start_responder_with_kem_and_seed(
             &self.local_priv,
@@ -1032,8 +1115,11 @@ impl PeerManager {
             }
         };
 
-        // #34: the msg1 payload is [form || ts || cert]. Split the
-        // anti-replay label off; the cert remainder is what admission checks.
+        if !crate::handshake::init_padding_matches_kem(&initiator_payload, self.default_kem) {
+            return DispatchOut::None;
+        }
+        // Split the anti-replay label and any authenticated padding off
+        // before certificate admission.
         // Too short to hold the label ⇒ malformed ⇒ fail closed. #566: the
         // form byte must match the outer type, which is not authenticated
         // (a mismatch is dropped here, before anything reads the cert). An
@@ -1363,13 +1449,7 @@ impl PeerManager {
                 self.proven_sender = Some(self.peers[idx].pubkey);
 
                 self.egress.clear();
-                self.egress.push(EgressDatagram {
-                    fate: 0,
-                    dst: src,
-                    bytes: resp_pkt,
-                    df_clear: true,
-                });
-                self.egress_peer = Some(idx);
+                self.emit_handshake_reply(idx, src, &resp_pkt, false);
                 let pending = std::mem::take(&mut self.peers[idx].pending_tun);
                 for inner in &pending {
                     self.peers[idx].tx_bytes += inner.len() as u64;
@@ -1548,6 +1628,111 @@ mod tests {
     use ed25519_dalek::SigningKey;
     use yip_crypto::generate_keypair;
     use yip_membership::RootSet;
+
+    #[test]
+    fn membership_budget_covers_each_fragment_boundary_and_the_largest_reply() {
+        use crate::handshake::{frame_member_init_payload, resp_pkt_len, MAX_INIT_CERT_LEN};
+        use yip_crypto::PqKemAlgorithm::{MlKem1024, MlKem512, MlKem768};
+        let mut pm = test_peer_manager();
+        let cookie = [9; yip_crypto::cookie::COOKIE_LEN];
+        for kem in [MlKem512, MlKem768, MlKem1024] {
+            let init_len = |cert: &[u8], echo| {
+                1 + kem.flight_1_base_len()
+                    + frame_member_init_payload(kem, cert, if echo { Some(&cookie) } else { None })
+                        .len()
+                    + yip_wire::cookie::MAC1_LEN
+            };
+            let member = init_len(b"c", false);
+            let bare = init_len(&[], false);
+            assert_eq!(init_len(b"c", true), member + cookie.len());
+            assert_eq!(init_len(&[], true), bare + cookie.len());
+            // Even a cookie retry fits three relay packets at the raw UDP
+            // limit. The normalized request above excludes its outer cookie.
+            let max_relay_chunk =
+                handshake_frag_len_for_path(None, true) - yip_wire::fragment::FRAGMENT_HEADER_LEN;
+            assert!(member + 2 * cookie.len() <= 3 * max_relay_chunk + 1);
+            for obf in [false, true] {
+                pm.set_obf_psk(obf.then_some([7; 32]));
+                // UDP uses 1400, QUIC 1162 without obfuscation. Also cover
+                // each split below QUIC down to a forced 600-byte limit.
+                let minimum = if obf { 1162 } else { 600 };
+                for limit in minimum..=1400 {
+                    pm.set_max_egress_len(limit);
+                    for relay in [false, true] {
+                        let max_payload = MAX_INIT_CERT_LEN + if relay { 0 } else { 21 };
+                        assert!(
+                            pm.handshake_reply_fits(resp_pkt_len(max_payload, kem), member, relay),
+                            "{kem} limit={limit}, relay={relay}, obf={obf}"
+                        );
+                        assert!(pm.handshake_reply_fits(resp_pkt_len(0, kem), bare, relay));
+                        assert!(!pm.handshake_reply_fits(
+                            resp_pkt_len(max_payload, kem),
+                            bare,
+                            relay
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reply_budget_includes_masking_and_relay_headers() {
+        use crate::handshake::{resp_pkt_len, MAX_INIT_CERT_LEN};
+        let peer = peer_cfg(9, "10.0.0.9:9000");
+        let target = peer.endpoint.unwrap();
+        let (mut pm, _) = pm_with_mock_rdv(&generate_keypair(), &[peer]);
+        pm.set_obf_psk(Some([8; 32]));
+        pm.set_traffic_defense(crate::config::TrafficDefenseConfig {
+            preset: yip_obf::TrafficDefensePreset::Balanced,
+            buckets: vec![OBF_MTU_BUDGET],
+            ..Default::default()
+        });
+        for relay in [false, true] {
+            let mut reply = vec![0; resp_pkt_len(MAX_INIT_CERT_LEN, pm.default_kem)];
+            reply[0] = u8::from(PacketType::HandshakeResp);
+            pm.emit_handshake_reply(0, target, &reply, relay);
+            let mut out = std::mem::take(&mut pm.egress);
+            assert!(out.len() > 1);
+            let limit = out
+                .iter()
+                .map(|d| d.bytes.len() + yip_obf::MIN_ENVELOPE + REPLY_FRAGMENT_PAD_MAX)
+                .sum::<usize>();
+            assert!(pm.handshake_reply_fits(reply.len(), limit, relay));
+            assert!(!pm.handshake_reply_fits(reply.len(), limit - 1, relay));
+            let fragments = out.len();
+            pm.obf_egress(&mut out);
+            assert_eq!(out.len(), fragments);
+            assert!(out.iter().map(|d| d.bytes.len()).sum::<usize>() <= limit);
+        }
+    }
+
+    #[test]
+    fn init_padded_for_another_kem_is_dropped_before_admission() {
+        use yip_crypto::PqKemAlgorithm::{MlKem512, MlKem768};
+        let a = generate_keypair();
+        let b = generate_keypair();
+        let src = "192.0.2.1:2000".parse().unwrap();
+        let mut pm = PeerManager::new(
+            b.private,
+            b.public,
+            &[PeerConfig::new(a.public, Some(src))],
+            TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+        let payload = crate::handshake::frame_member_init_payload(MlKem512, b"c", None);
+        let (_, init) =
+            HandshakeState::start_initiator_with_kem(&a.private, &b.public, &payload, MlKem768)
+                .unwrap();
+        assert!(matches!(
+            pm.handle_handshake_init(src, &init, 1),
+            DispatchOut::None
+        ));
+        assert!(matches!(pm.peers[0].state, PeerSessionState::Idle));
+        assert!(pm.peers[0].last_accepted_init_ts.is_none());
+    }
 
     #[test]
     fn handshake_init_from_unconfigured_key_is_not_admitted() {
@@ -1824,8 +2009,8 @@ mod tests {
         // Each side sends a HandshakeInit (triggered by its own outbound TUN
         // traffic) before hearing from the other — the glare.
         let pkt = dummy_tun_pkt();
-        let init_a = pm_a.on_tun(&pkt, 0)[0].bytes.clone();
-        let init_b = pm_b.on_tun(&pkt, 0)[0].bytes.clone();
+        let init_a = single_handshake(pm_a.on_tun(&pkt, 0));
+        let init_b = single_handshake(pm_b.on_tun(&pkt, 0));
         assert_eq!(init_a[0], PacketType::HandshakeInit as u8);
         assert_eq!(init_b[0], PacketType::HandshakeInit as u8);
 
@@ -2498,8 +2683,7 @@ mod tests {
                 false,
             );
             let init_out = pm.on_tun(&dummy_tun_pkt(), 0).to_vec();
-            assert_eq!(init_out.len(), 1);
-            let init_pkt = init_out[0].bytes.clone();
+            let init_pkt = single_handshake(&init_out);
             assert!(matches!(
                 pm.peers[0].state,
                 PeerSessionState::Handshaking(_)
@@ -2507,7 +2691,13 @@ mod tests {
 
             // Out-of-band responder step with NO cert payload in msg2.
             let (_established, resp_pkt, _remote_static, _initiator_payload) =
-                HandshakeState::start_responder(&peer_kp.private, &init_pkt, &[]).unwrap();
+                HandshakeState::start_responder_with_kem(
+                    &peer_kp.private,
+                    &init_pkt,
+                    &[],
+                    yip_crypto::PqKemAlgorithm::MlKem768,
+                )
+                .unwrap();
 
             assert!(matches!(
                 pm.on_udp(peer_ep, &resp_pkt, 0),
@@ -2531,7 +2721,7 @@ mod tests {
                 false,
             );
             let init_out = pm.on_tun(&dummy_tun_pkt(), 0).to_vec();
-            let init_pkt = init_out[0].bytes.clone();
+            let init_pkt = single_handshake(&init_out);
 
             let untrusted_ca = SigningKey::from_bytes(&[77u8; 32]);
             let peer_sign = SigningKey::from_bytes(&[78u8; 32]);
@@ -2544,8 +2734,13 @@ mod tests {
             bad_cert.encode(&mut bad_cert_bytes);
 
             let (_established, resp_pkt, _remote_static, _initiator_payload) =
-                HandshakeState::start_responder(&peer_kp.private, &init_pkt, &bad_cert_bytes)
-                    .unwrap();
+                HandshakeState::start_responder_with_kem(
+                    &peer_kp.private,
+                    &init_pkt,
+                    &bad_cert_bytes,
+                    yip_crypto::PqKemAlgorithm::MlKem768,
+                )
+                .unwrap();
 
             assert!(matches!(
                 pm.on_udp(peer_ep, &resp_pkt, 0),
@@ -2609,11 +2804,7 @@ mod tests {
 
         // We initiate toward the root.
         let init_out = pm.on_tun(&dummy_tun_pkt(), 0).to_vec();
-        let init_pkt = init_out
-            .iter()
-            .find(|d| d.dst == root_ep)
-            .map(|d| d.bytes.clone())
-            .expect("an Init toward the root");
+        let init_pkt = init_to(&init_out, root_ep).expect("an Init toward the root");
         assert!(matches!(
             pm.peers[idx].state,
             PeerSessionState::Handshaking(_)
@@ -2622,7 +2813,13 @@ mod tests {
         // The root responds with NO cert in msg2 — rejected for a non-root
         // peer, but the root is exempt.
         let (_established, resp_pkt, _remote_static, _initiator_payload) =
-            HandshakeState::start_responder(&root.private, &init_pkt, &[]).unwrap();
+            HandshakeState::start_responder_with_kem(
+                &root.private,
+                &init_pkt,
+                &[],
+                yip_crypto::PqKemAlgorithm::MlKem768,
+            )
+            .unwrap();
         let _ = pm.on_udp(root_ep, &resp_pkt, 0);
 
         assert!(
@@ -2659,13 +2856,14 @@ mod tests {
             .begin_handshake(0, target, false, 0)
             .expect("handshake starts");
 
-        let min_len = 1 + usize::try_from(JUNK_BURST_MIN).expect("fits usize");
-        let max_len = 1 + usize::try_from(JUNK_BURST_MAX).expect("fits usize");
-        assert!(
-            (min_len..=max_len).contains(&dgs.len()),
-            "expected 1 Init + [JUNK_BURST_MIN, JUNK_BURST_MAX] junk, got {} datagrams",
-            dgs.len()
-        );
+        let min_len = usize::try_from(JUNK_BURST_MIN).expect("fits usize");
+        let max_len = usize::try_from(JUNK_BURST_MAX).expect("fits usize");
+        let n = dgs
+            .iter()
+            .take_while(|d| d.bytes[0] == yip_obf::JUNK_TYPE)
+            .count();
+        let (junk, init) = dgs.split_at(n);
+        assert!((min_len..=max_len).contains(&n));
         for d in &dgs {
             assert_eq!(d.dst, target, "every datagram targets `target`");
         }
@@ -2674,7 +2872,6 @@ mod tests {
             dgs.iter().all(|d| d.df_clear),
             "the burst goes with DF clear, as the Init does"
         );
-        let (junk, init) = dgs.split_at(dgs.len() - 1);
         assert!(!junk.is_empty(), "at least JUNK_BURST_MIN junk datagrams");
         for j in junk {
             assert_eq!(
@@ -2686,8 +2883,11 @@ mod tests {
         // The real Init is last, still the plaintext `[PacketType]‖msg1`
         // framing `begin_handshake` has always produced (wrapping under
         // obfuscation happens one layer up, in `obf_egress`).
-        assert_eq!(init.len(), 1, "exactly one real Init");
-        assert_eq!(init[0].bytes[0], PacketType::HandshakeInit as u8);
+        assert_eq!(init.len(), 2, "one fragmented Init");
+        assert_eq!(
+            single_handshake(init)[0],
+            u8::from(PacketType::HandshakeInit)
+        );
         assert!(matches!(
             pm.peers[0].state,
             PeerSessionState::Handshaking(_)
@@ -2719,7 +2919,11 @@ mod tests {
             let dgs = pm
                 .begin_handshake(0, target, false, 0)
                 .expect("handshake starts");
-            counts.insert(dgs.len() - 1); // junk count, excluding the trailing Init
+            counts.insert(
+                dgs.iter()
+                    .take_while(|d| d.bytes[0] == yip_obf::JUNK_TYPE)
+                    .count(),
+            );
         }
         assert!(
             counts.len() > 1,
@@ -2728,8 +2932,7 @@ mod tests {
     }
 
     /// With obfuscation OFF, `begin_handshake` on the direct path returns
-    /// exactly one datagram (the Init) — no junk, byte-identical to
-    /// pre-Task-3 behavior.
+    /// only the fragments of one Init.
     #[test]
     fn begin_handshake_obf_off_direct_emits_init_only() {
         let peer = peer_cfg(11, "10.0.0.11:11000");
@@ -2748,13 +2951,16 @@ mod tests {
         let dgs = pm
             .begin_handshake(0, target, false, 0)
             .expect("handshake starts");
-        assert_eq!(dgs.len(), 1, "no junk when obf is off");
-        assert_eq!(dgs[0].dst, target);
-        assert_eq!(dgs[0].bytes[0], PacketType::HandshakeInit as u8);
+        assert_eq!(dgs.len(), 2, "no junk when obf is off");
+        assert!(dgs.iter().all(|d| d.dst == target));
+        assert_eq!(
+            single_handshake(&dgs)[0],
+            u8::from(PacketType::HandshakeInit)
+        );
     }
 
     /// Scope guard: even with obfuscation on, the RELAY handshake path
-    /// (`via_relay: true`) returns exactly one datagram — no junk. Relay-path
+    /// (`via_relay: true`) returns only Init fragments. Relay-path
     /// junk needs a different (`RelaySend`) envelope and is out of scope for
     /// Task 3 (noted as future work).
     #[test]
@@ -2775,8 +2981,11 @@ mod tests {
         let dgs = pm
             .begin_handshake(0, server, true, 0)
             .expect("relay handshake starts");
-        assert_eq!(dgs.len(), 1, "relay path never emits junk (Task 3 scope)");
-        assert_eq!(dgs[0].dst, server);
+        assert_eq!(dgs.len(), 2, "relay path never emits junk");
+        assert!(dgs.iter().all(|d| d.dst == server));
+        let messages = relayed_handshakes(&dgs);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0][0], u8::from(PacketType::HandshakeInit));
         assert!(pm.peers[0].relay, "peer marked relay-routed");
     }
 
@@ -3293,13 +3502,13 @@ mod tests {
         assert!(pm.tick_egress.is_empty());
 
         // Once a valid ML-KEM key is supplied and backoff expires, the relayed
-        // handshake starts and charges exactly 1 unit of server budget.
+        // handshake starts and charges one unit per relay datagram.
         let (peer_ek, _) =
             yip_crypto::derive_pq_keypair(&peer.private, yip_crypto::PqKemAlgorithm::MlKem768);
         pm.peers[0].pq_public_key = Some(peer_ek.as_bytes().to_vec());
         pm.drive_path_idle(0, 20_000);
-        assert_eq!(pm.lookups_in_window, 1);
-        assert!(!pm.tick_egress.is_empty());
+        assert_eq!(pm.tick_egress.len(), 2);
+        assert_eq!(pm.lookups_in_window, 2);
         assert!(matches!(
             pm.peers[0].state,
             PeerSessionState::Handshaking(_)

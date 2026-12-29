@@ -135,12 +135,12 @@ fn dial(from: &str, port: u16) -> io::Result<TcpStream> {
     Ok(tcp)
 }
 
-/// Connect from `from`, finish the TLS handshake, send `frame` if there is
-/// one, and hand the stream over.
+/// Connect from `from`, finish the TLS handshake, send any framed Init,
+/// and hand the stream over.
 fn client(
     from: &'static str,
     port: u16,
-    frame: Option<Vec<u8>>,
+    init: Option<Vec<u8>>,
 ) -> mpsc::Receiver<SslStream<TcpStream>> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -150,9 +150,8 @@ fn client(
         let Ok(mut stream) = connector.connect(SNI, tcp) else {
             return;
         };
-        if let Some(dg) = frame {
-            let mut wire = Vec::new();
-            frame_datagram(&dg, &mut wire).unwrap();
+        if let Some(dg) = init {
+            let wire = framed_init(&dg);
             let mut left = &wire[..];
             while !left.is_empty() {
                 match stream.ssl_write(left) {
@@ -172,19 +171,23 @@ fn init_from(peer: &Keypair, node: &Node) -> Vec<u8> {
         .1
 }
 
-/// The first framed datagram `stream` gets, read off the test's thread.
-fn first_frame(mut stream: SslStream<TcpStream>) -> mpsc::Receiver<Vec<u8>> {
+/// Reassemble the first handshake flight received over `stream`.
+fn first_flight(mut stream: SslStream<TcpStream>) -> mpsc::Receiver<Vec<u8>> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut reader = FrameReader::default();
+        let mut fragments = yip_wire::fragment::HandshakeReassembler::new();
         let mut buf = [0u8; 4096];
         while let Ok(n) = stream.ssl_read(&mut buf) {
             if n == 0 {
                 return;
             }
             reader.push(&buf[..n]);
-            if let Ok(Some(dg)) = reader.next() {
-                let _ = tx.send(dg);
+            while let Ok(Some(dg)) = reader.next() {
+                let Some(flight) = fragments.process_datagram(&dg).unwrap() else {
+                    continue;
+                };
+                let _ = tx.send(flight);
                 // Keep the connection until the test is over.
                 std::thread::sleep(PATIENCE);
                 return;
@@ -192,6 +195,63 @@ fn first_frame(mut stream: SslStream<TcpStream>) -> mpsc::Receiver<Vec<u8>> {
         }
     });
     rx
+}
+
+/// All streams asked for one peer share its configured address. Their
+/// fragments still have to come from the same connection.
+#[test]
+fn provisional_fragments_are_bound_to_the_connection() {
+    let a = TOKEN_PROVISIONAL_BASE;
+    let b = a + 1;
+    for kind in [
+        u8::from(PacketType::HandshakeInit),
+        u8::from(PacketType::HandshakeInitCookie),
+        u8::from(PacketType::HandshakeResp),
+        u8::from(PacketType::EncryptedControl),
+    ] {
+        let mut held = Provisionals::default();
+        for token in [a, b] {
+            held.held.insert(
+                token,
+                Provisional {
+                    from: "127.0.0.2:4000".parse().unwrap(),
+                    asked: Some(0),
+                    conn: PeerConn::new_disconnected(Instant::now()),
+                },
+            );
+        }
+        let mut dg = vec![42; 2000];
+        dg[0] = kind;
+        let parts = yip_wire::fragment::chunk_handshake_datagram(&dg, 1400, 1);
+        assert!(held.complete_datagram(a, parts[0].clone()).is_none());
+        assert!(held.complete_datagram(b, parts[1].clone()).is_none());
+        held.remove(a).unwrap();
+        // A closed stream has no partial flight left in the table.
+        assert!(held.complete_datagram(a, parts[1].clone()).is_none());
+        assert_eq!(
+            held.complete_datagram(b, parts[0].clone()),
+            Some(dg.clone())
+        );
+        assert_eq!(held.complete_datagram(a, parts[0].clone()), Some(dg));
+    }
+}
+
+#[test]
+fn provisional_frames_reject_nested_fragments_and_fragmented_data() {
+    let token = TOKEN_PROVISIONAL_BASE;
+    let mut held = Provisionals::default();
+    for kind in [
+        u8::from(PacketType::HandshakeFrag),
+        u8::from(PacketType::Data),
+    ] {
+        let mut dg = vec![42; 2000];
+        dg[0] = kind;
+        for part in yip_wire::fragment::chunk_handshake_datagram(&dg, 1400, 1) {
+            assert!(held.complete_datagram(token, part).is_none());
+        }
+    }
+    let plain = vec![u8::from(PacketType::Data), 42];
+    assert_eq!(held.complete_datagram(token, plain.clone()), Some(plain));
 }
 
 /// A connection that proves nothing must not take a peer's place: the peer
@@ -225,7 +285,7 @@ fn a_silent_stranger_does_not_keep_a_moved_peer_out() {
     let stream = node
         .wait_for(&moved)
         .expect("the moved peer was turned away");
-    let answer = first_frame(stream);
+    let answer = first_flight(stream);
     let answer = node.wait_for(&answer).expect("no answer");
     assert_eq!(answer[0], PacketType::HandshakeResp as u8);
     assert!(node.manager.is_peer_established(&peer.public));
@@ -316,12 +376,10 @@ fn a_silent_peer_is_asked() {
         let mut node = Node::new(&[(&peer, "127.0.0.2:4000")]);
         let quiet = client(from, node.port(), None);
         let quiet = node.wait_for(&quiet).expect("TLS with the peer");
-        let first = first_frame(quiet);
+        let first = first_flight(quiet);
         node.tun_far.send(&[0u8; 40]).unwrap();
         let first = node.wait_for(&first).expect("the peer was not asked");
-        let init = PacketType::HandshakeInit as u8;
-        let frag = PacketType::HandshakeFrag as u8;
-        assert!(first[0] == init || first[0] == frag);
+        assert_eq!(first[0], u8::from(PacketType::HandshakeInit));
         assert_eq!(node.held.held.len(), 1, "asked, not closed");
     }
 }
@@ -402,8 +460,7 @@ fn a_second_peers_stream_is_its_own() {
     assert!(node.slots[1].conn.is_connected() && node.slots[0].conn.is_disconnected());
 
     // It starts again, on the same stream.
-    let mut wire = Vec::new();
-    frame_datagram(&init_from(&two, &node), &mut wire).unwrap();
+    let wire = framed_init(&init_from(&two, &node));
     assert_eq!(stream.ssl_write(&wire).unwrap(), wire.len());
     let got = frames(stream);
     let mut answers = 0;

@@ -13,7 +13,7 @@
 use std::collections::HashSet;
 
 use yip_crypto::handshake::{
-    InitiatorHandshake, ResponderHandshake, FLIGHT_1_BASE_LEN, FLIGHT_2_BASE_LEN,
+    InitiatorHandshake, ResponderHandshake, FLIGHT_1_BASE_LEN, POLY1305_TAG_LEN,
 };
 use yip_crypto::{
     generate_keypair, generate_pq_keypair, generate_pq_keypair_for_algo,
@@ -304,7 +304,7 @@ fn test_noise_handshake_rejects_malformed_ml_kem_encaps_key() {
         )
         .expect("initiator initialization succeeds with raw byte inputs");
 
-        let mut out_msg = [0u8; 2048];
+        let mut out_msg = [0u8; FLIGHT_1_BASE_LEN + b"test-payload".len()];
         let write_res = initiator.write_message_1(b"test-payload", &mut out_msg);
         assert_eq!(
             write_res,
@@ -377,7 +377,7 @@ fn test_noise_handshake_rejects_corrupted_ml_kem_ciphertext_via_implicit_rejecti
                 "tampered ML-KEM ciphertext at offset {offset} must trigger MAC decryption failure for {algo:?}"
             );
 
-            let mut msg2 = [0u8; 256];
+            let mut msg2 = vec![0u8; algo.flight_2_base_len()];
             assert_eq!(
                 responder.write_message_2(&[], &mut msg2),
                 Err(CryptoError::Handshake)
@@ -415,16 +415,29 @@ fn test_noise_handshake_rejects_truncated_handshake_flights() {
             .write_message_1(&[], &mut msg1)
             .expect("write_message_1");
 
-        let mut responder = ResponderHandshake::new(
-            &responder_static.private,
-            &responder_pq_ek.0,
-            &psk,
-            prologue,
-        )
-        .expect("responder initialization");
-
         let mut payload_out = [0u8; 32];
-        for cut in [0, 1, 32, 80, 500, base_len - 1] {
+        let ek_start = 80 + algo.ciphertext_len();
+        let ek_end = ek_start + algo.encaps_key_len();
+        for cut in [
+            0,
+            1,
+            32,
+            80,
+            500,
+            ek_start,
+            ek_start + POLY1305_TAG_LEN, // v2 length with an empty payload
+            ek_end - 1,
+            ek_end,
+            base_len - 1,
+        ] {
+            // A failed Flight 1 read aborts the responder. Exercise every cut with a new one.
+            let mut responder = ResponderHandshake::new(
+                &responder_static.private,
+                &responder_pq_ek.0,
+                &psk,
+                prologue,
+            )
+            .expect("responder initialization");
             let res = responder.read_message_1(&msg1[..cut], &responder_dk_bytes, &mut payload_out);
             assert_eq!(
                 res,
@@ -444,24 +457,20 @@ fn test_noise_handshake_rejects_truncated_handshake_flights() {
             .read_message_1(&msg1[..n1], &responder_dk_bytes, &mut payload_out)
             .expect("valid flight 1");
 
-        let mut msg2 = [0u8; FLIGHT_2_BASE_LEN];
+        let mut msg2 = vec![0u8; algo.flight_2_base_len()];
+        let short = msg2.len() - 1;
+        assert_eq!(
+            fresh_responder.write_message_2(&[], &mut msg2[..short]),
+            Err(CryptoError::Handshake)
+        );
         let n2 = fresh_responder
             .write_message_2(&[], &mut msg2)
             .expect("write_message_2");
 
-        for cut in [0, 1, 16, 31, FLIGHT_2_BASE_LEN - 1] {
-            let mut fresh_initiator = InitiatorHandshake::new(
-                &initiator_static.private,
-                &responder_static.public,
-                &responder_pq_ek.0,
-                &psk,
-                prologue,
-            )
-            .expect("fresh initiator");
-            let mut tmp = vec![0u8; base_len];
-            fresh_initiator.write_message_1(&[], &mut tmp).unwrap();
-
-            let res = fresh_initiator.read_message_2(&msg2[..cut], &mut payload_out);
+        // A failed Flight 2 read leaves the original initiator waiting for a genuine reply.
+        let ct_end = 32 + algo.ciphertext_len();
+        for cut in [0, 1, 16, 31, 32, 48, ct_end - 1, ct_end, n2 - 1] {
+            let res = initiator.read_message_2(&msg2[..cut], &mut payload_out);
             assert_eq!(
                 res,
                 Err(CryptoError::Handshake),
@@ -517,8 +526,7 @@ fn test_noise_handshake_rejects_corrupted_payload_and_tags() {
     );
 
     // Test corruption of payload ciphertext
-    let ct_len = responder_pq_ek.algorithm().unwrap().ciphertext_len();
-    let payload_offset = 80 + ct_len;
+    let payload_offset = FLIGHT_1_BASE_LEN - POLY1305_TAG_LEN;
     let mut bad_payload = msg1.clone();
     bad_payload[payload_offset] ^= 0x01;
     let mut responder2 = ResponderHandshake::new(

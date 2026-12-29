@@ -1237,7 +1237,7 @@ mod tests {
                 .unwrap()
                 .insert(kp.public, (kp.private, [0xAB; 32]));
         }
-        let init = a.on_tun(&dummy_tun_pkt(), 0)[0].bytes.clone();
+        let init = single_handshake(a.on_tun(&dummy_tun_pkt(), 0));
         let resp = resp_bytes(&b.on_udp(ep_a, &init, 0));
         assert_eq!(resp.len(), 1, "B answers the dial-in");
         let _ = a.on_udp(ep_b, &resp[0], 0);
@@ -1337,7 +1337,7 @@ mod tests {
             a.ping_clock = fake_clock;
             a.drop_session(0, 0);
             b.drop_session(0, 0);
-            let init = a.on_tun(&dummy_tun_pkt(), 1_000)[0].bytes.clone();
+            let init = single_handshake(a.on_tun(&dummy_tun_pkt(), 1_000));
             let mut now = 1_000;
             if resent {
                 now += HANDSHAKE_RETRY_MS;

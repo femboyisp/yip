@@ -163,16 +163,18 @@ fn rapid_punch_to_is_rate_limited_and_emits_no_junk_burst() {
         reflexive: target2,
     });
 
-    // First PunchTo succeeds, and with obf enabled must NOT emit a junk burst
-    // (only the single handshake Init packet).
+    // Only the fragmented Init goes out. Even with obfuscation enabled,
+    // unsolicited PunchTo must not emit a junk burst.
     let first_dgs = match pm.on_rdv(mock_server(), &punch1, 10_000) {
         DispatchOut::Udp(dgs) => dgs.to_vec(),
         _ => panic!("first valid PunchTo should initiate handshake"),
     };
+    assert!(first_dgs.iter().all(|d| {
+        d.dst == target1 && d.bytes.first() == Some(&yip_wire::fragment::PACKET_TYPE_HANDSHAKE_FRAG)
+    }));
     assert_eq!(
-        first_dgs.len(),
-        1,
-        "unsolicited PunchTo must not emit an obfuscation junk burst"
+        single_handshake(&first_dgs)[0],
+        u8::from(PacketType::HandshakeInit)
     );
 
     // While that dial is under way, a newer address is where it goes next.

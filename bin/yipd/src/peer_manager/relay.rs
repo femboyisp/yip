@@ -508,6 +508,9 @@ impl PeerManager {
         // the handlers below mark it so once its handshake shows it.
 
         if payload[0] == PacketType::HandshakeFrag as u8 {
+            if !payload.get(1).is_some_and(|&t| is_handshake_flight(t)) {
+                return DispatchOut::None;
+            }
             // Every relayed datagram comes from the server's address: tell the
             // senders' fragments apart by node instead.
             let sender = SocketAddr::new(std::net::Ipv6Addr::from(src_node).into(), 0);
@@ -606,6 +609,15 @@ impl PeerManager {
             .as_ref()
             .map(Membership::own_cert_bytes)
             .unwrap_or_default();
+        if resp_payload.len() > crate::handshake::MAX_INIT_CERT_LEN
+            || !self.handshake_reply_fits(
+                crate::handshake::resp_pkt_len(resp_payload.len(), self.default_kem),
+                dg.len(),
+                true,
+            )
+        {
+            return DispatchOut::None;
+        }
         let (established, resp_pkt, remote_static, initiator_payload) =
             match HandshakeState::start_responder_with_kem_and_seed(
                 &self.local_priv,
@@ -624,11 +636,13 @@ impl PeerManager {
             return DispatchOut::None;
         }
 
-        // #34: the msg1 payload is [form || ts || cert]. Split the
-        // anti-replay label off; the cert remainder is what admission checks.
-        // Too short to hold the label ⇒ malformed ⇒ fail closed. #566: the
-        // form byte must match the outer type (the outer type is not
-        // authenticated), and a cookie form's cookie must be the outer one.
+        // #34: the anti-replay timestamp precedes the certificate. A
+        // padded form must have exactly the zero padding for this KEM.
+        if !crate::handshake::init_padding_matches_kem(&initiator_payload, self.default_kem) {
+            return DispatchOut::None;
+        }
+        // #566: the authenticated form must match the outer type and a
+        // cookie form's cookie must match the outer cookie.
         let parsed = match outer_cookie {
             Some(outer) => crate::handshake::parse_init_payload_with_cookie(&initiator_payload)
                 .filter(|(_, inner, _)| yip_crypto::cookie::cookies_equal(inner, &outer))
@@ -806,9 +820,7 @@ impl PeerManager {
                 self.note_relayed_ok(idx, now_ms);
 
                 self.egress.clear();
-                if let Some(d) = self.relay_wrap(idx, resp_pkt) {
-                    self.egress.push(d);
-                }
+                self.emit_handshake_reply(idx, placeholder, &resp_pkt, true);
                 // #568: a reopen dropped our relayed handshake toward this
                 // peer, which may have answered it and hold that session:
                 // send its Init again (a repeated Init gets the cached
@@ -1295,8 +1307,7 @@ mod tests {
         (pm, initiators)
     }
 
-    /// A hello too large for one datagram (one carrying a membership
-    /// certificate) is fragmented over the relay as well.
+    /// Even a certificate-free v3 Init is fragmented over the relay.
     #[test]
     fn a_fragmented_init_through_the_relay_is_answered() {
         let (mut pm, initiators) = relay_responder();
@@ -1313,6 +1324,50 @@ mod tests {
         )));
         assert!(established_tag(&pm, 0).is_some());
         assert!(pm.peers[0].relay);
+    }
+
+    #[test]
+    fn fragmented_relay_replies_fit_the_carrier_and_replay_verbatim() {
+        let (mut pm, peers) = relay_responder();
+        let (kp, _) = &peers[0];
+        let (hs, init) = HandshakeState::start_initiator(
+            &kp.private,
+            &pm.local_pub,
+            &crate::handshake::frame_init_payload(&[]),
+        )
+        .unwrap();
+        let budget = 600;
+        pm.set_max_egress_len(budget);
+        let mut first = None;
+        for id in [7, 8] {
+            let frags = relayed_fragments(kp, &init, id);
+            let (last, rest) = frags.split_last().unwrap();
+            for fragment in rest {
+                assert!(matches!(
+                    pm.on_udp(mock_server(), fragment, 0),
+                    DispatchOut::None
+                ));
+            }
+            let out = pm.on_udp(mock_server(), last, 0);
+            let DispatchOut::Udp(dgs) = out else {
+                panic!("expected a relayed reply");
+            };
+            assert!(dgs.len() > 1);
+            assert!(dgs
+                .iter()
+                .all(|d| d.dst == mock_server() && d.bytes.len() <= budget));
+            assert!(dgs.iter().map(|d| d.bytes.len()).sum::<usize>() < init.len());
+            let [resp]: [Vec<u8>; 1] = relayed_handshakes(dgs.iter().rev())
+                .try_into()
+                .expect("one whole answer");
+            if let Some(cached) = &first {
+                assert_eq!(cached, &resp);
+            } else {
+                first = Some(resp);
+            }
+        }
+        let (_, payload) = hs.read_response(&first.unwrap()).unwrap();
+        assert!(payload.is_empty());
     }
 
     /// Two peers' fragments share the relay's address, and may share an id.
@@ -1668,16 +1723,9 @@ mod tests {
             DispatchOut::Udp(e) | DispatchOut::Both(_, e) => e,
             _ => &[],
         };
-        egress
-            .iter()
-            .filter_map(|d| match yip_rendezvous::decode(&d.bytes) {
-                Some(yip_rendezvous::Message::RelaySend { payload, .. })
-                    if payload.first() == Some(&(PacketType::HandshakeResp as u8)) =>
-                {
-                    Some(payload)
-                }
-                _ => None,
-            })
+        relayed_handshakes(egress)
+            .into_iter()
+            .filter(|msg| msg[0] == u8::from(PacketType::HandshakeResp))
             .collect()
     }
 
@@ -2435,17 +2483,10 @@ mod tests {
         let resp_payload = {
             let out1 = pm.on_udp(mock_server(), &relay_deliver(&peer_kp, init_pkt_1), 0);
             assert!(has_relayed_handshake_resp(&out1));
-            match &out1 {
-                DispatchOut::Udp(e) => {
-                    let msg =
-                        yip_rendezvous::decode(&e[0].bytes).expect("must decode rendezvous msg");
-                    match msg {
-                        yip_rendezvous::Message::RelaySend { payload, .. } => payload.clone(),
-                        _ => panic!("expected RelaySend message"),
-                    }
-                }
-                _ => panic!("expected DispatchOut::Udp"),
-            }
+            let [resp]: [Vec<u8>; 1] = relayed_resp_bytes(&out1)
+                .try_into()
+                .expect("one relayed reply");
+            resp
         };
         assert!(pm.peers[0].relay);
         assert!(matches!(
@@ -2658,15 +2699,11 @@ mod tests {
 
         // Complete Noise handshake over relay using peer_pm itself.
         let peer_ep: SocketAddr = "127.0.0.1:4444".parse().unwrap();
-        let init_pkt = peer_pm.on_tun(b"bootstrap", 0)[0].bytes.clone();
+        let init_pkt = single_handshake(peer_pm.on_tun(b"bootstrap", 0));
         let out1 = pm.on_udp(mock_server(), &relay_deliver(&peer_kp, init_pkt), 0);
-        let resp_payload = match out1 {
-            DispatchOut::Udp(dgs) => match yip_rendezvous::decode(&dgs[0].bytes) {
-                Some(yip_rendezvous::Message::RelaySend { payload, .. }) => payload,
-                other => panic!("expected RelaySend HandshakeResp, got {other:?}"),
-            },
-            _ => panic!("expected Udp HandshakeResp"),
-        };
+        let [resp_payload]: [Vec<u8>; 1] = relayed_resp_bytes(&out1)
+            .try_into()
+            .expect("one relayed reply");
         let _ = peer_pm.on_udp(peer_ep, &resp_payload, 1);
 
         let mk_bulk_v6 = |src: Ipv6Addr, dst: Ipv6Addr, dport: u16| -> Vec<u8> {

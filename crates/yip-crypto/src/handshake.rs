@@ -6,7 +6,9 @@
 //! - AEAD: ChaCha20-Poly1305 with transcript hash binding.
 //! - Ratchet: Keyed BLAKE3 extendable-output function (XOF) with 1-byte domain tags.
 //!
-//! Operates on stack buffers with zero heap allocations during flight 1 / flight 2 processing.
+//! Version 3 authenticates a fresh initiator ML-KEM public key with Flight 1.
+//! Flight 2 contributes a separate encapsulation to that key before the PSK.
+//! The initiator retains the typed decapsulation key only while awaiting a reply.
 
 use std::str::FromStr;
 
@@ -15,23 +17,26 @@ use chacha20poly1305::aead::{AeadInOut, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
 use ring::rand::{SecureRandom, SystemRandom};
 use subtle::ConstantTimeEq;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::session::{Session, SessionPair};
 use crate::symmetric::SymmetricState;
-use crate::{pq_decapsulate_to_slice, pq_encapsulate_to_slice, CryptoError};
+use crate::{
+    generate_pq_keypair_from_seed_for_algo, pq_decapsulate_to_slice, pq_encapsulate_to_slice,
+    CryptoError, PqDecapsKey,
+};
 
 /// Default protocol identifier string (ML-KEM-768).
-pub const PROTOCOL_NAME: &[u8] = b"PQNoise_IKpsk2_25519_MLKEM768_ChaChaPoly_BLAKE3";
+pub const PROTOCOL_NAME: &[u8] = b"PQNoise_IKpsk2_25519_MLKEM768_ChaChaPoly_BLAKE3_v3";
 
 /// Protocol identifier string for ML-KEM-768.
-pub const PROTOCOL_NAME_MLKEM768: &[u8] = b"PQNoise_IKpsk2_25519_MLKEM768_ChaChaPoly_BLAKE3";
+pub const PROTOCOL_NAME_MLKEM768: &[u8] = b"PQNoise_IKpsk2_25519_MLKEM768_ChaChaPoly_BLAKE3_v3";
 
 /// Protocol identifier string for ML-KEM-1024.
-pub const PROTOCOL_NAME_MLKEM1024: &[u8] = b"PQNoise_IKpsk2_25519_MLKEM1024_ChaChaPoly_BLAKE3";
+pub const PROTOCOL_NAME_MLKEM1024: &[u8] = b"PQNoise_IKpsk2_25519_MLKEM1024_ChaChaPoly_BLAKE3_v3";
 
 /// Protocol identifier string for ML-KEM-512.
-pub const PROTOCOL_NAME_MLKEM512: &[u8] = b"PQNoise_IKpsk2_25519_MLKEM512_ChaChaPoly_BLAKE3";
+pub const PROTOCOL_NAME_MLKEM512: &[u8] = b"PQNoise_IKpsk2_25519_MLKEM512_ChaChaPoly_BLAKE3_v3";
 
 /// Length of the X25519 public key in bytes.
 pub const X25519_PUBLIC_KEY_LEN: usize = 32;
@@ -45,8 +50,9 @@ pub const MLKEM512_ENCAPS_KEY_LEN: usize = 800;
 pub const MLKEM512_CIPHERTEXT_LEN: usize = 768;
 /// ML-KEM-512 expanded decapsulation key length (FIPS 203).
 pub const MLKEM512_DECAPS_KEY_LEN: usize = 1632;
-/// ML-KEM-512 base flight 1 message length (32 + 48 + 768 + 16 = 864 bytes).
-pub const MLKEM512_FLIGHT_1_BASE_LEN: usize = 864;
+/// ML-KEM-512 Flight 1 without an application payload.
+pub const MLKEM512_FLIGHT_1_BASE_LEN: usize =
+    32 + 48 + MLKEM512_CIPHERTEXT_LEN + MLKEM512_ENCAPS_KEY_LEN + POLY1305_TAG_LEN;
 
 /// ML-KEM-768 encapsulation key length (FIPS 203).
 pub const MLKEM768_ENCAPS_KEY_LEN: usize = 1184;
@@ -54,8 +60,9 @@ pub const MLKEM768_ENCAPS_KEY_LEN: usize = 1184;
 pub const MLKEM768_CIPHERTEXT_LEN: usize = 1088;
 /// ML-KEM-768 expanded decapsulation key length (FIPS 203).
 pub const MLKEM768_DECAPS_KEY_LEN: usize = 2400;
-/// ML-KEM-768 base flight 1 message length (32 + 48 + 1088 + 16 = 1184 bytes).
-pub const MLKEM768_FLIGHT_1_BASE_LEN: usize = 1184;
+/// ML-KEM-768 Flight 1 without an application payload.
+pub const MLKEM768_FLIGHT_1_BASE_LEN: usize =
+    32 + 48 + MLKEM768_CIPHERTEXT_LEN + MLKEM768_ENCAPS_KEY_LEN + POLY1305_TAG_LEN;
 
 /// ML-KEM-1024 encapsulation key length (FIPS 203).
 pub const MLKEM1024_ENCAPS_KEY_LEN: usize = 1568;
@@ -63,17 +70,15 @@ pub const MLKEM1024_ENCAPS_KEY_LEN: usize = 1568;
 pub const MLKEM1024_CIPHERTEXT_LEN: usize = 1568;
 /// ML-KEM-1024 expanded decapsulation key length (FIPS 203).
 pub const MLKEM1024_DECAPS_KEY_LEN: usize = 3168;
-/// ML-KEM-1024 base flight 1 message length (32 + 48 + 1568 + 16 = 1664 bytes).
-pub const MLKEM1024_FLIGHT_1_BASE_LEN: usize = 1664;
+/// ML-KEM-1024 Flight 1 without an application payload.
+pub const MLKEM1024_FLIGHT_1_BASE_LEN: usize =
+    32 + 48 + MLKEM1024_CIPHERTEXT_LEN + MLKEM1024_ENCAPS_KEY_LEN + POLY1305_TAG_LEN;
 
-/// Default minimum/base length of Flight 1 message (zero-length application payload) using ML-KEM-768:
-/// 32 bytes (ephemeral e_i) + 48 bytes (encrypted static s_i + tag)
-/// + 1088 bytes (ML-KEM-768 ciphertext) + 16 bytes (payload MAC tag) = 1184 bytes.
+/// Default ML-KEM-768 Flight 1 without an application payload (2,368 bytes).
 pub const FLIGHT_1_BASE_LEN: usize = MLKEM768_FLIGHT_1_BASE_LEN;
 
-/// Minimum/base length of Flight 2 message (zero-length application payload):
-/// 32 bytes (ephemeral e_r) + 16 bytes (payload MAC tag) = 48 bytes.
-pub const FLIGHT_2_BASE_LEN: usize = 48;
+/// Default ML-KEM-768 Flight 2 without an application payload (1,136 bytes).
+pub const FLIGHT_2_BASE_LEN: usize = PqKemAlgorithm::MlKem768.flight_2_base_len();
 
 /// Supported post-quantum KEM parameter sets (FIPS 203).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -122,6 +127,12 @@ impl PqKemAlgorithm {
             Self::MlKem768 => MLKEM768_FLIGHT_1_BASE_LEN,
             Self::MlKem1024 => MLKEM1024_FLIGHT_1_BASE_LEN,
         }
+    }
+
+    /// Responder X25519 ephemeral, ciphertext to the initiator's
+    /// ephemeral ML-KEM key and authentication tag.
+    pub const fn flight_2_base_len(&self) -> usize {
+        X25519_PUBLIC_KEY_LEN + self.ciphertext_len() + POLY1305_TAG_LEN
     }
 
     /// Byte length of the polynomial vector checked for ByteDecode_12 (384 * k bytes).
@@ -228,6 +239,14 @@ fn decrypt_and_verify(
     Ok(())
 }
 
+fn fresh_secret<const N: usize>() -> Result<Zeroizing<[u8; N]>, CryptoError> {
+    let mut bytes = Zeroizing::new([0; N]);
+    SystemRandom::new()
+        .fill(bytes.as_mut_slice())
+        .map_err(|_| CryptoError::Handshake)?;
+    Ok(bytes)
+}
+
 /// Initiator handshake state progression.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InitiatorState {
@@ -248,6 +267,7 @@ pub struct InitiatorHandshake {
     psk: [u8; 32],
     symmetric: SymmetricState,
     ephemeral_private: Option<[u8; 32]>,
+    ephemeral_pq: Option<PqDecapsKey>,
     flight_1_keys: Option<([u8; 32], [u8; 32], [u8; 32])>,
     state: InitiatorState,
     transport_keys: Option<([u8; 32], [u8; 32])>,
@@ -319,6 +339,7 @@ impl InitiatorHandshake {
             psk: *psk,
             symmetric,
             ephemeral_private: None,
+            ephemeral_pq: None,
             flight_1_keys: None,
             state: InitiatorState::ReadyToWrite1,
             transport_keys: None,
@@ -340,18 +361,10 @@ impl InitiatorHandshake {
         self.static_private.zeroize();
         self.psk.zeroize();
         self.remote_pq_ek.zeroize();
-        if let Some(mut eph) = self.ephemeral_private.take() {
-            eph.zeroize();
-        }
-        if let Some((mut k1, mut k2, mut k3)) = self.flight_1_keys.take() {
-            k1.zeroize();
-            k2.zeroize();
-            k3.zeroize();
-        }
-        if let Some((mut k1, mut k2)) = self.transport_keys.take() {
-            k1.zeroize();
-            k2.zeroize();
-        }
+        self.ephemeral_private.zeroize();
+        self.ephemeral_pq = None;
+        self.flight_1_keys.zeroize();
+        self.transport_keys.zeroize();
         self.symmetric.zeroize();
         self.state = InitiatorState::Failed;
     }
@@ -364,25 +377,34 @@ impl InitiatorHandshake {
         payload: &[u8],
         out: &mut [u8],
     ) -> Result<usize, CryptoError> {
-        let rng = SystemRandom::new();
-        let mut eph_priv = [0u8; 32];
-        if rng.fill(&mut eph_priv).is_err() {
-            self.abort();
-            return Err(CryptoError::Handshake);
-        }
-        self.write_message_1_with_ephemeral(payload, out, eph_priv, None)
+        let eph = fresh_secret().inspect_err(|_| self.abort())?;
+        self.write_message_1_with_ephemeral(payload, out, *eph, None)
     }
 
-    /// Produce Flight 1 handshake message using explicit ephemeral private key and optional KEM seed.
-    ///
-    /// Used for deterministic test vector generation and verification.
-    /// Operates entirely on stack buffers with zero heap allocations.
+    /// Keep the X25519 ephemeral on retries. The ML-KEM keypair used for
+    /// the response is always fresh, even with explicit encapsulation coins.
     pub fn write_message_1_with_ephemeral(
         &mut self,
         payload: &[u8],
         out: &mut [u8],
         eph_priv: [u8; 32],
         kem_seed: Option<[u8; 32]>,
+    ) -> Result<usize, CryptoError> {
+        let coins = match kem_seed {
+            Some(seed) => Zeroizing::new(seed),
+            None => fresh_secret().inspect_err(|_| self.abort())?,
+        };
+        let seed = fresh_secret().inspect_err(|_| self.abort())?;
+        self.write_message_1_with_seeds(payload, out, eph_priv, &coins, &seed)
+    }
+
+    pub(crate) fn write_message_1_with_seeds(
+        &mut self,
+        payload: &[u8],
+        out: &mut [u8],
+        eph_priv: [u8; 32],
+        kem_seed: &[u8; 32],
+        ephemeral_pq_seed: &[u8; 64],
     ) -> Result<usize, CryptoError> {
         if self.state != InitiatorState::ReadyToWrite1 {
             return Err(CryptoError::Handshake);
@@ -425,7 +447,7 @@ impl InitiatorHandshake {
             self.abort();
             return Err(e);
         }
-        let k_1_copy = k_1;
+        let k_1_copy = Zeroizing::new(k_1);
         k_1.zeroize();
         out[32..64].copy_from_slice(&s_buf);
         out[64..80].copy_from_slice(&s_tag);
@@ -442,7 +464,7 @@ impl InitiatorHandshake {
         };
         let mut k_2 = self.symmetric.mix_key(&dh_ss);
         dh_ss.zeroize();
-        let k_2_copy = k_2;
+        let k_2_copy = Zeroizing::new(k_2);
         k_2.zeroize();
 
         // 5. skem: Encapsulate against rs_mlkem
@@ -450,33 +472,13 @@ impl InitiatorHandshake {
         let ct_start = 80;
         let ct_end = ct_start + ct_len;
         let mut ss_kem = [0u8; 32];
-        let encaps_res = match kem_seed {
-            Some(m) => pq_encapsulate_to_slice(
-                self.algorithm,
-                &self.remote_pq_ek[..self.remote_pq_ek_len],
-                &m,
-                &mut out[ct_start..ct_end],
-                &mut ss_kem,
-            ),
-            None => {
-                let rng = SystemRandom::new();
-                let mut m = [0u8; 32];
-                if rng.fill(&mut m).is_err() {
-                    eph_priv_buf.zeroize();
-                    self.abort();
-                    return Err(CryptoError::Handshake);
-                }
-                let res = pq_encapsulate_to_slice(
-                    self.algorithm,
-                    &self.remote_pq_ek[..self.remote_pq_ek_len],
-                    &m,
-                    &mut out[ct_start..ct_end],
-                    &mut ss_kem,
-                );
-                m.zeroize();
-                res
-            }
-        };
+        let encaps_res = pq_encapsulate_to_slice(
+            self.algorithm,
+            self.remote_pq_ek(),
+            kem_seed,
+            &mut out[ct_start..ct_end],
+            &mut ss_kem,
+        );
         if let Err(e) = encaps_res {
             eph_priv_buf.zeroize();
             self.abort();
@@ -485,10 +487,16 @@ impl InitiatorHandshake {
         self.symmetric.mix_hash(&out[ct_start..ct_end]);
         let mut k_3 = self.symmetric.mix_key(&ss_kem);
         ss_kem.zeroize();
-        let k_3_copy = k_3;
+        let k_3_copy = Zeroizing::new(k_3);
 
-        // 6. payload: Encrypt application payload with k_3 (ad = h)
-        let payload_offset = ct_end;
+        // Bind the fresh encapsulation key to the existing Flight 1 MAC.
+        // The cookie and retry identity still use e_i at offset zero.
+        let (ek, dk) = generate_pq_keypair_from_seed_for_algo(self.algorithm, ephemeral_pq_seed);
+        let payload_offset = ct_end + self.algorithm.encaps_key_len();
+        out[ct_end..payload_offset].copy_from_slice(ek.as_bytes());
+        self.symmetric.mix_hash(ek.as_bytes());
+
+        // Encrypt the application payload with k_3 (ad = h).
         let payload_end = payload_offset + payload.len();
         let tag_end = payload_end + 16;
         out[payload_offset..payload_end].copy_from_slice(payload);
@@ -508,13 +516,15 @@ impl InitiatorHandshake {
         out[payload_end..tag_end].copy_from_slice(&payload_tag);
         self.symmetric.mix_hash(&out[payload_offset..tag_end]);
 
-        self.flight_1_keys = Some((k_1_copy, k_2_copy, k_3_copy));
+        self.flight_1_keys = Some((*k_1_copy, *k_2_copy, *k_3_copy));
         self.ephemeral_private = Some(eph_priv_buf);
+        eph_priv_buf.zeroize();
+        self.ephemeral_pq = Some(dk);
         self.state = InitiatorState::ReadyToRead2;
         Ok(total_len)
     }
 
-    /// A new handshake whose Flight 1 reuses this one's ephemeral key with a
+    /// A new handshake whose Flight 1 reuses only the X25519 ephemeral with a
     /// new `payload`, written into `out`; returns it with the length written.
     ///
     /// For a retry the responder asked for with a cookie (#566): the cookie
@@ -534,7 +544,10 @@ impl InitiatorHandshake {
         if self.state != InitiatorState::ReadyToRead2 {
             return Err(CryptoError::Handshake);
         }
-        let eph = self.ephemeral_private.ok_or(CryptoError::Handshake)?;
+        let eph = self
+            .ephemeral_private
+            .as_ref()
+            .ok_or(CryptoError::Handshake)?;
         let mut next = Self::new_with_algo(
             self.algorithm,
             &self.static_private,
@@ -543,7 +556,7 @@ impl InitiatorHandshake {
             &self.psk,
             prologue,
         )?;
-        let n = next.write_message_1_with_ephemeral(payload, out, eph, None)?;
+        let n = next.write_message_1_with_ephemeral(payload, out, *eph, None)?;
         Ok((next, n))
     }
 
@@ -561,7 +574,7 @@ impl InitiatorHandshake {
         }
         let payload_len = msg
             .len()
-            .checked_sub(FLIGHT_2_BASE_LEN)
+            .checked_sub(self.algorithm.flight_2_base_len())
             .ok_or(CryptoError::Handshake)?;
         if payload_out.len() < payload_len {
             return Err(CryptoError::Handshake);
@@ -590,11 +603,16 @@ impl InitiatorHandshake {
         dh_se.zeroize();
         k_5.zeroize();
 
-        // 4. psk: mix_key_and_hash(&psk)
-        let mut k_6 = symmetric.mix_key_and_hash(&self.psk);
-
-        // 5. payload: Decrypt application payload with k_6 (ad = h)
-        let payload_offset = 32;
+        // Keep the sole decapsulation key in place until the tag verifies.
+        // A damaged response must not consume an outstanding initiation.
+        let payload_offset = X25519_PUBLIC_KEY_LEN + self.algorithm.ciphertext_len();
+        let ct = &msg[X25519_PUBLIC_KEY_LEN..payload_offset];
+        let dk = self.ephemeral_pq.as_ref().ok_or(CryptoError::Handshake)?;
+        let secret = dk.decapsulate_slice(ct)?;
+        symmetric.mix_hash(ct);
+        symmetric.mix_key(&secret).zeroize();
+        drop(secret);
+        let mut payload_key = symmetric.mix_key_and_hash(&self.psk);
         let payload_end = payload_offset + payload_len;
         let tag_end = payload_end + 16;
 
@@ -602,8 +620,13 @@ impl InitiatorHandshake {
         let mut tag = [0u8; 16];
         tag.copy_from_slice(&msg[payload_end..tag_end]);
 
-        let opened = decrypt_and_verify(&k_6, &symmetric.h, &mut payload_out[..payload_len], &tag);
-        k_6.zeroize();
+        let opened = decrypt_and_verify(
+            &payload_key,
+            &symmetric.h,
+            &mut payload_out[..payload_len],
+            &tag,
+        );
+        payload_key.zeroize();
         if let Err(e) = opened {
             payload_out[..payload_len].zeroize();
             return Err(e);
@@ -613,9 +636,9 @@ impl InitiatorHandshake {
         // 6. Split transport keys
         let (k_send, k_recv) = symmetric.split();
         self.symmetric = symmetric;
-        if let Some(mut eph) = self.ephemeral_private.take() {
-            eph.zeroize();
-        }
+        self.ephemeral_private.zeroize();
+        self.ephemeral_pq = None;
+        self.flight_1_keys.zeroize();
         self.transport_keys = Some((k_send, k_recv));
         self.state = InitiatorState::Completed;
         Ok(payload_len)
@@ -651,7 +674,7 @@ impl InitiatorHandshake {
         self.state == InitiatorState::Completed
     }
 
-    /// Access intermediate flight 1 cipher keys (k1, k2, k3) if flight 1 has been written.
+    /// Access intermediate Flight 1 keys only while waiting for Flight 2.
     pub fn flight_1_keys(&self) -> Option<([u8; 32], [u8; 32], [u8; 32])> {
         self.flight_1_keys
     }
@@ -697,6 +720,7 @@ pub struct ResponderHandshake {
     symmetric: SymmetricState,
     remote_static: Option<[u8; 32]>,
     remote_ephemeral: Option<[u8; 32]>,
+    remote_ephemeral_pq: [u8; MLKEM1024_ENCAPS_KEY_LEN],
     state: ResponderState,
     transport_keys: Option<([u8; 32], [u8; 32])>,
 }
@@ -758,6 +782,7 @@ impl ResponderHandshake {
             symmetric,
             remote_static: None,
             remote_ephemeral: None,
+            remote_ephemeral_pq: [0; MLKEM1024_ENCAPS_KEY_LEN],
             state: ResponderState::ReadyToRead1,
             transport_keys: None,
         })
@@ -776,10 +801,7 @@ impl ResponderHandshake {
         if let Some(mut eph) = self.remote_ephemeral.take() {
             eph.zeroize();
         }
-        if let Some((mut k1, mut k2)) = self.transport_keys.take() {
-            k1.zeroize();
-            k2.zeroize();
-        }
+        self.transport_keys.zeroize();
         self.symmetric.zeroize();
         self.remote_static = None;
         self.state = ResponderState::Failed;
@@ -788,7 +810,6 @@ impl ResponderHandshake {
     /// Consume Flight 1 handshake message from Initiator using ML-KEM decapsulation key `dk`.
     ///
     /// Decrypts static public key and application payload into `payload_out`.
-    /// Operates entirely on stack buffers with zero heap allocations.
     pub fn read_message_1(
         &mut self,
         msg: &[u8],
@@ -877,7 +898,9 @@ impl ResponderHandshake {
             return Err(CryptoError::Handshake);
         }
 
-        let payload_offset = ct_end;
+        let payload_offset = ct_end + self.algorithm.encaps_key_len();
+        let ek = &msg[ct_end..payload_offset];
+        self.symmetric.mix_hash(ek);
         let payload_end = payload_offset + payload_len;
         let tag_end = payload_end + 16;
 
@@ -900,6 +923,9 @@ impl ResponderHandshake {
         self.symmetric.mix_hash(&msg[payload_offset..tag_end]);
 
         self.remote_static = Some(s_i);
+        // Use only authenticated bytes. Encapsulation in Flight 2
+        // validates the key encoding before using it.
+        self.remote_ephemeral_pq[..ek.len()].copy_from_slice(ek);
         self.remote_ephemeral = Some(e_i);
         self.state = ResponderState::ReadyToWrite2;
         Ok(payload_len)
@@ -907,37 +933,41 @@ impl ResponderHandshake {
 
     /// Produce Flight 2 handshake message into `out`.
     ///
-    /// Output buffer must have capacity for at least `FLIGHT_2_BASE_LEN + payload.len()` bytes.
-    /// Returns the number of bytes written (`48 + payload.len()`).
+    /// Reserve `self.algorithm().flight_2_base_len() + payload.len()` bytes.
     pub fn write_message_2(
         &mut self,
         payload: &[u8],
         out: &mut [u8],
     ) -> Result<usize, CryptoError> {
-        let rng = SystemRandom::new();
-        let mut eph_priv = [0u8; 32];
-        if rng.fill(&mut eph_priv).is_err() {
-            self.abort();
-            return Err(CryptoError::Handshake);
-        }
-        self.write_message_2_with_ephemeral(payload, out, eph_priv)
+        let eph = fresh_secret().inspect_err(|_| self.abort())?;
+        self.write_message_2_with_ephemeral(payload, out, *eph)
     }
 
-    /// Produce Flight 2 handshake message into `out` with an explicit ephemeral private key.
-    ///
-    /// Used for deterministic test vector generation and verification.
-    /// Operates entirely on stack buffers with zero heap allocations.
+    /// Use the supplied X25519 ephemeral and fresh ML-KEM randomness.
     pub fn write_message_2_with_ephemeral(
         &mut self,
         payload: &[u8],
         out: &mut [u8],
         eph_priv: [u8; 32],
     ) -> Result<usize, CryptoError> {
+        let coins = fresh_secret().inspect_err(|_| self.abort())?;
+        self.write_message_2_with_seeds(payload, out, eph_priv, &coins)
+    }
+
+    pub(crate) fn write_message_2_with_seeds(
+        &mut self,
+        payload: &[u8],
+        out: &mut [u8],
+        eph_priv: [u8; 32],
+        kem_seed: &[u8; 32],
+    ) -> Result<usize, CryptoError> {
         if self.state != ResponderState::ReadyToWrite2 {
             return Err(CryptoError::Handshake);
         }
 
-        let total_len = FLIGHT_2_BASE_LEN
+        let total_len = self
+            .algorithm
+            .flight_2_base_len()
             .checked_add(payload.len())
             .ok_or(CryptoError::Handshake)?;
         if out.len() < total_len {
@@ -995,26 +1025,38 @@ impl ResponderHandshake {
         dh_se.zeroize();
         k_5.zeroize();
 
-        // 4. psk: mix_key_and_hash(&psk)
-        let mut k_6 = self.symmetric.mix_key_and_hash(&self.psk);
-
-        // 5. payload: Encrypt application payload with k_6 (ad = h)
-        let payload_offset = 32;
+        let payload_offset = X25519_PUBLIC_KEY_LEN + self.algorithm.ciphertext_len();
+        let ct = &mut out[X25519_PUBLIC_KEY_LEN..payload_offset];
+        let mut secret = Zeroizing::new([0; 32]);
+        if let Err(e) = pq_encapsulate_to_slice(
+            self.algorithm,
+            &self.remote_ephemeral_pq[..self.algorithm.encaps_key_len()],
+            kem_seed,
+            ct,
+            &mut secret,
+        ) {
+            self.abort();
+            return Err(e);
+        }
+        self.symmetric.mix_hash(ct);
+        self.symmetric.mix_key(&secret).zeroize();
+        drop(secret);
+        let mut payload_key = self.symmetric.mix_key_and_hash(&self.psk);
         let payload_end = payload_offset + payload.len();
         let tag_end = payload_end + 16;
         out[payload_offset..payload_end].copy_from_slice(payload);
         let mut payload_tag = [0u8; 16];
         if let Err(e) = encrypt_and_tag(
-            &k_6,
+            &payload_key,
             &self.symmetric.h,
             &mut out[payload_offset..payload_end],
             &mut payload_tag,
         ) {
-            k_6.zeroize();
+            payload_key.zeroize();
             self.abort();
             return Err(e);
         }
-        k_6.zeroize();
+        payload_key.zeroize();
         out[payload_end..tag_end].copy_from_slice(&payload_tag);
         self.symmetric.mix_hash(&out[payload_offset..tag_end]);
 
@@ -1082,5 +1124,56 @@ impl ResponderHandshake {
     pub fn into_session(self) -> Result<Session, CryptoError> {
         let pair = self.into_session_pair()?;
         Ok(pair.into_session(0, 1))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{generate_keypair, generate_pq_keypair, HANDSHAKE_PROLOGUE};
+
+    #[test]
+    fn outstanding_ephemerals_are_released_on_abort_or_authenticated_completion() {
+        let local = generate_keypair();
+        let remote = generate_keypair();
+        let (ek, dk) = generate_pq_keypair();
+        let mut initiator = InitiatorHandshake::new(
+            &local.private,
+            &remote.public,
+            &ek,
+            &[0; 32],
+            HANDSHAKE_PROLOGUE,
+        )
+        .unwrap();
+        let mut responder =
+            ResponderHandshake::new(&remote.private, &ek, &[0; 32], HANDSHAKE_PROLOGUE).unwrap();
+        let mut init = [0; FLIGHT_1_BASE_LEN];
+        initiator.write_message_1(&[], &mut init).unwrap();
+        responder
+            .read_message_1(&init, &Zeroizing::new(dk.to_bytes()), &mut [])
+            .unwrap();
+        let mut reply = [0; FLIGHT_2_BASE_LEN];
+        responder.write_message_2(&[], &mut reply).unwrap();
+
+        let (mut retry, _) = initiator
+            .rebuild_message_1(&[], HANDSHAKE_PROLOGUE, &mut init)
+            .unwrap();
+        assert!(retry.ephemeral_pq.is_some());
+        retry.abort();
+        assert!(retry.ephemeral_pq.is_none());
+        assert!(retry.ephemeral_private.is_none());
+        assert!(retry.flight_1_keys().is_none());
+
+        reply[32] ^= 1;
+        assert!(initiator.read_message_2(&reply, &mut []).is_err());
+        assert!(initiator.ephemeral_pq.is_some());
+        assert!(initiator.ephemeral_private.is_some());
+        assert!(initiator.split().is_err());
+        reply[32] ^= 1;
+        initiator.read_message_2(&reply, &mut []).unwrap();
+        assert!(initiator.ephemeral_pq.is_none());
+        assert!(initiator.ephemeral_private.is_none());
+        assert!(initiator.flight_1_keys().is_none());
+        assert_eq!(initiator.split().unwrap(), responder.split().unwrap());
     }
 }

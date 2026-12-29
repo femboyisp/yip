@@ -10,9 +10,15 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use libfuzzer_sys::fuzz_target;
+use yip_crypto::{cookie::Mac1Key, PqKemAlgorithm};
+use yip_wire::cookie::{decode_init_with_cookie, encode_init_with_cookie, split_mac1, COOKIE_LEN};
 use yip_wire::{
     chunk_handshake_datagram, fragment::MAX_REASSEMBLY_SESSIONS, HandshakeFragment,
     HandshakeReassembler,
+};
+use yipd::handshake::{
+    frame_member_init_payload, init_mac1_ok, parse_init_payload, parse_init_payload_with_cookie,
+    resp_ephemeral, resp_pkt_len, seal_init, PacketType, MAX_INIT_CERT_LEN,
 };
 
 struct Input<'a>(&'a [u8]);
@@ -44,11 +50,103 @@ fn src(sel: u8) -> Option<SocketAddr> {
     }
 }
 
+// V3 always fragments a plain Init at 1,400 bytes. A Resp can fall on
+// either side of that boundary. Keep Noise bytes opaque here so each
+// iteration checks both real outer envelopes without a KEM operation.
+fn v3_flights(mode: u8, input: &mut Input<'_>) {
+    let kem = match mode & 3 {
+        0 => PqKemAlgorithm::MlKem512,
+        1 => PqKemAlgorithm::MlKem768,
+        _ => PqKemAlgorithm::MlKem1024,
+    };
+    const MIN_MTU: usize = 512;
+    const MAX_MTU: usize = 1500;
+    let mtu = MIN_MTU + usize::from(input.u16().unwrap_or(0)) % (MAX_MTU - MIN_MTU + 1);
+    let cert_len = usize::from(input.u16().unwrap_or(0)) % (MAX_INIT_CERT_LEN + 1);
+    let echo = mode & 4 != 0;
+    let cookie = [input.u8().unwrap_or(0); COOKIE_LEN];
+    let cert = opaque_bytes(cert_len);
+    let payload = frame_member_init_payload(kem, &cert, echo.then_some(&cookie));
+    if echo {
+        let (_, echoed, recovered) = parse_init_payload_with_cookie(&payload).unwrap();
+        assert_eq!(echoed, cookie);
+        assert_eq!(recovered, cert);
+    } else {
+        assert_eq!(parse_init_payload(&payload).unwrap().1, cert);
+    }
+    let msg1 = opaque_bytes(kem.flight_1_base_len() + payload.len());
+    let mut init = if echo {
+        encode_init_with_cookie(&cookie, &msg1)
+    } else {
+        let mut pkt = vec![u8::from(PacketType::HandshakeInit)];
+        pkt.extend_from_slice(&msg1);
+        pkt
+    };
+    let responder = [42; 32];
+    seal_init(&mut init, &responder);
+    let got = round_trip(&init, mtu, 1, input);
+    assert!(init_mac1_ok(&Mac1Key::new(&responder), &got));
+    let body = split_mac1(&got).unwrap();
+    let recovered = if echo {
+        let (got_cookie, msg) = decode_init_with_cookie(body).unwrap();
+        assert_eq!(cookie, got_cookie);
+        msg
+    } else {
+        &body[1..]
+    };
+    assert_eq!(recovered, msg1);
+
+    let msg2 = opaque_bytes(kem.flight_2_base_len() + cert_len);
+    let mut resp = vec![u8::from(PacketType::HandshakeResp)];
+    resp.extend_from_slice(&msg2);
+    assert_eq!(resp.len(), resp_pkt_len(cert_len, kem));
+    let reply = round_trip(&resp, mtu, 2, input);
+    assert_eq!(resp_ephemeral(&reply).unwrap(), msg2[..32]);
+}
+
+fn opaque_bytes(len: usize) -> Vec<u8> {
+    (0u8..=250).cycle().take(len).collect()
+}
+
+fn round_trip(original: &[u8], max_packet: usize, msg_id: u32, input: &mut Input<'_>) -> Vec<u8> {
+    let frags = chunk_handshake_datagram(original, max_packet, msg_id);
+    // With room for at least 64 payload bytes per packet the splitter
+    // can always respect the MTU for these bounded inputs.
+    if max_packet >= yip_wire::fragment::FRAGMENT_HEADER_LEN + 64 {
+        assert!(frags.iter().all(|frag| frag.len() <= max_packet));
+    }
+    let mut order: Vec<usize> = (0..frags.len()).collect();
+    for i in (1..order.len()).rev() {
+        let j = usize::from(input.u8().unwrap_or(0)) % (i + 1);
+        order.swap(i, j);
+    }
+    if let Some(dup) = input.u8() {
+        order.insert(0, usize::from(dup) % frags.len());
+    }
+    let mut fresh = HandshakeReassembler::new();
+    let mut done = None;
+    for i in order {
+        match fresh.process_datagram(&frags[i]) {
+            Ok(Some(out)) => {
+                assert_eq!(out, original);
+                done.get_or_insert(out);
+            }
+            Ok(None) => {}
+            Err(e) => panic!("own fragment {i} rejected: {e:?}"),
+        }
+    }
+    done.expect("all fragments delivered")
+}
+
 fuzz_target!(|data: &[u8]| {
     let mut input = Input(data);
     let Some(mode) = input.u8() else {
         return;
     };
+    if (0x80..=0x87).contains(&mode) {
+        v3_flights(mode, &mut input);
+        return;
+    }
     let mut re = if mode & 1 == 0 {
         HandshakeReassembler::new()
     } else {
@@ -129,29 +227,9 @@ fuzz_target!(|data: &[u8]| {
                 let len = usize::from(input.u16().unwrap_or(0) % 4000) + 2;
                 let max_packet = usize::from(input.u16().unwrap_or(0) % 1500) + 1;
                 let msg_id = u32::from(input.u16().unwrap_or(0));
-                let mut original = vec![u8::from(input.u8().unwrap_or(0) % 2 == 1)];
-                original.extend((1..len).map(|i| (i % 251) as u8));
-                let frags = chunk_handshake_datagram(&original, max_packet, msg_id);
-                let mut order: Vec<usize> = (0..frags.len()).collect();
-                for i in (1..order.len()).rev() {
-                    let j = usize::from(input.u8().unwrap_or(0)) % (i + 1);
-                    order.swap(i, j);
-                }
-                if let Some(dup) = input.u8() {
-                    order.insert(0, usize::from(dup) % frags.len());
-                }
-                let mut fresh = HandshakeReassembler::new();
-                let mut done = None;
-                for &i in &order {
-                    match fresh.process_datagram(&frags[i]) {
-                        Ok(Some(out)) => {
-                            done.get_or_insert(out);
-                        }
-                        Ok(None) => {}
-                        Err(e) => panic!("own fragment {i} rejected: {e:?}"),
-                    }
-                }
-                assert_eq!(done.as_deref(), Some(original.as_slice()));
+                let mut original = opaque_bytes(len);
+                original[0] = input.u8().unwrap_or(0) % 2;
+                round_trip(&original, max_packet, msg_id, &mut input);
             }
         }
     }

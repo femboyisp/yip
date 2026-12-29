@@ -1,12 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Standalone wire-witness tool for the 9a rekey netns money test
-//! (`bin/yipd/tests/run-netns-rekey.sh`): counts genuinely distinct,
-//! completed Noise-IK rekey handshake rounds captured on the wire, as the
-//! rigorous proof that "the on-wire `conn_tag` actually rotates per
-//! epoch" — without needing (and, as explained below, without being ABLE)
-//! to recover the actual `conn_tag` value of a live session from a passive
-//! capture.
+//! Wire witness for the rekey netns tests. Counts distinct handshake
+//! flights in each direction, including fragmented v3 handshakes.
 //!
 //! # Two dead ends, kept here as the record of why this is the design
 //!
@@ -44,40 +39,19 @@
 //!    daemons, or by having yipd leak its ephemeral) is out of scope for a
 //!    test-only task and is not attempted here.
 //!
-//! # What this tool checks instead — sound, and still on-wire
+//! # What the capture shows
 //!
-//! In Noise-IKpsk2, the sender's ephemeral public key `e` is written to the
-//! message IN CLEARTEXT (Noise mixes it into the running hash but never
-//! encrypts it — there is no cipher key yet when writing the first token of
-//! message 1, and message 2's leading `e` is likewise unencrypted per the
-//! Noise spec). For `[HandshakeInit]`, the first 32 bytes after the 1-byte
-//! `PacketType` prefix (`init_pkt[1..33]`) are the raw, unencrypted 32-byte
-//! ephemeral key. For `[HandshakeResp]`, the datagram carries a 768-byte
-//! ML-KEM ciphertext before the 32-byte Noise ephemeral, so the ephemeral is
-//! located at `resp_pkt[769..801]`. In both cases, the ephemeral is visible
-//! to any passive observer, no key material needed at all. Counting *distinct*
-//! cleartext ephemeral keys across the run's `[HandshakeInit]`/
-//! `[HandshakeResp]` datagrams is therefore direct, unambiguous, on-wire
-//! evidence of N independently-completed Noise-IKpsk2 handshake rounds (a
-//! replay/retransmit of the SAME round reuses the SAME ephemeral, since
-//! `handshake.rs`'s retry logic resends the same message rather than
-//! restarting the handshake — see `PeerManager`'s
-//! `REKEY_ATTEMPT_TIME`/retransmit comments — so retransmits collapse to
-//! one distinct value, not falsely inflating the count).
+//! Both handshake flights start with the sender's cleartext X25519
+//! ephemeral public key. After reassembly it occupies bytes `[1..33]`,
+//! immediately after the packet type. The responder's ML-KEM ciphertext
+//! follows its X25519 key. Retries, including timestamp and cookie rebuilds,
+//! preserve the initiator's X25519 key even when ML-KEM material changes.
+//! Count each distinct X25519 key once to avoid counting retransmissions.
 //!
-//! From there, the rest is a mathematical, not empirical, argument:
-//! `conn_tag = conn_tag_from_keys(auth_key, hp_key)`, and
-//! `(auth_key, hp_key) = derive_wire_keys(channel_binding)`, and
-//! `channel_binding` is (by Noise's definition of the transcript hash) a
-//! function that mixes in both ephemeral public keys and the `ee` shared
-//! secret computed from them. Two handshake rounds with distinct ephemeral
-//! keys yield, with the DH problem's usual cryptographic-strength
-//! probability (not just "usually" — collision would break X25519), a
-//! distinct `ee` term, hence a distinct `channel_binding`, hence a distinct
-//! `conn_tag`. So N distinct cleartext ephemerals is a rigorous proof of N
-//! distinct on-wire `conn_tag`s, even though — per the dead end above —
-//! this tool (or any passive observer) can never learn what those N values
-//! actually are.
+//! Distinct ephemeral keys indicate fresh handshake attempts. A capture
+//! alone cannot confirm that both peers installed matching keys or that
+//! their connection tags changed. Pair this count with the traffic checks
+//! in the netns tests.
 //!
 //! # Relay-envelope unwrap (opt-in, `run-netns-rekey-relay.sh`)
 //!
@@ -92,19 +66,9 @@
 //! `[tag=6][src:16][payload..]` (inner datagram starts at offset 17) — see
 //! `proto.rs`'s `encode`/`decode` for `Tag::RelaySend`/`Tag::RelayDeliver`.
 //!
-//! Set `YIP_WITNESS_UNWRAP_RELAY=1` to have this tool strip that envelope
-//! before applying the PacketType+ephemeral logic below: any UDP payload
-//! whose first byte is 5 has bytes `[33..]` treated as the inner datagram;
-//! first byte 6 has bytes `[17..]`; anything else passes through
-//! unchanged. This is OPT-IN and OFF by default — the 9a direct-path
-//! `run-netns-rekey.sh` never sets the env var, so its behavior (parsing
-//! the bare `[PacketType][ephemeral]` prefix directly) is byte-for-byte
-//! unchanged. It is deliberately not auto-detected from the first byte
-//! alone: a bare yipd `PacketType::HandshakeInit`/`HandshakeResp` (0/1) is
-//! disjoint from the relay tags (5/6) today, but a bare `PacketType::Data`
-//! or a future PacketType variant could coincide with 5/6, so auto-sniffing
-//! would be a silent footgun — the caller states which topology it is
-//! running via the env var instead.
+//! Set `YIP_WITNESS_UNWRAP_RELAY=1` to strip the relay envelope before
+//! reassembling handshake flights. Direct fragments share the RelaySend
+//! tag, so the parser checks for a valid Init or Resp fragment first.
 //!
 //! Usage:
 //!   rekey_epoch_witness <pcap>
@@ -112,14 +76,11 @@
 //!
 //! Output (stdout), consumed by `run-netns-rekey.sh` /
 //! `run-netns-rekey-relay.sh`:
-//!   HANDSHAKE_INIT_PKTS=<n>          total captured [HandshakeInit] datagrams
-//!   HANDSHAKE_RESP_PKTS=<n>          total captured [HandshakeResp] datagrams
+//!   HANDSHAKE_INIT_PKTS=<n>          reassembled Init flights
+//!   HANDSHAKE_RESP_PKTS=<n>          reassembled Resp flights
 //!   DISTINCT_INIT_EPHEMERALS=<n>     distinct cleartext initiator ephemerals
 //!   DISTINCT_RESP_EPHEMERALS=<n>     distinct cleartext responder ephemerals
-//!   COMPLETED_ROUNDS=<n>             min(the two distinct counts above) --
-//!                                    a round needs both a distinct Init AND
-//!                                    a distinct Resp ephemeral to have
-//!                                    produced a fresh conn_tag on both ends
+//!   COMPLETED_ROUNDS=<n>             min(the two distinct counts above)
 //!   RAW_DISTINCT_HEADER_PREFIXES=<n> informational only, see dead end #1
 //!
 //! Run: `cargo run --release -p yipd --example rekey_epoch_witness -- <pcap>`
@@ -277,8 +238,7 @@ fn main() {
     let mut resp_ephemerals: Vec<[u8; 32]> = Vec::new();
     let mut init_pkt_count = 0u32;
     let mut resp_pkt_count = 0u32;
-    // Reassemble fragmented handshake flights (PACKET_TYPE_HANDSHAKE_FRAG = 5),
-    // which occur whenever a peer carries a CA-signed cert (> 1400 B with ML-KEM).
+    // All v3 Inits exceed 1400 bytes. A response may fragment too.
     let mut reassembler = yip_wire::fragment::HandshakeReassembler::new();
 
     for p in &pkts {

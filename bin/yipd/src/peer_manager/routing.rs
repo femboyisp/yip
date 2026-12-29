@@ -739,12 +739,8 @@ impl PeerManager {
                 }
             }
             PathAction::Relay => {
-                if !self.has_server_budget(idx, now_ms, false) {
-                    return; // paced; still Relaying, so asked again next pass
-                }
                 let server = self.server_addr();
                 if let Some(dgs) = self.begin_handshake(idx, server, true, now_ms) {
-                    self.charge_server_budget(false);
                     self.tick_egress.extend(dgs);
                 }
             }

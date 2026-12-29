@@ -652,7 +652,7 @@ exclude_re = [
     # 76. #618:
     #     - `rekey_init_core` `local_pub > pubkey` -> `>=`: a node is never its
     #       own peer.
-    "bin/yipd/src/peer_manager/rekey\\.rs:723:.*replace > with >= in PeerManager::rekey_init_core",
+    "bin/yipd/src/peer_manager/rekey\\.rs:711:.*replace > with >= in PeerManager::rekey_init_core",
     # 77. #547:
     #     - `schedule` `self.next_id += 1` -> `*=`: every copy gets the same id,
     #       and taking due copies off the line spins until the 120 s timeout.

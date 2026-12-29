@@ -1,0 +1,122 @@
+(* yip v3, one honest exchange, passive recording and later disclosure.
+   See README.md for the scope of the queries and the expected results. *)
+(* There are no network inputs. The public channel only records outputs. *)
+set traceDisplay = none.
+
+free wire: channel.
+const suiteV3, prologueV3, initPayload, respPayload: bitstring.
+
+(* Ideal X25519 and KEM. Each encapsulation uses independent coins. *)
+type scalar.
+fun pk(scalar): bitstring.
+fun dh(scalar, bitstring): bitstring.
+equation forall x: scalar, y: scalar; dh(x, pk(y)) = dh(y, pk(x)).
+
+type dk.
+type coins.
+fun ek(dk): bitstring.
+fun encaps(bitstring, coins): bitstring.
+fun shared(bitstring, coins): bitstring.
+reduc forall d: dk, r: coins;
+    decaps(encaps(ek(d), r), d) = shared(ek(d), r).
+
+(* Fixed nonce, one encryption per key, associated data is the transcript. *)
+fun seal(bitstring, bitstring, bitstring): bitstring.
+reduc forall m: bitstring, k: bitstring, h: bitstring;
+    verify(seal(m, k, h), k, h) = m.
+
+(* symmetric.rs. Each output slice has its own ideal constructor. *)
+fun hash(bitstring): bitstring.
+fun mixHash(bitstring, bitstring): bitstring.
+(* 0x01 *)
+fun mixCk(bitstring, bitstring): bitstring.
+fun mixKey(bitstring, bitstring): bitstring.
+(* 0x02 *)
+fun pskCk(bitstring, bitstring): bitstring.
+fun pskHash(bitstring, bitstring): bitstring.
+fun pskKey(bitstring, bitstring): bitstring.
+(* 0x03 *)
+fun toResponder(bitstring): bitstring.
+fun toInitiator(bitstring): bitstring.
+
+event outbound(bitstring).
+event inbound(bitstring).
+event completed(bitstring).
+
+(* The first two bad states must be unreachable. The last event must
+   actually be reachable, after verification, agreement and disclosure. *)
+query k: bitstring; event(outbound(k)) && attacker(k).
+query k: bitstring; event(inbound(k)) && attacker(k).
+query record: bitstring; event(completed(record)) && attacker(record).
+
+process
+    new si: scalar; new sr: scalar;
+    new di: dk; new dr: dk; new psk: bitstring;
+    out(wire, (pk(si), pk(sr), ek(di), ek(dr)));
+
+    let ck0 = hash(suiteV3) in
+    let h0 = mixHash(mixHash(mixHash(ck0, prologueV3), pk(sr)), ek(dr)) in
+
+    (* Initiator writes e_i, encrypted static, static KEM ciphertext,
+       fresh public key and authenticated payload. *)
+    new ei: scalar; new r1: coins; new de: dk;
+    let ie = pk(ei) in
+    let ih1 = mixHash(h0, ie) in
+    let ies = dh(ei, pk(sr)) in
+    let isenc = seal(pk(si), mixKey(ck0, ies), ih1) in
+    let ick2 = mixCk(mixCk(ck0, ies), dh(si, pk(sr))) in
+    let ct1 = encaps(ek(dr), r1) in
+    let ss1 = shared(ek(dr), r1) in
+    let ick3 = mixCk(ick2, ss1) in
+    let epk = ek(de) in
+    let ih2 = mixHash(mixHash(mixHash(ih1, isenc), ct1), epk) in
+    let msg1 = seal(initPayload, mixKey(ick2, ss1), ih2) in
+    let ih3 = mixHash(ih2, msg1) in
+    let init = (ie, isenc, ct1, epk, msg1) in
+    out(wire, init);
+
+    (* Responder reads the exact bytes just recorded. *)
+    let rh1 = mixHash(h0, ie) in
+    let res = dh(sr, ie) in
+    let isp = verify(isenc, mixKey(ck0, res), rh1) in
+    if isp = pk(si) then
+    let rck2 = mixCk(mixCk(ck0, res), dh(sr, isp)) in
+    let rss1 = decaps(ct1, dr) in
+    let rck3 = mixCk(rck2, rss1) in
+    let rh2 = mixHash(mixHash(mixHash(rh1, isenc), ct1), epk) in
+    if verify(msg1, mixKey(rck2, rss1), rh2) = initPayload then
+    let rh3 = mixHash(rh2, msg1) in
+
+    (* Responder writes e_r, ephemeral KEM ciphertext and payload. *)
+    new er: scalar; new r2: coins;
+    let re = pk(er) in
+    let rck5 = mixCk(mixCk(rck3, dh(er, ie)), dh(er, isp)) in
+    let ct2 = encaps(epk, r2) in
+    let rck6 = mixCk(rck5, shared(epk, r2)) in
+    let rh4 = mixHash(mixHash(mixHash(rh3, re), ct2), pskHash(rck6, psk)) in
+    let msg2 = seal(respPayload, pskKey(rck6, psk), rh4) in
+    let rBinding = mixHash(rh4, msg2) in
+    let rFinal = pskCk(rck6, psk) in
+    let rTx = toInitiator(rFinal) in
+    let rRx = toResponder(rFinal) in
+    let resp = (re, ct2, msg2) in
+    out(wire, resp);
+
+    (* Initiator reads the recorded response. *)
+    let ick5 = mixCk(mixCk(ick3, dh(ei, re)), dh(si, re)) in
+    let ick6 = mixCk(ick5, decaps(ct2, de)) in
+    let ih4 = mixHash(mixHash(mixHash(ih3, re), ct2), pskHash(ick6, psk)) in
+    if verify(msg2, pskKey(ick6, psk), ih4) = respPayload then
+    let iBinding = mixHash(ih4, msg2) in
+    let iFinal = pskCk(ick6, psk) in
+    let iTx = toResponder(iFinal) in
+    let iRx = toInitiator(iFinal) in
+    if iBinding = rBinding && iTx = rRx && iRx = rTx && iTx <> iRx then
+    event outbound(iTx);
+    event inbound(iRx);
+
+    (* Assume the ephemeral KEM key, coins and intermediate secrets have
+       been erased. Disclose long-lived keys, PSK and both DH ephemerals. *)
+    let disclosed = (si, sr, di, dr, psk, ei, er) in
+    out(wire, disclosed);
+    event completed((init, resp, disclosed))

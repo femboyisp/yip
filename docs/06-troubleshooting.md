@@ -205,6 +205,8 @@ yipd /etc/yip/yipd.conf
 
 ### Symptom 2: Peer Session Fails to Establish / Noise Handshake Timeout / 100% Loss
 
+**Check the running builds first.** The [draft v3 handshake](03-architecture.md#handshake-wire-message-breakdown) in this tree cannot connect to the v2 handshake in 0.3.0. Restart both endpoints on matching builds. Check client apps as well as daemons. On plain UDP, a default v3 Init without a certificate spans two `HandshakeFrag` datagrams. Both must arrive before the responder can process the Init.
+
 #### Observed Indicators
 - `yipctl peers` reports peer state `handshaking` or `idle`, with `--` under `RTT`.
 - Overlay ping gets no reply (`ping -6 -c 4 <PEER_MESH_IPV6>` reports 100% packet loss), and `yipctl ping <PEER_MESH_IPV6>` does not probe a peer without a session and exits with status 1.

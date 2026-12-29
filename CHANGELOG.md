@@ -6,6 +6,7 @@ All notable changes to this project are documented here, following
 ## [Unreleased]
 
 ### Changed
+- **Breaking handshake change (#620).** Handshake v3 adds a fresh initiator ML-KEM key and a separate responder encapsulation. The first flight now requires fragmentation even without a membership certificate. Both peers must support v3. There is no downgrade to the 0.3.0 handshake. Independent cryptographic review and coordinated client rollout remain pending.
 - **Faster `yipctl status` on large meshes (`bin/yipd`, #621).** The daemon counts peers directly without collecting statistics for each one.
 - **Faster sync in restricted meshes (`bin/yip-ctrl`, #622).** Full snapshots read only visible peers. A presence update checks visibility for the affected peer alone.
 - **Faster configuration loading (`bin/yipd`, #623).** Checking peer aliases for duplicates now takes one pass over the peers.

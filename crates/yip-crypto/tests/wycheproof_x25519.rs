@@ -13,7 +13,7 @@
 #![forbid(unsafe_code)]
 
 use x25519_dalek::{PublicKey, StaticSecret};
-use yip_crypto::handshake::{InitiatorHandshake, ResponderHandshake};
+use yip_crypto::handshake::{InitiatorHandshake, ResponderHandshake, FLIGHT_1_BASE_LEN};
 use yip_crypto::{generate_keypair, generate_pq_keypair, CryptoError};
 
 fn hex_to_32(hex_str: &str) -> [u8; 32] {
@@ -510,7 +510,7 @@ fn test_handshake_rejects_low_order_points() {
         )
         .expect("initiator creation");
 
-        let mut msg1 = [0u8; 2048];
+        let mut msg1 = [0u8; FLIGHT_1_BASE_LEN];
         let res = initiator.write_message_1(&[], &mut msg1);
         assert_eq!(
             res,
@@ -540,7 +540,7 @@ fn test_responder_rejects_low_order_ephemeral_points() {
     )
     .expect("initiator creation");
 
-    let mut valid_msg1 = [0u8; 2048];
+    let mut valid_msg1 = [0u8; FLIGHT_1_BASE_LEN];
     let n1 = initiator
         .write_message_1(&[], &mut valid_msg1)
         .expect("write_message_1");

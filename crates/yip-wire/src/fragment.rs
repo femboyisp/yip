@@ -1,7 +1,8 @@
 //! Handshake message fragmentation and reassembly.
 //!
-//! Required when post-quantum handshake flights (e.g. ML-KEM-1024 Flight 1 = 1664 bytes)
-//! exceed standard Ethernet MTU (1500 bytes) or constrained path MTUs.
+//! The v3 Init always exceeds a 1,400-byte datagram. Reassembly happens
+//! before the cookie or handshake can be checked, so a fragment may only
+//! reserve its own payload and must contribute to a fully covered flight.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -30,7 +31,7 @@ pub const PACKET_TYPE_HANDSHAKE_FRAG: u8 = 5;
 pub struct HandshakeFragment {
     /// Target packet type (e.g. 0 for Init, 1 for Resp).
     pub target_packet_type: u8,
-    /// Random or sequential message identifier linking fragments.
+    /// Message identifier linking fragments of the same flight and layout.
     pub message_id: u32,
     /// 0-indexed fragment number.
     pub frag_index: u8,
@@ -42,6 +43,30 @@ pub struct HandshakeFragment {
     pub offset: u16,
     /// Chunk payload bytes.
     pub payload: Vec<u8>,
+}
+
+/// Check both decoded and directly supplied fragments before copying bytes
+/// or reserving a session. Each remaining fragment needs at least one byte.
+fn validate_fragment(
+    target: u8,
+    index: u8,
+    count: u8,
+    total: u16,
+    offset: u16,
+    len: usize,
+) -> Result<(), WireError> {
+    let total = usize::from(total);
+    if index >= count
+        || count > 64
+        || total > max_reassembled_len(target)
+        || len == 0
+        || len > total.saturating_sub(usize::from(offset))
+        || total - len < usize::from(count - 1)
+        || (count == 1 && len != total)
+    {
+        return Err(WireError::Malformed);
+    }
+    Ok(())
 }
 
 impl HandshakeFragment {
@@ -85,17 +110,14 @@ impl HandshakeFragment {
                 .map_err(|_| WireError::Malformed)?,
         );
 
-        if total_frags == 0 || frag_index >= total_frags || total_frags > 64 {
-            return Err(WireError::Malformed);
-        }
-        let payload_len = datagram.len() - FRAGMENT_HEADER_LEN;
-        if (offset as usize)
-            .checked_add(payload_len)
-            .ok_or(WireError::Malformed)?
-            > total_len as usize
-        {
-            return Err(WireError::Malformed);
-        }
+        validate_fragment(
+            target_packet_type,
+            frag_index,
+            total_frags,
+            total_len,
+            offset,
+            datagram.len() - FRAGMENT_HEADER_LEN,
+        )?;
         let payload = datagram[FRAGMENT_HEADER_LEN..].to_vec();
 
         Ok(Self {
@@ -158,11 +180,9 @@ pub fn chunk_handshake_datagram(
     frags
 }
 
-/// Largest message reassembled for each target packet type. An Init is at
-/// most about 4 KB (its certificate payload is capped at 2 KiB, plus msg1
-/// with an ML-KEM key; a cookie Init adds the cookie), a `HandshakeResp` and
-/// one gossip record under 2 KB, so a session never needs the 64 KiB a `u16`
-/// length allows: 256 sessions cost at most 2 MiB, not 16.
+/// Largest permitted payload per target. A v3 ML-KEM-1024 Init with a
+/// 2 KiB certificate, both copies of a cookie and mac1 fits in 5,359 bytes.
+/// At 256 sessions the combined payload limit stays at 2 MiB.
 pub fn max_reassembled_len(target_packet_type: u8) -> usize {
     match target_packet_type {
         // HandshakeInit, HandshakeResp, EncryptedControl, HandshakeInitCookie.
@@ -174,10 +194,16 @@ pub fn max_reassembled_len(target_packet_type: u8) -> usize {
 /// Maximum concurrent active reassembly sessions tracked to prevent memory exhaustion DoS.
 pub const MAX_REASSEMBLY_SESSIONS: usize = 256;
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum FragmentSource {
+    Datagram(Option<SocketAddr>),
+    Stream(u64),
+}
+
 /// Manages in-progress reassembly of fragmented handshake messages.
 #[derive(Debug, Clone)]
 pub struct HandshakeReassembler {
-    sessions: HashMap<(Option<SocketAddr>, u32), InProgressReassembly>,
+    sessions: HashMap<(FragmentSource, u32), InProgressReassembly>,
     ttl: Duration,
 }
 
@@ -186,9 +212,10 @@ struct InProgressReassembly {
     target_packet_type: u8,
     total_len: u16,
     total_frags: u8,
-    received_count: u8,
     received_mask: u64,
-    buffer: Vec<u8>,
+    // Each (offset, payload) covers a disjoint range of the flight.
+    // Only store bytes that arrived, even for the last fragment first.
+    pieces: Vec<(usize, Box<[u8]>)>,
     updated_at: Instant,
 }
 
@@ -215,6 +242,22 @@ impl HandshakeReassembler {
         }
     }
 
+    /// Reassemble frames by connection token. Different streams can share
+    /// a remote address, for example on listeners bound to all interfaces.
+    pub fn process_datagram_on_stream(
+        &mut self,
+        token: u64,
+        datagram: &[u8],
+    ) -> Result<Option<Vec<u8>>, WireError> {
+        self.process(FragmentSource::Stream(token), datagram)
+    }
+
+    /// Forget incomplete flights on disconnect, before reusing a token.
+    pub fn remove_stream(&mut self, token: u64) {
+        self.sessions
+            .retain(|(source, _), _| *source != FragmentSource::Stream(token));
+    }
+
     /// Process a received datagram without source address binding.
     ///
     /// - If it is a fragment (first byte is [`PACKET_TYPE_HANDSHAKE_FRAG`]):
@@ -228,11 +271,19 @@ impl HandshakeReassembler {
 
     /// Process a received datagram associated with an optional remote source address.
     ///
-    /// Keying reassembly sessions by `(src, message_id)` prevents cross-peer ID collisions
-    /// and ensures unauthenticated third parties cannot hijack or corrupt in-flight handshakes.
+    /// Keying sessions by `(src, message_id)` keeps different senders apart.
+    /// The caller still authenticates the complete message after reassembly.
     pub fn process_datagram_from(
         &mut self,
         src: Option<SocketAddr>,
+        datagram: &[u8],
+    ) -> Result<Option<Vec<u8>>, WireError> {
+        self.process(FragmentSource::Datagram(src), datagram)
+    }
+
+    fn process(
+        &mut self,
+        src: FragmentSource,
         datagram: &[u8],
     ) -> Result<Option<Vec<u8>>, WireError> {
         if datagram.is_empty() {
@@ -243,7 +294,7 @@ impl HandshakeReassembler {
         }
 
         let frag = HandshakeFragment::decode(datagram)?;
-        self.add_fragment_from(src, &frag)
+        self.add_validated(src, frag)
     }
 
     /// Ingest a decoded [`HandshakeFragment`] without source address binding.
@@ -257,16 +308,25 @@ impl HandshakeReassembler {
         src: Option<SocketAddr>,
         frag: &HandshakeFragment,
     ) -> Result<Option<Vec<u8>>, WireError> {
+        validate_fragment(
+            frag.target_packet_type,
+            frag.frag_index,
+            frag.total_frags,
+            frag.total_len,
+            frag.offset,
+            frag.payload.len(),
+        )?;
+        self.add_validated(FragmentSource::Datagram(src), frag.clone())
+    }
+
+    fn add_validated(
+        &mut self,
+        src: FragmentSource,
+        frag: HandshakeFragment,
+    ) -> Result<Option<Vec<u8>>, WireError> {
         let now = Instant::now();
         self.sessions
             .retain(|_, s| now.duration_since(s.updated_at) < self.ttl);
-
-        if frag.total_frags == 0 || frag.total_frags > 64 || frag.frag_index >= frag.total_frags {
-            return Err(WireError::Malformed);
-        }
-        if usize::from(frag.total_len) > max_reassembled_len(frag.target_packet_type) {
-            return Err(WireError::Malformed);
-        }
 
         let key = (src, frag.message_id);
         if !self.sessions.contains_key(&key) && self.sessions.len() >= MAX_REASSEMBLY_SESSIONS {
@@ -282,9 +342,8 @@ impl HandshakeReassembler {
                 target_packet_type: frag.target_packet_type,
                 total_len: frag.total_len,
                 total_frags: frag.total_frags,
-                received_count: 0,
                 received_mask: 0,
-                buffer: vec![0u8; frag.total_len as usize],
+                pieces: Vec::new(),
                 updated_at: now,
             });
 
@@ -296,27 +355,46 @@ impl HandshakeReassembler {
         }
 
         let bit = 1u64 << frag.frag_index;
-        if (entry.received_mask & bit) == 0 {
-            let start = frag.offset as usize;
-            let end = start + frag.payload.len();
-            if end > entry.buffer.len() {
-                return Err(WireError::Malformed);
-            }
-            entry.buffer[start..end].copy_from_slice(&frag.payload);
-            entry.received_mask |= bit;
-            entry.received_count += 1;
-            entry.updated_at = now;
+        if entry.received_mask & bit != 0 {
+            // Retries cannot extend the lifetime of an incomplete flight.
+            return Ok(None);
+        }
+        let start = usize::from(frag.offset);
+        let end = start + frag.payload.len();
+        if entry
+            .pieces
+            .iter()
+            .any(|(other, bytes)| start < *other + bytes.len() && *other < end)
+        {
+            return Err(WireError::Malformed);
+        }
+        entry.pieces.push((start, frag.payload.into_boxed_slice()));
+        entry.received_mask |= bit;
+        entry.updated_at = now;
+        if entry.pieces.len() < usize::from(entry.total_frags) {
+            return Ok(None);
         }
 
-        if entry.received_count == entry.total_frags {
-            let completed = self.sessions.remove(&key).unwrap();
-            let mut out = Vec::with_capacity(1 + completed.buffer.len());
-            out.push(completed.target_packet_type);
-            out.extend_from_slice(&completed.buffer);
-            Ok(Some(out))
-        } else {
-            Ok(None)
+        // All fragment indices arrived. Because ranges are disjoint and
+        // in bounds, their total is the number of distinct bytes received.
+        // Never count a zero-filled hole toward the handshake reply budget.
+        let completed = self.sessions.remove(&key).expect("existing session");
+        let total = usize::from(completed.total_len);
+        if completed
+            .pieces
+            .iter()
+            .map(|(_, bytes)| bytes.len())
+            .sum::<usize>()
+            != total
+        {
+            return Err(WireError::Malformed);
         }
+        let mut out = vec![0; 1 + total];
+        out[0] = completed.target_packet_type;
+        for (offset, bytes) in completed.pieces {
+            out[1 + offset..1 + offset + bytes.len()].copy_from_slice(&bytes);
+        }
+        Ok(Some(out))
     }
 }
 
@@ -538,8 +616,12 @@ mod tests {
             0, 0, // total_len 0
             0, 0, // offset 0
         ];
-        let dec = HandshakeFragment::decode(&min_dg).unwrap();
-        assert_eq!(dec.payload.len(), 0);
+        assert_eq!(
+            HandshakeFragment::decode(&min_dg),
+            Err(WireError::Malformed)
+        );
+        min_dg[9] = 64;
+        min_dg.push(1);
 
         // total_frags == 0
         min_dg[7] = 0;
@@ -631,8 +713,12 @@ mod tests {
         assert_eq!(reassembler.process_datagram(&enc2).unwrap(), None);
         // Session 999 was pruned, only 1000 remains
         assert_eq!(reassembler.sessions.len(), 1);
-        assert!(reassembler.sessions.contains_key(&(None, 1000)));
-        assert!(!reassembler.sessions.contains_key(&(None, 999)));
+        assert!(reassembler
+            .sessions
+            .contains_key(&(FragmentSource::Datagram(None), 1000)));
+        assert!(!reassembler
+            .sessions
+            .contains_key(&(FragmentSource::Datagram(None), 999)));
     }
 
     #[test]
@@ -649,15 +735,21 @@ mod tests {
             payload: vec![0xEE; 10],
         };
         assert_eq!(reassembler.add_fragment(&frag63).unwrap(), None);
-        let entry = reassembler.sessions.get(&(None, 777)).unwrap();
+        let entry = reassembler
+            .sessions
+            .get(&(FragmentSource::Datagram(None), 777))
+            .unwrap();
         assert_eq!(entry.received_mask, 1u64 << 63);
-        assert_eq!(entry.received_count, 1);
+        assert_eq!(entry.pieces.len(), 1);
 
         // Duplicate frag 63 does nothing
         assert_eq!(reassembler.add_fragment(&frag63).unwrap(), None);
-        let entry2 = reassembler.sessions.get(&(None, 777)).unwrap();
+        let entry2 = reassembler
+            .sessions
+            .get(&(FragmentSource::Datagram(None), 777))
+            .unwrap();
         assert_eq!(entry2.received_mask, 1u64 << 63);
-        assert_eq!(entry2.received_count, 1);
+        assert_eq!(entry2.pieces.len(), 1);
 
         // Invalid frag: total_frags == 0
         let bad_zero = HandshakeFragment {
@@ -862,19 +954,146 @@ mod tests {
         assert_eq!(max_reassembled_len(2), 2 * 1024);
     }
 
-    /// The largest Inits there are (a 2 KiB certificate payload, an ML-KEM-1024
-    /// key and a cookie: about 4 KB) reassemble whole, cut at 1400 bytes.
     #[test]
-    fn the_largest_inits_reassemble() {
-        for t in [0u8, crate::cookie::PACKET_TYPE_HANDSHAKE_INIT_COOKIE] {
-            let mut init = vec![t];
-            init.extend((0..4_200u32).map(|i| i as u8));
-            let mut r = HandshakeReassembler::new();
-            let mut whole = None;
-            for frag in chunk_handshake_datagram(&init, 1400, 9) {
-                whole = r.process_datagram(&frag).expect("valid fragment").or(whole);
+    fn incomplete_ranges_are_never_counted_as_an_entire_flight() {
+        let mut r = HandshakeReassembler::new();
+        let first = HandshakeFragment {
+            target_packet_type: 0,
+            message_id: 3,
+            frag_index: 0,
+            total_frags: 2,
+            total_len: 4,
+            offset: 0,
+            payload: vec![1, 2],
+        };
+        let second = HandshakeFragment {
+            frag_index: 1,
+            offset: 2,
+            payload: vec![3, 4],
+            ..first.clone()
+        };
+        // Inconsistent declarations cannot allocate a session or evict one.
+        for bad in [
+            HandshakeFragment {
+                payload: vec![],
+                ..first.clone()
+            },
+            HandshakeFragment {
+                total_frags: 1,
+                ..first.clone()
+            },
+            HandshakeFragment {
+                total_frags: 4,
+                ..first.clone()
+            },
+            HandshakeFragment {
+                offset: 3,
+                ..first.clone()
+            },
+            HandshakeFragment {
+                total_len: 8193,
+                ..first.clone()
+            },
+        ] {
+            let mut wire = Vec::new();
+            bad.encode(&mut wire);
+            assert_eq!(r.process_datagram(&wire), Err(WireError::Malformed));
+            assert_eq!(r.add_fragment(&bad), Err(WireError::Malformed));
+            assert!(r.sessions.is_empty());
+        }
+
+        // All fragment indices present, but the middle byte was never sent.
+        assert_eq!(r.add_fragment(&first), Ok(None));
+        let gap = HandshakeFragment {
+            offset: 3,
+            payload: vec![4],
+            ..second.clone()
+        };
+        assert_eq!(r.add_fragment(&gap), Err(WireError::Malformed));
+        assert!(r.sessions.is_empty());
+
+        // Overlaps are rejected in either arrival order. The correct piece
+        // can still complete the pending copy.
+        for (early, late) in [(&first, &second), (&second, &first)] {
+            assert_eq!(r.add_fragment(early), Ok(None));
+            let overlap = HandshakeFragment {
+                offset: 1,
+                ..late.clone()
+            };
+            assert_eq!(r.add_fragment(&overlap), Err(WireError::Malformed));
+            assert_eq!(r.add_fragment(late), Ok(Some(vec![0, 1, 2, 3, 4])));
+        }
+    }
+
+    #[test]
+    fn short_fragments_only_hold_received_bytes_and_expire_on_disconnect() {
+        let mut r = HandshakeReassembler::new();
+        let (a, b) = (1, 2);
+        let last = HandshakeFragment {
+            target_packet_type: 1,
+            message_id: 12,
+            frag_index: 1,
+            total_frags: 2,
+            total_len: 8192,
+            offset: 8191,
+            payload: vec![9],
+        };
+        let mut packet = Vec::new();
+        last.encode(&mut packet);
+        for src in [a, b] {
+            assert_eq!(r.process_datagram_on_stream(src, &packet), Ok(None));
+            let stored = &r.sessions[&(FragmentSource::Stream(src), 12)];
+            assert_eq!(stored.pieces.len(), 1);
+            assert_eq!(stored.pieces[0].1.len(), 1);
+            let updated = stored.updated_at;
+            assert_eq!(r.process_datagram_on_stream(src, &packet), Ok(None));
+            assert_eq!(
+                r.sessions[&(FragmentSource::Stream(src), 12)].updated_at,
+                updated
+            );
+        }
+        r.remove_stream(a);
+        let first = HandshakeFragment {
+            frag_index: 0,
+            offset: 0,
+            payload: vec![3; 8191],
+            ..last
+        };
+        packet.clear();
+        first.encode(&mut packet);
+        assert_eq!(r.process_datagram_on_stream(a, &packet), Ok(None));
+        assert_eq!(r.process_datagram(&packet), Ok(None));
+        let whole = r.process_datagram_on_stream(b, &packet).unwrap().unwrap();
+        assert_eq!(whole.len(), 8193);
+        assert_eq!(whole.last(), Some(&9));
+    }
+
+    /// Maximum v3 ML-KEM-1024 flights with a 2 KiB cert. The Init payload
+    /// includes a form, timestamp and cert length. The cookie form adds a cookie twice.
+    /// The response may have a 21-byte observed IPv6 address field.
+    #[test]
+    fn the_largest_flights_reassemble() {
+        let init = 3232 + 2048 + 1 + 12 + 2 + crate::cookie::MAC1_LEN;
+        for (target, len) in [
+            (0, init),
+            (
+                crate::cookie::PACKET_TYPE_HANDSHAKE_INIT_COOKIE,
+                init + 2 * crate::cookie::COOKIE_LEN,
+            ),
+            (1, 1616 + 2048 + 21),
+        ] {
+            let mut flight = vec![target];
+            flight.extend((0..len).map(|n| n.to_le_bytes()[0]));
+            for budget in [1400, 1162, 600] {
+                let chunks = chunk_handshake_datagram(&flight, budget, 9);
+                assert!(chunks.len() > 1);
+                let mut r = HandshakeReassembler::new();
+                for (n, chunk) in chunks.iter().enumerate().rev() {
+                    assert!(chunk.len() <= budget);
+                    let whole = r.process_datagram(chunk).unwrap();
+                    assert_eq!(whole.as_deref(), (n == 0).then_some(flight.as_slice()));
+                }
             }
-            assert_eq!(whole.as_deref(), Some(&init[..]), "type {t}");
         }
     }
 }

@@ -158,6 +158,60 @@ pub(super) fn established_tag(pm: &PeerManager, idx: usize) -> Option<u64> {
     }
 }
 
+/// Join plaintext fragments using the same decoder as the receiving peer.
+/// Some tests pass a full tick, which can include rendezvous envelopes
+/// sharing a tag with handshake fragments.
+pub(super) fn handshake_messages<'a>(packets: impl IntoIterator<Item = &'a [u8]>) -> Vec<Vec<u8>> {
+    let mut join = yip_wire::fragment::HandshakeReassembler::new();
+    packets
+        .into_iter()
+        .filter_map(|packet| join.process_datagram(packet).ok().flatten())
+        .filter(|msg| is_handshake_type(msg[0]))
+        .collect()
+}
+
+/// Extract an Init from a tick, skipping unrelated traffic.
+pub(super) fn init_to(dgs: &[EgressDatagram], to: SocketAddr) -> Option<Vec<u8>> {
+    handshake_messages(
+        dgs.iter()
+            .filter(|d| d.dst == to)
+            .map(|d| d.bytes.as_slice()),
+    )
+    .into_iter()
+    .find(|msg| msg[0] == u8::from(PacketType::HandshakeInit))
+}
+
+/// Require exactly one complete handshake message in plaintext egress.
+pub(super) fn single_handshake(dgs: &[EgressDatagram]) -> Vec<u8> {
+    let first = &dgs.first().expect("expected handshake egress").bytes;
+    let count = if first.first() == Some(&yip_wire::fragment::PACKET_TYPE_HANDSHAKE_FRAG) {
+        let header =
+            yip_wire::fragment::HandshakeFragment::decode(first).expect("valid first fragment");
+        usize::from(header.total_frags)
+    } else {
+        1
+    };
+    assert_eq!(dgs.len(), count, "unexpected extra or missing packets");
+    let [msg]: [Vec<u8>; 1] = handshake_messages(dgs.iter().map(|d| d.bytes.as_slice()))
+        .try_into()
+        .expect("expected one handshake message");
+    msg
+}
+
+/// Read the inner messages after stripping each fragment's relay envelope.
+pub(super) fn relayed_handshakes<'a>(
+    dgs: impl IntoIterator<Item = &'a EgressDatagram>,
+) -> Vec<Vec<u8>> {
+    let payloads: Vec<_> = dgs
+        .into_iter()
+        .filter_map(|d| match yip_rendezvous::decode(&d.bytes) {
+            Some(yip_rendezvous::Message::RelaySend { payload, .. }) => Some(payload),
+            _ => None,
+        })
+        .collect();
+    handshake_messages(payloads.iter().map(Vec::as_slice))
+}
+
 /// Copy out every `[HandshakeResp]` datagram's bytes from a `DispatchOut`
 /// (decoupling from the borrow so the caller can keep driving the manager).
 pub(super) fn resp_bytes(out: &DispatchOut<'_>) -> Vec<Vec<u8>> {
@@ -165,10 +219,9 @@ pub(super) fn resp_bytes(out: &DispatchOut<'_>) -> Vec<Vec<u8>> {
         DispatchOut::Udp(e) | DispatchOut::Both(_, e) => e,
         _ => &[],
     };
-    egress
-        .iter()
-        .filter(|d| d.bytes.first() == Some(&(PacketType::HandshakeResp as u8)))
-        .map(|d| d.bytes.clone())
+    handshake_messages(egress.iter().map(|d| d.bytes.as_slice()))
+        .into_iter()
+        .filter(|msg| msg[0] == u8::from(PacketType::HandshakeResp))
         .collect()
 }
 
@@ -275,9 +328,9 @@ pub(super) fn pm_with_established_peer(
 
 /// `true` iff `out` (a `tick` return) carries a `[HandshakeInit]` datagram.
 pub(super) fn has_handshake_init(out: Option<&[EgressDatagram]>) -> bool {
-    out.into_iter()
-        .flatten()
-        .any(|d| d.bytes.first() == Some(&(PacketType::HandshakeInit as u8)))
+    handshake_messages(out.into_iter().flatten().map(|d| d.bytes.as_slice()))
+        .iter()
+        .any(|msg| msg[0] == u8::from(PacketType::HandshakeInit))
 }
 
 /// `true` iff `out` carries a rekey `[HandshakeInit]` relay-wrapped in a
@@ -289,13 +342,9 @@ pub(super) fn has_handshake_init(out: Option<&[EgressDatagram]>) -> bool {
 /// freshly configured) would otherwise be misread as a raw
 /// `[HandshakeInit]` (also discriminant 0) by `has_handshake_init`.
 pub(super) fn has_relayed_handshake_init(out: Option<&[EgressDatagram]>) -> bool {
-    out.into_iter().flatten().any(|d| {
-        matches!(
-            yip_rendezvous::decode(&d.bytes),
-            Some(yip_rendezvous::Message::RelaySend { payload, .. })
-                if payload.first() == Some(&(PacketType::HandshakeInit as u8))
-        )
-    })
+    relayed_handshakes(out.unwrap_or_default())
+        .iter()
+        .any(|msg| msg[0] == u8::from(PacketType::HandshakeInit))
 }
 
 // ── 9a Task 4: rekey handshake completion wiring ────────────────────────
@@ -366,8 +415,11 @@ pub(crate) fn established_pm_pair(
         .unwrap()
         .insert(kp_a.public, (kp_a.private, [0xAA; 32]));
 
-    let init = pm_a.on_tun(&dummy_tun_pkt(), 0)[0].bytes.clone();
-    let resp = resp_bytes(&pm_b.on_udp(ep_a, &init, 0));
+    let init = pm_a.on_tun(&dummy_tun_pkt(), 0);
+    let mut resp = Vec::new();
+    for dg in init {
+        resp.extend(resp_bytes(&pm_b.on_udp(ep_a, &dg.bytes, 0)));
+    }
     assert_eq!(resp.len(), 1, "cold-start init must produce one resp");
     pm_a.on_udp(ep_b, &resp[0], 0);
     assert!(established_tag(&pm_a, 0).is_some());
@@ -442,19 +494,14 @@ pub(super) fn established_pm_pair_with_obf(
         .insert(kp_a.public, (kp_a.private, [0xAA; 32]));
 
     let dgs = pm_a.on_tun(&dummy_tun_pkt(), 0);
-    // When obf is on, begin_handshake emits junk bursts followed by the HandshakeInit
-    // In on_tun, all egress is wrapped via obf_egress.
-    // The Init datagram is the last egress datagram.
-    let init_dg = dgs.last().expect("must have egress").bytes.clone();
-    let out_b = pm_b.on_udp(ep_a, &init_dg, 0);
-    let resp_dg = match out_b {
-        DispatchOut::Udp(e) | DispatchOut::Both(_, e) => {
-            assert_eq!(e.len(), 1, "cold-start init must produce one resp");
-            e[0].bytes.clone()
-        }
-        _ => panic!("cold-start init must produce UDP egress"),
-    };
-    pm_a.on_udp(ep_b, &resp_dg, 0);
+    // Deliver the masked junk burst and every fragment in wire order.
+    let mut responses = Vec::new();
+    for dg in dgs {
+        let (_, _, reply) = own_dispatch(pm_b.on_udp(ep_a, &dg.bytes, 0));
+        responses.extend(reply);
+    }
+    assert_eq!(responses.len(), 1, "cold-start init must produce one resp");
+    pm_a.on_udp(ep_b, &responses[0].bytes, 0);
     assert!(established_tag(&pm_a, 0).is_some());
     assert_eq!(established_tag(&pm_a, 0), established_tag(&pm_b, 0));
 
@@ -698,13 +745,9 @@ pub(super) fn has_relayed_handshake_resp(out: &DispatchOut<'_>) -> bool {
         DispatchOut::Udp(e) | DispatchOut::Both(_, e) => e,
         _ => &[],
     };
-    egress.iter().any(|d| {
-        matches!(
-            yip_rendezvous::decode(&d.bytes),
-            Some(yip_rendezvous::Message::RelaySend { payload, .. })
-                if payload.first() == Some(&(PacketType::HandshakeResp as u8))
-        )
-    })
+    relayed_handshakes(egress)
+        .iter()
+        .any(|msg| msg[0] == u8::from(PacketType::HandshakeResp))
 }
 
 /// Wrap `payload` as a `RelayDeliver` sourced from `pm`'s sole configured
@@ -1075,7 +1118,11 @@ pub(super) fn pm_mesh_established_peer(
     let (_hs, init_pkt) = HandshakeState::start_initiator(
         &peer.private,
         &local.public,
-        &crate::handshake::frame_init_payload(&valid_cert_bytes(&pm, 0)),
+        &crate::handshake::frame_member_init_payload(
+            pm.peers[0].kem,
+            &valid_cert_bytes(&pm, 0),
+            None,
+        ),
     )
     .unwrap();
     let out = pm.on_udp(peer_ep, &init_pkt, 0);
@@ -1098,8 +1145,8 @@ pub(super) fn peer_src(pm: &PeerManager, idx: usize) -> SocketAddr {
 /// A `[HandshakeInit] ++ msg1` datagram "from" `pm.peers[idx]` (using its
 /// private key stashed by `pm_mesh_established_peer`), carrying `payload`
 /// as the msg1 app CERT payload — the slot `responder_cert_ok` reads the
-/// cert from on a rekey Init. `payload` is framed as `[ts || payload]`
-/// (#34), mirroring what a real initiator (`drive_rekey_schedule`) sends.
+/// cert from on a rekey Init. Match the timestamp, length and padding
+/// used by a real initiator (`drive_rekey_schedule`).
 pub(super) fn rekey_init_with_payload(pm: &PeerManager, idx: usize, payload: &[u8]) -> Vec<u8> {
     let peer_pub = pm.peers[idx].pubkey;
     let (peer_priv, _sign_seed) = *peer_test_key_registry()
@@ -1107,7 +1154,7 @@ pub(super) fn rekey_init_with_payload(pm: &PeerManager, idx: usize, payload: &[u
         .unwrap()
         .get(&peer_pub)
         .expect("peer keypair registered by pm_mesh_established_peer");
-    let framed = crate::handshake::frame_init_payload(payload);
+    let framed = crate::handshake::frame_member_init_payload(pm.peers[idx].kem, payload, None);
     let (_hs, init_pkt) =
         HandshakeState::start_initiator(&peer_priv, &pm.local_pub, &framed).unwrap();
     init_pkt

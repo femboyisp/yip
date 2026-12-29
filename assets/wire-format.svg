@@ -62,44 +62,50 @@
   <rect x="546.00" y="84.00" width="82.00" height="20.00" fill="#064e3b" rx="4.00" stroke="#10b981" stroke-width="1.00" />
   <text x="587.00" y="98.00" fill="#34d399" font-size="9.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="middle">PANEL B</text>
   <text x="638.00" y="98.00" fill="#f0f6fc" font-size="13.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="700" text-anchor="start">Post-Quantum Hybrid Handshake</text>
-  <text x="546.00" y="118.00" fill="#8b949e" font-size="10.5" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="start">Noise-IKpsk2 + ML-KEM-768 • One Round Trip</text>
-  <text x="546.00" y="137.00" fill="#34d399" font-size="9.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="start">Message 1 (Initiator → Responder) — 1,214 Bytes + cert:</text>
+  <text x="546.00" y="118.00" fill="#8b949e" font-size="10.5" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="start">Handshake v3 • Noise-IKpsk2 + ML-KEM-768 • One round trip</text>
+  <text x="546.00" y="137.00" fill="#34d399" font-size="9.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="start">Message 1 (Initiator → Responder) — 2,398 B + optional cert</text>
   <rect x="546.00" y="144.00" width="34.00" height="34.00" fill="#161b22" rx="3.00" stroke="#f97316" stroke-width="1.00" />
   <text x="563.00" y="158.00" fill="#fb923c" font-size="8.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="middle">Type</text>
   <text x="563.00" y="170.00" fill="#8b949e" font-size="8.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="middle">1B</text>
-  <rect x="582.00" y="144.00" width="70.00" height="34.00" fill="#1e1b4b" rx="3.00" stroke="#818cf8" stroke-width="1.00" />
-  <text x="617.00" y="158.00" fill="#818cf8" font-size="8.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="middle">e_i (32B)</text>
-  <text x="617.00" y="170.00" fill="#8b949e" font-size="8.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="middle">Noise Ephem</text>
-  <rect x="654.00" y="144.00" width="88.00" height="34.00" fill="#083344" rx="3.00" stroke="#06b6d4" stroke-width="1.00" />
-  <text x="698.00" y="158.00" fill="#22d3ee" font-size="8.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="middle">Enc(s_i)+Tag</text>
-  <text x="698.00" y="170.00" fill="#8b949e" font-size="8.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="middle">48B Static Key</text>
-  <rect x="744.00" y="144.00" width="128.00" height="34.00" fill="#064e3b" rx="3.00" stroke="#10b981" stroke-width="1.00" />
-  <text x="808.00" y="158.00" fill="#34d399" font-size="8.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="middle">ct (1088B)</text>
-  <text x="808.00" y="170.00" fill="#8b949e" font-size="8.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="middle">Encaps to Responder pk</text>
-  <rect x="874.00" y="144.00" width="76.00" height="34.00" fill="#083344" rx="3.00" stroke="#06b6d4" stroke-width="1.00" />
-  <text x="912.00" y="158.00" fill="#22d3ee" font-size="8.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="middle">Enc(payload)</text>
-  <text x="912.00" y="170.00" fill="#8b949e" font-size="8.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="middle">+16B Tag</text>
-  <rect x="952.00" y="144.00" width="48.00" height="34.00" fill="#161b22" rx="3.00" stroke="#f97316" stroke-width="1.00" />
-  <text x="976.00" y="158.00" fill="#fb923c" font-size="8.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="middle">mac1</text>
-  <text x="976.00" y="170.00" fill="#8b949e" font-size="8.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="middle">16B</text>
-  <text x="546.00" y="193.00" fill="#34d399" font-size="9.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="start">Message 2 (Responder → Initiator) — 49 Bytes + cert:</text>
+  <rect x="582.00" y="144.00" width="60.00" height="34.00" fill="#1e1b4b" rx="3.00" stroke="#818cf8" stroke-width="1.00" />
+  <text x="612.00" y="158.00" fill="#818cf8" font-size="8.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="middle">e_i (32B)</text>
+  <text x="612.00" y="170.00" fill="#8b949e" font-size="8.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="middle">X25519</text>
+  <rect x="644.00" y="144.00" width="74.00" height="34.00" fill="#083344" rx="3.00" stroke="#06b6d4" stroke-width="1.00" />
+  <text x="681.00" y="158.00" fill="#22d3ee" font-size="8.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="middle">Enc(s_i)+Tag</text>
+  <text x="681.00" y="170.00" fill="#8b949e" font-size="8.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="middle">32B + 16B tag</text>
+  <rect x="720.00" y="144.00" width="80.00" height="34.00" fill="#064e3b" rx="3.00" stroke="#10b981" stroke-width="1.00" />
+  <text x="760.00" y="158.00" fill="#34d399" font-size="8.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="middle">ct_s (1088B)</text>
+  <text x="760.00" y="170.00" fill="#8b949e" font-size="8.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="middle">To static key</text>
+  <rect x="802.00" y="144.00" width="80.00" height="34.00" fill="#064e3b" rx="3.00" stroke="#10b981" stroke-width="1.00" />
+  <text x="842.00" y="158.00" fill="#34d399" font-size="8.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="middle">ek_i (1184B)</text>
+  <text x="842.00" y="170.00" fill="#8b949e" font-size="8.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="middle">Ephemeral key</text>
+  <rect x="884.00" y="144.00" width="72.00" height="34.00" fill="#083344" rx="3.00" stroke="#06b6d4" stroke-width="1.00" />
+  <text x="920.00" y="158.00" fill="#22d3ee" font-size="8.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="middle">Enc(payload)</text>
+  <text x="920.00" y="170.00" fill="#8b949e" font-size="8.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="middle">+16B tag</text>
+  <rect x="958.00" y="144.00" width="42.00" height="34.00" fill="#161b22" rx="3.00" stroke="#f97316" stroke-width="1.00" />
+  <text x="979.00" y="158.00" fill="#fb923c" font-size="8.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="middle">mac1</text>
+  <text x="979.00" y="170.00" fill="#8b949e" font-size="8.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="middle">16B</text>
+  <text x="546.00" y="193.00" fill="#34d399" font-size="9.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="start">Message 2 (Responder → Initiator) — 1,137 B + optional payload</text>
   <rect x="546.00" y="200.00" width="34.00" height="34.00" fill="#161b22" rx="3.00" stroke="#f97316" stroke-width="1.00" />
   <text x="563.00" y="214.00" fill="#fb923c" font-size="8.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="middle">Type</text>
   <text x="563.00" y="226.00" fill="#8b949e" font-size="8.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="middle">1B</text>
-  <rect x="582.00" y="200.00" width="70.00" height="34.00" fill="#1e1b4b" rx="3.00" stroke="#818cf8" stroke-width="1.00" />
-  <text x="617.00" y="214.00" fill="#818cf8" font-size="8.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="middle">e_r (32B)</text>
-  <text x="617.00" y="226.00" fill="#8b949e" font-size="8.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="middle">Noise Ephem</text>
-  <rect x="654.00" y="200.00" width="346.00" height="34.00" fill="#083344" rx="3.00" stroke="#06b6d4" stroke-width="1.00" />
-  <text x="827.00" y="214.00" fill="#22d3ee" font-size="8.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="middle">Enc(cert ‖ seen addr) + Tag</text>
-  <text x="827.00" y="226.00" fill="#8b949e" font-size="8.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="middle">Empty Without Membership; +16B Tag</text>
+  <rect x="582.00" y="200.00" width="60.00" height="34.00" fill="#1e1b4b" rx="3.00" stroke="#818cf8" stroke-width="1.00" />
+  <text x="612.00" y="214.00" fill="#818cf8" font-size="8.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="middle">e_r (32B)</text>
+  <text x="612.00" y="226.00" fill="#8b949e" font-size="8.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="middle">X25519</text>
+  <rect x="644.00" y="200.00" width="154.00" height="34.00" fill="#064e3b" rx="3.00" stroke="#10b981" stroke-width="1.00" />
+  <text x="721.00" y="214.00" fill="#34d399" font-size="8.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="middle">ct_e (1088B)</text>
+  <text x="721.00" y="226.00" fill="#8b949e" font-size="8.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="middle">To initiator’s ephemeral key</text>
+  <rect x="800.00" y="200.00" width="200.00" height="34.00" fill="#083344" rx="3.00" stroke="#06b6d4" stroke-width="1.00" />
+  <text x="900.00" y="214.00" fill="#22d3ee" font-size="8.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="middle">Enc(payload) + Tag</text>
+  <text x="900.00" y="226.00" fill="#8b949e" font-size="8.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="middle">Optional cert and observed address + 16B tag</text>
   <rect x="546.00" y="246.00" width="454.00" height="90.00" fill="#0d1117" rx="6.00" stroke="#30363d" stroke-width="1.00" />
-  <text x="558.00" y="263.00" fill="#34d399" font-size="9.0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="start">✓ Without a cert: Msg 1 1,214B, Msg 2 49B (&lt; 1,420B OBF_MTU_BUDGET)</text>
-  <text x="558.00" y="279.00" fill="#8b949e" font-size="9.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="start">• The initiator encapsulates to the responder&apos;s static ML-KEM-768</text>
-  <text x="558.00" y="292.00" fill="#8b949e" font-size="9.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="start">  key (pq_public_key); the responder decapsulates with its own.</text>
-  <text x="558.00" y="307.00" fill="#34d399" font-size="9.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="700" text-anchor="start">• Msg 1 payload: form byte ‖ 12B TAI64N ‖ cert (if any); then mac1.</text>
-  <text x="558.00" y="321.00" fill="#6e7681" font-size="8.5" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="start">• Msg 2 payload is empty without membership (yipd frame_resp_payload).</text>
+  <text x="558.00" y="263.00" fill="#34d399" font-size="9.0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="start">Raw UDP at 1,400 B without certs • two Init fragments and one response</text>
+  <text x="558.00" y="279.00" fill="#8b949e" font-size="9.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="start">• The plain Init payload starts with a form byte and a 12B TAI64N timestamp.</text>
+  <text x="558.00" y="292.00" fill="#8b949e" font-size="9.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="start">• A cookie retry adds 24B before e_i and 24B inside the encrypted payload.</text>
+  <text x="558.00" y="307.00" fill="#8b949e" font-size="9.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="start">• Both messages can fragment. Each fragment has a 12B header.</text>
+  <text x="558.00" y="321.00" fill="#6e7681" font-size="8.5" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="normal" text-anchor="start">• Sizes exclude fragmentation and obfuscation (1,420B OBF_MTU_BUDGET).</text>
   <rect x="546.00" y="344.00" width="454.00" height="24.00" fill="#064e3b" rx="4.00" stroke="#10b981" stroke-width="1.00" />
-  <text x="773.00" y="360.00" fill="#34d399" font-size="9.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="middle">Key exchange: hybrid X25519 + ML-KEM-768 (PQNoise_IKpsk2)</text>
+  <text x="773.00" y="360.00" fill="#34d399" font-size="9.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="middle">Session keys mix X25519 with both ML-KEM secrets</text>
   <rect x="24.00" y="424.00" width="486.00" height="344.00" fill="url(#grad-panel-c)" rx="8.00" stroke="#30363d" stroke-width="1.00" />
   <rect x="40.00" y="440.00" width="82.00" height="20.00" fill="#3b0764" rx="4.00" stroke="#a855f7" stroke-width="1.00" />
   <text x="81.00" y="454.00" fill="#c084fc" font-size="9.5" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-weight="700" text-anchor="middle">PANEL C</text>

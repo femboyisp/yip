@@ -11,6 +11,9 @@ pub mod handshake;
 pub mod session;
 pub mod symmetric;
 
+#[cfg(test)]
+mod pqnoise_vectors;
+
 pub use handshake::{
     InitiatorHandshake, PqKemAlgorithm, ResponderHandshake, FLIGHT_1_BASE_LEN, FLIGHT_2_BASE_LEN,
     MLKEM1024_CIPHERTEXT_LEN, MLKEM1024_DECAPS_KEY_LEN, MLKEM1024_ENCAPS_KEY_LEN,
@@ -198,14 +201,35 @@ impl PqDecapsKey {
         }
     }
 
+    /// Decapsulate directly with the typed key. No expanded private bytes
+    /// are exported, including for repeated, unauthenticated responses.
+    fn decapsulate_slice(&self, ct: &[u8]) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
+        let mut shared = match self.0.as_deref().ok_or(CryptoError::Handshake)? {
+            PqDecapsKeyInner::MlKem512(dk) => dk.decapsulate_slice(ct),
+            PqDecapsKeyInner::MlKem768(dk) => dk.decapsulate_slice(ct),
+            PqDecapsKeyInner::MlKem1024(dk) => dk.decapsulate_slice(ct),
+        }
+        .map_err(|_| CryptoError::Handshake)?;
+        let mut result = Zeroizing::new([0; 32]);
+        result.copy_from_slice(shared.as_slice());
+        shared.as_mut_slice().zeroize();
+        Ok(result)
+    }
+
     /// Export expanded decapsulation key bytes.
     #[expect(deprecated)]
     pub fn to_bytes(&self) -> Vec<u8> {
         use ml_kem::ExpandedKeyEncoding;
         match self.0.as_deref().expect("PqDecapsKey uninitialized") {
-            PqDecapsKeyInner::MlKem512(dk) => dk.to_expanded_bytes().as_slice().to_vec(),
-            PqDecapsKeyInner::MlKem768(dk) => dk.to_expanded_bytes().as_slice().to_vec(),
-            PqDecapsKeyInner::MlKem1024(dk) => dk.to_expanded_bytes().as_slice().to_vec(),
+            PqDecapsKeyInner::MlKem512(dk) => {
+                Zeroizing::new(dk.to_expanded_bytes()).as_slice().to_vec()
+            }
+            PqDecapsKeyInner::MlKem768(dk) => {
+                Zeroizing::new(dk.to_expanded_bytes()).as_slice().to_vec()
+            }
+            PqDecapsKeyInner::MlKem1024(dk) => {
+                Zeroizing::new(dk.to_expanded_bytes()).as_slice().to_vec()
+            }
         }
     }
 
@@ -215,35 +239,20 @@ impl PqDecapsKey {
         use ml_kem::ExpandedKeyEncoding;
         match algo {
             PqKemAlgorithm::MlKem512 => {
-                if bytes.len() != MLKEM512_DECAPS_KEY_LEN {
-                    return Err(CryptoError::Handshake);
-                }
-                let mut arr = [0u8; MLKEM512_DECAPS_KEY_LEN];
-                arr.copy_from_slice(bytes);
-                let arr = ml_kem::array::Array::from(arr);
-                let dk = ml_kem_512::DecapsulationKey::from_expanded_bytes(&arr)
+                let key = bytes.try_into().map_err(|_| CryptoError::Handshake)?;
+                let dk = ml_kem_512::DecapsulationKey::from_expanded_bytes(key)
                     .map_err(|_| CryptoError::Handshake)?;
                 Ok(Self(Some(Box::new(PqDecapsKeyInner::MlKem512(dk)))))
             }
             PqKemAlgorithm::MlKem768 => {
-                if bytes.len() != MLKEM768_DECAPS_KEY_LEN {
-                    return Err(CryptoError::Handshake);
-                }
-                let mut arr = [0u8; MLKEM768_DECAPS_KEY_LEN];
-                arr.copy_from_slice(bytes);
-                let arr = ml_kem::array::Array::from(arr);
-                let dk = ml_kem_768::DecapsulationKey::from_expanded_bytes(&arr)
+                let key = bytes.try_into().map_err(|_| CryptoError::Handshake)?;
+                let dk = ml_kem_768::DecapsulationKey::from_expanded_bytes(key)
                     .map_err(|_| CryptoError::Handshake)?;
                 Ok(Self(Some(Box::new(PqDecapsKeyInner::MlKem768(dk)))))
             }
             PqKemAlgorithm::MlKem1024 => {
-                if bytes.len() != MLKEM1024_DECAPS_KEY_LEN {
-                    return Err(CryptoError::Handshake);
-                }
-                let mut arr = [0u8; MLKEM1024_DECAPS_KEY_LEN];
-                arr.copy_from_slice(bytes);
-                let arr = ml_kem::array::Array::from(arr);
-                let dk = ml_kem_1024::DecapsulationKey::from_expanded_bytes(&arr)
+                let key = bytes.try_into().map_err(|_| CryptoError::Handshake)?;
+                let dk = ml_kem_1024::DecapsulationKey::from_expanded_bytes(key)
                     .map_err(|_| CryptoError::Handshake)?;
                 Ok(Self(Some(Box::new(PqDecapsKeyInner::MlKem1024(dk)))))
             }
@@ -397,10 +406,10 @@ pub fn generate_pq_keypair_from_seed_for_algo(
     algo: PqKemAlgorithm,
     seed: &[u8; 64],
 ) -> (PqEncapsKey, PqDecapsKey) {
-    let arr = Array::from(*seed);
+    let arr = Zeroizing::new(Array::from(*seed));
     match algo {
         PqKemAlgorithm::MlKem512 => {
-            let dk = ml_kem_512::DecapsulationKey::from_seed(arr);
+            let dk = ml_kem_512::DecapsulationKey::from_seed(*arr);
             let ek = dk.encapsulation_key();
             (
                 PqEncapsKey(ek.to_bytes().as_slice().to_vec()),
@@ -408,7 +417,7 @@ pub fn generate_pq_keypair_from_seed_for_algo(
             )
         }
         PqKemAlgorithm::MlKem768 => {
-            let dk = ml_kem_768::DecapsulationKey::from_seed(arr);
+            let dk = ml_kem_768::DecapsulationKey::from_seed(*arr);
             let ek = dk.encapsulation_key();
             (
                 PqEncapsKey(ek.to_bytes().as_slice().to_vec()),
@@ -416,7 +425,7 @@ pub fn generate_pq_keypair_from_seed_for_algo(
             )
         }
         PqKemAlgorithm::MlKem1024 => {
-            let dk = ml_kem_1024::DecapsulationKey::from_seed(arr);
+            let dk = ml_kem_1024::DecapsulationKey::from_seed(*arr);
             let ek = dk.encapsulation_key();
             (
                 PqEncapsKey(ek.to_bytes().as_slice().to_vec()),
@@ -453,7 +462,7 @@ pub fn pq_encapsulate_to_slice(
         }
     }
 
-    let m_arr = Array::from(*m);
+    let m_arr = Zeroizing::new(Array::from(*m));
     match algo {
         PqKemAlgorithm::MlKem512 => {
             let mut ek_arr = [0u8; MLKEM512_ENCAPS_KEY_LEN];
@@ -461,9 +470,10 @@ pub fn pq_encapsulate_to_slice(
             let ek_arr = Array::from(ek_arr);
             let key =
                 ml_kem_512::EncapsulationKey::new(&ek_arr).map_err(|_| CryptoError::Handshake)?;
-            let (ct, ss) = key.encapsulate_deterministic(&m_arr);
+            let (ct, mut ss) = key.encapsulate_deterministic(&m_arr);
             ct_out[..MLKEM512_CIPHERTEXT_LEN].copy_from_slice(ct.as_slice());
             ss_out.copy_from_slice(ss.as_slice());
+            ss.as_mut_slice().zeroize();
             Ok(())
         }
         PqKemAlgorithm::MlKem768 => {
@@ -472,9 +482,10 @@ pub fn pq_encapsulate_to_slice(
             let ek_arr = Array::from(ek_arr);
             let key =
                 ml_kem_768::EncapsulationKey::new(&ek_arr).map_err(|_| CryptoError::Handshake)?;
-            let (ct, ss) = key.encapsulate_deterministic(&m_arr);
+            let (ct, mut ss) = key.encapsulate_deterministic(&m_arr);
             ct_out[..MLKEM768_CIPHERTEXT_LEN].copy_from_slice(ct.as_slice());
             ss_out.copy_from_slice(ss.as_slice());
+            ss.as_mut_slice().zeroize();
             Ok(())
         }
         PqKemAlgorithm::MlKem1024 => {
@@ -483,9 +494,10 @@ pub fn pq_encapsulate_to_slice(
             let ek_arr = Array::from(ek_arr);
             let key =
                 ml_kem_1024::EncapsulationKey::new(&ek_arr).map_err(|_| CryptoError::Handshake)?;
-            let (ct, ss) = key.encapsulate_deterministic(&m_arr);
+            let (ct, mut ss) = key.encapsulate_deterministic(&m_arr);
             ct_out[..MLKEM1024_CIPHERTEXT_LEN].copy_from_slice(ct.as_slice());
             ss_out.copy_from_slice(ss.as_slice());
+            ss.as_mut_slice().zeroize();
             Ok(())
         }
     }
@@ -505,47 +517,31 @@ pub fn pq_decapsulate_to_slice(
     if dk_bytes.len() != algo.decaps_key_len() || ct_bytes.len() != algo.ciphertext_len() {
         return Err(CryptoError::Handshake);
     }
-    match algo {
+    // The expanded key stays in the caller's buffer, including on a failed import.
+    let mut ss = match algo {
         PqKemAlgorithm::MlKem512 => {
-            let mut dk_arr = [0u8; MLKEM512_DECAPS_KEY_LEN];
-            dk_arr.copy_from_slice(dk_bytes);
-            let dk = ml_kem_512::DecapsulationKey::from_expanded_bytes(&Array::from(dk_arr))
+            let key = dk_bytes.try_into().map_err(|_| CryptoError::Handshake)?;
+            let dk = ml_kem_512::DecapsulationKey::from_expanded_bytes(key)
                 .map_err(|_| CryptoError::Handshake)?;
-            let mut ct_arr = [0u8; MLKEM512_CIPHERTEXT_LEN];
-            ct_arr.copy_from_slice(ct_bytes);
-            let ss = dk.decapsulate(&Array::from(ct_arr));
-            ss_out.copy_from_slice(ss.as_slice());
-            dk_arr.zeroize();
-            ct_arr.zeroize();
-            Ok(())
+            dk.decapsulate_slice(ct_bytes)
         }
         PqKemAlgorithm::MlKem768 => {
-            let mut dk_arr = [0u8; MLKEM768_DECAPS_KEY_LEN];
-            dk_arr.copy_from_slice(dk_bytes);
-            let dk = ml_kem_768::DecapsulationKey::from_expanded_bytes(&Array::from(dk_arr))
+            let key = dk_bytes.try_into().map_err(|_| CryptoError::Handshake)?;
+            let dk = ml_kem_768::DecapsulationKey::from_expanded_bytes(key)
                 .map_err(|_| CryptoError::Handshake)?;
-            let mut ct_arr = [0u8; MLKEM768_CIPHERTEXT_LEN];
-            ct_arr.copy_from_slice(ct_bytes);
-            let ss = dk.decapsulate(&Array::from(ct_arr));
-            ss_out.copy_from_slice(ss.as_slice());
-            dk_arr.zeroize();
-            ct_arr.zeroize();
-            Ok(())
+            dk.decapsulate_slice(ct_bytes)
         }
         PqKemAlgorithm::MlKem1024 => {
-            let mut dk_arr = [0u8; MLKEM1024_DECAPS_KEY_LEN];
-            dk_arr.copy_from_slice(dk_bytes);
-            let dk = ml_kem_1024::DecapsulationKey::from_expanded_bytes(&Array::from(dk_arr))
+            let key = dk_bytes.try_into().map_err(|_| CryptoError::Handshake)?;
+            let dk = ml_kem_1024::DecapsulationKey::from_expanded_bytes(key)
                 .map_err(|_| CryptoError::Handshake)?;
-            let mut ct_arr = [0u8; MLKEM1024_CIPHERTEXT_LEN];
-            ct_arr.copy_from_slice(ct_bytes);
-            let ss = dk.decapsulate(&Array::from(ct_arr));
-            ss_out.copy_from_slice(ss.as_slice());
-            dk_arr.zeroize();
-            ct_arr.zeroize();
-            Ok(())
+            dk.decapsulate_slice(ct_bytes)
         }
     }
+    .map_err(|_| CryptoError::Handshake)?;
+    ss_out.copy_from_slice(ss.as_slice());
+    ss.as_mut_slice().zeroize();
+    Ok(())
 }
 
 /// Encapsulate a shared secret toward `ek` using a deterministic 32-byte seed `m`,
@@ -588,10 +584,7 @@ pub fn pq_decapsulate(
     if algo != ct.algorithm()? {
         return Err(CryptoError::Handshake);
     }
-    let mut ss = Zeroizing::new([0u8; 32]);
-    let dk_bytes = dk.to_bytes();
-    pq_decapsulate_to_slice(algo, &dk_bytes, ct.as_bytes(), &mut ss)?;
-    Ok(ss)
+    dk.decapsulate_slice(ct.as_bytes())
 }
 
 /// Errors from the crypto layer.
@@ -614,9 +607,10 @@ pub enum CryptoError {
 /// The Noise prologue every [`Handshake`] mixes in: the version of yip's
 /// handshake wire. Both sides must agree on it, so a node speaking another
 /// version fails the handshake instead of half-working. Version 1 (an empty
-/// prologue) had no cookie messages; version 2 adds the stateless responder
-/// cookie (#566).
-pub const HANDSHAKE_PROLOGUE: &[u8] = b"yip handshake v2";
+/// prologue) had no cookie messages. Version 2 added responder cookies
+/// (#566). Version 3 requires an ephemeral ML-KEM exchange in every round
+/// (#620). No earlier pattern is attempted if authentication fails.
+pub const HANDSHAKE_PROLOGUE: &[u8] = b"yip handshake v3";
 
 /// Unified handshake interface driving native post-quantum hybrid key exchange.
 pub struct Handshake {
@@ -653,17 +647,7 @@ impl Handshake {
     ) -> Result<Handshake, CryptoError> {
         let ek = PqEncapsKey::new(remote_pq_ek);
         let algo = ek.algorithm()?;
-        let inner = InitiatorHandshake::new_with_algo(
-            algo,
-            local_private,
-            peer_public,
-            remote_pq_ek,
-            &[0u8; 32],
-            HANDSHAKE_PROLOGUE,
-        )?;
-        Ok(Handshake {
-            role: HandshakeRole::Initiator(Box::new(inner)),
-        })
+        Self::initiator_with_kem_and_pq_ek(local_private, peer_public, algo, Some(remote_pq_ek))
     }
 
     /// Begin as the initiator with explicit or fallback post-quantum encapsulation public key.
@@ -673,9 +657,18 @@ impl Handshake {
         algo: PqKemAlgorithm,
         remote_pq_ek: Option<&[u8]>,
     ) -> Result<Handshake, CryptoError> {
-        let _ = algo;
         if let Some(ek) = remote_pq_ek {
-            return Self::initiator_with_remote_pq_ek(local_private, peer_public, ek);
+            let inner = InitiatorHandshake::new_with_algo(
+                algo,
+                local_private,
+                peer_public,
+                ek,
+                &[0u8; 32],
+                HANDSHAKE_PROLOGUE,
+            )?;
+            return Ok(Self {
+                role: HandshakeRole::Initiator(Box::new(inner)),
+            });
         }
         #[cfg(any(test, feature = "testutil"))]
         if let Some(privkey) = lookup_test_peer_key(peer_public) {
@@ -774,7 +767,7 @@ impl Handshake {
             }
             HandshakeRole::Responder(boxed) => {
                 let (res, _) = &mut **boxed;
-                let mut out = vec![0u8; FLIGHT_2_BASE_LEN + payload.len()];
+                let mut out = vec![0u8; res.algorithm().flight_2_base_len() + payload.len()];
                 let n = res.write_message_2(payload, &mut out)?;
                 out.truncate(n);
                 Ok(out)
@@ -802,7 +795,7 @@ impl Handshake {
     }
 
     /// For an initiator that has written its Flight 1: a new initiator whose
-    /// Flight 1 keeps the same ephemeral key and carries `payload`, with
+    /// Flight 1 keeps the same X25519 ephemeral and carries `payload`, with
     /// that Flight 1 (see [`InitiatorHandshake::rebuild_message_1`]). `self`
     /// is untouched and can still read a reply to the first one.
     pub fn rebuild_initiation(&self, payload: &[u8]) -> Result<(Handshake, Vec<u8>), CryptoError> {

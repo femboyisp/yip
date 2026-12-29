@@ -1,10 +1,12 @@
 //! Each direction of a session has wire keys of its own: a datagram a data
 //! plane sent is nothing to it when it comes back. And only a datagram that
 //! opens says where the peer is.
+
+mod common;
+
 use std::alloc::System;
 use std::net::SocketAddr;
 use yip_crypto::{generate_keypair, Handshake, Session};
-use yip_io::poll::DispatchOut;
 use yip_verify::alloc::{get_thread_bytes_allocated, AllocationScopeGuard};
 use yip_verify::TrackingAllocator;
 use yipd::config::PeerConfig;
@@ -203,11 +205,7 @@ fn managers() -> (PeerManager, PeerManager, SocketAddr, SocketAddr) {
     };
     let mut a = manager(&kp_a, &kp_b, ep_b);
     let mut b = manager(&kp_b, &kp_a, ep_a);
-    let init = a.on_tun(&packet(1), 0)[0].bytes.clone();
-    let resp = match b.on_udp(ep_a, &init, 0) {
-        DispatchOut::Udp(dgs) => dgs[0].bytes.clone(),
-        _ => panic!("the Init is answered"),
-    };
+    let resp = common::handshake_response(&mut a, &mut b, ep_a, &packet(1));
     let _ = a.on_udp(ep_b, &resp, 0);
     for n in 2..4 {
         let dgs = a.on_tun(&packet(n), 1).to_vec();

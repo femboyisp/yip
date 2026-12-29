@@ -192,6 +192,9 @@ const SERVER_SEND_BUDGET_PER_SEC: u32 = 40;
 /// Of that, at most this many per second may be relayed-handshake retries,
 /// so retries of pending handshakes never starve lookups and new starts.
 const SERVER_RETRY_BUDGET_PER_SEC: u32 = 20;
+/// With fresh peers waiting, reserve enough for twelve two-packet
+/// starts per second while established attempts keep retrying.
+const SERVER_RETRY_BUDGET_WHILE_QUEUEING: u32 = 16;
 
 /// Cap on TUN packets buffered per peer while its handshake is in flight.
 /// Bounds memory when a peer streams into an unestablished (or unreachable)
@@ -680,7 +683,7 @@ pub struct PeerManager {
     /// were built; `tick_dispatch` refreshes them within
     /// `PEER_STATS_DIRTY_MS` instead of every event rebuilding all of them.
     peer_stats_dirty: bool,
-    /// Lookup budget window (see `LOOKUP_BUDGET_PER_SEC`).
+    /// Lookup and relay datagram budget window (see `SERVER_SEND_BUDGET_PER_SEC`).
     lookup_window_start_ms: u64,
     lookups_in_window: u32,
     server_retries_in_window: u32,
@@ -688,6 +691,8 @@ pub struct PeerManager {
     /// budget turned away, so every peer gets its turn.
     lookup_cursor: usize,
     lookup_refused_at: Option<usize>,
+    /// The first retry refused on the previous pass gets priority.
+    relay_retry_cursor: usize,
     /// Test-only switch to disable the synthetic PQ key fallback in
     /// `begin_handshake_inner` so unit tests can exercise missing-key paths (#608).
     #[cfg(test)]
@@ -1383,21 +1388,50 @@ pub(super) fn handshake_frag_len_for(max_egress_len: Option<usize>) -> usize {
     max_egress_len.map_or(1400, |len| len.min(1400))
 }
 
-/// The packets that carry handshake datagram `pkt` under the
-/// [`handshake_frag_len_for`] limit `frag_len`: `pkt` whole if it fits,
-/// else `HandshakeFrag` packets under a message id drawn from `rng`, which
-/// is drawn from only then.
-pub(super) fn handshake_packets(
-    pkt: &[u8],
-    frag_len: usize,
-    rng: &mut yip_obf::XorShift64,
-) -> Vec<Vec<u8>> {
-    if pkt.len() > frag_len {
-        yip_wire::fragment::chunk_handshake_datagram(pkt, frag_len, rng.next_u64() as u32)
+/// Fragment before wrapping. Every relayed fragment needs its own
+/// `RelaySend` envelope inside the same transport budget.
+pub(super) fn handshake_frag_len_for_path(max_egress_len: Option<usize>, via_relay: bool) -> usize {
+    let limit = handshake_frag_len_for(max_egress_len);
+    if via_relay {
+        limit.saturating_sub(usize::try_from(relay::RELAY_SEND_OVERHEAD).expect("fits usize"))
     } else {
-        vec![pkt.to_vec()]
+        limit
     }
 }
+
+/// Count all datagrams before admitting a relay flight. An impossible
+/// transport limit cannot use the wire chunker's oversized fallback.
+fn handshake_packet_count(pkt_len: usize, limit: usize) -> Option<u32> {
+    use yip_wire::fragment::FRAGMENT_HEADER_LEN;
+    if pkt_len <= limit {
+        return Some(1);
+    }
+    if limit < FRAGMENT_HEADER_LEN + 64 {
+        return None;
+    }
+    let n = (pkt_len - 1).div_ceil(limit - FRAGMENT_HEADER_LEN);
+    u32::try_from(n).ok().filter(|&n| n <= 64)
+}
+
+/// Split only above the transport limit. Identical retransmissions at the
+/// same limit can fill in missing pieces. A rebuilt Init or changed limit
+/// gets a new ID, so fragments of different versions or layouts stay apart.
+/// The 32-bit ID only groups pieces. The receiver authenticates the flight.
+pub(super) fn handshake_packets(pkt: &[u8], frag_len: usize) -> Vec<Vec<u8>> {
+    if pkt.len() <= frag_len {
+        return vec![pkt.to_vec()];
+    }
+    if handshake_packet_count(pkt.len(), frag_len).is_none() {
+        return Vec::new();
+    }
+    let mut hash = blake3::Hasher::new();
+    hash.update(&frag_len.to_le_bytes());
+    hash.update(pkt);
+    let mut id = [0; 4];
+    hash.finalize_xof().fill(&mut id);
+    yip_wire::fragment::chunk_handshake_datagram(pkt, frag_len, u32::from_be_bytes(id))
+}
+
 /// Maximum modest padding (bytes) added to a data/control/gossip envelope.
 const OBF_DATA_PAD_MAX: usize = 64;
 /// Minimum/maximum length (bytes) of a junk datagram's throwaway body, drawn
@@ -1548,6 +1582,7 @@ impl PeerManager {
             server_retries_in_window: 0,
             lookup_cursor: 0,
             lookup_refused_at: None,
+            relay_retry_cursor: 0,
             #[cfg(test)]
             disable_test_pq_fallback: false,
             #[cfg(test)]
@@ -7474,6 +7509,12 @@ impl PeerManager {
         } else if dg[0] == PacketType::HandshakeCookie as u8 {
             self.handle_handshake_cookie(src, dg, now_ms)
         } else if dg[0] == PacketType::HandshakeFrag as u8 {
+            // Reject targets we cannot dispatch before reserving reassembly state.
+            if !dg.get(1).is_some_and(|&t| {
+                is_handshake_flight(t) || t == u8::from(PacketType::EncryptedControl)
+            }) {
+                return DispatchOut::None;
+            }
             match self
                 .handshake_reassembler
                 .process_datagram_from(Some(src), dg)
@@ -7772,17 +7813,22 @@ impl PeerManager {
         }
     }
 
-    /// Check whether one unit of the per-second server send budget is
+    /// Check whether the per-second budget for a whole flight is
     /// available for peer `idx` without charging it yet (#608). Refreshes the
     /// 1-second window when due and records `lookup_refused_at` on refusal.
-    pub(super) fn has_server_budget(&mut self, idx: usize, now_ms: u64, retry: bool) -> bool {
+    fn has_server_budget(&mut self, idx: usize, now_ms: u64, retry: bool, packets: u32) -> bool {
         if now_ms.saturating_sub(self.lookup_window_start_ms) >= 1_000 {
             self.lookup_window_start_ms = now_ms;
             self.lookups_in_window = 0;
             self.server_retries_in_window = 0;
         }
-        let over = self.lookups_in_window >= SERVER_SEND_BUDGET_PER_SEC
-            || (retry && self.server_retries_in_window >= SERVER_RETRY_BUDGET_PER_SEC);
+        let retry_limit = if self.lookup_refused_at.is_some() {
+            SERVER_RETRY_BUDGET_WHILE_QUEUEING
+        } else {
+            SERVER_RETRY_BUDGET_PER_SEC
+        };
+        let over = self.lookups_in_window + packets > SERVER_SEND_BUDGET_PER_SEC
+            || (retry && self.server_retries_in_window + packets > retry_limit);
         if over {
             if !retry {
                 self.lookup_refused_at.get_or_insert(idx);
@@ -7792,12 +7838,11 @@ impl PeerManager {
         true
     }
 
-    /// Charge one unit of the per-second server send budget after checking
-    /// [`Self::has_server_budget`] and confirming there is a datagram to send.
-    pub(super) fn charge_server_budget(&mut self, retry: bool) {
-        self.lookups_in_window += 1;
+    /// Charge once per datagram after checking [`Self::has_server_budget`].
+    fn charge_server_budget(&mut self, retry: bool, packets: u32) {
+        self.lookups_in_window += packets;
         if retry {
-            self.server_retries_in_window += 1;
+            self.server_retries_in_window += packets;
         }
     }
 
@@ -7805,10 +7850,50 @@ impl PeerManager {
     /// (`retry`: a relayed-handshake retry, capped separately). On refusal
     /// the peer is remembered so the next pass starts with it.
     pub(super) fn take_server_budget(&mut self, idx: usize, now_ms: u64, retry: bool) -> bool {
-        if !self.has_server_budget(idx, now_ms, retry) {
+        if !self.has_server_budget(idx, now_ms, retry, 1) {
             return false;
         }
-        self.charge_server_budget(retry);
+        self.charge_server_budget(retry, 1);
+        true
+    }
+
+    /// A retry must fit in full even if certificate renewal changes the
+    /// number of fragments. Check before expensive work and again once
+    /// the final bytes are known.
+    fn prepare_init_retry(
+        &mut self,
+        idx: usize,
+        handshaking: &mut HandshakingState,
+        now_ms: u64,
+    ) -> bool {
+        if handshaking.via_relay {
+            let limit = handshake_frag_len_for_path(self.max_egress_len, true);
+            let Some(count) = handshake_packet_count(handshaking.init_pkt.len(), limit) else {
+                return false;
+            };
+            if !self.has_server_budget(idx, now_ms, true, count) {
+                return false;
+            }
+        }
+        self.refresh_init_if_due(
+            &mut handshaking.hs,
+            &mut handshaking.init_pkt,
+            handshaking.started_ms,
+            now_ms,
+        );
+        !handshaking.via_relay
+            || self.take_relay_retry_budget(idx, now_ms, handshaking.init_pkt.len())
+    }
+
+    fn take_relay_retry_budget(&mut self, idx: usize, now_ms: u64, len: usize) -> bool {
+        let limit = handshake_frag_len_for_path(self.max_egress_len, true);
+        let Some(packets) = handshake_packet_count(len, limit) else {
+            return false;
+        };
+        if !self.has_server_budget(idx, now_ms, true, packets) {
+            return false;
+        }
+        self.charge_server_budget(true, packets);
         true
     }
 
@@ -8073,7 +8158,6 @@ impl PeerManager {
         self.tick_egress.clear();
         self.tick_owners.clear();
         self.last_tick_ms = now_ms;
-        let frag_len = handshake_frag_len_for(self.max_egress_len);
 
         // In multi-core sharded mode, non-zero worker shards ONLY drive DataPlane
         // session ticks (ARQ feedback / cover) for established sessions. Handshake initiation,
@@ -8167,7 +8251,12 @@ impl PeerManager {
         // ── NAT classification and port prediction (#568) ─────────────────
         self.tick_nat(now_ms);
 
-        for i in 0..self.peers.len() {
+        // Start at the first refused relay retry. Otherwise peers at the
+        // front can consume the entire retry allowance every second.
+        let n = self.peers.len();
+        let start = self.relay_retry_cursor.min(n);
+        let mut first_refused = None;
+        for i in (start..n).chain(0..start) {
             // ── proactive escalation of an in-flight direct/punch handshake ──
             // With a rendezvous configured, keep driving the path SM while a
             // *direct/punch* handshake is in flight (pure-2a peers set no
@@ -8214,11 +8303,8 @@ impl PeerManager {
                         // Paced: if the server budget is spent, the peer stays
                         // Idle in the Relaying stage and `drive_path_idle`
                         // starts the relayed handshake when its turn comes.
-                        if self.has_server_budget(i, now_ms, false) {
-                            if let Some(dgs) = self.begin_handshake(i, server, true, now_ms) {
-                                self.charge_server_budget(false);
-                                self.tick_egress.extend(dgs);
-                            }
+                        if let Some(dgs) = self.begin_handshake(i, server, true, now_ms) {
+                            self.tick_egress.extend(dgs);
                         }
                         continue;
                     }
@@ -8332,13 +8418,13 @@ impl PeerManager {
                             self.retry_direct_after_relay(i, now_ms);
                         }
                         PeerSessionState::Idle
-                    } else if relay && !self.take_server_budget(i, now_ms, true) {
-                        // Relayed retry deferred by the server budget; due
-                        // again on the next pass.
+                    } else if !self.prepare_init_retry(i, &mut handshaking, now_ms) {
+                        // Deferred by the relay budget. Leave its timer due.
+                        first_refused.get_or_insert(i);
                         PeerSessionState::Handshaking(handshaking)
                     } else {
                         // Retransmit the current Init (always the same
-                        // ephemeral, refreshed below at growing ages) so the
+                        // ephemeral, refreshed at growing ages) so the
                         // responder's cached reply stays valid — see
                         // HANDSHAKE_TOTAL_MS. Relay-reached peers re-wrap the
                         // retransmit through the server; direct/punched peers
@@ -8361,14 +8447,8 @@ impl PeerManager {
                         } else {
                             HANDSHAKE_RETRY_MS
                         };
-                        self.refresh_init_if_due(
-                            &mut handshaking.hs,
-                            &mut handshaking.init_pkt,
-                            handshaking.started_ms,
-                            now_ms,
-                        );
-                        let pkts =
-                            handshake_packets(&handshaking.init_pkt, frag_len, &mut self.junk_rng);
+                        let frag_len = handshake_frag_len_for_path(self.max_egress_len, relay);
+                        let pkts = handshake_packets(&handshaking.init_pkt, frag_len);
                         for pkt in pkts {
                             if relay {
                                 if let Some(d) = self.relay_wrap(i, pkt) {
@@ -8391,6 +8471,8 @@ impl PeerManager {
             self.peers[i].state = new_state;
             self.claim_tick_egress(start, i);
         }
+
+        self.relay_retry_cursor = first_refused.unwrap_or(0);
 
         // ── proactive path advancement ────────────────────────────────────
         // Only with a rendezvous configured (pure-2a `tick` is byte-identical
@@ -8769,15 +8851,21 @@ fn own_dispatch(out: DispatchOut<'_>) -> OwnedDispatchParts {
     }
 }
 
+/// Handshake flights that may be carried in fragments. A stateless cookie
+/// reply always fits whole.
+pub(crate) fn is_handshake_flight(ptype: u8) -> bool {
+    ptype == u8::from(PacketType::HandshakeInit)
+        || ptype == u8::from(PacketType::HandshakeResp)
+        || ptype == u8::from(PacketType::HandshakeInitCookie)
+}
+
 /// Whether `ptype` is a handshake datagram, whole or fragmented. These are sent
 /// before a session key exists (or to replace one), so under obfuscation they
 /// use the network key.
 fn is_handshake_type(ptype: u8) -> bool {
-    ptype == PacketType::HandshakeInit as u8
-        || ptype == PacketType::HandshakeResp as u8
+    is_handshake_flight(ptype)
         || ptype == PacketType::HandshakeFrag as u8
         || ptype == PacketType::HandshakeCookie as u8
-        || ptype == PacketType::HandshakeInitCookie as u8
 }
 
 /// The maximum obfuscation padding (bytes) for an envelope leading with

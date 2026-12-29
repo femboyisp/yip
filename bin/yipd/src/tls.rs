@@ -86,7 +86,7 @@ use yip_io::poll::{Dispatch, DispatchOut, EgressDatagram};
 
 use crate::handshake::PacketType;
 use crate::net_group::net_group;
-use crate::peer_manager::PeerManager;
+use crate::peer_manager::{is_handshake_flight, PeerManager};
 
 pub(crate) const TLS_FRAME_MAX: usize = yip_io::MAX_WIRE_DATAGRAM;
 
@@ -878,6 +878,9 @@ struct Provisional {
 pub(crate) struct Provisionals {
     held: BTreeMap<u64, Provisional>,
     next: u64,
+    // One bounded table for the listener. Key by the unique connection
+    // token because multiple streams can share a peer address.
+    fragments: yip_wire::fragment::HandshakeReassembler,
 }
 
 /// How many of `peers` that we accept from are configured at `ip`.
@@ -889,8 +892,30 @@ fn peers_at(peers: &[PeerSlot], ip: IpAddr) -> usize {
 }
 
 impl Provisionals {
+    /// Give the sender check a whole Init before the manager acts on it.
+    /// A fragment must have a target the manager also accepts on UDP.
+    fn complete_datagram(&mut self, token: u64, dg: Vec<u8>) -> Option<Vec<u8>> {
+        if dg.first() != Some(&u8::from(PacketType::HandshakeFrag)) {
+            return Some(dg);
+        }
+        let target = *dg.get(1)?;
+        if !is_handshake_flight(target) && target != u8::from(PacketType::EncryptedControl) {
+            return None;
+        }
+        self.fragments
+            .process_datagram_on_stream(token, &dg)
+            .ok()
+            .flatten()
+    }
+
+    fn remove(&mut self, token: u64) -> Option<Provisional> {
+        let p = self.held.remove(&token)?;
+        self.fragments.remove_stream(token);
+        Some(p)
+    }
+
     fn close(&mut self, token: u64, poller: &Epoll) {
-        if let Some(fd) = self.held.remove(&token).and_then(|p| p.conn.raw_fd()) {
+        if let Some(fd) = self.remove(token).and_then(|p| p.conn.raw_fd()) {
             let _ = poller.remove(fd);
         }
     }
@@ -1028,7 +1053,7 @@ impl Provisionals {
         poller: &Epoll,
         now: Instant,
     ) -> Option<usize> {
-        let p = self.held.remove(&token)?;
+        let p = self.remove(token)?;
         let fd = p.conn.raw_fd()?;
         let _ = poller.remove(fd);
         let idx = match peers.iter().position(|s| s.public_key == *pubkey) {
@@ -1135,9 +1160,15 @@ fn serve_provisional<M: TlsDispatch>(
     };
     let mut slot: Option<usize> = None;
     for dg in frames {
-        let src = match (slot, held.held.get(&token)) {
-            (Some(idx), _) => peers[idx].addr,
-            (None, Some(p)) => p.asked.map_or(p.from, |i| peers[i].addr),
+        let (src, dg) = match (slot, held.held.get(&token)) {
+            (Some(idx), _) => (peers[idx].addr, dg),
+            (None, Some(p)) => {
+                let src = p.asked.map_or(p.from, |i| peers[i].addr);
+                let Some(whole) = held.complete_datagram(token, dg) else {
+                    continue;
+                };
+                (src, whole)
+            }
             (None, None) => return Ok(()), // closed meanwhile
         };
         // Only a peer we dial has no business here: with none, do not ask.
@@ -1576,6 +1607,17 @@ pub(crate) fn run_tls(
         false,
         None,
     )
+}
+
+#[cfg(test)]
+fn framed_init(init: &[u8]) -> Vec<u8> {
+    let mut wire = Vec::new();
+    let fragments = yip_wire::fragment::chunk_handshake_datagram(init, 1400, 1);
+    assert!(fragments.len() > 1);
+    for dg in fragments {
+        frame_datagram(&dg, &mut wire).unwrap();
+    }
+    wire
 }
 
 #[cfg(test)]
@@ -2700,9 +2742,7 @@ mod tests {
             let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
             let mut stream = drive_handshake(connector.connect(sni, tcp), &poller, deadline)
                 .expect("client handshake");
-            let mut wire = Vec::new();
-            frame_datagram(&init_pkt, &mut wire).unwrap();
-            blocking_write_all(&mut stream, &wire);
+            blocking_write_all(&mut stream, &framed_init(&init_pkt));
             let _ = tx.send(());
             std::thread::sleep(Duration::from_millis(100));
         });
