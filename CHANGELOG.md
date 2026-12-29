@@ -8,6 +8,7 @@ All notable changes to this project are documented here, following
 ### Changed
 - **Faster `yipctl status` on large meshes (`bin/yipd`, #621).** The daemon counts peers directly without collecting statistics for each one.
 - **Faster sync in restricted meshes (`bin/yip-ctrl`, #622).** Full snapshots read only visible peers. A presence update checks visibility for the affected peer alone.
+- **Faster configuration loading (`bin/yipd`, #623).** Checking peer aliases for duplicates now takes one pass over the peers.
 
 ### Fixed
 - **LAN paths and late peers (`bin/yipd`, #600, #603).** Members behind the same public IP can switch from the relay to their LAN without publishing private addresses in the directory. Set `lan_discovery=false` to opt out. Configured peers without membership retry a direct connection when a peer comes online, in either key order.
