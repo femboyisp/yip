@@ -189,8 +189,8 @@ const LOOKUP_INTERVAL_MS: u64 = 1_000;
 /// of unreached peers otherwise sent one lookup per peer per second, then one
 /// relayed Init per peer per second once their punch windows expired.
 const SERVER_SEND_BUDGET_PER_SEC: u32 = 40;
-/// Of that, at most this many per second may be relayed-handshake retries,
-/// so retries of pending handshakes never starve lookups and new starts.
+/// Relayed retries and rekeys share this allowance so established
+/// peers cannot starve lookups and cold starts.
 const SERVER_RETRY_BUDGET_PER_SEC: u32 = 20;
 /// With fresh peers waiting, reserve enough for twelve two-packet
 /// starts per second while established attempts keep retrying.
@@ -691,7 +691,7 @@ pub struct PeerManager {
     /// budget turned away, so every peer gets its turn.
     lookup_cursor: usize,
     lookup_refused_at: Option<usize>,
-    /// The first retry refused on the previous pass gets priority.
+    /// The first retry or rekey refused on the previous pass gets priority.
     relay_retry_cursor: usize,
     /// Test-only switch to disable the synthetic PQ key fallback in
     /// `begin_handshake_inner` so unit tests can exercise missing-key paths (#608).
@@ -8375,7 +8375,7 @@ impl PeerManager {
                     epochs.retire_previous_if_due(now_ms);
                     log_blackhole_fallback(epochs.current_mut());
                     self.set_path_mtu_checks(i, relay, epochs.current_mut());
-                    self.drive_rekey_schedule(i, relay, &mut epochs, now_ms);
+                    self.drive_rekey_schedule(i, relay, &mut epochs, now_ms, &mut first_refused);
                     if let Some(pkts) = epochs.current_mut().tick(now_ms) {
                         if relay {
                             // Relay-reached peer: re-wrap each datagram through

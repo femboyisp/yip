@@ -5187,6 +5187,108 @@ fn relayed_init_retries_rotate_whole_flights_under_the_server_budget() {
     }
 }
 
+/// Established peers must share the retry allowance, leave room for new
+/// starts, and get their turn before earlier peers can resend again.
+#[test]
+fn relayed_rekeys_yield_to_cold_starts_and_rotate_whole_flights() {
+    const ESTABLISHED: usize = 33;
+    let peers: Vec<_> = (0..ESTABLISHED + 10)
+        .map(|_| PeerConfig::new(generate_keypair().public, None))
+        .collect();
+    let (mut pm, _) = pm_with_mock_rdv(&generate_keypair(), &peers);
+    pm.relay_only = true;
+    for (i, peer) in pm.peers.iter_mut().enumerate() {
+        if i >= ESTABLISHED {
+            assert!(peer.path.skip_to_relay(0));
+            continue;
+        }
+        let tag = u64::try_from(i + 1).unwrap();
+        let dp = fake_established_dataplane(tag, mock_server());
+        let mut epochs = crate::epoch::EpochSet::new(Box::new(dp), 0);
+        epochs.force_rekey = true;
+        peer.state = PeerSessionState::Established(Box::new(epochs));
+        peer.relay = true;
+        peer.path.committed(PathKind::Relayed);
+    }
+
+    let mut reached = HashSet::new();
+    for now in [0, 1_000, 2_000, 3_000] {
+        let mut fragments = HashMap::new();
+        for msg in rdv_msgs_to(pm.tick(now).unwrap(), mock_server()) {
+            if let yip_rendezvous::Message::RelaySend { dst, payload, .. } = msg {
+                if payload.first() == Some(&yip_wire::fragment::PACKET_TYPE_HANDSHAKE_FRAG) {
+                    fragments.entry(dst).or_insert_with(Vec::new).push(payload);
+                }
+            }
+        }
+        assert_eq!(pm.server_retries_in_window, SERVER_RETRY_BUDGET_PER_SEC);
+        let expected = if now == 0 {
+            SERVER_SEND_BUDGET_PER_SEC
+        } else {
+            SERVER_RETRY_BUDGET_PER_SEC
+        };
+        assert_eq!(pm.lookups_in_window, expected);
+        assert_eq!(fragments.len() * 2, usize::try_from(expected).unwrap());
+        for (dst, parts) in fragments {
+            assert_eq!(parts.len(), 2);
+            let joined = handshake_messages(parts.iter().map(Vec::as_slice));
+            assert_eq!(joined.len(), 1);
+            assert_eq!(joined[0][0], u8::from(PacketType::HandshakeInit));
+            reached.insert(dst);
+        }
+        if now == 0 {
+            assert!(pm.peers[ESTABLISHED..]
+                .iter()
+                .all(|p| reached.contains(&p.node)));
+            assert_eq!(pm.relay_retry_cursor, 10);
+        }
+    }
+    assert_eq!(reached.len(), peers.len());
+}
+
+/// A budget with room for only two of three fragments leaves the live
+/// session alone. The first send and retry each remain due until they fit.
+#[test]
+fn relayed_rekey_budget_defers_without_starting_or_advancing_timers() {
+    let (mut pm, _, peer, tag) = established_relay_pm(u64::MAX);
+    pm.relay_only = true;
+    // Both the bare Init and a padded refresh need three relay datagrams.
+    pm.set_max_egress_len(1_232);
+    let key = crate::config::hex_encode(&peer.public);
+    pm.charge_server_budget(true, SERVER_RETRY_BUDGET_PER_SEC - 2);
+    assert!(pm.trigger_rekey(&key, 0).is_err());
+    assert!(pm.tick_egress.is_empty());
+    let PeerSessionState::Established(epochs) = &mut pm.peers[0].state else {
+        panic!("lost session");
+    };
+    assert!(epochs.rekey.is_none());
+    epochs.force_rekey = true;
+    assert!(!has_relayed_handshake_init(pm.tick(0)));
+    assert!(rekey_forced(&pm));
+    assert_eq!(pm.lookups_in_window, SERVER_RETRY_BUDGET_PER_SEC - 2);
+
+    assert!(has_relayed_handshake_init(pm.tick(1_000)));
+    assert_eq!(pm.server_retries_in_window, 3);
+    assert!(!rekey_forced(&pm));
+    let retry_at = 1_000 + INIT_REFRESH_FIRST_GAP_MS;
+    pm.lookup_window_start_ms = retry_at;
+    pm.server_retries_in_window = SERVER_RETRY_BUDGET_PER_SEC - 2;
+    pm.lookups_in_window = pm.server_retries_in_window;
+    assert!(!has_relayed_handshake_init(pm.tick(retry_at)));
+    let PeerSessionState::Established(epochs) = &pm.peers[0].state else {
+        panic!("lost session");
+    };
+    let rk = epochs.rekey.as_ref().unwrap();
+    assert_eq!(rk.started_ms, 1_000);
+    assert_eq!(rk.last_sent_ms, 1_000);
+    assert_eq!(rk.hs.init_refreshes(), 0);
+    assert_eq!(pm.server_retries_in_window, SERVER_RETRY_BUDGET_PER_SEC - 2);
+
+    assert!(has_relayed_handshake_init(pm.tick(retry_at + 1_000)));
+    assert_eq!(pm.server_retries_in_window, 3);
+    assert_eq!(established_tag(&pm, 0), Some(tag));
+}
+
 /// #388: an idle established peer is ticked at most every IDLE_PEER_TICK_MS,
 /// skipped in between without touching its `Peer`, and woken by traffic.
 #[test]
