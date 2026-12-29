@@ -124,6 +124,24 @@ pub fn peer_transport_refusal(
     None
 }
 
+/// A carrier is selected by destination socket address. Two raw UDP
+/// peers can still share an address, including a relay.
+pub(crate) fn check_carrier_endpoints(
+    peers: impl IntoIterator<Item = (SocketAddr, TransportMode)>,
+) -> Result<(), String> {
+    let mut by_address = HashMap::new();
+    for (ep, mode) in peers {
+        if let Some(old) = by_address.insert(ep, mode) {
+            if old.is_costume() || mode.is_costume() {
+                return Err(format!(
+                    "duplicate peer endpoint {ep}: each QUIC or TLS peer needs a distinct IP:port"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Whether the threaded data plane is used (`pipeline=off|on|auto`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PipelineMode {
@@ -3234,6 +3252,14 @@ impl Config {
             }
         }
         if !peer_transport.is_empty() {
+            check_carrier_endpoints(peers.iter().filter_map(|peer| {
+                let mode = peer_transport
+                    .get(&peer.public_key)
+                    .copied()
+                    .unwrap_or_default();
+                Some((peer.endpoint?, mode))
+            }))
+            .map_err(|why| io::Error::new(io::ErrorKind::InvalidData, why))?;
             // A peer without its own transport (one discovered later, say)
             // rides the node's; with carriers, that must be raw UDP, or its
             // traffic would have no carrier to ride.
@@ -5491,6 +5517,18 @@ peer_public=0000000000000000000000000000000000000000000000000000000000000003
             assert_eq!(cfg.peer_transport.get(&pk_bb()), Some(&want), "{val}");
             assert_eq!(cfg.peer_transport.len(), 1, "the second peer has none");
             assert_eq!(cfg.has_costume_peers(), want.is_costume());
+        }
+    }
+
+    #[test]
+    fn a_carrier_endpoint_cannot_also_belong_to_another_peer() {
+        let duplicate = |mode: &str| two_peer_cfg("", mode).replace("10.0.0.3:443", "10.0.0.2:443");
+        Config::parse(&duplicate("transport=udp\n")).unwrap();
+        for t in ["tls", "quic"] {
+            let error = Config::parse(&duplicate(&format!("transport={t}\n"))).unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("duplicate peer endpoint 10.0.0.2:443"));
         }
     }
 

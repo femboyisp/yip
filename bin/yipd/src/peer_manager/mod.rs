@@ -5966,6 +5966,21 @@ impl PeerManager {
         cfg: PeerConfig,
         transport: Option<crate::config::TransportMode>,
     ) -> Result<(), String> {
+        self.check_endpoint_change(
+            &cfg.public_key,
+            cfg.endpoint,
+            transport.unwrap_or(self.transport_mode),
+        )?;
+        self.install_peer_with_transport(cfg, transport)
+    }
+
+    /// A reload validates the final endpoint set before changing any
+    /// peers. Its intermediate endpoint index still contains old addresses.
+    fn install_peer_with_transport(
+        &mut self,
+        cfg: PeerConfig,
+        transport: Option<crate::config::TransportMode>,
+    ) -> Result<(), String> {
         if let Some(t) = transport.filter(|&t| t != self.transport_mode) {
             if self.carriers.is_none() {
                 return Err(self.carriers_refusal.to_owned());
@@ -6271,6 +6286,27 @@ impl PeerManager {
             );
         }
 
+        // The parser checked the file. Also account for live peers
+        // outside it, excluding static peers the reload will remove.
+        if self.carriers.is_some() {
+            let configured: HashSet<_> = new_config.peers.iter().map(|p| p.public_key).collect();
+            let retained = self.peers.iter().enumerate().filter_map(|(i, p)| {
+                if p.is_static || configured.contains(&p.pubkey) {
+                    return None;
+                }
+                Some((p.endpoint?, self.peer_transport_at(i)))
+            });
+            let requested = new_config.peers.iter().filter_map(|p| {
+                let t = new_config
+                    .peer_transport
+                    .get(&p.public_key)
+                    .copied()
+                    .unwrap_or_default();
+                Some((p.endpoint?, t))
+            });
+            crate::config::check_carrier_endpoints(retained.chain(requested))?;
+        }
+
         // What the file changes that a running node cannot apply is
         // reported, not taken in silence (#567). Shard 0 reports; the other
         // shards follow its reload.
@@ -6541,7 +6577,7 @@ impl PeerManager {
                 }
             } else {
                 let transport = new_config.peer_transport.get(&new_peer.public_key).copied();
-                match self.add_peer_with_transport(new_peer.clone(), transport) {
+                match self.install_peer_with_transport(new_peer.clone(), transport) {
                     Ok(()) => {
                         if let Some(peer) = self.peers.last_mut() {
                             peer.is_static = true;

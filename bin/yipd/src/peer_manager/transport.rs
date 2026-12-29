@@ -92,6 +92,28 @@ impl PeerManager {
         )
     }
 
+    /// Validate a live add or transport switch against peers at that address.
+    pub(super) fn check_endpoint_change(
+        &self,
+        pk: &[u8; 32],
+        endpoint: Option<SocketAddr>,
+        t: TransportMode,
+    ) -> Result<(), String> {
+        if self.carriers.is_none() {
+            return Ok(());
+        }
+        if let Some(ep) = endpoint {
+            if let Some(indices) = self.endpoint_index.get(&ep) {
+                let others = indices
+                    .iter()
+                    .filter(|&&i| self.peers[i].pubkey != *pk)
+                    .map(|&i| (ep, self.peer_transport_at(i)));
+                crate::config::check_carrier_endpoints(others.chain([(ep, t)]))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Move peer `pubkey` onto transport `t` (`yipctl peer set-transport`).
     /// Its old carrier is torn down and its session rehandshaken over the new
     /// one. An unknown peer, or a transport this node can't run for it, is an
@@ -107,6 +129,7 @@ impl PeerManager {
         if self.peer_transport_at(idx) == t {
             return Ok(format!("peer already uses {}", t.as_str()));
         }
+        self.check_endpoint_change(pubkey, self.peers[idx].endpoint, t)?;
         let now_ms = self.last_tick_ms;
         self.apply_peer_transport(idx, t, now_ms)?;
         Ok(format!("peer moved to {}; rehandshaking", t.as_str()))

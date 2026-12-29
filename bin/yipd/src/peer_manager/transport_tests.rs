@@ -834,3 +834,26 @@ fn mixed_quic_routes_a_translated_client_and_its_cookie_on_quic() {
     nodes[1].pm.remove_peer(&client).unwrap();
     assert!(!nodes[1].pm.carriers.as_ref().unwrap().is_up(&client));
 }
+
+#[test]
+fn live_add_and_transport_switch_require_distinct_carrier_endpoints() {
+    let mut pm = test_peer_manager();
+    pm.enable_test_carriers();
+    let other = peer_cfg(2, "10.0.0.1:1000");
+    let key = pm.peers[0].pubkey;
+    let err = pm
+        .add_peer_with_transport(other.clone(), Some(TransportMode::Quic))
+        .unwrap_err();
+    assert!(err.contains("duplicate peer endpoint"));
+    assert_eq!(pm.peers.len(), 1);
+    pm.add_peer_with_transport(other.clone(), None).unwrap();
+    let err = pm.set_peer_transport(&key, TransportMode::Tls).unwrap_err();
+    assert!(err.contains("duplicate peer endpoint"));
+    assert!(!pm.carriers_engaged());
+    pm.remove_peer(&other.public_key).unwrap();
+    pm.set_peer_transport(&key, TransportMode::Quic).unwrap();
+    let err = pm.add_peer_with_transport(other, None).unwrap_err();
+    assert!(err.contains("duplicate peer endpoint"));
+    assert_eq!(pm.peers.len(), 1);
+    assert_eq!(pm.peer_transport_at(0), TransportMode::Quic);
+}

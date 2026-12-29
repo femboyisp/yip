@@ -7535,7 +7535,9 @@ fn reload_moves_a_peer_and_its_carrier_then_restores_the_node_default() {
     let report = h.reload(&peer(old, quic)).unwrap();
     assert_eq!(report.updated_peers, 1, "{report:?}");
     assert_eq!(h.pm.peer_transport_at(0), TransportMode::Quic);
+    let attempts = h.pm.handshake_start_attempts;
     assert_eq!(h.reload(&peer(old, quic)).unwrap().updated_peers, 0);
+    assert_eq!(h.pm.handshake_start_attempts, attempts, "unchanged route");
 
     let report = h.reload(&peer(new, quic)).unwrap();
     assert_eq!(report.updated_peers, 1, "{report:?}");
@@ -7549,6 +7551,37 @@ fn reload_moves_a_peer_and_its_carrier_then_restores_the_node_default() {
     assert_eq!(h.pm.peer_transport_at(0), TransportMode::RawUdp);
     assert_eq!(h.pm.carriers.as_ref().unwrap().kind_to(new), None);
     assert!(!h.pm.peers[0].path.is_direct_only());
+}
+
+#[test]
+fn reload_keeps_a_live_peer_when_a_configured_endpoint_would_overlap_its_carrier() {
+    use crate::config::TransportMode;
+    let mut h = ReloadHarness::new("carrier-overlap", "");
+    h.pm.enable_test_carriers();
+    let other = peer_cfg(99, "127.0.0.1:51821");
+    let ep = other.endpoint.unwrap();
+    let pk = crate::config::hex_encode(&other.public_key);
+    h.pm.add_peer_with_transport(other, Some(TransportMode::Quic))
+        .unwrap();
+    h.base = h.base.replace("127.0.0.1:51820", "127.0.0.1:51821");
+    let err = h.reload("").unwrap_err();
+    assert!(
+        err.contains("duplicate peer endpoint 127.0.0.1:51821"),
+        "{err}"
+    );
+    assert_eq!(h.pm.peers[0].endpoint.unwrap().port(), 51820);
+    assert_eq!(
+        h.pm.carriers.as_ref().unwrap().kind_to(ep),
+        Some(TransportMode::Quic)
+    );
+
+    // Moving the same live peer into the file is fine. Its old address
+    // is free for its new transport.
+    h.base = h.base.replace(&"03".repeat(32), &pk);
+    h.reload("").unwrap();
+    assert_eq!(h.pm.peers.len(), 1);
+    assert_eq!(h.pm.peer_transport_at(0), TransportMode::RawUdp);
+    assert!(!h.pm.carriers_engaged());
 }
 
 const RELOAD_OBF: &str =
