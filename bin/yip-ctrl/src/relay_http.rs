@@ -199,6 +199,9 @@ pub fn validate_manifest_encoding(m: &RelayManifest) -> Result<(), String> {
         if u.chain_hex.iter().any(|l| l.len() > u32::MAX as usize) {
             return Err("root chain link too long".into());
         }
+        if u.obf_psks_hex.len() > u16::MAX as usize || u.obf_psks_hex.iter().any(|k| !id_ok(k)) {
+            return Err("obf_psks_hex entry too wide".into());
+        }
     }
     if !m.removals.iter().all(|r| id_ok(r)) {
         return Err("removed network id longer than 65535 bytes".into());
@@ -1138,6 +1141,7 @@ mod tests {
             upserts: vec![RootsEntry {
                 network_id: "ab".repeat(16),
                 chain_hex: vec!["00".into(), "11".into()],
+                obf_psks_hex: Vec::new(),
             }],
             removals: vec!["cd".repeat(16)],
         }

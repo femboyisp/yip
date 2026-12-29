@@ -739,6 +739,16 @@ impl RendezvousServer {
             .flatten()
     }
 
+    /// The network ID of the live registration at `addr`, if one is known
+    /// (for choosing that member's per-network obfuscation key, #628).
+    pub fn network_for_addr(&self, addr: SocketAddr, now_ms: u64) -> Option<[u8; 16]> {
+        let key = self.addr_index.get(&addr)?;
+        let reg = self.regs.get(key)?;
+        (reg.addr == addr && reg.expiry_ms > now_ms)
+            .then_some(key.0)
+            .flatten()
+    }
+
     /// Evict expired registrations. Call on a timer from the socket loop.
     pub fn sweep(&mut self, now_ms: u64) {
         let counts = &mut self.counts;

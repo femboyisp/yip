@@ -109,6 +109,10 @@ pub struct RootsDiff {
     pub upsert: Vec<([u8; 16], Vec<[u8; 32]>)>,
     /// Networks whose file was deleted.
     pub remove: Vec<[u8; 16]>,
+    /// Per-network obfuscation keys (`<network_id>.obf-psk`) to add or update (#628).
+    pub obf_upsert: Vec<([u8; 16], Vec<[u8; 16]>)>,
+    /// Per-network obfuscation keys whose `.obf-psk` file was deleted (#628).
+    pub obf_remove: Vec<[u8; 16]>,
     /// Every file that currently fails to parse; those networks keep their
     /// applied keys.
     pub errors: Vec<String>,
@@ -130,6 +134,8 @@ struct Stamp {
     len: u64,
     modified: Option<SystemTime>,
     inode: u64,
+    #[cfg(unix)]
+    mode: u32,
 }
 
 impl Stamp {
@@ -138,10 +144,14 @@ impl Stamp {
         let inode = std::os::unix::fs::MetadataExt::ino(meta);
         #[cfg(not(unix))]
         let inode = 0;
+        #[cfg(unix)]
+        let mode = std::os::unix::fs::MetadataExt::mode(meta);
         Self {
             len: meta.len(),
             modified: meta.modified().ok(),
             inode,
+            #[cfg(unix)]
+            mode,
         }
     }
 }
@@ -149,6 +159,11 @@ impl Stamp {
 struct FileState {
     stamp: Stamp,
     parsed: Result<Vec<[u8; 32]>, String>,
+}
+
+struct ObfFileState {
+    stamp: Stamp,
+    parsed: Result<Vec<[u8; 16]>, String>,
 }
 
 /// Incremental scanner for one roots directory. Not tied to a server: the
@@ -164,6 +179,12 @@ pub struct RootsDir {
     pending_remove: BTreeSet<[u8; 16]>,
     /// Files that currently fail to parse.
     errors: BTreeMap<[u8; 16], String>,
+    /// Per-network `.obf-psk` files (#628).
+    obf_files: HashMap<[u8; 16], ObfFileState>,
+    applied_obf: HashMap<[u8; 16], Vec<[u8; 16]>>,
+    pending_obf_upsert: BTreeSet<[u8; 16]>,
+    pending_obf_remove: BTreeSet<[u8; 16]>,
+    obf_errors: BTreeMap<[u8; 16], String>,
     dir_stamp: Option<Stamp>,
     scans_since_full: u32,
     /// Every this many scans, every file is re-`stat`ed even if the directory
@@ -180,6 +201,11 @@ impl RootsDir {
             pending_upsert: BTreeSet::new(),
             pending_remove: BTreeSet::new(),
             errors: BTreeMap::new(),
+            obf_files: HashMap::new(),
+            applied_obf: HashMap::new(),
+            pending_obf_upsert: BTreeSet::new(),
+            pending_obf_remove: BTreeSet::new(),
+            obf_errors: BTreeMap::new(),
             dir_stamp: None,
             scans_since_full: 0,
             full_every: 6,
@@ -214,7 +240,7 @@ impl RootsDir {
             self.scans_since_full += 1;
             let stats = ScanStats {
                 dir_unchanged: true,
-                files: self.files.len(),
+                files: self.files.len() + self.obf_files.len(),
                 parsed: 0,
             };
             return Ok((self.diff(), stats));
@@ -222,39 +248,62 @@ impl RootsDir {
 
         let mut stats = ScanStats::default();
         let mut seen = HashSet::new();
+        let mut seen_obf = HashSet::new();
         for entry in std::fs::read_dir(&self.dir)? {
             let entry = entry?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else {
                 continue;
             };
-            let Some(network_id) = network_id_from_file_name(name) else {
-                continue;
-            };
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
-            if !meta.is_file() {
-                continue;
+            if let Some(network_id) = network_id_from_file_name(name) {
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                stats.files += 1;
+                seen.insert(network_id);
+                let stamp = Stamp::of(&meta);
+                if self
+                    .files
+                    .get(&network_id)
+                    .is_some_and(|f| f.stamp == stamp)
+                {
+                    continue;
+                }
+                stats.parsed += 1;
+                let parsed = std::fs::read_to_string(entry.path())
+                    .map_err(|e| format!("{name}: {e}"))
+                    .and_then(|contents| {
+                        parse(&contents, &network_id).map_err(|e| format!("{name}: {e}"))
+                    });
+                self.files.insert(network_id, FileState { stamp, parsed });
+                self.refresh_status(network_id);
+            } else if let Some(network_id) = crate::obf_keys::obf_network_id_from_file_name(name) {
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                stats.files += 1;
+                seen_obf.insert(network_id);
+                let stamp = Stamp::of(&meta);
+                if self
+                    .obf_files
+                    .get(&network_id)
+                    .is_some_and(|f| f.stamp == stamp)
+                {
+                    continue;
+                }
+                stats.parsed += 1;
+                let parsed = crate::obf_keys::read_obf_psk_file(&entry.path())
+                    .map_err(|e| format!("{name}: {e}"));
+                self.obf_files
+                    .insert(network_id, ObfFileState { stamp, parsed });
+                self.refresh_obf_status(network_id);
             }
-            stats.files += 1;
-            seen.insert(network_id);
-            let stamp = Stamp::of(&meta);
-            if self
-                .files
-                .get(&network_id)
-                .is_some_and(|f| f.stamp == stamp)
-            {
-                continue;
-            }
-            stats.parsed += 1;
-            let parsed = std::fs::read_to_string(entry.path())
-                .map_err(|e| format!("{name}: {e}"))
-                .and_then(|contents| {
-                    parse(&contents, &network_id).map_err(|e| format!("{name}: {e}"))
-                });
-            self.files.insert(network_id, FileState { stamp, parsed });
-            self.refresh_status(network_id);
         }
         let gone: Vec<[u8; 16]> = self
             .files
@@ -266,9 +315,40 @@ impl RootsDir {
             self.files.remove(&network_id);
             self.refresh_status(network_id);
         }
+        let gone_obf: Vec<[u8; 16]> = self
+            .obf_files
+            .keys()
+            .filter(|id| !seen_obf.contains(*id))
+            .copied()
+            .collect();
+        for network_id in gone_obf {
+            self.obf_files.remove(&network_id);
+            self.refresh_obf_status(network_id);
+        }
         self.dir_stamp = Some(dir_stamp);
         self.scans_since_full = 0;
         Ok((self.diff(), stats))
+    }
+
+    fn refresh_obf_status(&mut self, network_id: [u8; 16]) {
+        self.pending_obf_upsert.remove(&network_id);
+        self.pending_obf_remove.remove(&network_id);
+        self.obf_errors.remove(&network_id);
+        match self.obf_files.get(&network_id).map(|f| &f.parsed) {
+            Some(Ok(keys)) => {
+                if self.applied_obf.get(&network_id) != Some(keys) {
+                    self.pending_obf_upsert.insert(network_id);
+                }
+            }
+            Some(Err(e)) => {
+                self.obf_errors.insert(network_id, e.clone());
+            }
+            None => {
+                if self.applied_obf.contains_key(&network_id) {
+                    self.pending_obf_remove.insert(network_id);
+                }
+            }
+        }
     }
 
     /// Re-derive `network_id`'s pending state from its file and what is
@@ -295,6 +375,8 @@ impl RootsDir {
     }
 
     fn diff(&self) -> RootsDiff {
+        let mut errors: Vec<String> = self.errors.values().cloned().collect();
+        errors.extend(self.obf_errors.values().cloned());
         RootsDiff {
             upsert: self
                 .pending_upsert
@@ -305,7 +387,16 @@ impl RootsDir {
                 })
                 .collect(),
             remove: self.pending_remove.iter().copied().collect(),
-            errors: self.errors.values().cloned().collect(),
+            obf_upsert: self
+                .pending_obf_upsert
+                .iter()
+                .filter_map(|id| match self.obf_files.get(id).map(|f| &f.parsed) {
+                    Some(Ok(keys)) => Some((*id, keys.clone())),
+                    _ => None,
+                })
+                .collect(),
+            obf_remove: self.pending_obf_remove.iter().copied().collect(),
+            errors,
         }
     }
 
@@ -321,6 +412,16 @@ impl RootsDir {
         for network_id in &diff.remove {
             self.applied.remove(network_id);
             self.refresh_status(*network_id);
+        }
+        for (network_id, keys) in &diff.obf_upsert {
+            if !refused.contains(network_id) {
+                self.applied_obf.insert(*network_id, keys.clone());
+                self.refresh_obf_status(*network_id);
+            }
+        }
+        for network_id in &diff.obf_remove {
+            self.applied_obf.remove(network_id);
+            self.refresh_obf_status(*network_id);
         }
     }
 }
@@ -550,5 +651,93 @@ mod tests {
     #[test]
     fn hex16_is_lowercase() {
         assert_eq!(hex16(&[0xab; 16]), "ab".repeat(16));
+    }
+
+    #[test]
+    fn obf_psk_files_load_rotate_and_remove_alongside_roots() {
+        let dir = temp_dir("obf-psk");
+        put(&dir, &format!("{A}.roots"), "01");
+        let obf_path = dir.join(format!("{A}.obf-psk"));
+        let k1 = "11".repeat(32);
+        let k2 = "22".repeat(32);
+        std::fs::write(&obf_path, format!("{k1}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&obf_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let mut rd = RootsDir::new(&dir);
+        let (d, _) = scan_commit(&mut rd);
+        assert_eq!(
+            d.obf_upsert,
+            vec![([0xaa; 16], vec![yip_obf::derive_key(&[0x11; 32])])]
+        );
+        assert!(d.obf_remove.is_empty());
+        assert!(d.errors.is_empty());
+
+        // Rotate to primary=k2, grace=k1 via atomic rename.
+        let tmp = dir.join(format!(".{A}.obf-psk.tmp"));
+        std::fs::write(&tmp, format!("{k2}\n{k1}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        std::fs::rename(&tmp, &obf_path).unwrap();
+        let (d2, _) = scan_commit(&mut rd);
+        assert_eq!(
+            d2.obf_upsert,
+            vec![(
+                [0xaa; 16],
+                vec![
+                    yip_obf::derive_key(&[0x22; 32]),
+                    yip_obf::derive_key(&[0x11; 32])
+                ]
+            )]
+        );
+
+        // Corrupt file keeps applied keys and reports an error.
+        let tmp2 = dir.join(format!(".{A}.obf-psk.tmp2"));
+        std::fs::write(&tmp2, "not-a-valid-psk\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp2, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        std::fs::rename(&tmp2, &obf_path).unwrap();
+        let (d3, _) = scan_commit(&mut rd);
+        assert!(d3.obf_upsert.is_empty());
+        assert!(d3.obf_remove.is_empty());
+        assert_eq!(d3.errors.len(), 1);
+
+        // Deleting the file emits obf_remove.
+        std::fs::remove_file(&obf_path).unwrap();
+        let (d4, _) = scan_commit(&mut rd);
+        assert_eq!(d4.obf_remove, vec![[0xaa; 16]]);
+        assert!(d4.errors.is_empty());
+
+        // Fixing overly-broad permissions via chmod 600 (same inode/len/mtime)
+        // must change the file Stamp and reload on the next full scan.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&obf_path, format!("{k1}\n")).unwrap();
+            std::fs::set_permissions(&obf_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let (d5, _) = scan_commit(&mut rd);
+            assert!(d5.obf_upsert.is_empty());
+            assert_eq!(d5.errors.len(), 1);
+
+            std::fs::set_permissions(&obf_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            rd.full_every = 1;
+            let (d6, _) = scan_commit(&mut rd);
+            assert!(d6.errors.is_empty());
+            assert_eq!(
+                d6.obf_upsert,
+                vec![([0xaa; 16], vec![yip_obf::derive_key(&[0x11; 32])])]
+            );
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
