@@ -13,6 +13,68 @@ address changes or the FEC controllers are replaced. The tests cover a
 standing queue, a two-second pause, a path change, and a window with
 feedback from multiple shards.
 
+## Short-path recovery
+
+The [pipeline comparison on 6302366](https://github.com/femboyisp/yip/actions/runs/52515364863/job/162557848725)
+measured 18.5 Mbit/s with polling and 23.0 Mbit/s with the pipeline for a
+single TCP stream under 5% configured loss. That harness applies netem
+to each endpoint. A single drop there can take an entire UDP GSO batch
+of 32 packets, enough to trigger the sender's overflow detector. This
+measurement cannot establish throughput at 5% independent packet loss.
+
+Two deterministic tests reproduced problems with the two-second pause.
+On a 10 ms path, a single 15 ms feedback sample and 32 missing packets
+blocked all 32 retransmissions. A fresh burst while paused extended the
+pause even though the path loss estimate was frozen. The tests cannot
+tell us how often either event occurred in CI.
+
+Below 40 ms minimum RTT, the sender now requires a 5 ms increase in
+smoothed RTT or evidence of a standing queue before a burst triggers
+the pause. The existing checks for a low-loss path, 32 consecutive new
+gaps and a delay increase still apply. On any path, additional bursts
+during a pause leave its deadline unchanged. The capped and shallow
+results below predate this adjustment.
+
+### Reproducing the short-path comparison
+
+The [runner](reproduce-loss.sh) uses private Linux user, mount, PID and
+network namespaces. It needs a TUN device, `ip`, `tc` with netem seed
+support, `ethtool`, `ping`, `iperf3` and `jq`. Set `BASE` and `CANDIDATE`
+to two release executables built with `cargo build --release --locked
+-p yipd --bin yipd`. Run from the repo root.
+
+```bash
+set -e
+runner=crates/yip-bench/results/601/feedback/reproduce-loss.sh
+bash "$runner" --header > short-path.tsv
+for model in endpoint wire; do
+    for mode in off on; do
+        for seed in 60101 60102; do
+            builds=("$BASE" "$CANDIDATE")
+            if [[ $seed == 60102 ]]; then builds=("$CANDIDATE" "$BASE"); fi
+            for binary in "${builds[@]}"; do
+                bash "$runner" "$binary" "$mode" "$model" "$seed" >> short-path.tsv
+            done
+        done
+    done
+done
+```
+
+Each invocation uses a fresh tunnel with one shard, one worker in pipeline
+mode, MTU 1184, and CUBIC. Each direction gets 5 ms delay and 5% netem loss.
+One stream runs first, then four streams on the same path. Each runs for
+eight measured seconds after a one-second warmup. Set `STREAMS=1` or
+`STREAMS=4` for one trial per tunnel, and `DURATION` for measured seconds.
+The TSV records receiver Mbit/s and sender TCP retransmissions. Matching
+seeds do not guarantee identical losses because the packet streams differ.
+
+The `endpoint` model preserves the pipeline comparison's batch loss.
+The `wire` model applies netem after segmentation on a separate bridge.
+Its forward (data) and reverse fields give measured loss percentage,
+packet count and validation failures separated by colons. A dash means
+the direction passed. The runner returns a failure if either direction
+is invalid. Keep those rows for diagnosis and exclude them from comparisons.
+
 ## Capped comparison
 
 Each cell is receiver Mbit/s from main → candidate for a single 10-second

@@ -2984,10 +2984,13 @@ impl DataPlane {
 
                 // Loss alone can be a noisy link. Delay alone can be
                 // feedback jitter. Only a run of new losses accompanied
-                // by a rise in delay starts the drain interval.
+                // by a rise in delay starts the drain interval. More losses
+                // during the drain can't extend it indefinitely while the
+                // path's own loss estimate is frozen.
                 if own_high
                     && longest >= OVERFLOW_RUN
-                    && self.rtt.queue_rising()
+                    && self.overflow_until_ms == 0
+                    && self.rtt.queue_rising(PROACTIVE_MIN_RTT_MS)
                     && self.transport.bulk_raw_loss() < LOW_PATH_LOSS
                 {
                     self.overflow_until_ms = now_ms.saturating_add(OVERFLOW_COOLDOWN_MS);
@@ -5889,7 +5892,7 @@ mod tests {
             feed_report(&mut a, &mut b, 1, vec![], 100);
             a.rtt.on_send(35, 101);
             feed_report(&mut a, &mut b, 35, (2..35).collect(), 206);
-            assert!(a.rtt.queue_rising());
+            assert!(a.rtt.queue_rising(PROACTIVE_MIN_RTT_MS));
             assert_eq!(a.overflow_until_ms, 0);
         }
     }
@@ -5970,11 +5973,59 @@ mod tests {
             feed_report(&mut a, &mut b, 5, vec![], 100);
             a.rtt.on_send(9, 101);
             feed_report(&mut a, &mut b, 9, vec![], 208);
-            assert!(a.rtt.queue_rising());
+            assert!(a.rtt.queue_rising(PROACTIVE_MIN_RTT_MS));
             let missing = (13..141).step_by(4).collect();
             feed_report(&mut a, &mut b, high, missing, 210);
             assert_eq!(a.overflow_until_ms > 210, drain);
         }
+    }
+
+    // A single dropped GSO batch can look like 32 consecutive losses. A
+    // late feedback sample next to it must not turn off ARQ on a fast link.
+    #[test]
+    fn queue_pressure_keeps_short_path_repair_through_feedback_jitter() {
+        for (floor, rise, pause) in [
+            (10, 5, false),
+            (39, 5, false),
+            (40, 5, true),
+            (10, 26, true), // even the standing-queue threshold is crossed
+        ] {
+            let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+            stock_retx(&mut a, 72, 0);
+            a.rtt.on_send(1, 0);
+            feed_report(&mut a, &mut b, 1, vec![], floor);
+            a.rtt.on_send(66, floor + 1);
+            let at = 2 * floor + 1 + rise;
+            let resent = feed_report(&mut a, &mut b, 66, (2..34).collect(), at);
+            assert_eq!(resent, if pause { 0 } else { 32 }, "{floor}/{rise}");
+            assert_eq!(a.overflow_until_ms, if pause { at + 2_000 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn queue_pressure_sustained_short_path_delay_pauses_once_per_drain() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        stock_retx(&mut a, 100, 0);
+        a.rtt.on_send(1, 0);
+        feed_report(&mut a, &mut b, 1, vec![], 10);
+        for c in 2..=4 {
+            a.rtt.on_send(c, c * 20);
+            feed_report(&mut a, &mut b, c, vec![], c * 20 + 20);
+        }
+        assert_eq!(a.rtt.srtt_ms(), Some(14));
+        a.rtt.on_send(40, 101);
+        assert_eq!(feed_report(&mut a, &mut b, 40, (5..37).collect(), 121), 0);
+        assert_eq!(a.rtt.srtt_ms(), Some(15));
+        assert!(!a.rtt.queue_standing());
+        assert_eq!(a.overflow_until_ms, 2_121);
+
+        // New consecutive gaps during the pause cannot keep extending it.
+        a.rtt.on_send(80, 122);
+        assert_eq!(feed_report(&mut a, &mut b, 80, (41..73).collect(), 142), 0);
+        assert_eq!(a.overflow_until_ms, 2_121);
+        a.retx.put(81, vec![0xA5; 1000], FlowClass::Bulk, 82, 2_100);
+        assert_eq!(feed_report(&mut a, &mut b, 82, vec![81], 2_121), 1);
+        assert_eq!(a.overflow_until_ms, 0);
     }
 
     #[test]
