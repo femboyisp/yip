@@ -1,0 +1,5 @@
+variant	requested_cc	status	exit_code	sliding	tool	family	outer	sender_cc	scenario	wire_mbit	flows	duration_s	delay_ms	seed	rx_mbps	rx_bytes	rx_seconds	tx_bytes	tcp_retransmits	mean_rtt_ms	max_rtt_ms	ba_rlc_sent	ba_rlnc_sent	ba_rlc_recovered	ba_rlnc_recovered	ab_rlc_sent	ab_rlnc_sent	ab_rlc_recovered	ab_rlnc_recovered	ba_loss_pct	ba_packets	ba_tbf_drops	ba_outside_drops	ba_invalid	ab_loss_pct	ab_packets	ab_tbf_drops	ab_outside_drops	ab_invalid
+rs	cubic	ok	0	off	yip	4	4	cubic	10	100	4	4	5	57011	71.628	36306944	4.055030	39976960	1039	100.315	201.840	0	0	0	0	0	0	0	0	10.133	43806	3584	0	-	10.060	16382	0	0	-
+hybrid	cubic	ok	0	active	yip	4	4	cubic	10	100	4	4	5	57011	67.262	33947648	4.037663	37224448	903	133.730	273.169	4	4	0	0	55	457	3	48	10.129	37396	3192	0	-	10.108	14464	0	0	-
+hybrid	cubic	ok	0	active	yip	6	4	cubic	10	100	4	4	5	57011	65.978	33423360	4.052685	38010880	748	87.302	107.972	2	8	0	0	35	453	1	36	10.152	40306	2677	0	-	9.957	17415	0	0	-
+rs	cubic	ok	0	off	yip	6	4	cubic	10	100	4	4	5	57011	67.870	34209792	4.032407	38141952	1226	89.166	142.494	0	0	0	0	0	0	0	0	10.162	42955	3204	0	-	9.947	17674	0	0	-

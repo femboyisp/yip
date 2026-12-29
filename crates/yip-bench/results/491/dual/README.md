@@ -161,6 +161,52 @@ The run returned a failure for that cell and retained all 14 rows.
 Hybrid trailed RS on lossy IPv4. Neither the clean rates nor the
 lossy IPv6 result supersede the five-profile TCP gate.
 
+## Startup, queue and tail changes at a48627d
+
+The [14 UDP trials](a48627d.tsv) used a frozen copy of the runner,
+one shard, two flows, hybrid at both ends, matching inner and outer IP
+families and no wire cap. [Interface counts and sequence gaps](a48627d-diagnostics.txt)
+come from `YIP_UDP_GAPS=1`. All wire checks passed. There were no duplicate
+or corrupt application payloads. An earlier run overlapped builds and
+edits to the runner, including a duplicate sender on the IPv6 burst
+trial. This entire table uses a fresh run after that interference.
+
+Rates are in Mbit/s. At 200 Mbit/s each trial ran for three seconds.
+The 10% random rows give medians across seeds 57011–57013 and total
+misses across the three trials. The other rows use one trial with
+seed 57011. The 2,000 Mbit/s trials ran for four seconds each.
+
+| Target | IP | Loss | Offered | Delivered | Forward wire | Missing / sent | Sender TUN drops |
+|---|---|---|---:|---:|---:|---:|---:|
+| 200 | 4 | 10% random | 199.91 | 199.52 | 274.95 | 11 / 187,500 | 0 |
+| 200 | 6 | 10% random | 199.96 | 199.62 | 286.06 | 1 / 187,500 | 0 |
+| 200 | 4 | 15% random | 199.96 | 199.44 | 289.76 | 19 / 62,500 | 0 |
+| 200 | 6 | 15% random | 199.77 | 199.35 | 298.81 | 0 / 62,500 | 0 |
+| 200 | 4 | 10% burst | 199.96 | 199.53 | 302.34 | 1 / 62,500 | 0 |
+| 200 | 6 | 10% burst | 199.75 | 198.71 | 307.47 | 29 / 62,500 | 0 |
+| 2,000 | 4 | clean | 1,950.14 | 1,701.85 | 1,924.04 | 91,466 / 833,332 | 81,952 |
+| 2,000 | 6 | clean | 1,972.95 | 1,903.88 | 2,200.96 | 14,938 / 833,332 | 8,299 |
+| 2,000 | 4 | 10% random | 1,981.30 | 1,674.17 | 2,103.48 | 121,700 / 833,332 | 47,148 |
+| 2,000 | 6 | 10% random | 1,995.02 | 1,811.65 | 2,392.90 | 71,282 / 833,332 | 2,394 |
+
+All 12 misses at 200 Mbit/s with 10% random loss occurred in the
+first 1% of the corresponding flow. At 2 Gbit/s, all interface drops
+were on the sender's `yip0` transmit side. On the clean links the
+receiver also reported 9,706 and 6,874 UDP receive buffer errors.
+These counters include tunnel traffic and cannot be subtracted from
+application losses one for one. On the two lossy high-rate runs, mean
+concurrent ping RTT rose to 75.2 and 38.9 ms. Deadline and congestion
+limits still apply. Neither family achieved lossless line rate.
+
+The [TCP counter check](cubic100.tsv) used the intermediate startup
+build before the tail and path reset changes. It exercised CUBIC,
+four streams, four seconds per trial, one shard, IPv4 underlay, 100
+Mbit/s per direction and 10% random loss, seed 57011. Concurrent builds
+limit the comparison. Hybrid sent sliding repairs in both directions,
+mostly on the return path. RS recorded none. Hybrid delivered 67.26
+versus 71.63 Mbit/s on IPv4 and 65.98 versus 67.87 on IPv6. Each cell
+has one observation. These checks do not establish a stable ranking.
+
 ## Measured binaries
 
 | Trial name | SHA-256 of local release executable |
@@ -169,6 +215,8 @@ lossy IPv6 result supersede the five-profile TCP gate.
 | clean-fast | `a9e19512d5c7bba95624695c1962d525240ae62565c867b258729b1b23ba2dbd` |
 | final-fast (experimental) | `779023779bd4ad0a465c79acc8af8b3aa172728bae792c71a11d177e60f13309` |
 | adaptive | `45ee6dfbb602edbde66806811c5c92a3ec3941115f7d6a221052be73b8572a04` |
+| startup (intermediate TCP check) | `6c63f032fcc0e75821fe4e693c4f49cee30c2be29881669ed03e680542e0634b` |
+| latest (a48627d) | `ef6f4654ef737b5474e0f117ae8d04723e5911e0f486cca519c262123ffe52ad` |
 
 The adaptive measurements precede a cleanup of equivalent class-loss
 conditions and further regression tests. The intermediate buffer
