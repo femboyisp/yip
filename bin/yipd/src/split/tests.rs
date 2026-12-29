@@ -434,17 +434,28 @@ fn domains_without_the_dns_stub_and_apps_off_linux_are_refused() {
     let cur = SplitTunnelState::default();
     let mut next = cur.clone();
     next.domains = vec!["example.com".into()];
+    assert!(format!("{rt:?}").contains("dns_stub: false"));
     let e = rt.apply(&cur, &next).unwrap_err();
     assert!(e.contains("DNS stub"), "{e}");
     let mut next = cur.clone();
     next.enabled = true;
     next.apps = vec!["a.service".into()];
-    rt.app_ops = Some(Box::new(FakeOps::default()));
+    let ops = FakeOps::default();
+    rt.app_ops = Some(Box::new(ops.clone()));
     let r = rt.apply(&cur, &next);
     if cfg!(target_os = "linux") {
         // The fake has no a.service cgroup yet: in, and waiting.
         r.unwrap();
         assert_eq!(rt.waiting_apps(), vec!["a.service".to_string()]);
+        {
+            let mut k = ops.0.lock().unwrap();
+            k.units
+                .insert("a.service".into(), "system.slice/a.service".into());
+            k.cgroups.insert("system.slice/a.service".into(), 100);
+        }
+        rt.refresh_apps(false).unwrap();
+        assert!(rt.waiting_apps().is_empty());
+        assert_eq!(ops.0.lock().unwrap().nft_marks, Some(vec![100]));
     } else {
         assert!(r.unwrap_err().contains("need Linux"));
     }

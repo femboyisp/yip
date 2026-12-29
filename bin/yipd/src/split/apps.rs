@@ -36,7 +36,7 @@
 
 use std::collections::BTreeSet;
 use std::net::IpAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use yip_proto::control::SplitMode;
 
@@ -142,16 +142,19 @@ pub fn parse_apps(list: &[String]) -> Result<Vec<AppId>, String> {
     Ok(out)
 }
 
-/// `Err` with the reason on a platform yipd has no app policy for.
-pub fn platform_supported() -> Result<(), String> {
-    if cfg!(target_os = "linux") {
+fn unsupported_platform(os: &str) -> String {
+    format!(
+        "split-tunnel app rules need Linux (cgroup v2 and nftables); they are not \
+         supported on {os}"
+    )
+}
+
+/// Check app support even for a disabled policy, before accepting its settings.
+pub(super) fn check_app_platform(apps: &[AppId], os: &str) -> Result<(), String> {
+    if apps.is_empty() || os == "linux" {
         Ok(())
     } else {
-        Err(format!(
-            "split-tunnel app rules need Linux (cgroup v2 and nftables); they are not \
-             supported on {}",
-            std::env::consts::OS
-        ))
+        Err(unsupported_platform(os))
     }
 }
 
@@ -612,6 +615,16 @@ impl std::fmt::Debug for AppSync {
     }
 }
 
+/// Reset a poll deadline only when it fires. A delayed worker catches up
+/// once, without replaying every missed poll.
+fn poll_due(last: &mut Instant, now: Instant, interval: Duration) -> bool {
+    if now.duration_since(*last) < interval {
+        return false;
+    }
+    *last = now;
+    true
+}
+
 impl AppSync {
     pub fn spawn(mut ops: Box<dyn AppOps>, device: String) -> Result<Self, String> {
         let (tx, rx) = std::sync::mpsc::channel::<Msg>();
@@ -619,8 +632,8 @@ impl AppSync {
             .name("yipd-split-apps".into())
             .spawn(move || {
                 let mut k = AppKernel::new(device);
-                let mut last_underlay = std::time::Instant::now();
-                let mut poll = std::time::Instant::now();
+                let mut poll = Instant::now();
+                let mut last_underlay = poll;
                 loop {
                     match rx.recv_timeout(CGROUP_POLL.saturating_sub(poll.elapsed())) {
                         Ok(Msg::Apply(p, reply)) => {
@@ -632,12 +645,9 @@ impl AppSync {
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                     }
-                    if poll.elapsed() >= CGROUP_POLL {
-                        poll = std::time::Instant::now();
-                        let underlay = last_underlay.elapsed() >= UNDERLAY_REFRESH;
-                        if underlay {
-                            last_underlay = std::time::Instant::now();
-                        }
+                    let now = Instant::now();
+                    if poll_due(&mut poll, now, CGROUP_POLL) {
+                        let underlay = poll_due(&mut last_underlay, now, UNDERLAY_REFRESH);
                         if let Err(e) = k.refresh(ops.as_mut(), underlay) {
                             eprintln!("yipd: split-tunnel app policy refresh: {e}");
                         }
@@ -781,8 +791,8 @@ fn run(cmd: &str, args: &[&str], stdin: Option<&str>) -> Result<String, String> 
 /// `ip route add` does not take are dropped. `None` for a route that uses
 /// `device` or that is not a unicast route.
 pub fn underlay_route_args(line: &str, device: &str) -> Option<String> {
-    let toks: Vec<&str> = line.split_whitespace().filter(|t| *t != "\\").collect();
-    let first = *toks.first()?;
+    let mut toks = line.split_whitespace().filter(|t| *t != "\\").peekable();
+    let first = *toks.peek()?;
     if matches!(
         first,
         "unreachable"
@@ -798,25 +808,22 @@ pub fn underlay_route_args(line: &str, device: &str) -> Option<String> {
         return None;
     }
     let mut out = Vec::new();
-    let mut i = 0;
     let mut has_dev = false;
-    while i < toks.len() {
-        let t = toks[i];
+    while let Some(t) = toks.next() {
         match t {
             "linkdown" | "dead" | "offload" | "trap" | "offload_failed" | "rt_offload"
             | "rt_trap" | "rt_offload_failed" | "pervasive" | "notify" | "cache" => {}
             "expires" => {
-                i += 1;
+                toks.next()?;
             }
             "dev" => {
-                let d = *toks.get(i + 1)?;
+                let d = toks.next()?;
                 if d == device {
                     return None;
                 }
                 has_dev = true;
                 out.push(t);
                 out.push(d);
-                i += 1;
             }
             // A multipath route: copied only as its first hop's line would
             // be ambiguous; skip it (the default stays unreachable rather
@@ -824,7 +831,6 @@ pub fn underlay_route_args(line: &str, device: &str) -> Option<String> {
             "nexthop" => return None,
             _ => out.push(t),
         }
-        i += 1;
     }
     has_dev.then(|| out.join(" "))
 }
@@ -1072,14 +1078,13 @@ fn occupied_rule(rules: &str) -> Option<String> {
 
 /// The real ops for this platform, or why there are none.
 pub fn system_app_ops() -> Result<Box<dyn AppOps>, String> {
-    platform_supported()?;
     #[cfg(target_os = "linux")]
     {
         Ok(Box::new(SysAppOps::default()))
     }
     #[cfg(not(target_os = "linux"))]
     {
-        Err("unreachable".into())
+        Err(unsupported_platform(std::env::consts::OS))
     }
 }
 
@@ -1330,12 +1335,14 @@ mod tests {
 
     #[test]
     fn the_platform_check_names_the_os() {
-        let r = platform_supported();
-        if cfg!(target_os = "linux") {
-            assert!(r.is_ok());
-        } else {
-            assert!(r.unwrap_err().contains("need Linux"));
-        }
+        let apps = [parse_app("a.service").unwrap()];
+        check_app_platform(&apps, "linux").unwrap();
+        check_app_platform(&[], "freebsd").unwrap();
+        let err = check_app_platform(&apps, "freebsd").unwrap_err();
+        assert!(
+            err.contains("need Linux") && err.contains("freebsd"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -1386,6 +1393,9 @@ mod tests {
             assert!(err.contains("interface name"));
         }
         assert!(ops.0.lock().unwrap().log.is_empty());
+        AppKernel::new("abcdefghijklmno")
+            .apply(&mut ops, Some(&policy(SplitMode::Include, &[])))
+            .unwrap();
     }
 
     #[test]
@@ -1417,6 +1427,8 @@ mod tests {
         );
         assert_eq!(f("0.0.0.0/1 dev yip0 scope link"), None);
         assert_eq!(f("unreachable 10.0.0.0/8"), None);
+        assert_eq!(f("default dev"), None);
+        assert_eq!(f("default dev eth0 expires"), None);
         assert_eq!(
             f("2001:db8::/64 dev eth0 proto ra metric 100 expires 86000sec pref medium"),
             Some("2001:db8::/64 dev eth0 proto ra metric 100 pref medium".into())
@@ -1646,9 +1658,61 @@ mod tests {
     }
 
     #[test]
+    fn a_mode_switch_flushes_both_tables_before_switching_the_marks() {
+        let mut ops = kernel();
+        let mut k = AppKernel::new("yip0");
+        let mut p = policy(SplitMode::Exclude, &["a.service"]);
+        k.apply(&mut ops, Some(&p)).unwrap();
+        ops.0.lock().unwrap().log.clear();
+        p.mode = SplitMode::Include;
+        k.apply(&mut ops, Some(&p)).unwrap();
+        assert_eq!(
+            ops.0.lock().unwrap().log,
+            ["preflight", "flush", "flush", "nft", "table4", "table6"]
+        );
+    }
+
+    #[test]
+    fn learning_a_host_preserves_marks_and_skips_the_underlay() {
+        let mut ops = kernel();
+        let mut k = AppKernel::new("yip0");
+        let mut p = policy(SplitMode::Exclude, &["a.service"]);
+        p.mesh.clear();
+        k.apply(&mut ops, Some(&p)).unwrap();
+        assert_eq!(ops.0.lock().unwrap().nft_marks, Some(vec![100]));
+        ops.0.lock().unwrap().log.clear();
+        p.hosts.insert("192.0.2.4".parse().unwrap());
+        k.apply(&mut ops, Some(&p)).unwrap();
+        k.refresh(&mut ops, false).unwrap();
+        let state = ops.0.lock().unwrap();
+        assert_eq!(state.log, ["nft"]);
+        assert_eq!(state.nft_marks, Some(vec![100]));
+        assert!(state.nft_text.contains("ip daddr { 192.0.2.4 }"));
+    }
+
+    #[test]
+    fn polling_waits_for_the_deadline_and_coalesces_missed_refreshes() {
+        let start = Instant::now();
+        let mut last = start;
+        let due = start + UNDERLAY_REFRESH;
+        assert!(!poll_due(
+            &mut last,
+            due - Duration::from_nanos(1),
+            UNDERLAY_REFRESH
+        ));
+        assert_eq!(last, start);
+        assert!(poll_due(&mut last, due, UNDERLAY_REFRESH));
+        let late = due + 3 * UNDERLAY_REFRESH;
+        assert!(poll_due(&mut last, late, UNDERLAY_REFRESH));
+        assert!(!poll_due(&mut last, late, UNDERLAY_REFRESH));
+        assert_eq!(last, late);
+    }
+
+    #[test]
     fn an_inline_handle_takes_the_policy_out_on_drop() {
         let ops = kernel();
         let sync = AppSync::inline(Box::new(ops.clone()), "yip0");
+        assert_eq!(format!("{sync:?}"), "AppSync");
         sync.apply(Some(policy(SplitMode::Exclude, &["a.service"])))
             .unwrap();
         assert!(ops.0.lock().unwrap().nft_marks.is_some());
@@ -1745,6 +1809,9 @@ mod linux_tests {
         second.release();
         std::fs::remove_file(dir.0.join("cgroup.controllers")).unwrap();
         assert!(second.preflight().unwrap_err().contains("cgroup v2"));
+        let path = dir.0.clone();
+        drop(dir);
+        assert!(!path.exists());
     }
 
     #[test]

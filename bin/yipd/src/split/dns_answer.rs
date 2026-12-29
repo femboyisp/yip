@@ -64,7 +64,7 @@ pub struct Answer {
     pub qname: String,
     /// The DNS RCODE (0 is NOERROR).
     pub rcode: u8,
-    /// `A`/`AAAA` addresses owned by the end of the CNAME chain.
+    /// Distinct canonical `A`/`AAAA` addresses owned by the end of the CNAME chain.
     pub addrs: Vec<IpAddr>,
     /// The smallest TTL of the records the chain used (seconds); `None`
     /// when there is no address.
@@ -237,6 +237,8 @@ pub fn parse(reply: &[u8]) -> Result<Answer, AnswerError> {
             _ => continue,
         };
         ttl = min(ttl, r.ttl);
+        // A and IPv4-mapped AAAA records can describe the same host route.
+        let ip = ip.to_canonical();
         if !addrs.contains(&ip) {
             addrs.push(ip);
         }
@@ -254,9 +256,7 @@ pub fn parse(reply: &[u8]) -> Result<Answer, AnswerError> {
 pub fn clamp_ttls(reply: &mut [u8], max: u32) -> Result<(), AnswerError> {
     let (_, _, rrs) = answers(reply)?;
     for r in rrs {
-        if r.ttl > max {
-            reply[r.ttl_at..r.ttl_at + 4].copy_from_slice(&max.to_be_bytes());
-        }
+        reply[r.ttl_at..r.ttl_at + 4].copy_from_slice(&r.ttl.min(max).to_be_bytes());
     }
     Ok(())
 }
@@ -348,6 +348,24 @@ mod tests {
             ]
         );
         assert_eq!(ans.ttl, Some(60));
+    }
+
+    #[test]
+    fn mapped_and_native_ipv4_share_a_route_and_use_the_shorter_ttl() {
+        let r = build_reply(
+            "x.test",
+            &[
+                (
+                    "x.test",
+                    300,
+                    Rdata::Aaaa("::ffff:192.0.2.1".parse().unwrap()),
+                ),
+                ("x.test", 30, a("192.0.2.1")),
+            ],
+        );
+        let ans = parse(&r).unwrap();
+        assert_eq!(ans.addrs, vec!["192.0.2.1".parse::<IpAddr>().unwrap()]);
+        assert_eq!(ans.ttl, Some(30));
     }
 
     #[test]

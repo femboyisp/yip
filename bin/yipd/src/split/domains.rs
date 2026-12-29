@@ -121,10 +121,8 @@ impl DomainRules {
     /// under it, on a label boundary.
     pub fn matches(&self, name: &str) -> bool {
         self.0.iter().any(|d| {
-            name == d
-                || (name.len() > d.len()
-                    && name.ends_with(d.as_str())
-                    && name.as_bytes()[name.len() - d.len() - 1] == b'.')
+            name.strip_suffix(d.as_str())
+                .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
         })
     }
 }
@@ -383,8 +381,8 @@ impl DomainSplit {
             }
         }
         t.sweep(now, set);
-        let addrs: Vec<IpAddr> = ans.addrs.iter().map(|i| i.to_canonical()).collect();
-        let new: Vec<IpAddr> = addrs
+        let new: Vec<IpAddr> = ans
+            .addrs
             .iter()
             .copied()
             .filter(|ip| !t.entries.contains_key(ip))
@@ -413,7 +411,7 @@ impl DomainSplit {
                 return Verdict::ServFail(format!("{q}: route not installed: {e}"));
             }
         }
-        for ip in addrs {
+        for ip in ans.addrs {
             let e = t.entries.entry(ip).or_insert(Entry { expires });
             e.expires = e.expires.max(expires);
         }
@@ -565,6 +563,8 @@ mod tests {
 
         let mut r = up.resolve("www.example.com");
         assert_eq!(s.on_answer(&mut r, t0), Verdict::Release);
+        assert!(!s.learned().is_empty());
+        assert_eq!(format!("{s:?}"), "DomainSplit { learned: 2 }");
         assert!(s.learned().contains(ip("198.51.100.4")));
         assert!(s.learned().contains(ip("2001:db8::4")));
         assert_eq!(routes.0.lock().unwrap().0.len(), 2);
@@ -684,6 +684,10 @@ mod tests {
             Verdict::Release
         );
         assert_eq!(s.learned().len(), 3);
+        let v = s.on_answer(&mut reply("d.example.com", &["192.0.2.9"]), t0);
+        assert!(matches!(v, Verdict::ServFail(w) if w.contains("full")));
+        assert_eq!(s.learned().len(), 3);
+        assert!(!routes.0.lock().unwrap().0.contains(&ip("192.0.2.9")));
         // After expiry, there is room again.
         let later = t0 + Duration::from_secs(60) + limits.grace;
         assert_eq!(
@@ -713,7 +717,14 @@ mod tests {
             let v = s.on_answer(&mut r, t0);
             assert!(matches!(v, Verdict::ServFail(_)), "{bad}: {v:?}");
         }
-        for bad in ["fd00::5", "fe80::1", "::1", "::ffff:127.0.0.1"] {
+        for bad in [
+            "fd00::5",
+            "fe80::1",
+            "::1",
+            "::",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+        ] {
             let mut r = build_reply(
                 "x.example.com",
                 &[("x.example.com", 60, Rdata::Aaaa(bad.parse().unwrap()))],

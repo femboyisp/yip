@@ -8057,6 +8057,33 @@ mod tests {
     }
 
     #[test]
+    fn split_domain_matcher_is_shared_only_while_the_same_rules_are_active() {
+        use std::sync::Arc;
+
+        let active = SplitTunnelState {
+            enabled: true,
+            domains: vec!["one.test".into()],
+            ..Default::default()
+        };
+        // A CIDR edit leaves shards subscribed to the same live DNS answers.
+        let edited = active
+            .with_changes(None, None, Some(vec!["192.0.2.0/24".into()]), None, None)
+            .unwrap();
+        assert!(Arc::ptr_eq(&active.learned, &edited.learned));
+
+        // Neither a rule replacement nor a toggle may reuse a matcher that
+        // an in-flight DNS reply can still update.
+        let replaced = active
+            .with_changes(None, None, None, Some(vec!["two.test".into()]), None)
+            .unwrap();
+        assert!(!Arc::ptr_eq(&active.learned, &replaced.learned));
+        let disabled = active
+            .with_changes(Some(false), None, None, None, None)
+            .unwrap();
+        assert!(!Arc::ptr_eq(&active.learned, &disabled.learned));
+    }
+
+    #[test]
     fn control_protocol_split_tunnel() {
         let mut pm = crate::peer_manager::testutil::test_peer_manager();
         let start = Instant::now();

@@ -10514,7 +10514,10 @@ fn ipv4_to(dst: [u8; 4]) -> Vec<u8> {
 fn split_domain_rule_learns_from_answers_and_expires() {
     use crate::split::dns_answer::{build_reply, Rdata};
     use crate::split::domains::Verdict;
-    let (mut pm, _tag, _ep) = pm_with_established_peer([1u8; 32], [2u8; 32], 100);
+    let (mut pm, _tag, peer) = pm_with_established_peer([1u8; 32], [2u8; 32], 100);
+    let rdv: SocketAddr = "[2001:db8::42]:443".parse().unwrap();
+    pm.set_rdv_server_addrs(vec![rdv]);
+    pm.set_local_ipv4(Some(("10.42.0.1".parse().unwrap(), 24)));
     // Without the stub in the path, refused and nothing changes.
     let e = pm
         .set_split_tunnel_config(
@@ -10540,6 +10543,22 @@ fn split_domain_rule_learns_from_answers_and_expires() {
     .unwrap();
     let hook = pm.split_runtime.dns_hook().expect("domain rules set");
     let t0 = std::time::Instant::now();
+    // A matching name must never redirect mesh or tunnel infrastructure.
+    for ip in [
+        peer.ip(),
+        rdv.ip(),
+        "10.42.0.2".parse().unwrap(),
+        "fd12::1".parse().unwrap(),
+    ] {
+        let record = match ip {
+            IpAddr::V4(v4) => Rdata::A(v4),
+            IpAddr::V6(v6) => Rdata::Aaaa(v6),
+        };
+        let mut reply = build_reply("example.com", &[("example.com", 60, record)]);
+        let verdict = hook.on_answer(&mut reply, t0);
+        assert!(matches!(verdict, Verdict::ServFail(_)), "{ip}: {verdict:?}");
+        assert!(!pm.split_tunnel.is_listed(ip));
+    }
     let mut reply = build_reply(
         "www.example.com",
         &[
