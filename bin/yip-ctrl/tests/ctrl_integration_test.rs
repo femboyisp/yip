@@ -38,23 +38,41 @@ fn controller_requires_the_complete_revocation_configuration() {
     let help = cli().arg("--help").output().unwrap();
     assert!(help.status.success());
     assert!(String::from_utf8_lossy(&help.stderr).contains("--revocation-mesh"));
-    for args in [
-        vec!["--revocation-key", "key"],
-        vec!["--revocations", "state"],
-        vec![
-            "--revocations",
-            "state",
-            "--revocation-key",
-            "key",
-            "--revocation-ca",
-            "ca",
-            "--revocation-mesh",
-        ],
-    ] {
-        let output = cli().arg("serve").args(args).output().unwrap();
+    // An intentionally incomplete admin flag stops a valid revocation
+    // configuration before the controller can open the database or listen.
+    let run = |args: &[&str], diagnostic: &str| {
+        let output = cli()
+            .args(["serve", "--admin-token-file"])
+            .args(args)
+            .output()
+            .unwrap();
         assert_eq!(output.status.code(), Some(2));
-        assert!(String::from_utf8_lossy(&output.stderr).contains("--revocations"));
-    }
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(diagnostic),
+            "{output:?}"
+        );
+    };
+    let incomplete =
+        "provide --revocations, --revocation-mesh, --revocation-ca and --revocation-key together";
+    let proceed = "--admin-token-file needs a path";
+    run(&[], proceed);
+    run(&["--revocation-key", "key"], incomplete);
+    run(&["--revocations", "dir"], incomplete);
+    let complete = [
+        "--revocations",
+        "state",
+        "--revocation-key",
+        "key",
+        "--revocation-ca",
+        "ca",
+        "--revocation-mesh",
+        "mesh",
+    ];
+    run(&complete, proceed);
+    run(&complete[..7], incomplete);
+    let mut empty = complete;
+    empty[3] = "";
+    run(&empty, incomplete);
 }
 
 fn hex_encode(bytes: &[u8]) -> String {

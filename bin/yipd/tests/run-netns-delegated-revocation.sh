@@ -126,8 +126,21 @@ for peer in b c; do
     pids+=("$!")
 done
 sleep .6
-started=$(date +%s.%N)
-api "nodes/$victim/revoke" -X POST -d '' -o /dev/null
+# Start the clock immediately before issuing the admin request. A separate
+# date, cat and curl process can take longer to start than the entire budget.
+started=$(python3 - "$tmp/token" "$mesh" "$victim" <<'PY'
+import http.client, pathlib, sys, time
+token = pathlib.Path(sys.argv[1]).read_text().strip()
+path = f"/v1/admin/meshes/{sys.argv[2]}/nodes/{sys.argv[3]}/revoke"
+connection = http.client.HTTPConnection("127.0.0.1", 8080, timeout=4)
+started = time.time()
+connection.request("POST", path, b"", {"Authorization": "Bearer " + token})
+response = connection.getresponse()
+if not 200 <= response.status < 300:
+    raise SystemExit(f"revoke failed with HTTP {response.status}")
+print(started)
+PY
+)
 sleep 3
 probe b c
 # Require a verified notice on both sides, including the disconnected peer.
