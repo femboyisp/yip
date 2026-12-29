@@ -8,6 +8,7 @@ All notable changes to this project are documented here, following
 ### Changed
 - **Faster `yipctl status` on large meshes (`bin/yipd`, #621).** The daemon counts peers directly without collecting statistics for each one.
 - **Faster sync in restricted meshes (`bin/yip-ctrl`, #622).** Full snapshots read only visible peers. A presence update checks visibility for the affected peer alone.
+- **Faster configuration loading (`bin/yipd`, #623).** Checking peer aliases for duplicates now takes one pass over the peers.
 - **Earlier feedback checks on a busy pipeline (#491).** The threaded data plane plans up to four TUN batches at a time before checking worker completions, incoming feedback and timers. When the TUN reader runs out of buffers, the pipeline wakes it as soon as it returns a group of buffers. The peer manager now checks for packets released by reorder timers only once per tick.
 
 ### Fixed
