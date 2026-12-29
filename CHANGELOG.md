@@ -5,6 +5,9 @@ All notable changes to this project are documented here, following
 
 ## [Unreleased]
 
+### Changed
+- **CI, fuzzing, dependency, and lint hardening (`.github/workflows`, `deny.toml`, `fuzz`, `Cargo.toml`).** Tightened `deny.toml` to fail closed on unknown registries/git sources and registry wildcard versions while allowing path-only workspace dependencies; pinned `cargo-deny`, `cargo-nextest`, and `cargo-mutants` versions in CI; adopted `cargo-nextest` profiles in `ci.yml`, `coverage.yml`, and `mutants.yml` with `--baseline=skip` on PR mutant shards `1..15` and `--in-place` on nightly; cached Kani Cargo builds and switched `anneal.yml` to a `changes` gate; added `fuzz_mdns_packet`, `fuzz_af_xdp_frame`, `fuzz_tun_offload`, and `fuzz_pmtu_classify` fuzz targets with explicit `-rss_limit_mb=2048`; enabled workspace `clippy::mem_forget` and `clippy::dbg_macro` denies, added `clippy.toml`, and enforced `#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]` on `yip-dns`, `yip-wire`, `yip-proto`, and `yip-obf`.
+
 ### Fixed
 - **Container Images of 0.3.0 (`packaging`, `.github/workflows`).** The release run built and tested the images but could not push them: the skopeo image it pins had been deleted from quay.io. The pin is now one that stays, pull requests read every image archive with it, and the new `publish-images.yml` pushes the archives of a finished release run. The signature of the 0.3.0 images names that workflow; `docs/01-getting-started.md` has the command to verify them, and the one for later releases.
 
