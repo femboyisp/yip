@@ -65,6 +65,13 @@ else
     get_contender_info "$tool"
 fi
 warm_tunnel "$tool" "$NS_B" "$TUN_A_IP"
+if [[ $tool == netmaker ]]; then
+    # Enrollment order can swap A and B. The shared setup discovers A
+    # for ping. Bind the sender and filter the receiver by B's actual IP.
+    TUN_B_IP=$(ip -n "$NS_B" -4 -o address show dev netmaker |
+        awk 'NR == 1 {split($4, a, "/"); print a[1]}')
+    [[ -n $TUN_B_IP && $TUN_B_IP != "$TUN_A_IP" ]] || exit 77
+fi
 if [[ $tool == openziti ]]; then
     # This contender uses an application proxy. There is no overlay
     # source address to bind on B or to filter by at the destination.

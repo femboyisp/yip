@@ -1034,10 +1034,10 @@ mod tests {
     }
 
     #[test]
-    fn async_tcp_hints_keep_handshakes_and_young_data_out_of_sliding_default() {
+    fn async_tcp_hints_keep_handshakes_and_young_segments_out_of_sliding_default() {
         // The policy selects Default before the young-flow heuristic runs.
-        // This SYN and the other flow's first data packet exercise each
-        // protection flag independently.
+        // A FIN on a second flow exercises the young flag independently.
+        // It carries no payload that would qualify it for early Bulk ARQ.
         let rule = PolicyRule {
             proto: Some(6),
             dst_port: Some(443),
@@ -1051,9 +1051,10 @@ mod tests {
         syn[22..24].copy_from_slice(&443u16.to_be_bytes());
         assert_eq!(t.classify(&syn, false, 1), FlowClass::Default);
         let handshake = t.take_packet_protection();
-        let data = tcp_with_flags(0x18, 37);
-        assert_eq!(t.classify(&data, false, 2), FlowClass::Default);
+        let fin = tcp_with_flags(0x11, 0);
+        assert_eq!(t.classify(&fin, false, 2), FlowClass::Default);
         let young = t.take_packet_protection();
+        assert!(young.young && !young.handshake);
         for (hints, inline) in [(handshake, 3), (young, 1)] {
             t.restore_packet_protection(hints, 3);
             let (owed, symbols) = t.encode_scratch_deferring(&[0; 96], FlowClass::Default);
