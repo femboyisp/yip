@@ -5,7 +5,7 @@ set -euo pipefail
 export LC_ALL=C
 [[ $# -gt 0 ]] || exit 2
 if [[ $1 == --header ]]; then
-    printf '%s\n' 'tool loss target_mbps offered_mbps goodput_mbps wire_mbps sent missing duplicates corrupt residual_pct measured_pct problems rlc_rlnc_sent rx_bytes cpu_pct ping_rx ping_ms flows seed seconds delay_ms ping_tx reverse_pct reverse_packets reverse_problems receiver_udp_rx_err receiver_udp_tx_err receiver_link_drop sender_udp_rx_err sender_udp_tx_err sender_link_drop first_one_pct_missing last_one_pct_missing family outer wire_limit_mbps forward_queue_drops reverse_queue_drops opening_missing next_missing rest_missing' | tr ' ' '\t'
+    printf '%s\n' 'tool loss target_mbps offered_mbps goodput_mbps wire_mbps sent missing duplicates corrupt residual_pct measured_pct problems rlc_rlnc_sent rx_bytes cpu_pct ping_rx ping_ms flows seed seconds delay_ms ping_tx reverse_pct reverse_packets reverse_problems receiver_udp_rx_err receiver_udp_tx_err receiver_link_drop sender_udp_rx_err sender_udp_tx_err sender_link_drop first_one_pct_missing last_one_pct_missing family outer wire_limit_mbps forward_queue_drops reverse_queue_drops opening_missing next_missing rest_missing wire_active_bytes wire_active_ns wire_setup_bytes wire_drain_bytes' | tr ' ' '\t'
     exit 0
 fi
 if [[ $1 != --inner ]]; then
@@ -209,7 +209,24 @@ read -r rx_a tx_a dropped_a <<<"$(endpoint "$NS_A" receiver-before)"
 read -r rx_b tx_b dropped_b <<<"$(endpoint "$NS_B" sender-before)"
 netem_cell_begin ab "$NS_A" "$VETH_A"
 netem_cell_begin ba "$NS_B" "$VETH_B"
-start_counts=$(netem_path_counts "$NS_B" "$VETH_B")
+# Time the same near-port byte counter used by netem_path_counts. Keep
+# the loss checks over the entire cell, including delayed repairs.
+read -r wire_ns wire_dev <<<"${NETEM_INGRESS["$NS_B/$VETH_B"]}"
+coproc WIRE {
+    exec ip netns exec "$wire_ns" python3 -IS crates/yip-bench/results/491/rate/udp_wire.py "$wire_dev"
+}
+wire_pid=$WIRE_PID
+wire_mark() {
+    local reply
+    # Open both descriptors before sending the marker. The sampler exits
+    # immediately after the last reply, which clears Bash's coproc array.
+    {
+        echo "$1"
+        read -r -t 5 reply wire_mbps wire_bytes wire_ns_elapsed setup_bytes drain_bytes
+        [[ $reply == "$1" ]]
+    } <&"${WIRE[0]}" >&"${WIRE[1]}"
+}
+wire_mark setup
 if [[ "$tool" == yip ]]; then
     "$YIPD" metrics --control "$YIP_CTL_B" >"$TMPDIR_TEST/metrics"
 fi
@@ -232,6 +249,7 @@ done
 before=$(ticks)
 ip netns exec "$NS_B" ping -n -W 1 -w "$((duration*5+8))" -i "$interval" "$TUN_A_IP" >"$TMPDIR_TEST/pings" &
 ping_pid=$!
+wire_mark start
 for ((i=0;i<flows;i++)); do
     ip netns exec "$NS_B" "$probe" send \
         "$host_b:$((5391+i))" "$host_a:$((5291+i))" "$count" "$per_flow" \
@@ -239,10 +257,13 @@ for ((i=0;i<flows;i++)); do
     senders+=("$!")
 done
 for pid in "${senders[@]}"; do wait "$pid"; done
+wire_mark stop
 after=$(ticks)
 kill -INT "$ping_pid" 2>/dev/null || true
 wait "$ping_pid" || true
 for pid in "${receivers[@]}"; do wait "$pid"; done
+wire_mark finish
+wait "$wire_pid"
 if [[ ${YIP_UDP_GAPS:-0} == 1 ]]; then
     for ((i=0;i<flows;i++)); do
         sed -n "s/^udp-gaps /udp-gaps flow=$i /p" "$TMPDIR_TEST/listen-$i" >&2
@@ -255,7 +276,6 @@ read -r good dup bad last recvbuf first final opening next rest < <(awk '
     END { if (NF==10) printf "%d %d %d %.0f %d %d %d %d %d %d\n",g,d,b,t,$5,f,z,i,j,k }
 ' "$TMPDIR_TEST"/received-*)
 ((total == count*flows && finish>start))
-end_counts=$(netem_path_counts "$NS_B" "$VETH_B")
 read -r ra ta da <<<"$(endpoint "$NS_A" receiver-after)"
 read -r rb tb db <<<"$(endpoint "$NS_B" sender-after)"
 netem_cell_end ab "$NS_A" "$VETH_A" "$loss" "${drop[*]}"
@@ -264,8 +284,6 @@ rev_packets=$NETEM_CELL_PACKETS
 rev_why=$NETEM_CELL_WHY
 rev_queue=$NETEM_CELL_QUEUE_DROPS
 netem_cell_end ba "$NS_B" "$VETH_B" "$loss" "${drop[*]}"
-read -r _ start_bytes _ <<<"$start_counts"
-read -r _ end_bytes _ <<<"$end_counts"
 ping_avg=$(awk -F/ '/^(rtt|round-trip)/{print $5}' "$TMPDIR_TEST/pings")
 ping_sent=$(awk '/packets transmitted/{print $1}' "$TMPDIR_TEST/pings")
 ping_recv=$(awk '/packets transmitted/{print $4}' "$TMPDIR_TEST/pings")
@@ -301,9 +319,9 @@ if [[ "$tool" == yip ]]; then
         ' "$TMPDIR_TEST/metrics" "$TMPDIR_TEST/after" >&2
     fi
 fi
-row=$(awk -v tool="$tool" -v scenario="$scenario" -v rate="$rate" -v n="$total" -v g="$good" -v dup="$dup" -v bad="$bad" -v start="$start" -v end="$finish" -v last="$last" -v rx="$recvbuf" -v bytes="$((end_bytes-start_bytes))" -v per="$NETEM_CELL_LOSS" -v why="$NETEM_CELL_WHY" -v repairs="$repairs" 'BEGIN {
+row=$(awk -v tool="$tool" -v scenario="$scenario" -v rate="$rate" -v n="$total" -v g="$good" -v dup="$dup" -v bad="$bad" -v start="$start" -v end="$finish" -v last="$last" -v rx="$recvbuf" -v wire="$wire_mbps" -v per="$NETEM_CELL_LOSS" -v why="$NETEM_CELL_WHY" -v repairs="$repairs" 'BEGIN {
     span=((last>end?last:end)-start)/1e9
-    printf "%s\t%s\t%s\t%.2f\t%.2f\t%.2f\t%d\t%d\t%d\t%d\t%.5f\t%s\t%s\t%s\t%d\n",tool,scenario,rate,n*0.0096/((end-start)/1e9),g*0.0096/span,bytes*8e-6/span,n,n-g,dup,bad,100*(n-g)/n,per,why,repairs,rx
+    printf "%s\t%s\t%s\t%.2f\t%.2f\t%.2f\t%d\t%d\t%d\t%d\t%.5f\t%s\t%s\t%s\t%d\n",tool,scenario,rate,n*0.0096/((end-start)/1e9),g*0.0096/span,wire,n,n-g,dup,bad,100*(n-g)/n,per,why,repairs,rx
 }' | awk -v hz="$hz" -v ticks="$((after-before))" -v gap="$((finish-start))" -v ping="${ping_avg:--}" -v responses="$ping_recv" -v npids="${#pids[@]}" -v flows="$flows" '{printf "%s\t%s\t%d\t%s\t%d\n",$0,npids ? sprintf("%.2f",100*ticks*1e9/(hz*gap)) : "-",responses,ping,flows}')
 underlay=$outer
 if [[ $tool == plain ]]; then underlay=$family
@@ -313,7 +331,7 @@ fields=(
     "$row" "$seed" "$duration" "$delay" "$ping_sent" "$rev_loss" "$rev_packets" "$rev_why"
     "$((ra-rx_a))" "$((ta-tx_a))" "$((da-dropped_a))" "$((rb-rx_b))" "$((tb-tx_b))" "$((db-dropped_b))" "$first" "$final"
     "$family" "$underlay" "$cap" "$NETEM_CELL_QUEUE_DROPS" "$rev_queue"
-    "$opening" "$next" "$rest"
+    "$opening" "$next" "$rest" "$wire_bytes" "$wire_ns_elapsed" "$setup_bytes" "$drain_bytes"
 )
 (IFS=$'\t'; printf '%s\n' "${fields[*]}")
 [[ $NETEM_CELL_VALID == true && $rev_why == - ]] || exit 65

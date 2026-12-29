@@ -223,6 +223,7 @@ jobs:
       - name: Run TCP matrix on the same binary
         run: |
           chmod +x target/release/yipd
+          python3 -B crates/yip-bench/results/491/rate/test_udp_wire.py
           python3 -B crates/yip-bench/results/491/rate/test_tcp.py
           # Probe only on a fresh loopback device. Older tc versions lack seed.
           seed=58201

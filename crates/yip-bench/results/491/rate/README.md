@@ -6,6 +6,14 @@ The candidate adds shared repair credit and time-limited retries. These
 experiments measure UDP delivery on a shared Linux host. The wire has
 5 ms delay each way and no bandwidth cap. All rates below are Mbit/s.
 
+**Historical wire rates.** The archived UDP tables and TSV files here
+and in [the dual-stack runs](../dual/README.md) include forward bytes
+during receiver setup and drain, divided by the shorter application
+interval. This can overstate the active wire rate. Those trials lack
+the snapshots needed for a correction. Avoid comparing their wire rates
+with new runs or inferring spare capacity from them. The original
+offered rates, goodput and missing counts use separate measurements.
+
 ## Reviewed build
 
 After review, [97d64c9](https://github.com/femboyisp/yip/commit/97d64c9d1979c59ec84514ac52d2179533d42eee)
@@ -46,9 +54,9 @@ bits per second than the baseline.
 | 10% random, baseline | 1,860.36 | 1,486.69 | 1,881.39 | 117,911 |
 | 10% random, reviewed | 1,972.12 | 1,712.12 | 2,288.51 | 67,516 |
 
-The reviewed build delivered more payload in the lossy run and consumed
-more forward capacity. Its 59,449 sender interface drops are evidence of
-local saturation. The trial did not impose a 2 Gbit/s wire cap.
+The reviewed build delivered more payload in the lossy run. Its 59,449
+sender interface drops are evidence of local saturation. The trial
+did not impose a 2 Gbit/s wire cap.
 
 The [ten-second repeat](recheck.tsv) used 10% random loss, seed 57011
 and a 2 Gbit/s target after local checks finished. All six rows passed
@@ -67,9 +75,9 @@ ten-second sweep, the corrected Netmaker setup, and plain UDP.
 
 The reviewed build lost 432,578 of 2,083,332 payloads. It recorded
 350,896 sender interface drops. Its delivered rate exceeded those three
-tunnel controls while consuming more wire capacity. One pass with
-different wire loads cannot establish a winner. To measure forwarding
-capacity, repeat on dedicated hosts with matched wire limits.
+tunnel controls. One pass with different wire loads cannot establish
+a winner. To measure forwarding capacity, repeat on dedicated hosts
+with matched wire limits.
 
 ## Initial comparison at a target of 200 Mbit/s
 
@@ -87,9 +95,9 @@ a 10% long-run drop rate with a mean run of four drops.
 
 With 10% random loss, the candidate missed 20, 33 and 93 datagrams.
 119 of the 146 missing datagrams were in the first 1% of each flow.
-No duplicate or altered payloads reached the probe. The burst trial spent
-more forward bandwidth. In the 15% trial the sender achieved a lower
-offered rate than the baseline. Delivery still fell short of lossless.
+No duplicate or altered payloads reached the probe. In the 15% trial
+the sender achieved a lower offered rate than the baseline. Both builds
+still missed datagrams.
 
 [An earlier paired sweep](evaluate.tsv) used the same baseline and seeds.
 That candidate lacked the initial burst history and end-of-burst worker
@@ -220,10 +228,19 @@ to the original UDP output. Use `bash run.sh --header` for the new schema.
     separately by the receiving probe.
 - `offered_mbps` uses the first sender start and last sender completion.
   `goodput_mbps` counts unique intact bytes through the later of send
-  completion and last unique delivery. `wire_mbps` uses that same interval
-  and forward Ethernet bytes before loss, including control and repairs.
-  Reverse traffic is excluded. The probe limits catch-up to 100 µs
-  after a scheduling stall and reports the resulting offered rate.
+  completion and last unique delivery. The probe limits catch-up to
+  100 µs after a scheduling stall and reports the resulting offered rate.
+- The [wire sampler](udp_wire.py) measures Ethernet bytes at the near
+  ingress port before netem applies loss. It takes timestamped snapshots
+  immediately before launching the senders and after the last one exits.
+  `wire_mbps` equals `wire_active_bytes * 8000 / wire_active_ns`. The
+  interval uses a monotonic clock. It includes process launch and exit
+  overhead, concurrent pings, control traffic and repairs in that direction.
+- `wire_setup_bytes` covers preparation of the receivers after warmup.
+  `wire_drain_bytes` covers the time from sender exit until receivers
+  finish, including late repairs. Add both to `wire_active_bytes` for the
+  total forward cost across those three phases. Both directional netem
+  checks still cover the entire trial.
 - `cpu_pct` covers sampled namespace processes during sending and can
   exceed 100%. Kernel-only work is outside this measurement. The
   `rlc_rlnc_sent` column gives two separate sender counter deltas.
@@ -253,8 +270,8 @@ These measurements leave the opt-in policy in place.
 ## Reproduction
 
 Use Linux with unprivileged user and network namespaces, iproute2,
-ethtool, ping, a release build of the baseline and the repository's
-normal dependencies. Run from the candidate repository root.
+ethtool, ping, Python 3, a release build of the baseline and the
+repository’s normal dependencies. Run from the candidate repository root.
 
 ```bash
 cargo build --release --locked -p yipd --bin yipd

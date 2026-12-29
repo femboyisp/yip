@@ -6,6 +6,11 @@ The [probe and wire checks](../rate/README.md#what-the-probe-measures)
 count unique, intact payloads including late arrivals. A clean trial has
 zero **injected** loss. It can still drop packets at either endpoint.
 
+**Historical wire rates.** The archived UDP runs include setup and
+drain bytes over a shorter active interval. This can overstate forward
+wire rates. See the [measurement details](../rate/README.md#what-the-probe-measures)
+for the updated sampler and separate byte counts.
+
 ## Clean UDP at 2 Gbit/s offered
 
 I used two flows of 1,200-byte datagrams, four seconds per trial,
@@ -238,9 +243,8 @@ corruption were recorded. The earlier a48627d sweep above had substantial
 sender drops, so cross-sweep differences cannot be credited to this change.
 All four updated misses at 200 Mbit/s were in the first 1% of a flow.
 At 2,000 Mbit/s the updated build missed more IPv4 packets and slightly
-fewer IPv6 packets. It used 2,686 and 2,710 Mbit/s on the forward wire
-respectively with 10% injected loss. Neither trial established zero
-residual loss or delivery at the rate of a capped 2 Gbit/s link.
+fewer IPv6 packets. Neither trial established zero residual loss or
+delivery at the rate of a capped 2 Gbit/s link.
 
 Use the UDP commands below with `YIP_UDP_GAPS=1` and the seeds, rate,
 family, scenario and duration in each TSV row. The two binaries had
@@ -349,15 +353,16 @@ bash "$run/run.sh" wireguard "$bin" "$probe"
 
 The original UDP sweep adds a trial name and exit status to each row.
 The retry timing comparison adds only the build name.
-The last three columns count missing datagrams in disjoint ranges
-1–50, 51–256 and 257–1,024 within each flow, summed across flows.
+The final three columns in these archives count missing datagrams in
+disjoint ranges 1–50, 51–256 and 257–1,024 within each flow, summed
+across flows.
 The first and last 1% columns overlap those ranges for short transfers.
 Endpoint UDP socket error counters include both address families.
 Interface drop counts cover all non-loopback devices in that namespace.
 The UDP field `rx_bytes` records socket receive buffer capacity. In TCP
-results it means bytes received. UDP `wire_mbps` counts pre-loss forward
-bytes, including trailing control and repair traffic in the two-second
-drain, divided by the active transfer duration.
+results it means bytes received. The current UDP runner appends four
+columns for active bytes, active nanoseconds, setup bytes and drain
+bytes. Its `wire_mbps` uses only the two active measurements.
 
 ### TCP matrix
 
