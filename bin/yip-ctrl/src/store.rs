@@ -756,6 +756,11 @@ fn create_tables(conn: &Connection) -> Result<(), StoreError> {
             bootstrap_token_hex TEXT
         );
 
+        CREATE TABLE IF NOT EXISTS mesh_policies (
+            mesh_id TEXT PRIMARY KEY REFERENCES meshes(id) ON DELETE CASCADE,
+            policy_json TEXT NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS peer_visibility (
             mesh_id TEXT NOT NULL REFERENCES meshes(id) ON DELETE CASCADE,
             viewer_node_id TEXT NOT NULL,
@@ -1511,6 +1516,40 @@ fn op_get_node_auth(
     })
 }
 
+fn load_mesh_policy(
+    conn: &Connection,
+    mesh_id: &str,
+) -> Result<Option<yip_proto::policy::Policy>, StoreError> {
+    let json: Option<String> = conn
+        .prepare_cached(
+            "SELECT p.policy_json FROM meshes m LEFT JOIN mesh_policies p
+             ON p.mesh_id = m.id WHERE m.id = ?1",
+        )
+        .and_then(|mut q| q.query_row([mesh_id], |row| row.get(0)))
+        .optional()
+        .map_err(|e| StoreError::Internal(e.to_string()))?
+        .ok_or_else(|| StoreError::NotFound("mesh not found".into()))?;
+    json.map(|s| yip_proto::policy::Policy::parse(s.as_bytes()).map_err(StoreError::Internal))
+        .transpose()
+}
+
+/// Additional ingress authorization for #376. The exact domain, nodes,
+/// mesh and port always require a separate admin route grant. No mesh
+/// policy adds no restriction. An installed policy requires an explicit
+/// TCP grant. Some(true) requires OIDC in addition to the route grant.
+pub fn policy_edge_access(
+    conn: &Connection,
+    mesh_id: &str,
+    edge: &str,
+    origin: &str,
+    port: u16,
+) -> Result<Option<bool>, StoreError> {
+    Ok(match load_mesh_policy(conn, mesh_id)? {
+        None => Some(false),
+        Some(policy) => policy.edge_access(edge, origin, port),
+    })
+}
+
 fn mesh_allows_all(conn: &Connection, mesh_id: &str) -> Result<bool, StoreError> {
     let allow_all_i: i64 = conn
         .query_row(
@@ -2148,6 +2187,25 @@ fn op_update_mesh_dns(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edge_routes_respect_the_optional_mesh_policy() {
+        let db = mem();
+        let check = || policy_edge_access(&db, "m", "edge", "origin", 8080);
+        assert_eq!(check(), Ok(Some(false)));
+        assert!(policy_edge_access(&db, "missing", "edge", "origin", 8080).is_err());
+        db.execute(
+            "INSERT INTO mesh_policies VALUES ('m', ?1)",
+            [r#"{"grants":[]}"#],
+        )
+        .unwrap();
+        assert_eq!(check(), Ok(None));
+        db.execute("UPDATE mesh_policies SET policy_json = ?1", [r#"{"grants":[{"src":["node:edge"],"dst":["node:origin"],"ip":["tcp:8080"],"oidc":true}]}"#]).unwrap();
+        assert_eq!(check(), Ok(Some(true)));
+        db.execute("UPDATE mesh_policies SET policy_json = 'bad'", [])
+            .unwrap();
+        assert!(check().is_err());
+    }
 
     fn mem() -> Connection {
         let c = Connection::open_in_memory().unwrap();
