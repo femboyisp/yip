@@ -2202,16 +2202,29 @@ fn hybrid_requires_both_rlc_and_a_steerable_peer() {
             a.caps.rlc = rlc;
             a.caps.shards = Some(shards);
             assert_eq!(a.rlnc_send_ok(100), shards == 1);
-            for id in 0..64 {
+            let send = |a: &mut DataPlane, id| {
                 let packet = adaptive_packet(id, 300);
                 if pipeline {
                     a.prepare_outbound_item(&packet, 0, 100).unwrap();
                 } else {
                     let _ = a.on_tun_packet(&packet, 100);
                 }
+            };
+            for id in 0..64 {
+                send(&mut a, id);
             }
             assert_eq!(a.transport.fast_sliding_default(), rlc && shards == 1);
             assert_eq!(a.transport.retain_sliding_default(), rlc && shards == 1);
+            // Clean traffic can warm retry history without owing a copy.
+            assert_eq!(a.rlnc_tx.len(), 0);
+
+            // A fixed floor always schedules a copy. Without RLC the peer
+            // can still use RLNC, but an unsteered peer needs an RS copy.
+            a.transport.set_fec_repair_ratio(1.0);
+            let counter = a.session.send_counter();
+            send(&mut a, 64);
+            assert!(a.copy_line.is_pending(counter));
+            assert_eq!(a.rlnc_tx.get(counter).is_some(), shards == 1);
         }
     }
 }

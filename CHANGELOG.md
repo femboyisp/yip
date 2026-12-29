@@ -14,6 +14,7 @@ All notable changes to this project are documented here, following
 - **Faster sync in restricted meshes (`bin/yip-ctrl`, #622).** Full snapshots read only visible peers. A presence update checks visibility for the affected peer alone.
 
 ### Fixed
+- **Earlier retries after RTT changes (#522, #491).** Outstanding loss reports use a newly learned shorter interval. Rekeying keeps the retry timing and reordering grace only on the same path. The pipeline also updates traffic and symbol counters once per planned batch.
 - **Container Images of 0.3.0 (`packaging`, `.github/workflows`).** The release run built and tested the images but could not push them: the skopeo image it pins had been deleted from quay.io. The pin is now one that stays, pull requests read every image archive with it, and the new `publish-images.yml` pushes the archives of a finished release run. The signature of the 0.3.0 images names that workflow; `docs/01-getting-started.md` has the command to verify them, and the one for later releases.
 
 ## [0.3.0] - 2026-12-28

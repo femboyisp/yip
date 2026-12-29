@@ -1632,8 +1632,9 @@ impl DataPlane {
         // Another address, another path: from a relay to direct, say.
         if old.peer_addr == self.peer_addr {
             self.rtt = old.rtt.for_new_counters();
+            self.detector.adopt_reorder_from(&old.detector);
+            self.refresh_nack_interval();
         }
-        self.detector.adopt_reorder_from(&old.detector);
         self.transport.adopt_controllers_from(&old.transport);
         // The cloned controllers may describe a different path.
         self.refresh_bulk_protection();
@@ -2583,6 +2584,18 @@ impl DataPlane {
         buf_idx: usize,
         now_ms: u64,
     ) -> Option<crate::pipeline_work::OutboundWorkItem> {
+        self.prepare_outbound_with_symbols(inner, buf_idx, now_ms)
+            .map(|(item, _)| item)
+    }
+
+    /// Include the symbol count already computed for retransmission credit.
+    /// Deferred copies are counted only when they leave the copy line.
+    pub(crate) fn prepare_outbound_with_symbols(
+        &mut self,
+        inner: &[u8],
+        buf_idx: usize,
+        now_ms: u64,
+    ) -> Option<(crate::pipeline_work::OutboundWorkItem, u32)> {
         self.step_keys(now_ms);
         self.refresh_egress_df_clear();
         if !inner.is_empty() {
@@ -2689,7 +2702,7 @@ impl DataPlane {
         );
         self.object_sent(counter, deferred, now_ms);
 
-        Some(crate::pipeline_work::OutboundWorkItem {
+        let item = crate::pipeline_work::OutboundWorkItem {
             buf_idx,
             pt_len,
             clamped_syn,
@@ -2704,7 +2717,8 @@ impl DataPlane {
             params,
             codec: self.send_codec,
             cipher: Arc::clone(&self.send_cipher),
-        })
+        };
+        Some((item, sym_count))
     }
 
     /// Snapshot of keys and symbol sizes needed by inbound pipeline workers.
@@ -4974,14 +4988,18 @@ impl DataPlane {
     /// of loss.
     fn on_feedback_rtt(&mut self, high_counter: u64, now_ms: u64) {
         self.rtt.on_feedback(high_counter, now_ms);
-        if let Some(upper) = self.rtt.upper_ms() {
-            self.detector.set_retry_ms(upper.max(NACK_RETRY_MIN_MS));
-        }
+        self.refresh_nack_interval();
         // Tells a reordered packet from a repair, so the detector can widen
         // its grace instead of NACKing packets that were only overtaken.
         self.detector
             .set_round_trip(self.rtt.min_ms(), self.rtt.srtt_ms());
         self.refresh_bulk_protection();
+    }
+
+    fn refresh_nack_interval(&mut self) {
+        if let Some(upper) = self.rtt.upper_ms() {
+            self.detector.set_retry_ms(upper.max(NACK_RETRY_MIN_MS));
+        }
     }
 
     fn refresh_bulk_protection(&mut self) {
@@ -5442,6 +5460,28 @@ mod tests {
         assert_eq!(same.rtt.min_ms(), Some(40));
         other.adopt_path_state(&mut old);
         assert_eq!(other.rtt.min_ms(), None);
+    }
+
+    #[test]
+    fn rekey_uses_the_learned_nack_interval_only_on_the_same_path() {
+        for (rtt, interval) in [(5, 20), (40, 120)] {
+            let (mut old, mut same) = dataplane_pair(TunnelMode::L3Tun, false);
+            let (mut other, _) = dataplane_pair(TunnelMode::L3Tun, false);
+            old.rtt.on_send(1, 0);
+            old.on_feedback_rtt(1, rtt);
+            same.peer_addr = old.peer_addr;
+            other.peer_addr = "198.51.100.9:9".parse().unwrap();
+            for (dp, gap) in [(&mut same, interval), (&mut other, 100)] {
+                dp.adopt_path_state(&mut old);
+                for counter in [0, 2] {
+                    dp.detector.on_control(counter, 100);
+                }
+                assert_eq!(dp.detector.report(105).missing, [1]);
+                assert_eq!(dp.detector.report(115).missing, [1]);
+                assert!(!dp.detector.has_expired_pending(104 + gap));
+                assert_eq!(dp.detector.report(105 + gap).missing, [1]);
+            }
+        }
     }
 
     fn establish_long_queued_path(a: &mut DataPlane) {
@@ -7427,6 +7467,10 @@ mod tests {
         let (mut new, _) = dataplane_pair(TunnelMode::L3Tun, false);
         new.adopt_path_state(&mut old);
         assert_eq!(new.detector.grace_ms(), grace);
+        let (_, mut different) = dataplane_pair(TunnelMode::L3Tun, false);
+        assert_ne!(different.peer_addr, old.peer_addr);
+        different.adopt_path_state(&mut old);
+        assert_eq!(different.detector.excess_grace_ms(), 0);
     }
 
     /// The hold is capped, and not applied at all past the longest round trip

@@ -7043,6 +7043,11 @@ impl Dispatch for PeerManager {
             work.inbound.clear();
             work.outbound.clear();
             work.copies.clear();
+            // Publish shared counters once per batch. The inline fallback
+            // records its own traffic, and per-peer state stays current.
+            let mut offloaded_packets = 0;
+            let mut offloaded_bytes = 0;
+            let mut offloaded_symbols = 0;
             for i in 0..count {
                 let inner = &batch.bufs[i][..batch.lens[i]];
                 if self.mode == TunnelMode::L3Tun
@@ -7071,33 +7076,35 @@ impl Dispatch for PeerManager {
                             && self.traffic_defense.jitter_max_ms == 0
                             && self.scheduled_egress.is_empty();
                     if can_offload {
-                        self.split_tunnel.record_routed(inner.len() as u64);
-                        self.metrics
-                            .record_split_tunnel_overlay(inner.len() as u64, 1);
+                        let bytes = u64::try_from(inner.len()).expect("bounded TUN packet");
+                        self.split_tunnel.record_routed(bytes);
+                        offloaded_packets += 1;
+                        offloaded_bytes += bytes;
                         self.peers[idx].last_activity_ms = now_ms;
                         self.wake_peer(idx);
-                        self.peers[idx].tx_bytes += inner.len() as u64;
+                        self.peers[idx].tx_bytes += bytes;
                         self.peers[idx].tx_packets += 1;
-                        self.metrics.record_tx(inner.len() as u64, 1);
                         let PeerSessionState::Established(epochs) = &mut self.peers[idx].state
                         else {
                             unreachable!("matched Established");
                         };
-                        if let Some(item) =
-                            epochs.current_mut().prepare_outbound_item(inner, i, now_ms)
+                        if let Some((item, symbols)) = epochs
+                            .current_mut()
+                            .prepare_outbound_with_symbols(inner, i, now_ms)
                         {
-                            let ct_len = item.pt_len.saturating_add(16);
-                            let sym_count = ct_len
-                                .div_ceil(usize::from(item.params.symbol_size))
-                                .max(1)
-                                .saturating_add(item.repair as usize);
-                            self.metrics.record_fec_tx(sym_count as u64);
+                            offloaded_symbols += u64::from(symbols);
                             work.outbound.push(item);
                         }
                         continue;
                     }
                 }
                 self.on_tun_into(inner, now_ms, &mut batch.egress);
+            }
+            if offloaded_packets != 0 {
+                self.metrics
+                    .record_split_tunnel_overlay(offloaded_bytes, offloaded_packets);
+                self.metrics.record_tx(offloaded_bytes, offloaded_packets);
+                self.metrics.record_fec_tx(offloaded_symbols);
             }
         } else {
             for i in 0..count {

@@ -222,6 +222,30 @@ The adaptive measurements precede a cleanup of equivalent class-loss
 conditions and further regression tests. The intermediate buffer
 experiment is recorded for comparison only.
 
+## Native TCP results at 97ffc4e
+
+The [Linux CI job](https://github.com/femboyisp/yip/actions/runs/52513093139/job/162547415618)
+produced [28 valid measurements](tcp-97ffc4e.tsv). Each cell is one
+10-second trial with four streams, a 5 ms delay in each direction, IPv4
+underlay and a 100 Mbit/s cap on traffic surviving netem. The runner
+used random loss without a fixed seed. Entries give receiver Mbit/s
+for IPv4 and IPv6 inner traffic, in that order.
+
+| TCP | Injected loss | Hybrid | RS | WireGuard |
+|---|---:|---:|---:|---:|
+| CUBIC | 0% | 84.13 / 81.78 | 82.81 / 81.59 | 91.20 / 89.76 |
+| CUBIC | 10% | 75.36 / 75.29 | 74.60 / 75.13 | 3.67 / 4.71 |
+| BBR | 0% | 88.47 / 87.62 | 88.47 / 87.53 | 91.29 / 89.83 |
+| BBR | 10% | 79.97 / 79.84 | 80.59 / 79.89 | 90.76 / 89.61 |
+
+WireGuard led on both clean links and under BBR with loss. In the latter
+case the TCP sender reported 9,259 / 9,329 retransmits through WireGuard
+and 3 / 0 through hybrid. YIP also spends bandwidth on tunnel repairs.
+The shaper dropped 7,405 / 9,377 forward packets during the zero-injected-loss
+hybrid CUBIC runs. The hybrid sender emitted only 2–12 forward sliding
+repairs per run. This sample does not isolate a gain from sliding repairs,
+establish a new default, or measure UDP delivery.
+
 ## Reproduction
 
 Run from the repository root on a Linux benchmark host with network
