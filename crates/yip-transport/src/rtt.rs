@@ -202,18 +202,10 @@ impl RttEstimator {
             .is_some_and(|floor| self.srtt_ms().max(self.last_sample) > Some(loaded_above(floor)))
     }
 
-    /// Whether delay has risen at least five milliseconds above the recent
-    /// minimum. Below `immediate_from_ms` repairs are fast, and the same
-    /// feedback jitter costs many more repair rounds if we pause. Require
-    /// a rise in smoothed delay there unless a queue already stands.
-    pub fn queue_rising(&self, immediate_from_ms: u64) -> bool {
+    /// Whether delay has risen at least five milliseconds above the recent minimum.
+    pub fn queue_rising(&self) -> bool {
         self.min_ms().is_some_and(|floor| {
-            let delay = if floor >= immediate_from_ms || self.queue_standing() {
-                self.srtt_ms().max(self.last_sample)
-            } else {
-                self.srtt_ms()
-            };
-            delay >= Some(floor.saturating_add(QUEUE_RISE_MS))
+            self.srtt_ms().max(self.last_sample) >= Some(floor.saturating_add(QUEUE_RISE_MS))
         })
     }
 
@@ -443,19 +435,18 @@ mod tests {
     #[test]
     fn queue_rising_measures_delay_above_a_known_floor() {
         let mut r = RttEstimator::new();
-        assert!(!r.queue_rising(40));
+        assert!(!r.queue_rising());
         sample(&mut r, 1, 1, 100);
         sample(&mut r, 2, 201, 104);
-        assert!(!r.queue_rising(40));
+        assert!(!r.queue_rising());
         sample(&mut r, 3, 401, 105);
-        assert!(r.queue_rising(40));
-        assert!(!r.queue_rising(101));
+        assert!(r.queue_rising());
         assert!(!r.queue_standing());
         sample(&mut r, 4, 601, 100);
-        assert!(!r.queue_rising(40));
+        assert!(!r.queue_rising());
         sample(&mut r, 5, 801, 145);
         sample(&mut r, 6, 1_001, 100);
-        assert!(r.queue_rising(101), "smoothed delay remains over the floor");
+        assert!(r.queue_rising(), "smoothed delay remains over the floor");
     }
 
     /// A queue stands as soon as one round trip is well over the floor, and

@@ -28,12 +28,19 @@ blocked all 32 retransmissions. A fresh burst while paused extended the
 pause even though the path loss estimate was frozen. The tests cannot
 tell us how often either event occurred in CI.
 
-Below 40 ms minimum RTT, the sender now requires a 5 ms increase in
-smoothed RTT or evidence of a standing queue before a burst triggers
-the pause. The existing checks for a low-loss path, 32 consecutive new
-gaps and a delay increase still apply. On any path, additional bursts
-during a pause leave its deadline unchanged. The capped and shallow
-results below predate this adjustment.
+An initial change (`6cbd27d`) required a rise in smoothed RTT or evidence
+of a standing queue on short paths. That still allowed the sender to
+pause repairs for two seconds after a single batch loss. Feedback delay
+contributes to both the last RTT sample and the smoothed estimate.
+
+The sender now starts a pause only when the minimum RTT is at least
+40 ms, the same threshold used for proactive Bulk copies. The existing
+checks for a low-loss path, 32 consecutive new gaps and a delay increase
+still apply. More bursts during a pause leave its deadline unchanged.
+A new sample below 40 ms ends the pause in time to repair gaps in
+that same report. Shorter paths keep their usual retry budget. Standing
+queues still limit parity and shorten the receiver's wait for repairs
+at every RTT. The capped and shallow results below predate these changes.
 
 ### Reproducing the short-path comparison
 

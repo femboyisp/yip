@@ -2982,15 +2982,15 @@ impl DataPlane {
                         )
                     };
 
-                // Loss alone can be a noisy link. Delay alone can be
-                // feedback jitter. Only a run of new losses accompanied
-                // by a rise in delay starts the drain interval. More losses
-                // during the drain can't extend it indefinitely while the
-                // path's own loss estimate is frozen.
+                // Only pause ARQ where repairs are slow enough to warrant
+                // proactive copies. On fast paths, a batch loss and ordinary
+                // feedback delay can otherwise cost hundreds of repair rounds.
+                // Don't renew a pause while the path loss estimate is frozen.
                 if own_high
                     && longest >= OVERFLOW_RUN
                     && self.overflow_until_ms == 0
-                    && self.rtt.queue_rising(PROACTIVE_MIN_RTT_MS)
+                    && self.long_path()
+                    && self.rtt.queue_rising()
                     && self.transport.bulk_raw_loss() < LOW_PATH_LOSS
                 {
                     self.overflow_until_ms = now_ms.saturating_add(OVERFLOW_COOLDOWN_MS);
@@ -4124,6 +4124,16 @@ impl DataPlane {
         // its grace instead of NACKing packets that were only overtaken.
         self.detector
             .set_round_trip(self.rtt.min_ms(), self.rtt.srtt_ms());
+        // Startup samples can overestimate the floor. Resume repairs in
+        // this report as soon as the path qualifies for fast recovery.
+        if self.overflow_until_ms != 0
+            && self
+                .rtt
+                .min_ms()
+                .is_some_and(|ms| ms < PROACTIVE_MIN_RTT_MS)
+        {
+            self.overflow_until_ms = 0;
+        }
         self.refresh_bulk_protection();
     }
 
@@ -4139,11 +4149,14 @@ impl DataPlane {
         self.overflow_until_ms != 0 || self.rtt.queue_standing()
     }
 
+    fn long_path(&self) -> bool {
+        self.rtt.min_ms().is_some_and(|m| m >= PROACTIVE_MIN_RTT_MS)
+    }
+
     fn refresh_bulk_protection(&mut self) {
-        let long_path = self.rtt.min_ms().is_some_and(|m| m >= PROACTIVE_MIN_RTT_MS);
         let draining = self.overflow_until_ms != 0;
         self.transport
-            .set_proactive(!draining && long_path && self.rtt.has_headroom());
+            .set_proactive(!draining && self.long_path() && self.rtt.has_headroom());
         self.transport
             .set_too_long_to_repair(self.too_long_to_repair());
         let queued = self.bulk_queue_standing();
@@ -5892,7 +5905,7 @@ mod tests {
             feed_report(&mut a, &mut b, 1, vec![], 100);
             a.rtt.on_send(35, 101);
             feed_report(&mut a, &mut b, 35, (2..35).collect(), 206);
-            assert!(a.rtt.queue_rising(PROACTIVE_MIN_RTT_MS));
+            assert!(a.rtt.queue_rising());
             assert_eq!(a.overflow_until_ms, 0);
         }
     }
@@ -5973,7 +5986,7 @@ mod tests {
             feed_report(&mut a, &mut b, 5, vec![], 100);
             a.rtt.on_send(9, 101);
             feed_report(&mut a, &mut b, 9, vec![], 208);
-            assert!(a.rtt.queue_rising(PROACTIVE_MIN_RTT_MS));
+            assert!(a.rtt.queue_rising());
             let missing = (13..141).step_by(4).collect();
             feed_report(&mut a, &mut b, high, missing, 210);
             assert_eq!(a.overflow_until_ms > 210, drain);
@@ -5988,7 +6001,8 @@ mod tests {
             (10, 5, false),
             (39, 5, false),
             (40, 5, true),
-            (10, 26, true), // even the standing-queue threshold is crossed
+            (10, 26, false), // even when a queue stands
+            (39, 80, false), // smoothed RTT can also be above 40 ms
         ] {
             let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
             stock_retx(&mut a, 72, 0);
@@ -5997,34 +6011,53 @@ mod tests {
             a.rtt.on_send(66, floor + 1);
             let at = 2 * floor + 1 + rise;
             let resent = feed_report(&mut a, &mut b, 66, (2..34).collect(), at);
+            assert_eq!(a.rtt.queue_standing(), rise > 25);
+            assert_eq!(a.bulk_queue_standing(), pause || rise > 25);
             assert_eq!(resent, if pause { 0 } else { 32 }, "{floor}/{rise}");
             assert_eq!(a.overflow_until_ms, if pause { at + 2_000 } else { 0 });
         }
     }
 
     #[test]
-    fn queue_pressure_sustained_short_path_delay_pauses_once_per_drain() {
+    fn queue_pressure_resumes_repair_when_a_shorter_path_is_learned() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        stock_retx(&mut a, 72, 0);
+        a.rtt.on_send(1, 0);
+        feed_report(&mut a, &mut b, 1, vec![], 40);
+        a.rtt.on_send(66, 41);
+        assert_eq!(feed_report(&mut a, &mut b, 66, (2..34).collect(), 86), 0);
+        assert_eq!(a.overflow_until_ms, 2_086);
+
+        // Startup delay inflated the floor. Smoothed RTT still signals a
+        // queue, but we can now repair a fresh gap within a short RTT.
+        a.rtt.on_send(68, 87);
+        let resent = feed_report(&mut a, &mut b, 68, vec![67], 97);
+        assert_eq!(a.rtt.min_ms(), Some(10));
+        assert!(a.rtt.queue_standing());
+        assert!(a.bulk_queue_standing());
+        assert_eq!(a.overflow_until_ms, 0);
+        assert_eq!(resent, 1);
+    }
+
+    #[test]
+    fn queue_pressure_new_bursts_during_a_pause_do_not_extend_it() {
         let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
         stock_retx(&mut a, 100, 0);
         a.rtt.on_send(1, 0);
-        feed_report(&mut a, &mut b, 1, vec![], 10);
-        for c in 2..=4 {
-            a.rtt.on_send(c, c * 20);
-            feed_report(&mut a, &mut b, c, vec![], c * 20 + 20);
-        }
-        assert_eq!(a.rtt.srtt_ms(), Some(14));
+        feed_report(&mut a, &mut b, 1, vec![], 100);
         a.rtt.on_send(40, 101);
-        assert_eq!(feed_report(&mut a, &mut b, 40, (5..37).collect(), 121), 0);
-        assert_eq!(a.rtt.srtt_ms(), Some(15));
-        assert!(!a.rtt.queue_standing());
-        assert_eq!(a.overflow_until_ms, 2_121);
+        assert_eq!(feed_report(&mut a, &mut b, 40, (5..37).collect(), 206), 0);
+        assert_eq!(a.overflow_until_ms, 2_206);
 
-        // New consecutive gaps during the pause cannot keep extending it.
-        a.rtt.on_send(80, 122);
-        assert_eq!(feed_report(&mut a, &mut b, 80, (41..73).collect(), 142), 0);
-        assert_eq!(a.overflow_until_ms, 2_121);
-        a.retx.put(81, vec![0xA5; 1000], FlowClass::Bulk, 82, 2_100);
-        assert_eq!(feed_report(&mut a, &mut b, 82, vec![81], 2_121), 1);
+        // A fresh burst just before expiry would otherwise double the pause.
+        a.rtt.on_send(80, 2_100);
+        assert_eq!(
+            feed_report(&mut a, &mut b, 80, (41..73).collect(), 2_205),
+            0
+        );
+        assert_eq!(a.overflow_until_ms, 2_206);
+        a.retx.put(81, vec![0xA5; 1000], FlowClass::Bulk, 82, 2_200);
+        assert_eq!(feed_report(&mut a, &mut b, 82, vec![81], 2_206), 1);
         assert_eq!(a.overflow_until_ms, 0);
     }
 
