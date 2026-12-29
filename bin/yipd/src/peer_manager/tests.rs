@@ -14454,6 +14454,43 @@ fn a_silent_restarted_peer_is_reached_again() {
     assert!(inits < 10, "one handshake, not one every tick: {inits}");
 }
 
+/// #604: a scheduled round that timed out in silence must wake even if
+/// shard zero never sends data and worker requests are too far apart to
+/// trigger the continuous unanswered traffic detector.
+#[test]
+fn sparse_worker_data_wakes_a_silent_rekey() {
+    let mut pair = ShardedPair::new(2);
+    pair.a[0].rekey_interval_ms = 20_000;
+    let original = ShardedPair::tag(&pair.a[0]);
+    assert!(!pair.a[1].on_tun(&dummy_tun_pkt(), 1).is_empty());
+    assert!(!has_handshake_init(pair.a[0].tick(1)));
+    let start = 60_000;
+    assert!(has_handshake_init(pair.a[0].tick(start)));
+    assert!(has_handshake_init(
+        pair.a[0].tick(start + HANDSHAKE_RETRY_MS)
+    ));
+    let end = start + HANDSHAKE_TOTAL_MS;
+    for now in (start + 2 * HANDSHAKE_RETRY_MS..=end + 5_000).step_by(1_000) {
+        assert!(
+            !has_handshake_init(pair.a[0].tick(now)),
+            "unexpected retry at {now}"
+        );
+    }
+    let resumed = end + 5_001;
+    let mut woke = false;
+    for now in (resumed..=resumed + 40_000).step_by(20_000) {
+        assert!(!pair.a[1].on_tun(&dummy_tun_pkt(), now).is_empty());
+        pair.a[1].tick(now);
+        pair.sync(now);
+        if has_handshake_init(pair.a[0].tick(now + IDLE_PEER_TICK_MS)) {
+            woke = true;
+            break;
+        }
+    }
+    assert!(woke, "a sparse worker request should wake shard zero");
+    assert_eq!(ShardedPair::tag(&pair.a[0]), original);
+}
+
 /// #618: a worker shard's data goes unanswered: it asks shard 0, once.
 #[test]
 fn a_worker_shard_tells_of_unanswered_data_once() {

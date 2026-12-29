@@ -40,7 +40,7 @@ impl PeerManager {
     /// mirrors `tick_dispatch`'s same-named local — whether `idx` is
     /// relay-reached). Starts a fresh initiator rekey handshake when due,
     /// retransmits one already in flight, or abandons it — entirely
-    /// alongside `epochs.current`, which this function never touches: a
+    /// alongside `epochs.current`, whose keys stay in place: a
     /// failed/abandoned rekey is therefore a no-op on the live session
     /// (fail-closed). Any egress produced is pushed onto `self.tick_egress`.
     ///
@@ -74,6 +74,9 @@ impl PeerManager {
         if self.num_shards > 1 && self.shard_id != 0 {
             return;
         }
+        // Only the owner consumes the worker hint. Check it before
+        // deciding whether to resume a paused round after a timeout.
+        epochs.current_mut().poll_worker_data(now_ms);
         epochs.poll_desync_rekey(now_ms);
         if epochs.rekey.is_none() {
             // Glare tiebreak: reuse the EXACT static-key-order comparison

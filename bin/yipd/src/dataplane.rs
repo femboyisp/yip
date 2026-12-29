@@ -650,6 +650,9 @@ pub struct DataPlane {
     detector: LossDetector,
     mac_table: MacTable,
     last_loss_report_high: u64,
+    /// Earlier counters may still need ARQ after roaming, but their gaps
+    /// do not describe the new path.
+    path_counter_start: u64,
 
     // Feedback / log timers (mirror what ingress thread holds in tunnel.rs).
     last_feedback_ms: u64,
@@ -658,9 +661,9 @@ pub struct DataPlane {
     /// When this session last sent or received DATA (not control: counting
     /// control would let two idle peers keep each other's feedback going).
     last_traffic_ms: u64,
-    /// Authenticated control proves the peer is still there, even when
-    /// neither side has data to send. Keep it off the feedback clock.
-    last_control_ms: u64,
+    /// Authenticated controls and worker traffic wake a paused rekey,
+    /// without restarting this shard's periodic feedback.
+    last_rekey_activity_ms: u64,
     /// The first and the newest data sent since anything the peer sealed was
     /// last heard; see [`Self::unanswered`].
     unanswered: Option<(u64, u64)>,
@@ -1159,10 +1162,11 @@ impl DataPlane {
             },
             mac_table: MacTable::new(DEFAULT_MAC_TABLE_CAPACITY, DEFAULT_MAC_TABLE_TTL_MS),
             last_loss_report_high: 0,
+            path_counter_start: 0,
             last_feedback_ms: 0,
             keepalive_wanted: false,
             last_traffic_ms: 0,
-            last_control_ms: 0,
+            last_rekey_activity_ms: 0,
             unanswered: None,
             last_sweep_ms: 0,
             obf_on,
@@ -1321,6 +1325,11 @@ impl DataPlane {
                 self.set_df_clear(false);
                 self.df_raise = DfClearRaise::default();
                 self.rtt.reset();
+                self.transport.reset_path_loss();
+                self.path_counter_start = self.session.send_counter();
+                self.copy_line.reset_loss_runs();
+                self.bare_lost = 0;
+                self.last_loss_seen_ms = None;
                 self.detector.set_retry_ms(NACK_RETRY_DEFAULT_MS);
                 self.detector.reset_reorder();
             }
@@ -1468,14 +1477,17 @@ impl DataPlane {
     pub fn adopt_path_state(&mut self, old: &mut Self) {
         self.inherit_peer_shards(old);
         std::mem::swap(&mut self.reorder_buffer, &mut old.reorder_buffer);
+        self.detector.adopt_reorder_from(&old.detector);
+        self.transport.adopt_controllers_from(&old.transport);
         // Another address, another path: from a relay to direct, say.
         if old.peer_addr == self.peer_addr {
             self.rtt = old.rtt.for_new_counters();
+            self.last_loss_seen_ms = old.last_loss_seen_ms;
+            self.copy_line.adopt_from(&mut old.copy_line);
+        } else {
+            self.transport.reset_path_loss();
+            old.copy_line.clear();
         }
-        self.detector.adopt_reorder_from(&old.detector);
-        self.transport.adopt_controllers_from(&old.transport);
-        // The loss runs carry over; copies owed under the old keys do not.
-        self.copy_line.adopt_from(&mut old.copy_line);
         old.copy_out.clear();
         self.transport.set_symbol_size(old.transport.symbol_size());
         self.plpmtu = old.plpmtu.clone();
@@ -1510,7 +1522,6 @@ impl DataPlane {
             self.blackhole_note = old.blackhole_note.take();
         }
         self.gap_feedback_interval_ms = old.gap_feedback_interval_ms;
-        self.last_loss_seen_ms = old.last_loss_seen_ms;
         old.reorder_passthrough = true;
         self.held_for_previous = false;
         self.set_held_for_previous(old.has_outstanding_repairs());
@@ -2218,7 +2229,8 @@ impl DataPlane {
         let buffer_retx = deferred > 0
             || (class.params().arq
                 && (!self.short_path()
-                    || counter < CLEAN_RETX_WARMUP_PACKETS
+                    || counter.saturating_sub(self.path_counter_start)
+                        < CLEAN_RETX_WARMUP_PACKETS
                     || repair > 0
                     || self
                         .last_loss_seen_ms
@@ -2835,7 +2847,7 @@ impl DataPlane {
         ) {
             self.detector.on_control(counter, now_ms);
             self.control_heard = Some(ControlHeard { path_ack: None });
-            self.last_control_ms = now_ms;
+            self.last_rekey_activity_ms = now_ms;
             self.unanswered = None;
             return Outcome::None;
         }
@@ -2847,7 +2859,7 @@ impl DataPlane {
         // The detector saw this control counter; it is immediately resolved.
         self.detector.on_control(counter, now_ms);
         self.control_heard = Some(ControlHeard { path_ack: None });
-        self.last_control_ms = now_ms;
+        self.last_rekey_activity_ms = now_ms;
         self.unanswered = None;
 
         // Decode the ControlFrame.
@@ -2899,7 +2911,7 @@ impl DataPlane {
 
                 for &c in &report.missing {
                     // A repeated NACK asks again; it is not new loss.
-                    if !self.reported_missing.insert(c) {
+                    if c < self.path_counter_start || !self.reported_missing.insert(c) {
                         continue;
                     }
                     if self.sent_log.is_bare(c) {
@@ -2934,30 +2946,30 @@ impl DataPlane {
                 }
 
                 let mut sent_bare: u32 = 0;
-                let (sent_rt, sent_bulk, sent_default) =
-                    if own_high && report.high_counter > self.last_loss_report_high {
-                        let start = if self.last_loss_report_high == 0 {
-                            self.sent_log.order.front().map(|(c, _, _)| *c).unwrap_or(0)
-                        } else {
-                            self.last_loss_report_high.saturating_add(1)
-                        };
-                        self.last_loss_report_high = report.high_counter;
-                        sent_bare = self.sent_log.count_bare(start, report.high_counter);
-                        let window_counts = self
-                            .sent_log
-                            .count_classes_in_range(start, report.high_counter);
-                        (
-                            window_counts.realtime,
-                            window_counts.bulk,
-                            window_counts.default,
-                        )
+                let ClassCounts {
+                    realtime: sent_rt,
+                    bulk: sent_bulk,
+                    default: sent_default,
+                } = if own_high && report.high_counter > self.last_loss_report_high {
+                    let start = if self.last_loss_report_high == 0 {
+                        self.sent_log.order.front().map(|(c, _, _)| *c).unwrap_or(0)
                     } else {
-                        (
-                            self.sent_log.count_class(FlowClass::Realtime),
-                            self.sent_log.count_class(FlowClass::Bulk),
-                            self.sent_log.count_class(FlowClass::Default),
-                        )
+                        self.last_loss_report_high.saturating_add(1)
                     };
+                    let start = start.max(self.path_counter_start);
+                    self.last_loss_report_high = report.high_counter;
+                    sent_bare = self.sent_log.count_bare(start, report.high_counter);
+                    self.sent_log
+                        .count_classes_in_range(start, report.high_counter)
+                } else if [missing_rt, missing_bulk, missing_default, unmapped_missing] != [0; 4] {
+                    // Only a fresh local gap needs the late-loss fallback.
+                    // A repeated or foreign report is no evidence that
+                    // anything in our sent log arrived successfully.
+                    self.sent_log
+                        .count_classes_in_range(self.path_counter_start, u64::MAX)
+                } else {
+                    ClassCounts::default()
+                };
 
                 if unmapped_missing > 0 {
                     let total_class_sent = sent_default
@@ -3006,7 +3018,7 @@ impl DataPlane {
                 let frac_bulk = compute_frac(missing_bulk, sent_bulk);
                 let frac_default = compute_frac(missing_default, sent_default);
 
-                if !report.missing.is_empty() {
+                if report.missing.iter().any(|&c| c >= self.path_counter_start) {
                     self.last_loss_seen_ms = Some(now_ms);
                 }
                 if sent_rt > 0 || missing_rt > 0 || channel_loss > 0.0 {
@@ -3042,8 +3054,11 @@ impl DataPlane {
                 // How long the peer's loss runs are sets how far copies
                 // are spaced from their packets.
                 if own_high {
-                    self.copy_line
-                        .observe_missing(&report.missing, self.session.stride());
+                    self.copy_line.observe_missing(
+                        &report.missing,
+                        self.session.stride(),
+                        self.path_counter_start,
+                    );
                 }
                 // Copies already due go now, so only those still ahead of
                 // their time hold a NACK back.
@@ -3519,7 +3534,7 @@ impl DataPlane {
     pub(crate) fn silent_for_rekey(&self, established_ms: u64, now_ms: u64) -> bool {
         let last = established_ms
             .max(self.last_traffic_ms)
-            .max(self.last_control_ms);
+            .max(self.last_rekey_activity_ms);
         now_ms.saturating_sub(last) >= 2 * IDLE_KEEPALIVE_MS && !self.detector.has_outstanding()
     }
 
@@ -3558,7 +3573,19 @@ impl DataPlane {
     /// Record that data moved under this epoch's keys (see
     /// [`carried_data`](Self::carried_data)).
     pub(crate) fn note_data(&self) {
-        self.session.note_data();
+        if self.shard.0 == 0 {
+            self.session.note_data();
+        } else {
+            self.session.note_worker_data();
+        }
+    }
+
+    /// Shards start their clocks separately. Timestamp the notification on
+    /// the owner on its next visit, even if that visit is an idle tick.
+    pub(crate) fn poll_worker_data(&mut self, now_ms: u64) {
+        if self.session.take_worker_data() {
+            self.last_rekey_activity_ms = now_ms;
+        }
     }
 
     /// How long a TCP gap is worth holding open for the peer to repair: the
@@ -4562,6 +4589,63 @@ mod tests {
         assert!(a.fec_adaptive_status().bulk_proactive);
     }
 
+    #[test]
+    fn startup_loss_evidence_follows_the_path() {
+        let copies = |a: &mut DataPlane| {
+            let mut tcp = [0u8; 1040];
+            tcp[0] = 0x45;
+            tcp[2..4].copy_from_slice(&1040u16.to_be_bytes());
+            tcp[9] = 6;
+            tcp[32] = 0x50;
+            tcp[33] = 0x18;
+            a.transport.set_proactive(true);
+            for i in 1..=17 {
+                let class = a.transport.classify(&tcp, false, i);
+                assert_eq!(class, FlowClass::Bulk);
+                a.transport.plan_encode_with_class(1056, class);
+            }
+            a.transport.take_deferred_copies()
+        };
+        let (mut old, mut other) = dataplane_pair(TunnelMode::L3Tun, false);
+        let (mut same, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        old.transport.observe_unprotected(FlowClass::Bulk, 1, 100);
+        same.adopt_path_state(&mut old);
+        assert_eq!(copies(&mut same), 2, "same path");
+        other.adopt_path_state(&mut old);
+        assert_eq!(copies(&mut other), 1, "rekey to another path");
+        old.set_peer_addr(other.peer_addr);
+        assert_eq!(copies(&mut old), 1, "roam within the epoch");
+    }
+
+    #[test]
+    fn delayed_feedback_after_a_roam_still_repairs_only_on_the_new_path() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        stock_retx(&mut a, 10, 0);
+        a.session.reserve_counters(10).unwrap();
+        a.copy_line
+            .observe_missing(&(0..10).collect::<Vec<_>>(), 1, 0);
+        assert!(a.copy_line.burst_run() > 1.0);
+        let new_addr = "198.51.100.9:9".parse().unwrap();
+        a.set_peer_addr(new_addr);
+        let fresh = a.bulk_repair_ratio();
+        let resent = report_datagrams(&mut a, &mut b, 9, vec![4, 5], 20);
+        assert!(!resent.is_empty());
+        assert!(resent.iter().all(|dg| dg.dst == new_addr));
+        assert_eq!(a.copy_line.burst_run(), 1.0);
+        assert_eq!(a.bulk_repair_ratio(), fresh);
+        assert_eq!(a.last_loss_seen_ms, None);
+        a.sent_log.insert(10, FlowClass::Bulk, 1000);
+        feed_report(&mut a, &mut b, 10, vec![], 30);
+        assert!(a.bulk_repair_ratio() < fresh);
+        // A report may span both paths. Only the new path's isolated
+        // gap counts, even if it was the first packet on that path.
+        feed_report(&mut a, &mut b, 11, vec![8, 9, 10], 40);
+        assert_eq!(a.copy_line.burst_run(), 1.0);
+        assert!(a.bulk_repair_ratio() > fresh);
+        assert_eq!(a.last_loss_seen_ms, Some(40));
+        assert!(a.reported_missing.contains(&10));
+    }
+
     /// The round trips of a relay say nothing about the direct path after it.
     #[test]
     fn round_trips_carry_over_only_on_the_same_path() {
@@ -4857,6 +4941,33 @@ mod tests {
         }
         let distinct: std::collections::HashSet<_> = gaps.iter().collect();
         assert!(distinct.len() > 1, "keepalive gaps never vary: {gaps:?}");
+    }
+
+    #[test]
+    fn coarse_ticks_retry_an_overdue_mtu_probe_once_per_burst() {
+        let (mut a, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.settle_capabilities();
+        for now in (0..60_000).step_by(10) {
+            a.tick(now);
+        }
+        assert!(a.plpmtu.is_converged());
+        for burst in [60_000, 120_000] {
+            assert!(!a.on_tun_packet(&[0x45; 60], burst).is_empty());
+            let mut probes = Vec::new();
+            for now in (burst..burst + 60_000).step_by(50) {
+                if a.tick(now)
+                    .is_some_and(|sent| sent.iter().any(|d| d.bytes.len() >= 1_000))
+                {
+                    probes.push(now);
+                }
+            }
+            assert_eq!(
+                probes.len(),
+                usize::from(yip_transport::plpmtu::MAX_PROBE_ATTEMPTS)
+            );
+            assert!(probes[0] <= burst + FEEDBACK_LINGER_MS + 50, "{probes:?}");
+            assert!(a.plpmtu.is_converged());
+        }
     }
 
     #[test]
@@ -6490,6 +6601,46 @@ mod tests {
             assert_eq!(a.tick_scratch.len(), reports, "{holes} holes");
             assert_eq!(a.gap_feedback_interval_ms, interval, "{holes} holes");
         }
+    }
+
+    #[test]
+    fn empty_feedback_before_the_first_high_counter_has_no_loss_sample() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.sent_log.insert(0, FlowClass::Bulk, 1000);
+        let initial = a.bulk_repair_ratio();
+        feed_report(&mut a, &mut b, 0, vec![], 5);
+        assert_eq!(a.bulk_repair_ratio(), initial);
+        feed_report(&mut a, &mut b, 1, vec![], 10);
+        assert!(a.bulk_repair_ratio() < initial);
+    }
+
+    #[test]
+    fn foreign_and_repeated_reports_do_not_decay_the_local_loss_estimate() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.set_shard(1, 2);
+        for c in (1..200).step_by(2) {
+            a.sent_log.insert(c, FlowClass::Bulk, 1000);
+            a.sent_log.mark_bare(c);
+        }
+        feed_report(&mut a, &mut b, 199, vec![], 10);
+        let clean = a.bulk_repair_ratio();
+        // A foreign high counter can still report fresh local loss.
+        feed_report(&mut a, &mut b, 200, vec![1, 3, 5], 20);
+        let measured = a.bulk_repair_ratio();
+        assert!(measured > clean);
+        assert!((measured - 0.1).abs() < 1e-6, "{measured}");
+        assert_eq!(a.bare_lost, 3);
+        for high in [200, 202, 199, 197] {
+            feed_report(&mut a, &mut b, high, vec![2, 4, 6], 30);
+            feed_report(&mut a, &mut b, high, vec![1, 3, 5], 40);
+            assert_eq!(a.bulk_repair_ratio(), measured);
+            assert_eq!(a.bare_lost, 3);
+        }
+        a.sent_log.insert(201, FlowClass::Bulk, 1000);
+        a.sent_log.mark_bare(201);
+        feed_report(&mut a, &mut b, 201, vec![], 50);
+        assert_eq!(a.bare_lost, 2);
+        assert_ne!(a.bulk_repair_ratio(), measured);
     }
 
     /// Feedback is broadcast to every shard. One shard's counters say nothing

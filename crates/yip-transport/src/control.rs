@@ -288,7 +288,11 @@ impl AdaptiveController {
         self.initialized = false;
         self.observed_loss = false;
         self.raw_loss = RAW_LOSS_PRIOR;
+        self.queued_loss = (0.0, 0.0);
         self.raw_loss_decayed_ms = None;
+        self.since_probe = 0;
+        self.last_probe_ms = 0;
+        self.parity_credit = 0.0;
     }
 
     /// Update from an observed loss fraction (0.0..=1.0).

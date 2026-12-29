@@ -266,7 +266,13 @@ impl PlpmtuController {
             ControllerState::Probing { attempts, .. } => {
                 attempts > 0 || last_data_ms > self.last_probe_ms.unwrap_or(0)
             }
-            ControllerState::Converged => false,
+            // Feedback can occupy every tick during a short burst even
+            // after a failed tier becomes eligible again. A local ceiling
+            // has no retry timer. A failed retry starts a new timer and
+            // needs fresh data before another round.
+            ControllerState::Converged => self
+                .last_converged_ms
+                .is_some_and(|at| last_data_ms.saturating_sub(at) >= REPROBE_INTERVAL_MS),
         }
     }
 
@@ -681,6 +687,8 @@ mod tests {
             !ctrl.at_local_ceiling(),
             "the path timed out below the limit"
         );
+        assert!(!ctrl.probe_pending(6000 + REPROBE_INTERVAL_MS - 1));
+        assert!(ctrl.probe_pending(6000 + REPROBE_INTERVAL_MS));
         let (id, target, _) = ctrl.on_tick(6000 + REPROBE_INTERVAL_MS).unwrap();
         assert_eq!(target, 1397);
         assert_eq!(ctrl.on_ack(id, probe_len(target)), Some(target));

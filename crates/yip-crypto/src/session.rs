@@ -608,7 +608,13 @@ struct ReplayClass(Mutex<ReplayWindow>);
 #[derive(Clone)]
 pub struct SharedReplay {
     classes: Arc<[ReplayClass]>,
-    data: Arc<AtomicBool>,
+    data: Arc<DataActivity>,
+}
+
+#[derive(Default)]
+struct DataActivity {
+    ever: AtomicBool,
+    worker_pending: AtomicBool,
 }
 
 impl SharedReplay {
@@ -639,7 +645,7 @@ impl SharedReplay {
             classes: (0..count)
                 .map(|_| ReplayClass(Mutex::new(window())))
                 .collect(),
-            data: Arc::new(AtomicBool::new(false)),
+            data: Arc::default(),
         }
     }
 
@@ -982,17 +988,35 @@ impl Session {
 
     /// Record that data (not control) moved under these keys. Shared by every
     /// shard holding the session; a relaxed load first, so the per-packet
-    /// cost after the first packet is a read of an unchanging cache line.
+    /// cost after the first packet is a read of the shared flag.
     #[inline]
     pub fn note_data(&self) {
-        if !self.replays.data.load(Ordering::Relaxed) {
-            self.replays.data.store(true, Ordering::Relaxed);
+        if !self.replays.data.ever.load(Ordering::Relaxed) {
+            self.replays.data.ever.store(true, Ordering::Relaxed);
         }
     }
 
     /// Whether any shard recorded data under these keys ([`Self::note_data`]).
     pub fn carried_data(&self) -> bool {
-        self.replays.data.load(Ordering::Relaxed)
+        self.replays.data.ever.load(Ordering::Relaxed)
+    }
+
+    /// Record traffic from a worker for the shard that schedules rekeys.
+    /// Coalesce a burst into one notification without a write per packet.
+    #[inline]
+    pub fn note_worker_data(&self) {
+        let pending = &self.replays.data.worker_pending;
+        if !pending.load(Ordering::Relaxed) {
+            self.note_data();
+            pending.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether any worker moved data since the rekey owner last checked.
+    /// Only that owner consumes the hint. No other state is published with it.
+    pub fn take_worker_data(&self) -> bool {
+        let pending = &self.replays.data.worker_pending;
+        pending.load(Ordering::Relaxed) && pending.swap(false, Ordering::Relaxed)
     }
 
     /// Returns true if this session has processed traffic (sent or received frames).

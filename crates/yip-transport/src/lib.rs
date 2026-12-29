@@ -634,6 +634,18 @@ impl Transport {
         self.controllers[class_index(class)].observe_loss(loss);
     }
 
+    /// Forget evidence from the previous path, keeping operator settings,
+    /// statistics and the existing duplicate rate limits.
+    pub fn reset_path_loss(&mut self) {
+        for (ctrl, fresh) in self.controllers.iter_mut().zip(Self::default_controllers()) {
+            ctrl.reset();
+            ctrl.set_ratio(fresh.ratio().max(ctrl.min_ratio()));
+            ctrl.set_proactive(false);
+            ctrl.set_too_long_to_repair(false);
+            ctrl.set_queue_standing(false);
+        }
+    }
+
     /// Carry adaptive FEC/loss controller state from a superseded epoch
     /// (`rekey`) so the new epoch keeps the measured path loss and ratio.
     pub fn adopt_controllers_from(&mut self, old: &Self) {
@@ -1172,6 +1184,33 @@ mod tests {
             assert!((ratio - 0.42).abs() < 1e-5);
             assert!((t.controllers[class_index(*class)].min_ratio() - 0.42).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn a_path_change_forgets_loss_but_keeps_fec_settings() {
+        let mut t = Transport::new(vec![], 1200);
+        let fresh = Transport::new(vec![], 1200);
+        t.observe_loss(FlowClass::Bulk, 0.2);
+        t.observe_unprotected(FlowClass::Bulk, 20, 100);
+        t.set_proactive(true);
+        t.set_too_long_to_repair(true);
+        t.set_queue_standing(true);
+        t.observe_unprotected(FlowClass::Bulk, 0, 100);
+        t.reset_path_loss();
+        assert_eq!(t.bulk_raw_loss(), fresh.bulk_raw_loss());
+        assert_eq!(t.bulk_repair_ratio(), fresh.bulk_repair_ratio());
+        assert!(!t.bulk_proactive());
+        assert!(!t.link_shows_loss());
+        t.observe_unprotected(FlowClass::Bulk, 20, 100);
+        assert!(!t.bulk_proactive());
+        assert!(t.bulk_raw_loss() > fresh.bulk_raw_loss());
+        t.set_fec_repair_ratio(0.3);
+        t.reset_path_loss();
+        assert_eq!(t.bulk_repair_ratio(), 0.3);
+        t.set_fec_off();
+        t.reset_path_loss();
+        assert!(t.fec_off());
+        assert_eq!(t.bulk_repair_ratio(), 0.0);
     }
 
     /// Raw-loss evidence and the proactive switch must reach the Bulk controller.
