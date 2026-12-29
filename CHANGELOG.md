@@ -8,7 +8,7 @@ All notable changes to this project are documented here, following
 ### Changed
 - **Faster `yipctl status` on large meshes (`bin/yipd`, #621).** The daemon counts peers directly without collecting statistics for each one.
 - **Faster sync in restricted meshes (`bin/yip-ctrl`, #622).** Full snapshots read only visible peers. A presence update checks visibility for the affected peer alone.
-- **Bulk repairs on congested links (`bin/yipd`, `crates/yip-transport`, #601).** A standing queue limits extra parity and time spent waiting for repairs. A burst of missing packets with rising delay on a low-loss path gives TCP a chance to slow down before the tunnel resumes retransmitting.
+- **Bulk repairs on congested links (`bin/yipd`, `crates/yip-transport`, #601).** A standing queue limits extra parity and time spent waiting for repairs. A burst of missing packets with rising delay on a low-loss path gives TCP a chance to slow down before the tunnel resumes retransmitting. Delayed loss reports from the queue no longer trigger extra copies after it drains.
 
 ### Fixed
 - **Container Images of 0.3.0 (`packaging`, `.github/workflows`).** The release run built and tested the images but could not push them: the skopeo image it pins had been deleted from quay.io. The pin is now one that stays, pull requests read every image archive with it, and the new `publish-images.yml` pushes the archives of a finished release run. The signature of the 0.3.0 images names that workflow; `docs/01-getting-started.md` has the command to verify them, and the one for later releases.
