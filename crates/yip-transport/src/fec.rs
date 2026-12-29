@@ -2933,6 +2933,7 @@ mod tests {
         let payload = ciphertext(2 * usize::from(params.symbol_size), 1);
         let first = enc.encode(&payload, params, 1);
         let second = enc.encode(b"second", params, 0);
+        let third = enc.encode(b"third", params, 0);
         assert!(re.push_zero_copy(42, &first[0], 10, 50).is_none());
         assert_eq!(re.objects.capacity(), 1);
         assert_eq!(
@@ -2941,7 +2942,13 @@ mod tests {
         );
         assert_eq!(re.objects.capacity(), 256);
         assert_eq!(re.objects[&42].expires_at_ms, 60);
-        assert!(re.push_zero_copy(43, &second[0], 21, 50).is_none());
+        // Once the table has grown, a third object must leave the second
+        // object's duplicate suppression intact while the first is pending.
+        assert_eq!(
+            re.push_zero_copy(44, &third[0], 21, 50),
+            Some(b"third".as_slice())
+        );
+        assert!(re.push_zero_copy(43, &second[0], 22, 50).is_none());
         assert_eq!(
             re.push_zero_copy(42, &first[2], 30, 50),
             Some(payload.as_slice())
