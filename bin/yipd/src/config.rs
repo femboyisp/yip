@@ -1861,12 +1861,6 @@ fn key_at(key_lines: &HashMap<String, usize>, names: &[&str]) -> String {
 // ── Config::parse ─────────────────────────────────────────────────────────────
 
 impl Config {
-    /// An operator who lists the endpoints to advertise opts out of
-    /// exchanging any other addresses, including private LAN hints.
-    pub(crate) fn discover_lan(&self) -> bool {
-        self.lan_discovery && self.advertise.is_empty()
-    }
-
     /// Derive this node's static ML-KEM keypair for `algo`.
     ///
     /// Uses the independent `local_pq_seed` when configured; otherwise falls back to the legacy
@@ -3298,6 +3292,12 @@ impl Config {
         };
         config.check_dns_mode()?;
         Ok(config)
+    }
+
+    /// An operator who lists the endpoints to advertise opts out of
+    /// exchanging any other addresses, including private LAN hints.
+    pub(crate) fn discover_lan(&self) -> bool {
+        self.lan_discovery && self.advertise.is_empty()
     }
 
     /// Whether the local DNS stub resolver should be started: `dns=on`, or a
