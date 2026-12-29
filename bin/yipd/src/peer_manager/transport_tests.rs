@@ -780,21 +780,26 @@ fn mixed_quic_large_init_and_retry_respect_the_datagram_limit() {
             }
         }
         let bytes = complete.expect("all fragments arrived");
-        assert_eq!(bytes[0], PacketType::HandshakeInit as u8);
         assert!(bytes.len() > 3000);
+        bytes
     };
-    check(
-        &pm.begin_handshake(idx, dst, false, now).unwrap(),
-        dst,
-        1162,
-    );
+    let quic = pm.begin_handshake(idx, dst, false, now).unwrap();
+    let expected = |pm: &PeerManager, i: usize| {
+        let PeerSessionState::Handshaking(h) = &pm.peers[i].state else {
+            panic!("expected a pending handshake");
+        };
+        h.init_pkt.clone()
+    };
+    let quic_init = expected(pm, idx);
+    assert_eq!(check(&quic, dst, 1162), quic_init);
     let raw = pm.begin_handshake(other, udp, false, now).unwrap();
     assert_eq!(raw[0].bytes.len(), 1400, "UDP remains independent");
-    check(&raw, udp, 1400);
+    let raw_init = expected(pm, other);
+    assert_eq!(check(&raw, udp, 1400), raw_init);
     now += HANDSHAKE_RETRY_MS + 1;
     let retried = pm.tick(now).unwrap();
-    check(retried, dst, 1162);
-    check(retried, udp, 1400);
+    assert_eq!(check(retried, dst, 1162), quic_init);
+    assert_eq!(check(retried, udp, 1400), raw_init);
 }
 
 #[test]

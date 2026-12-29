@@ -111,7 +111,9 @@ const QUIC_MTU: u16 = 1200;
 
 /// The DATAGRAM budget quinn offers at [`QUIC_MTU`]: 1162 bytes. `run_quic`
 /// sizes yip's egress to it before any connection is up.
-pub(crate) const QUIC_DATAGRAM_BUDGET: usize = QUIC_MTU as usize - QUIC_DATAGRAM_OVERHEAD;
+pub(crate) fn quic_datagram_budget() -> usize {
+    usize::from(QUIC_MTU) - QUIC_DATAGRAM_OVERHEAD
+}
 
 /// The FEC symbol size over QUIC, pinned for each session's life
 /// ([`PeerManager::pin_data_symbol_size`]): yip's PLPMTUD floor tier, 1120.
@@ -930,10 +932,18 @@ impl QuicEndpoint {
 
     /// The established (1-RTT), live connection to `dst`, if any.
     fn live_conn(&mut self, dst: SocketAddr) -> Option<&mut ConnEntry> {
-        self.conns
-            .iter_mut()
-            .filter(|c| c.route.unwrap_or(c.peer_addr) == dst && c.up && !c.dead && !c.closing)
-            .max_by_key(|c| c.proven)
+        // Prefer the newest proven connection on reconnect. Until
+        // proof, an exact address match lets the first Init go out.
+        let mut pending = None;
+        for c in self.conns.iter_mut().rev() {
+            if c.route.unwrap_or(c.peer_addr) == dst && c.up && !c.dead && !c.closing {
+                if c.proven {
+                    return Some(c);
+                }
+                pending.get_or_insert(c);
+            }
+        }
+        pending
     }
 
     /// Drain any pending transmits across all connections into `out` (used after
@@ -1199,8 +1209,8 @@ fn send_packet(sock: &UdpSocket, p: &OutPacket) {
 /// connection is up. Never from a connection's own limit: the peer names that
 /// one, and QUIC does not say who the peer is.
 fn size_for_quic(manager: &mut PeerManager) {
-    manager.pin_data_symbol_size(quic_symbol_size(QUIC_DATAGRAM_BUDGET));
-    manager.set_max_egress_len(QUIC_DATAGRAM_BUDGET);
+    manager.pin_data_symbol_size(quic_symbol_size(quic_datagram_budget()));
+    manager.set_max_egress_len(quic_datagram_budget());
 }
 
 /// Drain pending datagrams from the UDP socket (non-blocking) into the
@@ -1825,7 +1835,7 @@ mod tests {
             assert_eq!(quic_symbol_size(mds), QUIC_SYMBOL_CAP);
             assert!(usize::from(QUIC_SYMBOL_CAP) + QUIC_YIP_OVERHEAD <= mds);
             // `run_quic`'s egress limit before any connection is up.
-            assert_eq!(mds, QUIC_DATAGRAM_BUDGET);
+            assert_eq!(mds, quic_datagram_budget());
         }
     }
 
@@ -2072,7 +2082,7 @@ mod tests {
         let mut pm = manager();
         size_for_quic(&mut pm);
         assert_eq!(pm.data_symbol(), (QUIC_SYMBOL_CAP, true));
-        assert_eq!(pm.control_bucket(), QUIC_DATAGRAM_BUDGET);
+        assert_eq!(pm.control_bucket(), quic_datagram_budget());
     }
 
     /// An earlier send's error does not end the receive, an unusable socket

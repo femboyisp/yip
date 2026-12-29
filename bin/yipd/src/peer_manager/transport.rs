@@ -248,7 +248,7 @@ impl PeerManager {
     pub(super) fn peer_handshake_limit(&self, idx: usize) -> usize {
         let max = super::handshake_frag_len_for(self.max_egress_len);
         if self.carriers.is_some() && self.peer_transport_at(idx) == TransportMode::Quic {
-            max.min(crate::quic::QUIC_DATAGRAM_BUDGET)
+            max.min(crate::quic::quic_datagram_budget())
         } else {
             max
         }
