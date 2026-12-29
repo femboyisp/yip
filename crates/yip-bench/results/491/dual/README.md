@@ -209,7 +209,7 @@ has one observation. These checks do not establish a stable ranking.
 
 ## Retrying startup gaps after a shorter RTT sample
 
-[Twenty paired UDP measurements](retry-timing.tsv) compare `base` (97ffc4e)
+[Twenty UDP trials in ten pairs](retry-timing.tsv) compare `base` (97ffc4e)
 and `updated` (e9ee569) on the same Linux host. The latter advances
 outstanding NACKs after a shorter RTT estimate and batches pipeline
 counters. The binary predates the base-branch refresh. These trials
@@ -310,7 +310,8 @@ FAMILY=6 YIP_OUTER_FAMILY=6 bash "$run/run.sh" yip "$bin" "$probe"
 bash "$run/run.sh" wireguard "$bin" "$probe"
 ```
 
-The UDP rows add a trial name and exit status to the runner's output.
+The original UDP sweep adds a trial name and exit status to each row.
+The retry timing comparison adds only the build name.
 The last three columns count missing datagrams in disjoint ranges
 1–50, 51–256 and 257–1,024 within each flow, summed across flows.
 The first and last 1% columns overlap those ranges for short transfers.
