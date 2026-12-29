@@ -6,6 +6,10 @@ candidate reduces the cost of a full queue. The shallow 100 ms case
 still falls well short of plain TCP. This is an experiment on one shared
 Linux host with network namespaces. There is no WAN result here.
 
+The [delayed loss report tests](feedback/README.md) include two later
+capped and shallow queue comparisons. The first showed a regression on
+`7e81741`. The measurements below cover the earlier 32-gap experiment.
+
 ## Queue size and delay
 
 One 30-second CUBIC download per run at 50 Mbit/s, with no injected loss.
