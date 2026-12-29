@@ -155,7 +155,6 @@ fn pair() -> (PeerManager, PeerManager, u64) {
 #[test]
 fn matching_fresh_primary_relay_observations_and_an_admitted_session_are_required() {
     let (mut a, _, now) = pair();
-    let pk = a.peers[0].pubkey;
     assert_eq!(a.shared_public_ip(0, now), Some(PUBLIC));
     let expiry = now + crate::peer_manager::nat::PEER_NAT_TTL_MS;
     assert_eq!(a.shared_public_ip(0, expiry - 1), Some(PUBLIC));
@@ -187,17 +186,25 @@ fn matching_fresh_primary_relay_observations_and_an_admitted_session_are_require
     assert_eq!(a.shared_public_ip(0, now), None);
     a.peers[0].admitted_cert_not_after = Some(u64::MAX);
     assert_eq!(a.shared_public_ip(0, now), Some(PUBLIC));
+    // Once the primary observation expires, a secondary cannot renew it.
     a.nat_note_seen(
         0,
         mock_server2(),
         SocketAddr::new(PUBLIC.into(), 42000),
-        now,
+        expiry,
     );
-    assert_eq!(a.shared_public_ip(0, now), None);
+    assert_eq!(a.shared_public_ip(0, expiry), None);
     a.nat_note_seen(0, mock_server(), "203.0.113.44:42000".parse().unwrap(), now);
     assert_eq!(a.shared_public_ip(0, now), None);
     behind_nat(&mut a, OWN, now);
-    a.nat.peers.get_mut(&pk).unwrap().seen = Some(SocketAddr::new(OWN.into(), 42000));
+    // Exercise the independent public-address check even though the
+    // public relay would normally have rejected a private mapping.
+    let pk = a.peers[0].pubkey;
+    a.nat.peers.get_mut(&pk).unwrap().lan.observe(
+        mock_server(),
+        Some(SocketAddr::new(OWN.into(), 42000)),
+        now,
+    );
     assert_eq!(a.shared_public_ip(0, now), None);
 }
 
@@ -255,6 +262,11 @@ fn the_smaller_key_requests_one_hint_and_attempts_one_direct_upgrade() {
     ));
     a.request_lan_hint(0, now);
     assert_eq!(a.tick_egress.len(), 1);
+    let oversize = [request.to_vec(), reply(&[OTHER; MAX_ADDRS]), vec![0]].concat();
+    assert!(matches!(
+        a.on_lan_hint(0, &oversize, now, none),
+        DispatchOut::None
+    ));
     assert!(matches!(
         a.on_lan_hint(0, &request, now, none),
         DispatchOut::None
@@ -297,4 +309,189 @@ fn the_smaller_key_requests_one_hint_and_attempts_one_direct_upgrade() {
         .is_none());
     assert!(a.peers[0].relay);
     assert_eq!(established_tag(&a, 0), tag);
+}
+
+#[test]
+fn final_lan_reply_waits_for_the_in_flight_rekey_before_one_direct_trial() {
+    let (mut a, _, now) = pair();
+    let wire = [PUBLIC.octets().to_vec(), reply(&[OTHER])].concat();
+    for n in 0..MAX_SENDS {
+        a.request_lan_hint(0, now + u64::from(n) * RETRY_MS);
+    }
+    assert_eq!(a.tick_egress.len(), usize::from(MAX_SENDS));
+    a.tick_egress.clear();
+    let now = now + u64::from(MAX_SENDS) * RETRY_MS;
+    let existing = SocketAddr::new(PUBLIC.into(), 42000);
+    assert!(!a
+        .start_direct_upgrade_rekey(0, existing, RekeyRetry::Normal, now)
+        .is_empty());
+    let no_list = || panic!("must not enumerate interfaces during another rekey");
+    assert!(matches!(
+        a.on_lan_hint(0, &wire, now, no_list),
+        DispatchOut::None
+    ));
+    a.tick_lan(0, now + 1, no_list);
+    assert!(a.tick_egress.is_empty());
+    let epochs = a.peers[0].state.as_established_mut().unwrap();
+    assert_eq!(epochs.rekey.take().unwrap().target, existing);
+    a.tick_lan(0, now + 2, || Ok(vec![iface(OWN)]));
+    assert!(!a.tick_egress.is_empty());
+    assert!(a
+        .tick_egress
+        .iter()
+        .all(|d| d.dst == SocketAddr::new(OTHER.into(), 443)));
+    let epochs = a.peers[0].state.as_established_mut().unwrap();
+    assert!(matches!(
+        epochs.rekey.take().unwrap().retry_policy,
+        RekeyRetry::SingleAttempt
+    ));
+    a.tick_egress.clear();
+    a.tick_lan(0, now + RETRY_MS, no_list);
+    assert!(a.tick_egress.is_empty());
+}
+
+#[test]
+fn deferred_lan_trials_require_the_same_mapping_live_hint_and_local_subnet() {
+    for case in ["remap", "disabled", "expired", "off-link"] {
+        let (mut a, _, now) = pair();
+        let wire = [PUBLIC.octets().to_vec(), reply(&[OTHER])].concat();
+        a.request_lan_hint(0, now);
+        a.tick_egress.clear();
+        let existing = SocketAddr::new(PUBLIC.into(), 42000);
+        assert!(!a
+            .start_direct_upgrade_rekey(0, existing, RekeyRetry::Normal, now)
+            .is_empty());
+        a.on_lan_hint(0, &wire, now, || panic!("wait for rekey"));
+        a.peers[0].state.as_established_mut().unwrap().rekey = None;
+        let mut later = now + 1;
+        match case {
+            "remap" => a.nat_note_seen(
+                0,
+                mock_server(),
+                SocketAddr::new(PUBLIC.into(), 42001),
+                later,
+            ),
+            "disabled" => {
+                a.set_lan_discovery(false);
+                a.set_lan_discovery(true);
+            }
+            "expired" => {
+                later = now + PEER_NAT_TTL_MS;
+                a.nat_note_seen(0, mock_server(), existing, later - 1);
+            }
+            _ => {}
+        }
+        a.tick_lan(0, later, || {
+            assert_eq!(case, "off-link");
+            Ok(vec![iface(Ipv4Addr::new(192, 168, 11, 2))])
+        });
+        assert!(a.tick_egress.is_empty(), "{case}");
+        assert!(!a.lan_rekey_busy(0));
+    }
+}
+
+#[test]
+fn secondary_refreshes_do_not_reset_or_hide_a_new_primary_mapping() {
+    let (mut a, b, now) = pair();
+    add_mock_secondary(&mut a);
+    let m = b.membership.as_ref().unwrap();
+    let info = |port| {
+        rdv_bytes(&Message::PeerInfo {
+            node: m.own_node_id(),
+            reflexive: SocketAddr::new(PUBLIC.into(), port),
+            record: Some(m.record_for(&b.local_pub).unwrap().clone()),
+        })
+    };
+    for n in 0..MAX_SENDS {
+        a.request_lan_hint(0, now + u64::from(n) * RETRY_MS);
+    }
+    assert_eq!(a.tick_egress.len(), usize::from(MAX_SENDS));
+    a.tick_egress.clear();
+    for n in 1..=5 {
+        let at = now + n * 20_000;
+        a.peers[0].relay_track.answered_by = None;
+        a.on_rdv(mock_server2(), &info(43000), at);
+        a.on_rdv(mock_server(), &info(42000), at);
+        a.request_lan_hint(0, at);
+        assert!(a.tick_egress.is_empty(), "renewal {n}");
+    }
+    // In the other order a slower secondary cannot replace the primary.
+    a.peers[0].relay_track.answered_by = None;
+    a.on_rdv(mock_server(), &info(42000), now + 110_000);
+    a.on_rdv(mock_server2(), &info(43000), now + 110_000);
+    assert_eq!(a.shared_public_ip(0, now + 110_000), Some(PUBLIC));
+    a.request_lan_hint(0, now + 110_000);
+    assert!(a.tick_egress.is_empty());
+
+    let later = now + 120_000;
+    a.peers[0].relay_track.answered_by = None;
+    a.on_rdv(mock_server2(), &info(43000), later);
+    a.on_rdv(mock_server(), &info(42001), later);
+    assert_eq!(a.nat.peers[&b.local_pub].seen.unwrap().port(), 43000);
+    a.request_lan_hint(0, later);
+    assert_eq!(a.tick_egress.len(), 1);
+    // A signed observation of another remap permits a new request but
+    // preserves the minimum spacing between sends.
+    let obs = m.sign_nat_obs(5, &[]);
+    a.nat_on_peer_obs(
+        mock_server(),
+        SocketAddr::new(PUBLIC.into(), 42002),
+        &obs,
+        later + 1,
+    );
+    a.request_lan_hint(0, later + RETRY_MS - 1);
+    assert_eq!(a.tick_egress.len(), 1);
+    a.request_lan_hint(0, later + RETRY_MS);
+    assert_eq!(a.tick_egress.len(), 2);
+    assert_eq!(a.nat.peers[&b.local_pub].lan.sends, 1);
+}
+
+#[test]
+fn remapping_either_end_rearms_a_completed_exchange() {
+    let (mut a, b, now) = pair();
+    let m = b.membership.as_ref().unwrap();
+    let record = m.record_for(&b.local_pub).unwrap();
+    let wire = [PUBLIC.octets().to_vec(), reply(&[OTHER])].concat();
+    a.request_lan_hint(0, now);
+    a.on_lan_hint(0, &wire, now, || Ok(vec![]));
+    let t = now + RETRY_MS;
+    a.nat_on_peer_record(
+        0,
+        mock_server(),
+        SocketAddr::new(PUBLIC.into(), 42000),
+        record,
+        t,
+    );
+    a.request_lan_hint(0, t);
+    assert_eq!(a.tick_egress.len(), 1);
+    a.nat_on_peer_record(
+        0,
+        mock_server(),
+        SocketAddr::new(PUBLIC.into(), 42001),
+        record,
+        t,
+    );
+    a.request_lan_hint(0, t);
+    assert_eq!(a.tick_egress.len(), 2);
+    a.on_lan_hint(0, &wire, t, || Ok(vec![]));
+    let mut result = a.nat.prober.result().unwrap().clone();
+    result.mapped = Some(SocketAddr::new(PUBLIC.into(), 41001));
+    a.nat.prober.set_result_for_test(result);
+    a.request_lan_hint(0, t + RETRY_MS);
+    assert_eq!(a.tick_egress.len(), 3);
+}
+
+#[test]
+fn primary_observation_expiry_rearms_even_if_the_address_is_unchanged() {
+    let mut lan = LanExchange::default();
+    let addr = SocketAddr::new(PUBLIC.into(), 42000);
+    lan.observe(mock_server(), Some(addr), 0);
+    assert!(lan.take_send(0));
+    lan.done = true;
+    lan.observe(mock_server(), Some(addr), PEER_NAT_TTL_MS - 1);
+    assert!(!lan.take_send(PEER_NAT_TTL_MS - 1));
+    let expired = 2 * PEER_NAT_TTL_MS - 1;
+    lan.observe(mock_server(), Some(addr), expired);
+    assert!(lan.take_send(expired));
+    assert_eq!(lan.sends, 1);
 }

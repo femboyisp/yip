@@ -576,34 +576,34 @@ exclude_re = [
     #       the 240 s mutant timeout (channel/thread deadlock).
     #     - `handshake_init_core` `self.local_pub < self.peers[idx].pubkey` -> `<=`:
     #       equivalent because a node can never add itself as a peer.
-    #     - `tick_nat` `is_local` closure (lines 347-350): inspects host
+    #     - `tick_nat` `is_local` closure (lines 374-377): inspects host
     #       `interface_ips()` for unspecified bind addresses; covered by netns
     #       NAT tests (`run-netns-nat-types.sh`).
     "bin/yipd/src/xdp_switch\\.rs:.*replace sockets_per_shard -> Vec<Option<P>> with ",
     "bin/yipd/src/xdp_switch\\.rs:.*replace \\|\\| with && in serve",
     "bin/yipd/src/peer_manager/handshake\\.rs:.*replace < with <= in PeerManager::handshake_init_core",
-    "bin/yipd/src/peer_manager/nat\\.rs:(352|353|354|355):.*in PeerManager::tick_nat",
+    "bin/yipd/src/peer_manager/nat\\.rs:(374|375|376|377):.*in PeerManager::tick_nat",
     # 72. Batch 3 mutants (6) equivalent / log-only exclusions:
-    #     - `nat_reopen` `self.local_pub < pk` -> `<=`: equivalent because a
+    #     - `retire_relay_attempt` `self.local_pub < pk` -> `<=`: equivalent because a
     #       node can never be its own peer.
-    #     - `nat_evaluate` line 1009 `&& !self.nat.both_symmetric_logged`: only
+    #     - `nat_evaluate` line 1081 `&& !self.nat.both_symmetric_logged`: only
     #       gates a one-time diagnostic `eprintln!`.
-    #     - `nat_retired_resends_due` line 852: `nat_retired_resend` re-checks
+    #     - `nat_retired_resends_due` line 924: `nat_retired_resend` re-checks
     #       `r.resends < RETIRED_RESENDS && now_ms >= r.next_resend_ms` before
     #       mutating or emitting anything, so pre-filter `<` -> `<=` and
     #       `&&` -> `||` are equivalent.
     #     - `finish_relayed_initiator` lines 902 & 905 `>` -> `>=`: calling
     #       `dp.set_shard(0, 1)` or `dp.set_crypto_workers(0)` is a no-op
     #       matching `DataPlane::new`'s defaults.
-    "bin/yipd/src/peer_manager/nat\\.rs:.*replace < with <= in PeerManager::nat_reopen",
-    "bin/yipd/src/peer_manager/nat\\.rs:1009:.*in PeerManager::nat_evaluate",
-    #     - `nat_on_peer_obs` line 656 `||` -> `&&`: `Established` and
+    "bin/yipd/src/peer_manager/nat\\.rs:811:.*replace < with <= in PeerManager::retire_relay_attempt",
+    "bin/yipd/src/peer_manager/nat\\.rs:1081:.*in PeerManager::nat_evaluate",
+    #     - `nat_on_peer_obs` line 698 `||` -> `&&`: `Established` and
     #       `nat_retarget_active` (`Handshaking`) are disjoint, and every
     #       downstream step (`nat_reopen`, `looked_up`, `nat_evaluate`) already
     #       re-checks both states before mutating or returning `Some`, so the
     #       early return is a pure fast-path and `||` -> `&&` is equivalent.
-    "bin/yipd/src/peer_manager/nat\\.rs:656:.*replace \\|\\| with && in PeerManager::nat_on_peer_obs",
-    "bin/yipd/src/peer_manager/nat\\.rs:852:.*replace (< with <=|&& with \\|\\|) in PeerManager::nat_retired_resends_due",
+    "bin/yipd/src/peer_manager/nat\\.rs:698:.*replace \\|\\| with && in PeerManager::nat_on_peer_obs",
+    "bin/yipd/src/peer_manager/nat\\.rs:924:.*replace (< with <=|&& with \\|\\|) in PeerManager::nat_retired_resends_due",
     "bin/yipd/src/peer_manager/relay\\.rs:(902|905):.*replace > with >= in PeerManager::finish_relayed_initiator",
     # 72b. #579 equivalent exclusion: on a 1-shard node, `merged_shard_status(0, own)`
     #      skips `i == self_shard`, so calling `update_shard_status(0, ..)` is a no-op.
@@ -658,8 +658,8 @@ exclude_re = [
     #       own peer.
     #     - `drive_rekey_schedule` `n < MAX_INIT_REFRESHES` -> `<=`: a fifth
     #       refresh would be due after the attempt has ended.
-    "bin/yipd/src/peer_manager/rekey\\.rs:740:.*replace > with >= in PeerManager::rekey_init_core",
-    "bin/yipd/src/peer_manager/rekey\\.rs:217:.*replace < with <= in PeerManager::drive_rekey_schedule",
+    "bin/yipd/src/peer_manager/rekey\\.rs:751:.*replace > with >= in PeerManager::rekey_init_core",
+    "bin/yipd/src/peer_manager/rekey\\.rs:225:.*replace < with <= in PeerManager::drive_rekey_schedule",
     # 77. #547:
     #     - `schedule` `self.next_id += 1` -> `*=`: every copy gets the same id,
     #       and taking due copies off the line spins until the 120 s timeout.

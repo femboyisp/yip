@@ -763,7 +763,9 @@ for themselves and the other member at their primary UDP relay. This
 requires membership certificates and a relay that answers NAT probes.
 Setting `lan_discovery=false` on either member disables the exchange.
 The setting applies on reload. An explicit `advertise=`, a specific listen
-address or relay-only mode also disables discovery.
+address or relay-only mode also disables discovery. Adding `advertise=`
+on reload immediately disables hint exchange. Removing a list set at
+startup requires a restart before discovery can resume.
 
 The member with the smaller public key requests a hint over the encrypted
 session. Only that member gets the reply with the other's UDP listen port
@@ -775,10 +777,16 @@ when it receives the direct handshake.
 Sharing a public IP does not guarantee a shared LAN. Another authenticated
 member behind the same carrier NAT may learn these addresses. The requester
 tries at most one address on a directly attached subnet, with one handshake
-attempt per observation. If the LANs overlap, an unrelated host at that
-address could receive the initial handshake. Only an authenticated reply
-can move traffic. If the attempt fails or the peer runs an older version,
-traffic continues through the relay. No multicast service is needed.
+attempt per observation. A different public mapping at the primary
+relay gives the pair a new attempt. Renewing the same observation or
+hearing from a secondary relay does not. Requests remain at least two
+seconds apart. A reply arriving during a rekey waits for it to finish
+and expires after 60 seconds or on a mapping change.
+
+If the LANs overlap, an unrelated host at that address could receive the
+initial handshake. Only an authenticated reply can move traffic. If the
+attempt fails or the peer runs an older version, traffic continues through
+the relay. No multicast service is needed.
 
 For configured peers without membership, a fresh direct handshake from a
 peer that comes online late lets the waiting node retry its configured

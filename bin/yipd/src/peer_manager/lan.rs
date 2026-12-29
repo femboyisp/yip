@@ -6,6 +6,7 @@
 //! encrypted session control frames. Neither enters the directory or NatObs.
 //! An older peer ignores the unknown type and the relayed session continues.
 
+use super::nat::PEER_NAT_TTL_MS;
 use super::*;
 use crate::epoch::RekeyRetry;
 use crate::membership::{is_local, not_own, publishable_ip};
@@ -22,13 +23,45 @@ mod tests;
 /// can cause at most one direct trial for the lifetime of the observation.
 #[derive(Debug, Default, Clone)]
 pub(super) struct LanExchange {
-    pub(super) seen_by: Option<SocketAddr>,
+    // Track the primary observation separately from the address used
+    // for punching. Different relays can see different ports each round.
+    primary: Option<(SocketAddr, SocketAddr)>,
+    primary_ms: u64,
+    local: Option<SocketAddr>,
+    pending: Option<(Vec<u8>, u64)>,
     sends: u8,
     next_ms: u64,
     done: bool,
 }
 
 impl LanExchange {
+    /// Repeated lookups and newer signed records for the same mapping
+    /// share the exchange budget. Even a remap respects the send spacing.
+    fn rearm(&mut self) {
+        self.sends = 0;
+        self.done = false;
+        self.pending = None;
+    }
+
+    pub(super) fn observe(&mut self, relay: SocketAddr, seen: Option<SocketAddr>, now_ms: u64) {
+        let Some(addr) = seen else {
+            self.primary = None;
+            self.pending = None;
+            return;
+        };
+        let mapping = (
+            relay,
+            SocketAddr::new(addr.ip().to_canonical(), addr.port()),
+        );
+        if self.primary != Some(mapping)
+            || now_ms.saturating_sub(self.primary_ms) >= PEER_NAT_TTL_MS
+        {
+            self.rearm();
+        }
+        self.primary = Some(mapping);
+        self.primary_ms = now_ms;
+    }
+
     fn take_send(&mut self, now_ms: u64) -> bool {
         if self.done || self.sends >= MAX_SENDS || now_ms < self.next_ms {
             return false;
@@ -84,11 +117,16 @@ fn target(reply: &[u8], ifaces: &[LocalInterfaceInfo], cert: &Cert) -> Option<So
 impl PeerManager {
     pub fn set_lan_discovery(&mut self, enabled: bool) {
         self.nat.lan_enabled = enabled;
+        if !enabled {
+            for pn in self.nat.peers.values_mut() {
+                pn.lan.pending = None;
+            }
+        }
     }
 
     /// Check both directions, including replies. The configured primary
     /// relay must recently have observed the same public IP for both of us.
-    fn shared_public_ip(&self, i: usize, now_ms: u64) -> Option<Ipv4Addr> {
+    fn shared_public_ip(&mut self, i: usize, now_ms: u64) -> Option<Ipv4Addr> {
         let p = &self.peers[i];
         if !self.nat.lan_enabled
             || self.relay_only
@@ -100,18 +138,22 @@ impl PeerManager {
         {
             return None;
         }
-        let pn = self.nat.peers.get(&p.pubkey)?;
-        if pn.lan.seen_by? != self.nat.prober.server()?
-            || now_ms.saturating_sub(pn.at_ms) >= super::nat::PEER_NAT_TTL_MS
+        let lan = &mut self.nat.peers.get_mut(&p.pubkey)?.lan;
+        let (server, seen) = lan.primary?;
+        if server != self.nat.prober.server()?
+            || now_ms.saturating_sub(lan.primary_ms) >= PEER_NAT_TTL_MS
         {
             return None;
         }
-        let ip = self.nat.prober.result()?.mapped?.ip().to_canonical();
+        let mapped = self.nat.prober.result()?.mapped?;
+        if lan.local != Some(mapped) {
+            lan.rearm();
+            lan.local = Some(mapped);
+        }
+        let ip = mapped.ip().to_canonical();
         let IpAddr::V4(v4) = ip else { return None };
-        (pn.seen?.ip().to_canonical() == ip
-            && publishable_ip(ip)
-            && p.admitted_cert_not_after? > now_secs())
-        .then_some(v4)
+        (seen.ip() == ip && publishable_ip(ip) && p.admitted_cert_not_after? > now_secs())
+            .then_some(v4)
     }
 
     fn lan_frame(&mut self, i: usize, payload: &[u8]) -> Option<EgressDatagram> {
@@ -127,23 +169,60 @@ impl PeerManager {
     }
 
     pub(super) fn request_lan_hint(&mut self, i: usize, now_ms: u64) {
+        self.tick_lan(i, now_ms, yip_io::local_interfaces);
+    }
+
+    fn tick_lan(
+        &mut self,
+        i: usize,
+        now_ms: u64,
+        list: impl FnOnce() -> std::io::Result<Vec<LocalInterfaceInfo>>,
+    ) {
         let pk = self.peers[i].pubkey;
-        if self.local_pub >= pk {
+        if self.local_pub >= pk || self.lan_rekey_busy(i) {
             return;
         }
         let Some(public) = self.shared_public_ip(i, now_ms) else {
             return;
         };
-        if self
-            .nat
-            .peers
-            .get_mut(&pk)
-            .is_some_and(|pn| pn.lan.take_send(now_ms))
-        {
+        let Some(pn) = self.nat.peers.get_mut(&pk) else {
+            return;
+        };
+        if let Some((reply, at_ms)) = pn.lan.pending.take() {
+            if now_ms.saturating_sub(at_ms) < PEER_NAT_TTL_MS {
+                let packets = self.try_lan_upgrade(i, &reply, now_ms, list);
+                self.tick_egress.extend(packets);
+                return;
+            }
+        }
+        if pn.lan.take_send(now_ms) {
             if let Some(d) = self.lan_frame(i, &public.octets()) {
                 self.tick_egress.push(d);
             }
         }
+    }
+
+    fn lan_rekey_busy(&self, i: usize) -> bool {
+        matches!(&self.peers[i].state, PeerSessionState::Established(e) if e.rekey_in_flight())
+    }
+
+    // Check the current interfaces at the time of use, including for a
+    // reply received during a scheduled rekey. A hint gets one direct trial.
+    fn try_lan_upgrade(
+        &mut self,
+        i: usize,
+        reply: &[u8],
+        now_ms: u64,
+        list: impl FnOnce() -> std::io::Result<Vec<LocalInterfaceInfo>>,
+    ) -> Vec<EgressDatagram> {
+        let Some(m) = self.membership.as_ref() else {
+            return Vec::new();
+        };
+        let ifaces = list().unwrap_or_default();
+        let Some(dst) = target(reply, &ifaces, m.own_cert()) else {
+            return Vec::new();
+        };
+        self.start_direct_upgrade_rekey(i, dst, RekeyRetry::SingleAttempt, now_ms)
     }
 
     pub(super) fn on_lan_hint(
@@ -160,6 +239,7 @@ impl PeerManager {
             return DispatchOut::None;
         };
         let pk = self.peers[i].pubkey;
+        let busy = self.lan_rekey_busy(i);
         let Some(pn) = self.nat.peers.get_mut(&pk) else {
             return DispatchOut::None;
         };
@@ -183,17 +263,21 @@ impl PeerManager {
                 }
             }
         } else {
-            if pn.lan.sends == 0 || pn.lan.done || reply.is_empty() {
+            if pn.lan.sends == 0
+                || pn.lan.done
+                || reply.is_empty()
+                || reply.len() > 2 + MAX_ADDRS * 4
+            {
                 return DispatchOut::None;
             }
             pn.lan.done = true;
-            let ifaces = list().unwrap_or_default();
-            if let Some(dst) = target(reply, &ifaces, m.own_cert()) {
-                // The address is a hint only. Commit it after an authenticated
-                // response to a fresh direct handshake while the relay works.
-                self.egress =
-                    self.start_direct_upgrade_rekey(i, dst, RekeyRetry::SingleAttempt, now_ms);
+            if busy {
+                // A reply can race a scheduled rekey even on the last
+                // request. Keep one bounded hint until that rekey clears.
+                pn.lan.pending = Some((reply.to_vec(), now_ms));
+                return DispatchOut::None;
             }
+            self.egress = self.try_lan_upgrade(i, reply, now_ms, list);
         }
         if self.egress.is_empty() {
             DispatchOut::None

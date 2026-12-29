@@ -600,7 +600,9 @@ impl PeerManager {
         let pk = self.peers[idx].pubkey;
         let pn = self.nat.peers.entry(pk).or_default();
         pn.seen = Some(addr);
-        pn.lan.seen_by = Some(relay);
+        if self.rdv_server_addrs.first() == Some(&relay) {
+            pn.lan.observe(relay, Some(addr), now_ms);
+        }
         pn.at_ms = now_ms;
     }
 
@@ -631,11 +633,12 @@ impl PeerManager {
     ) {
         let pk = self.peers[idx].pubkey;
         let pn = self.nat.peers.entry(pk).or_default();
-        if observation_ok(seen, Some(relay)) {
-            pn.seen = Some(seen);
-            pn.lan.seen_by = Some(relay);
-        } else {
-            pn.lan.seen_by = None;
+        let seen = observation_ok(seen, Some(relay)).then_some(seen);
+        if seen.is_some() {
+            pn.seen = seen;
+        }
+        if self.rdv_server_addrs.first() == Some(&relay) {
+            pn.lan.observe(relay, seen, now_ms);
         }
         pn.signed = Some(record.endpoints.clone());
         pn.at_ms = now_ms;
@@ -687,7 +690,9 @@ impl PeerManager {
         if seen.is_some() {
             pn.seen = seen;
         }
-        pn.lan.seen_by = seen.map(|_| relay);
+        if self.rdv_server_addrs.first() == Some(&relay) {
+            pn.lan.observe(relay, seen, now_ms);
+        }
         pn.at_ms = now_ms;
         if matches!(self.peers[idx].state, PeerSessionState::Established(_))
             || self.nat_retarget_active(idx)
