@@ -6374,6 +6374,7 @@ mod tests {
     fn status_counts_idle_peers_after_add_and_remove() {
         let (mut pm, start) = setup_test_peer_manager();
         let check = |pm: &mut PeerManager, expected: usize| {
+            assert_eq!(pm.peer_count(), pm.peer_stats().len());
             let response = dispatch_cmd(pm, ControlCmd::Status, "yip0", start);
             assert!(
                 matches!(
