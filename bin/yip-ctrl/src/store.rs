@@ -49,6 +49,9 @@ pub fn now_unix() -> u64 {
         .as_secs()
 }
 
+const LOAD_MESH_POLICY: &str = "SELECT p.policy_json FROM meshes m LEFT JOIN mesh_policies p
+                                ON p.mesh_id = m.id WHERE m.id = ?1";
+
 /// Public error returned by store operations, mapped to HTTP status codes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StoreError {
@@ -219,11 +222,18 @@ impl StoreHandle {
         std::thread::Builder::new()
             .name("yip-ctrl-sqlite".into())
             .spawn(move || {
+                let mut policies = PolicyCache::default();
                 while let Some(cmd) = rx.blocking_recv() {
                     // A panic in one command drops its reply (the caller gets
                     // an error) without taking the writer down for everyone.
                     let run = std::panic::AssertUnwindSafe(|| {
-                        dispatch_cmd(&conn, &presence_thread, &relay_hub_thread, cmd);
+                        dispatch_cmd(
+                            &conn,
+                            &presence_thread,
+                            &relay_hub_thread,
+                            &mut policies,
+                            cmd,
+                        );
                     });
                     if std::panic::catch_unwind(run).is_err() {
                         eprintln!("yip-ctrl: a store command panicked; continuing");
@@ -930,7 +940,13 @@ fn create_tables(conn: &Connection) -> Result<(), StoreError> {
     .map_err(|e| StoreError::Internal(format!("init schema: {e}")))
 }
 
-fn dispatch_cmd(conn: &Connection, presence: &PresenceHub, relay_hub: &RelayHub, cmd: StoreCmd) {
+fn dispatch_cmd(
+    conn: &Connection,
+    presence: &PresenceHub,
+    relay_hub: &RelayHub,
+    policies: &mut PolicyCache,
+    cmd: StoreCmd,
+) {
     match cmd {
         StoreCmd::Relay(cmd) => relay_store::dispatch(conn, relay_hub, cmd),
         StoreCmd::Reconcile {
@@ -987,6 +1003,7 @@ fn dispatch_cmd(conn: &Connection, presence: &PresenceHub, relay_hub: &RelayHub,
             let _ = reply.send(op_compute_sync_deltas(
                 conn,
                 presence,
+                policies,
                 &mesh_id,
                 &viewer_node_id,
                 since_rev,
@@ -1002,6 +1019,7 @@ fn dispatch_cmd(conn: &Connection, presence: &PresenceHub, relay_hub: &RelayHub,
             let _ = reply.send(op_build_presence_delta(
                 conn,
                 presence,
+                policies,
                 &mesh_id,
                 &viewer_node_id,
                 &target_node_id,
@@ -1545,6 +1563,9 @@ pub(crate) fn op_upload_cert(
         params![mesh_id, node_id, cert_hex.trim().to_ascii_lowercase()],
     )
     .map_err(|e| StoreError::Internal(e.to_string()))?;
+    if let Some(policy) = load_mesh_policy(&tx, mesh_id)? {
+        grants::check_capacity(&tx, mesh_id, &policy)?;
+    }
     let rev = bump_revision(&tx, mesh_id, "upsert", node_id, &pubkey_hex)?;
     tx.commit()
         .map_err(|e| StoreError::Internal(e.to_string()))?;
@@ -1575,15 +1596,43 @@ fn op_get_node_auth(
     })
 }
 
+/// Each sync and presence query already reads this mesh's current revision.
+/// Share parsed grants across viewers on the SQLite thread. A replacement
+/// bumps the revision in the same transaction, including the first install
+/// after a cached absence. Bound the number of resident meshes.
+#[derive(Default)]
+pub(crate) struct PolicyCache {
+    entries: HashMap<String, (u64, Option<Policy>)>,
+}
+
+impl PolicyCache {
+    fn get(
+        &mut self,
+        conn: &Connection,
+        mesh: &str,
+        revision: u64,
+    ) -> Result<Option<&Policy>, StoreError> {
+        if self
+            .entries
+            .get(mesh)
+            .is_none_or(|(rev, _)| *rev != revision)
+        {
+            let policy = load_mesh_policy(conn, mesh)?;
+            if self.entries.len() >= 8 && !self.entries.contains_key(mesh) {
+                self.entries.clear();
+            }
+            self.entries.insert(mesh.to_owned(), (revision, policy));
+        }
+        Ok(self.entries[mesh].1.as_ref())
+    }
+}
+
 fn load_mesh_policy(
     conn: &Connection,
     mesh_id: &str,
 ) -> Result<Option<yip_proto::policy::Policy>, StoreError> {
     let json: Option<String> = conn
-        .prepare_cached(
-            "SELECT p.policy_json FROM meshes m LEFT JOIN mesh_policies p
-             ON p.mesh_id = m.id WHERE m.id = ?1",
-        )
+        .prepare_cached(LOAD_MESH_POLICY)
         .and_then(|mut q| q.query_row([mesh_id], |row| row.get(0)))
         .optional()
         .map_err(|e| StoreError::Internal(e.to_string()))?
@@ -1760,7 +1809,7 @@ fn op_list_nodes(
         })
         .map_err(|e| StoreError::Internal(e.to_string()))?;
     let mut out = Vec::new();
-    for row in rows.flatten() {
+    for row in rows {
         let (
             nid,
             name,
@@ -1773,7 +1822,7 @@ fn op_list_nodes(
             r4_json,
             r6_json,
             db_ep,
-        ) = row;
+        ) = row.map_err(|e| StoreError::Internal(e.to_string()))?;
         let (online, live_ep) = presence.get_presence(mesh_id, &nid, now);
         let ipv4_host = ipv4.map(|s| {
             if let Some((ip, _)) = s.split_once('/') {
@@ -1803,6 +1852,7 @@ fn op_list_nodes(
 fn op_build_presence_delta(
     conn: &Connection,
     presence: &PresenceHub,
+    policies: &mut PolicyCache,
     mesh_id: &str,
     viewer_node_id: &str,
     target_node_id: &str,
@@ -1813,16 +1863,19 @@ fn op_build_presence_delta(
     }
     // A presence event concerns just one peer. Probe the visibility primary key
     // instead of collecting every target this viewer can see.
-    let visible = conn
+    let (visible, current_rev) = conn
         .prepare_cached(
             "SELECT allow_all, EXISTS (
                  SELECT 1 FROM peer_visibility
                  WHERE mesh_id = ?1 AND viewer_node_id = ?2 AND target_node_id = ?3
-             ) FROM meshes WHERE id = ?1",
+             ), revision FROM meshes WHERE id = ?1",
         )
         .and_then(|mut stmt| {
             stmt.query_row(params![mesh_id, viewer_node_id, target_node_id], |r| {
-                Ok(r.get::<_, bool>(0)? || r.get::<_, bool>(1)?)
+                Ok((
+                    r.get::<_, bool>(0)? || r.get::<_, bool>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
             })
         })
         .optional()
@@ -1831,13 +1884,15 @@ fn op_build_presence_delta(
     if !visible {
         return Ok(None);
     }
+    let current_rev = u64::try_from(current_rev)
+        .map_err(|_| StoreError::Internal("invalid mesh revision".into()))?;
     let Some(mut peer) = load_node_peer(conn, presence, mesh_id, target_node_id, now_unix())?
     else {
         return Ok(None);
     };
-    if let Some(policy) = load_mesh_policy(conn, mesh_id)? {
+    if let Some(policy) = policies.get(conn, mesh_id, current_rev)? {
         let viewer = grants::viewer(conn, presence, mesh_id, viewer_node_id)?;
-        if !grants::project(&policy, &viewer, &mut peer, &mut Vec::new())? {
+        if !grants::project(policy, &viewer, &mut peer, &mut Vec::new())? {
             return Ok(None);
         }
     }
@@ -1872,6 +1927,7 @@ fn visibility_changed(
 pub(crate) fn op_compute_sync_deltas(
     conn: &Connection,
     presence: &PresenceHub,
+    policies: &mut PolicyCache,
     mesh_id: &str,
     viewer_node_id: &str,
     since_rev: u64,
@@ -1910,7 +1966,7 @@ pub(crate) fn op_compute_sync_deltas(
     };
     // Membership, addresses and route changes can change grants in
     // both directions. Ship peers and rules in a single signed snapshot.
-    let policy = load_mesh_policy(conn, mesh_id)?;
+    let policy = policies.get(conn, mesh_id, current_rev)?;
     if initial_or_reset
         || policy.is_some()
         || visibility_changed(conn, mesh_id, since_rev)?
@@ -1919,7 +1975,7 @@ pub(crate) fn op_compute_sync_deltas(
         let mut visible = op_list_nodes(conn, presence, mesh_id, Some(viewer_node_id))?;
         let ingress = if let Some(policy) = policy {
             let viewer = grants::viewer(conn, presence, mesh_id, viewer_node_id)?;
-            Some(grants::snapshot(&policy, &viewer, &mut visible)?)
+            Some(grants::snapshot(policy, &viewer, &mut visible)?)
         } else {
             None
         };
@@ -2264,6 +2320,9 @@ fn op_update_mesh_dns(
         params![mesh_id, dns_json],
     )
     .map_err(|e| StoreError::Internal(e.to_string()))?;
+    if let Some(policy) = load_mesh_policy(&tx, mesh_id)? {
+        grants::check_capacity(&tx, mesh_id, &policy)?;
+    }
     let rev = bump_revision(&tx, mesh_id, "dns", "", "")?;
     tx.commit()
         .map_err(|e| StoreError::Internal(e.to_string()))?;
@@ -2343,7 +2402,16 @@ mod tests {
         let presence = PresenceHub::new();
         presence.record_heartbeat("m", "b", Some("127.0.0.1:1234".into()), now_unix());
         let delta = |viewer, target| {
-            op_build_presence_delta(&c, &presence, "m", viewer, target, 7).expect("presence delta")
+            op_build_presence_delta(
+                &c,
+                &presence,
+                &mut PolicyCache::default(),
+                "m",
+                viewer,
+                target,
+                7,
+            )
+            .expect("presence delta")
         };
 
         let update = delta("a", "b").expect("explicitly visible peer");
@@ -2363,7 +2431,15 @@ mod tests {
         assert!(delta("a", "a").is_none(), "never send self");
         assert!(delta("a", "gone").is_none(), "removed peer");
         assert!(matches!(
-            op_build_presence_delta(&c, &presence, "missing", "a", "b", 7),
+            op_build_presence_delta(
+                &c,
+                &presence,
+                &mut PolicyCache::default(),
+                "missing",
+                "a",
+                "b",
+                7
+            ),
             Err(StoreError::NotFound(_))
         ));
     }
@@ -2375,11 +2451,19 @@ mod tests {
             .expect("simulate a corrupt visibility setting");
         let presence = PresenceHub::new();
         assert!(matches!(
-            op_build_presence_delta(&c, &presence, "m", "viewer", "a", 2),
+            op_build_presence_delta(
+                &c,
+                &presence,
+                &mut PolicyCache::default(),
+                "m",
+                "viewer",
+                "a",
+                2
+            ),
             Err(StoreError::Internal(_))
         ));
         assert!(matches!(
-            op_compute_sync_deltas(&c, &presence, "m", "viewer", 2),
+            op_compute_sync_deltas(&c, &presence, &mut PolicyCache::default(), "m", "viewer", 2),
             Err(StoreError::Internal(_))
         ));
     }
@@ -2750,7 +2834,17 @@ mod tests {
         )
         .expect("record changes since the visibility update");
         let presence = PresenceHub::new();
-        let sync = |since| op_compute_sync_deltas(&c, &presence, "m", "viewer", since).unwrap();
+        let sync = |since| {
+            op_compute_sync_deltas(
+                &c,
+                &presence,
+                &mut PolicyCache::default(),
+                "m",
+                "viewer",
+                since,
+            )
+            .unwrap()
+        };
         assert!(sync(5).is_empty(), "already at the current revision");
 
         let check = |since, full, expected: &[&str]| {
@@ -2788,8 +2882,15 @@ mod tests {
         let endpoint = "192.0.2.1:1234";
         presence.record_heartbeat("m", "b", Some(endpoint.into()), now_unix());
         for since in [0, 1, 3] {
-            let deltas = op_compute_sync_deltas(&c, &presence, "m", "viewer", since)
-                .expect("load full snapshot");
+            let deltas = op_compute_sync_deltas(
+                &c,
+                &presence,
+                &mut PolicyCache::default(),
+                "m",
+                "viewer",
+                since,
+            )
+            .expect("load full snapshot");
             assert!(deltas[0].full_snapshot, "expected a snapshot since {since}");
             let peers = &deltas[0].upsert_peers;
             let ids: Vec<_> = peers.iter().map(|p| p.node_id.as_str()).collect();
@@ -2797,7 +2898,7 @@ mod tests {
             assert!(peers[0].online, "heartbeat should mark b online");
             assert_eq!(peers[0].endpoint.as_deref(), Some(endpoint));
         }
-        let empty = op_compute_sync_deltas(&c, &presence, "m", "b", 0)
+        let empty = op_compute_sync_deltas(&c, &presence, &mut PolicyCache::default(), "m", "b", 0)
             .expect("viewer with no outgoing edges");
         assert!(empty[0].upsert_peers.is_empty(), "no peers are visible");
         let (reply, mut rx) = oneshot::channel();
@@ -2805,6 +2906,7 @@ mod tests {
             &c,
             &presence,
             &RelayHub::new(),
+            &mut PolicyCache::default(),
             StoreCmd::ListNodes {
                 mesh_id: "m".into(),
                 reply,
@@ -2812,6 +2914,183 @@ mod tests {
         );
         let admin = rx.try_recv().expect("admin reply").expect("admin list");
         assert_eq!(admin.len(), 5);
+    }
+
+    #[test]
+    fn policy_snapshot_budget_includes_signed_frame_and_rewritten_routes() {
+        let c = mem();
+        for (n, id) in [(1_u8, "a"), (2, "b")] {
+            c.execute(
+                "INSERT INTO nodes (mesh_id,node_id,pubkey_hex,sign_pubkey_hex,ipv6,created_at)
+                 VALUES ('m',?1,?2,?2,?3,0)",
+                params![id, hex_encode(&[n; 32]), format!("fd00::{n}/128")],
+            )
+            .unwrap();
+        }
+        c.execute(
+            "UPDATE nodes SET routes_v4_json = ?1 WHERE node_id='b'",
+            [r#"["10.0.0.0/8"]"#],
+        )
+        .unwrap();
+        // Bidirectional host access and one split route. Receiver a has
+        // two inbound host rules, b has two hosts and two routed rules.
+        let policy = Policy::parse(
+            br#"{"grants":[
+            {"src":["*"],"dst":["*"],"ip":["tcp:443"]},
+            {"src":["node:a"],"dst":["10.1.0.0/16","10.2.0.0/16"],"ip":["tcp:80"],"route_via":true}
+        ]}"#,
+        )
+        .unwrap();
+        // Make peer b larger so the route bytes determine the limit.
+        c.execute(
+            "UPDATE nodes SET name = ?1 WHERE node_id='b'",
+            ["x".repeat(1024)],
+        )
+        .unwrap();
+        // Wire sizes with maximal addresses and rotation, including
+        // the final newline and a separator for every list entry.
+        let frame = 1877;
+        let peer = 285 + r#","name":"""#.len() + 1024;
+        let routes = 30 + 2 * 46;
+        let rules = 2 * 278;
+        let limit = frame + peer + routes + rules;
+        grants::check_snapshot_limit(&c, "m", &policy, limit).unwrap();
+        assert!(
+            matches!(grants::check_snapshot_limit(&c, "m", &policy, limit - 1),
+             Err(StoreError::BadRequest(reason)) if reason.contains("signed snapshot for a"))
+        );
+    }
+
+    #[test]
+    fn policy_cache_keeps_other_meshes_on_replacement_and_bounds_growth() {
+        let c = mem();
+        let mut cache = PolicyCache::default();
+        for n in 1..=9 {
+            let mesh = n.to_string();
+            c.execute(
+                "INSERT INTO meshes (id, name, created_at) VALUES (?1, ?1, 0)",
+                [&mesh],
+            )
+            .unwrap();
+            cache.get(&c, &mesh, 0).unwrap();
+            if n == 8 {
+                assert_eq!(cache.entries.len(), 8);
+                let revision = grants::update(&c, &mesh, Policy::default()).unwrap();
+                assert!(cache.get(&c, &mesh, revision).unwrap().is_some());
+                assert_eq!(cache.entries.len(), 8);
+            }
+        }
+        assert!(cache.entries.len() <= 8);
+        assert!(cache.entries.contains_key("9"));
+    }
+
+    #[test]
+    fn policy_snapshot_budget_rolls_back_policy_and_enrollment() {
+        let c = mem();
+        // Long records stay under the one MiB request limit individually.
+        // Seventeen complete records would overflow one sixteen MiB frame.
+        let large = "a".repeat(990_000);
+        for n in 1_u8..=17 {
+            c.execute(
+                "INSERT INTO nodes (mesh_id,node_id,pubkey_hex,sign_pubkey_hex,ipv6,pq_pubkey_hex,created_at)
+                 VALUES ('m',?1,?2,?2,?3,?4,0)",
+                params![n.to_string(), hex_encode(&[n;32]), format!("fd00::{n}/128"), &large],
+            ).unwrap();
+        }
+        let grant = |ip: Vec<&str>| {
+            let spec = serde_json::json!({"grants":[{"src":["*"],"dst":["*"],"ip":ip}]});
+            Policy::parse(spec.to_string().as_bytes()).unwrap()
+        };
+        let revision = grants::update(&c, "m", grant(vec!["tcp:443"])).unwrap();
+        // Still well below 16,384 rules. Peer bytes and the new rules
+        // together exceed the sync limit.
+        let too_many_bytes = grant(vec!["tcp:443"; 250]);
+        let too_large =
+            |e| matches!(e, StoreError::BadRequest(reason) if reason.contains("byte sync limit"));
+        assert!(too_large(
+            grants::update(&c, "m", too_many_bytes).unwrap_err()
+        ));
+        let ticket = op_create_ticket(
+            &c,
+            "m",
+            CreateTicketRequest {
+                max_uses: 1,
+                ttl_secs: 600,
+                bootstrap_token_hex: None,
+            },
+        )
+        .unwrap()
+        .ticket;
+        let req = CtrlEnrollRequest {
+            ticket,
+            public_key: hex_encode(&[99; 32]),
+            sign_pubkey: hex_encode(&[99; 32]),
+            pq_public_key: Some(large),
+            endpoint: None,
+            listen_port: None,
+            name: None,
+        };
+        assert!(too_large(op_enroll_node(&c, req.clone()).unwrap_err()));
+        let presence = PresenceHub::new();
+        let mut cache = PolicyCache::default();
+        assert!(
+            op_compute_sync_deltas(&c, &presence, &mut cache, "m", "1", revision)
+                .unwrap()
+                .is_empty()
+        );
+        let view = op_compute_sync_deltas(&c, &presence, &mut cache, "m", "1", 0).unwrap();
+        assert_eq!(view[0].upsert_peers.len(), 16);
+        assert_eq!(view[0].ingress.as_ref().unwrap().len(), 32);
+        // Deny-all needs no peer bytes, even in a large mesh. Failed
+        // enrollment must not consume a ticket or leave behind a lease.
+        grants::update(&c, "m", Policy::default()).unwrap();
+        assert!(op_enroll_node(&c, req).is_ok());
+    }
+
+    #[test]
+    fn presence_and_sync_reuse_grants_until_the_mesh_revision_changes() {
+        let c = mem();
+        let presence = PresenceHub::new();
+        let mut policies = PolicyCache::default();
+        let reads = || {
+            c.prepare_cached(LOAD_MESH_POLICY)
+                .unwrap()
+                .reset_status(rusqlite::StatementStatus::Run)
+        };
+        for n in 1_u8..=33 {
+            c.execute(
+                "INSERT INTO nodes (mesh_id,node_id,pubkey_hex,sign_pubkey_hex,ipv6,created_at)
+                 VALUES ('m',?1,?2,?2,?3,0)",
+                params![
+                    n.to_string(),
+                    hex_encode(&[n; 32]),
+                    format!("fd00::{n}/128")
+                ],
+            )
+            .unwrap();
+        }
+        // A client may still report its old revision during a replacement.
+        let fanout = |policies: &mut PolicyCache, expected| {
+            for n in 2..=33 {
+                let id = n.to_string();
+                let delta =
+                    op_build_presence_delta(&c, &presence, policies, "m", &id, "1", 0).unwrap();
+                assert_eq!(delta.is_some(), expected);
+            }
+            let view = op_compute_sync_deltas(&c, &presence, policies, "m", "2", 0).unwrap();
+            assert_eq!(!view[0].upsert_peers.is_empty(), expected);
+        };
+        fanout(&mut policies, true);
+        assert_eq!(reads(), 1, "also cache the absence of policy");
+        grants::update(&c, "m", Policy::default()).unwrap();
+        fanout(&mut policies, false);
+        assert_eq!(reads(), 1);
+        let allow =
+            Policy::parse(br#"{"grants":[{"src":["*"],"dst":["*"],"ip":["tcp:80"]}]}"#).unwrap();
+        grants::update(&c, "m", allow).unwrap();
+        fanout(&mut policies, true);
+        fanout(&mut policies, true);
+        assert_eq!(reads(), 1);
     }
 
     #[test]
@@ -2830,8 +3109,22 @@ mod tests {
             [r#"["172.16.0.0/16","10.99.0.0/16"]"#],
         )
         .unwrap();
-        let view = |id, since| op_compute_sync_deltas(&c, &presence, "m", id, since).unwrap();
-        let event = |id, other| op_build_presence_delta(&c, &presence, "m", id, other, 10).unwrap();
+        let view = |id, since| {
+            op_compute_sync_deltas(&c, &presence, &mut PolicyCache::default(), "m", id, since)
+                .unwrap()
+        };
+        let event = |id, other| {
+            op_build_presence_delta(
+                &c,
+                &presence,
+                &mut PolicyCache::default(),
+                "m",
+                id,
+                other,
+                10,
+            )
+            .unwrap()
+        };
         assert_eq!(view("a", 0)[0].upsert_peers.len(), 2);
         assert!(view("a", 0)[0].ingress.is_none());
         assert_eq!(
@@ -2940,7 +3233,9 @@ mod tests {
         let presence = PresenceHub::new();
 
         // Initially no DNS config -> full snapshot has `dns: None`.
-        let snap0 = op_compute_sync_deltas(&c, &presence, "m1", "n1", 0).unwrap();
+        let snap0 =
+            op_compute_sync_deltas(&c, &presence, &mut PolicyCache::default(), "m1", "n1", 0)
+                .unwrap();
         assert_eq!(snap0.len(), 1);
         assert_eq!(snap0[0].dns, None);
 
@@ -2955,14 +3250,18 @@ mod tests {
         let rev = op_update_mesh_dns(&c, "m1", cfg).unwrap();
         assert_eq!(rev, 2);
 
-        let incr = op_compute_sync_deltas(&c, &presence, "m1", "n1", 1).unwrap();
+        let incr =
+            op_compute_sync_deltas(&c, &presence, &mut PolicyCache::default(), "m1", "n1", 1)
+                .unwrap();
         assert_eq!(incr.len(), 1);
         assert!(!incr[0].full_snapshot);
         let dns = incr[0].dns.as_ref().expect("incremental delta carries dns");
         assert_eq!(dns.mesh_name.as_deref(), Some("acme"));
         assert_eq!(dns.split_dns[0].upstreams, vec!["10.0.0.53:53"]);
 
-        let snap1 = op_compute_sync_deltas(&c, &presence, "m1", "n1", 0).unwrap();
+        let snap1 =
+            op_compute_sync_deltas(&c, &presence, &mut PolicyCache::default(), "m1", "n1", 0)
+                .unwrap();
         assert_eq!(snap1[0].dns, incr[0].dns);
     }
 }

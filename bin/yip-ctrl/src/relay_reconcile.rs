@@ -2283,7 +2283,17 @@ mod tests {
             params![m],
         )
         .unwrap();
-        let snap = |since| op_compute_sync_deltas(&f.c, &f.presence, &m, "viewer", since).unwrap();
+        let snap = |since| {
+            op_compute_sync_deltas(
+                &f.c,
+                &f.presence,
+                &mut Default::default(),
+                &m,
+                "viewer",
+                since,
+            )
+            .unwrap()
+        };
         assert_eq!(snap(0)[0].relays, None, "nothing published yet");
 
         relay(&f.c, "a", "eu", 1);

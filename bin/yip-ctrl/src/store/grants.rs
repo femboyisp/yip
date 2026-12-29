@@ -4,6 +4,9 @@ use super::{
     PresenceHub, StoreError,
 };
 use std::net::IpAddr;
+use yip_proto::ctrl::{
+    CtrlKeyRotation, NetmapDelta, NetmapFrame, RelayEndpoint, MAX_CTRL_BODY_BYTES,
+};
 use yip_proto::policy::{IngressRule, Network, MAX_INGRESS_RULES};
 
 pub(super) fn update(conn: &Connection, mesh_id: &str, policy: Policy) -> Result<u64, StoreError> {
@@ -35,19 +38,125 @@ pub(super) fn check_capacity(
     mesh_id: &str,
     policy: &Policy,
 ) -> Result<(), StoreError> {
-    let peers = super::op_list_nodes(conn, &PresenceHub::new(), mesh_id, None)?;
+    check_snapshot_limit(conn, mesh_id, policy, MAX_CTRL_BODY_BYTES)
+}
+
+pub(super) fn check_snapshot_limit(
+    conn: &Connection,
+    mesh_id: &str,
+    policy: &Policy,
+    limit: usize,
+) -> Result<(), StoreError> {
+    let mut peers = super::op_list_nodes(conn, &PresenceHub::new(), mesh_id, None)?;
     let mut nodes = Vec::with_capacity(peers.len());
-    for peer in peers {
+    for peer in &mut peers {
         let key = decode_hex_32(&peer.public_key).map_err(StoreError::Internal)?;
         nodes.push(yip_proto::policy::PolicyNode {
-            hosts: hosts(&peer, &key),
-            routes: routes(&peer),
-            id: peer.node_id,
+            hosts: hosts(peer, &key),
+            routes: routes(peer),
+            id: peer.node_id.clone(),
         });
+        // A heartbeat can replace a stored endpoint without a revision.
+        // Reserve the longest formatted IPv6 socket with a u32 scope ID.
+        const ENDPOINT: &str = "[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff%4294967295]:65535";
+        peer.endpoint = Some(ENDPOINT.into());
+        peer.routes_v4.clear();
+        peer.routes_v6.clear();
     }
-    policy
-        .check_capacity(&nodes)
-        .map_err(StoreError::BadRequest)
+    let counts = policy
+        .projection_counts(&nodes)
+        .map_err(StoreError::BadRequest)?;
+    let overhead = frame_overhead(conn, mesh_id)?;
+    let mut peer_sizes = Vec::with_capacity(peers.len());
+    for (peer, count) in peers.iter().zip(&counts) {
+        // project() rewrites both route lists. Count each possible prefix
+        // (even duplicates) as a full IPv6 CIDR plus quotes and a comma.
+        let mut size = json_len(peer)?.saturating_add(1);
+        if count.advertised_routes != 0 {
+            let fields = r#","routes_v4":[],"routes_v6":[]"#.len();
+            let prefix = r#""ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128","#.len();
+            size = size
+                .saturating_add(fields)
+                .saturating_add(prefix.saturating_mul(count.advertised_routes));
+        }
+        peer_sizes.push(size);
+    }
+    // Count the largest k peers for a projection of at most k peers.
+    // A node is never in its own list. This lets restrictive policies
+    // (in particular deny-all) fit even on very large meshes without
+    // materializing every sender/receiver pair.
+    let mut largest = peer_sizes.clone();
+    largest.sort_unstable_by(|a, b| b.cmp(a));
+    let mut cumulative = vec![0_usize];
+    for size in largest {
+        cumulative.push(cumulative.last().copied().unwrap_or(0).saturating_add(size));
+    }
+    // Include a comma and the longest encoding of each wire field.
+    let rule_bytes = json_len(&IngressRule {
+        source: [u8::MAX; 32],
+        destination: Network::host(IpAddr::V6(u128::MAX.into())),
+        service: yip_proto::policy::Service {
+            protocol: yip_proto::policy::Protocol::Icmp6,
+            first: u16::MAX,
+            last: u16::MAX,
+        },
+    })? + 1;
+    for (i, count) in counts.iter().enumerate() {
+        let others = cumulative[peers.len()].saturating_sub(peer_sizes[i]);
+        let records = cumulative[count.peers.min(peers.len())].min(others);
+        let upper = overhead
+            .saturating_add(records)
+            .saturating_add(count.ingress.saturating_mul(rule_bytes));
+        if upper > limit {
+            return Err(StoreError::BadRequest(format!(
+                "signed snapshot for {} exceeds the {limit} byte sync limit",
+                peers[i].node_id
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn json_len(value: &impl serde::Serialize) -> Result<usize, StoreError> {
+    serde_json::to_vec(value)
+        .map(|bytes| bytes.len())
+        .map_err(|e| StoreError::Internal(e.to_string()))
+}
+
+/// Reserve space for the complete NDJSON envelope, including the largest
+/// rotation, sequence and address fields, and either relay assignment. DNS
+/// is rechecked in its own transaction. Relay URIs may require JSON escaping.
+fn frame_overhead(conn: &Connection, mesh: &str) -> Result<usize, StoreError> {
+    let frame = NetmapFrame {
+        delta: NetmapDelta {
+            rev: u64::MAX,
+            full_snapshot: true,
+            self_ipv4: Some("255.255.255.255/32".into()),
+            self_ipv6: Some("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128".into()),
+            upsert_peers: vec![],
+            remove_peers: vec![],
+            keepalive: false,
+            relays: Some(vec![
+                RelayEndpoint {
+                    id: "a".repeat(64),
+                    uri: "a".repeat(2 * 255)
+                };
+                2
+            ]),
+            dns: super::load_mesh_dns(conn, mesh)?,
+            ingress: Some(vec![]),
+        },
+        seq: u64::MAX,
+        base_rev: u64::MAX,
+        sig: Some("0".repeat(128)),
+        rotate: Some(CtrlKeyRotation {
+            from: "0".repeat(64),
+            to: "0".repeat(64),
+            sig: "0".repeat(128),
+        }),
+    };
+    // upsert_peers is skipped when empty. Include the final newline.
+    Ok(json_len(&frame)? + r#","upsert_peers":[]"#.len() + 1)
 }
 
 pub(super) fn viewer(

@@ -190,7 +190,7 @@ impl Service {
     }
 }
 
-/// Bound each projection before allocation can exceed the frame budget.
+/// Maximum number of ingress rules in a single projection.
 pub const MAX_INGRESS_RULES: usize = 16_384;
 
 /// Trusted address inventory used to bound the size of each snapshot.
@@ -198,6 +198,15 @@ pub struct PolicyNode {
     pub id: String,
     pub hosts: Vec<IpAddr>,
     pub routes: Vec<Network>,
+}
+
+/// Counts used to bound signed snapshot sizes without enumerating all pairs.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct ProjectionCounts {
+    pub ingress: usize,
+    pub advertised_routes: usize,
+    /// Upper bound on distinct peers visible in either direction.
+    pub peers: usize,
 }
 
 /// A resolved destination and protocol for one authenticated source.
@@ -391,24 +400,48 @@ impl Policy {
     /// transaction commits. Count senders per grant instead of expanding
     /// every pair. Reserve room even for peers hidden by visibility ACLs.
     pub fn check_capacity(&self, nodes: &[PolicyNode]) -> Result<(), String> {
-        let mut totals = vec![0_usize; nodes.len()];
+        self.projection_counts(nodes).map(|_| ())
+    }
+
+    /// For each receiver, count inbound rules and the maximum number of
+    /// routed prefixes it can advertise to any one peer. A subnet grant
+    /// may split one administrative route into several narrower prefixes.
+    pub fn projection_counts(&self, nodes: &[PolicyNode]) -> Result<Vec<ProjectionCounts>, String> {
+        let mut totals = vec![ProjectionCounts::default(); nodes.len()];
         for grant in &self.grants {
             let matches = |node: &PolicyNode| grant.src.iter().any(|s| self.matches(&node.id, s));
             let senders = nodes.iter().filter(|node| matches(node)).count();
             let services = grant.services().count();
+            let mut receiving = 0_usize;
             for (node, total) in nodes.iter().zip(&mut totals) {
                 let others = senders.saturating_sub(usize::from(matches(node)));
-                let destinations = self
-                    .destinations(grant, &node.id, &node.hosts, &node.routes)
+                if others == 0 {
+                    continue;
+                }
+                let hosts = self.destinations(grant, &node.id, &node.hosts, &[]).count();
+                let routes = self
+                    .destinations(grant, &node.id, &[], &node.routes)
                     .count();
-                *total = total
+                total.advertised_routes = total.advertised_routes.saturating_add(routes);
+                let destinations = hosts.saturating_add(routes);
+                if destinations != 0 {
+                    receiving += 1;
+                    total.peers = total.peers.saturating_add(others);
+                }
+                total.ingress = total
+                    .ingress
                     .saturating_add(others.saturating_mul(services).saturating_mul(destinations));
-                if *total > MAX_INGRESS_RULES {
+                if total.ingress > MAX_INGRESS_RULES {
                     return Err(format!("too many ingress rules for {}", node.id));
                 }
             }
+            for (node, total) in nodes.iter().zip(&mut totals) {
+                if matches(node) {
+                    total.peers = total.peers.saturating_add(receiving);
+                }
+            }
         }
-        Ok(())
+        Ok(totals)
     }
 
     /// Resolve one directed edge. A routed subnet can never grant more
@@ -578,6 +611,29 @@ mod tests {
                 "{from} -> {to}"
             );
         }
+    }
+
+    #[test]
+    fn projection_counts_split_routes_and_both_directions_of_visibility() {
+        let p = Policy::parse(
+            br#"{"grants":[{
+            "src":["node:a"],"dst":["10.2.0.0/24","10.3.0.0/24"],
+            "ip":["tcp:443","udp:53"],"route_via":true
+        }]}"#,
+        )
+        .unwrap();
+        let mut nodes = ["a", "b", "c"].map(|id| PolicyNode {
+            id: id.into(),
+            hosts: vec![],
+            routes: vec![],
+        });
+        nodes[1].routes.push("10.0.0.0/8".parse().unwrap());
+        let counts = p.projection_counts(&nodes).unwrap();
+        let summary: Vec<_> = counts
+            .iter()
+            .map(|c| (c.peers, c.ingress, c.advertised_routes))
+            .collect();
+        assert_eq!(summary, [(1, 0, 0), (1, 4, 2), (0, 0, 0)]);
     }
 
     #[test]
