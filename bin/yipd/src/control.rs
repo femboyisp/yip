@@ -5897,58 +5897,62 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn check_private_binds(dir: &Path) -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let want = mode(dir);
+        thread::scope(|scope| {
+            // Rendezvous before each bind so the worker is running. Dropping
+            // the sender on error or panic also ends the scoped worker.
+            let (start, binds) = std::sync::mpsc::sync_channel(0);
+            scope.spawn(move || {
+                let probe = dir.join("probe");
+                for () in binds {
+                    // Sample throughout the bind using a single directory slot.
+                    for _ in 0..8 {
+                        std::fs::create_dir(&probe).unwrap();
+                        let actual = mode(&probe);
+                        std::fs::remove_dir(&probe).unwrap();
+                        assert_eq!(actual, want, "directory permissions changed during bind");
+                    }
+                }
+            });
+            let sock = dir.join("ctl");
+            for _ in 0..200 {
+                start.send(()).unwrap();
+                let listener = bind_private(&sock)?;
+                assert_eq!(mode(&sock), 0o600);
+                drop(listener);
+                std::fs::remove_file(&sock)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Binding the control socket leaves the process umask alone, so files
     /// and directories other threads create at the same time keep their
     /// mode, and the socket is owner-only.
     #[test]
     fn bind_private_leaves_the_umask_alone_and_the_socket_owner_only() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("yip-bindpriv-{}", std::process::id()));
+        let dir = scratch("bindpriv");
+        let result = check_private_binds(&dir);
+        let clean = no_temp_dirs(&dir);
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        let baseline = dir.join("baseline");
-        std::fs::create_dir(&baseline).unwrap();
-        let want = mode(&baseline);
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let maker = {
-            let (dir, stop) = (dir.clone(), stop.clone());
-            thread::spawn(move || {
-                let mut bad = Vec::new();
-                let mut n = 0;
-                while !stop.load(Ordering::Relaxed) {
-                    let d = dir.join(format!("made-{n}"));
-                    n += 1;
-                    std::fs::create_dir(&d).unwrap();
-                    let m = mode(&d);
-                    if m != want {
-                        bad.push(m);
-                    }
-                }
-                (n, bad)
-            })
-        };
-        for i in 0..200 {
-            let sock = dir.join(format!("ctl-{i}"));
-            let l = bind_private(&sock).unwrap();
-            assert_eq!(mode(&sock), 0o600);
-            drop(l);
-        }
-        stop.store(true, Ordering::Relaxed);
-        let (n, bad) = maker.join().unwrap();
-        assert!(n > 0);
-        assert!(
-            bad.is_empty(),
-            "{} of {n} directories lost permission bits",
-            bad.len()
-        );
-        let leftovers: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().starts_with(".yc"))
-            .collect();
-        assert!(leftovers.is_empty(), "temp dir left behind");
-        let _ = std::fs::remove_dir_all(&dir);
+        result.unwrap();
+        assert!(clean, "temp dir left behind");
+    }
+
+    #[test]
+    fn bind_private_stops_the_umask_worker_on_error() {
+        let dir = scratch("bp-stop");
+        // Force the first bind to fail even where Unix sockets are allowed.
+        let occupied = dir.join("ctl");
+        std::fs::create_dir(&occupied).unwrap();
+        let err = check_private_binds(&dir).unwrap_err();
+        assert!(err.to_string().contains("not a socket"));
+        // Only the intentionally occupied path should remain after joining.
+        std::fs::remove_dir(occupied).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     /// Only the bound socket itself is set up: not a symlink to it, not a
