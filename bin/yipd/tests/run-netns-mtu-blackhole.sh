@@ -47,6 +47,33 @@
 #        which the script waits for, up to 15 s, before pinging).
 set -euo pipefail
 
+PIDS=()
+TCP_SERVER=""
+TCP_CLIENT=""
+FAILED=0
+
+cleanup() {
+    # The two TCP PIDs are timeout wrappers. Signal both together and let
+    # timeout -k finish killing any stuck child before reusing the namespaces.
+    # Putting the wrappers in PIDS would kill them before their grace expires.
+    local p
+    for p in "$TCP_CLIENT" "$TCP_SERVER"; do
+        if [ -n "$p" ]; then kill "$p" 2>/dev/null || true; fi
+    done
+    for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done
+    sleep 0.3
+    for p in "${PIDS[@]}"; do kill -9 "$p" 2>/dev/null || true; done
+    for p in "${PIDS[@]}" "$TCP_CLIENT" "$TCP_SERVER"; do
+        if [ -n "$p" ]; then wait "$p" 2>/dev/null || true; fi
+    done
+    TCP_CLIENT=""
+    TCP_SERVER=""
+    PIDS=()
+    for n in "$NS_A" "$NS_R" "$NS_S" "$NS_B"; do ip netns del "$n" 2>/dev/null || true; done
+}
+# The cleanup regression runs without root or network namespaces.
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
+
 YIPD="${1:?Usage: $0 <yipd-binary>}"
 MIN_MBIT="${MIN_MBIT:-50}"
 skip() { echo "SKIP run-netns-mtu-blackhole: $*"; exit 0; }
@@ -58,20 +85,6 @@ TMP="$(mktemp -d /tmp/yipd-netns-mtu-blackhole.XXXXXX)"
 NS_A=yipmbA; NS_R=yipmbR; NS_S=yipmbS; NS_B=yipmbB
 A_IP=10.237.1.1; RA_IP=10.237.1.254; RB_IP=10.237.2.254; B_IP=10.237.2.1
 TA=10.238.0.1; TB=10.238.0.2
-PIDS=()
-TCP_SERVER=""
-TCP_CLIENT=""
-FAILED=0
-
-cleanup() {
-    if [ -n "$TCP_CLIENT" ]; then PIDS+=("$TCP_CLIENT"); TCP_CLIENT=""; fi
-    if [ -n "$TCP_SERVER" ]; then PIDS+=("$TCP_SERVER"); TCP_SERVER=""; fi
-    for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done
-    sleep 0.3
-    for p in "${PIDS[@]}"; do kill -9 "$p" 2>/dev/null || true; done
-    PIDS=()
-    for n in "$NS_A" "$NS_R" "$NS_S" "$NS_B"; do ip netns del "$n" 2>/dev/null || true; done
-}
 trap 'cleanup; rm -rf "$TMP"' EXIT
 
 pass() { echo "[PASS] $*"; }
