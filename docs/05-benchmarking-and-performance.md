@@ -661,8 +661,11 @@ For a paired high-RTT comparison, set `NETEM_SEED` to the same positive
 integer for both builds. The harness changes the seed for each run and
 direction. Timing and packet counts can still change which packets drop.
 `TCP_INTERVALS=1` includes sender rate, congestion window, advertised window,
-RTT and retransmit counts in each valid `OUTPUT_JSON` row. Use `SETUPS=wire`
-and `STRICT=1` to validate loss after packet segmentation. The
+RTT and retransmit counts in each valid `OUTPUT_JSON` row. The Python 3
+parser checks the iperf3 exit code, measured sender algorithm and both
+transfer durations. Failed attempts retain an error and null rates.
+Use `SETUPS=wire` and `STRICT=1` to validate loss after packet segmentation
+and fail the sweep on any invalid transfer. The
 [#345 comparison](../crates/yip-bench/results/345/README.md) also uses
 `VETH_NETEM_LIMIT=100000` to reproduce the original veth queue.
 

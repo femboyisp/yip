@@ -69,6 +69,7 @@ for setting in NETEM_SEED VETH_NETEM_LIMIT; do
         [[ $err == *"$setting must be a positive decimal"* ]] || fail "$setting=$value: $err"
     done
 done
+python3 "$TESTS_DIR/test_high_rtt.py"
 list="$(bash "$chaos" --list-profiles)"
 [ "$(wc -l <<<"$list")" = 11 ] || fail "--list-profiles: $list"
 grep -qP '^starlink\t1\t-\tdelay 20ms 6ms distribution normal loss gemodel 0.7576% 75% 100% 0%\trate 100mbit' <<<"$list" || fail "--list-profiles starlink: $list"

@@ -8,7 +8,13 @@ Absolute rates differ substantially from the original measurements.
 
 ## Matched runs
 
-Each build ran ten 40-second transfers over two fresh tunnels. Each
+**Limit of the archived data.** The original harness saved the requested
+congestion controller and duration. It did not retain iperf3's client exit
+status, measured sender controller or sender and receiver durations. The
+30 rows below describe those runs. They cannot independently confirm
+completion or the active congestion controller.
+
+Each build requested ten 40-second transfers over two fresh tunnels. Each
 tunnel carried five transfers, as in the
 [earlier comparison](https://github.com/femboyisp/yip/issues/345#issuecomment-7398971415).
 Both directions used 150 ms delay, a 1 Gbit/s netem rate, 2% random loss
@@ -130,7 +136,7 @@ These are smoke checks only.
 
 From the repository root, with the three release binaries in absolute
 paths `MAIN`, `PR631` and `V020`, run on a Linux host with network
-namespaces, TUN, netem with seed support, iperf3 and jq. The example
+namespaces, TUN, netem with seed support, iperf3, Python 3 and jq. The example
 uses separate user, network, mount and PID namespaces for each run.
 Adjust CPU sets to the host.
 
@@ -158,9 +164,19 @@ TCP_INTERVALS=1 run_high_rtt v020-2 "$V020" 9-11 34560
 python3 crates/yip-bench/results/345/compare.py "$OUT"
 ```
 
-Run [compare.py](compare.py) without arguments for the committed files.
-It requires two or more complete five-transfer batches for each build
-and rejects mismatched settings, repeated seeds and different seed sets.
+Run [compare.py](compare.py) without arguments for the six archived files.
+Passing a directory requires complete evidence for each new run. The
+comparison checks the effective queue and bandwidth-delay product, rejects
+invalid measurements, and requires at least two five-transfer batches per
+build with matching, non-overlapping seeds.
+
+Each attempt records `client_exit`, `sender_cc`, `sender_seconds` and
+`receiver_seconds` when available. Both durations must be within 5% of the
+request, with a maximum tolerance of one second. A failed command, malformed
+report, wrong sender controller or incomplete transfer leaves a `tcp_error`
+and null throughput in the JSON. With `STRICT=1` the sweep then exits with
+failure after writing the data.
+
 Set `TCP_INTERVALS=1` to retain sender samples. To trace the first two
 runs separately, use `RUNS=2` and a separate output directory. For
 independent packet loss, use `SETUPS=wire STRICT=1`.

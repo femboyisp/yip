@@ -9,7 +9,7 @@ All notable changes to this project are documented here, following
 - **Faster `yipctl status` on large meshes (`bin/yipd`, #621).** The daemon counts peers directly without collecting statistics for each one.
 - **Faster sync in restricted meshes (`bin/yip-ctrl`, #622).** Full snapshots read only visible peers. A presence update checks visibility for the affected peer alone.
 - **Faster configuration loading (`bin/yipd`, #623).** Checking peer aliases for duplicates now takes one pass over the peers.
-- **[Long-path benchmark](crates/yip-bench/results/345/README.md) (#345).** The high-RTT harness can replay matched loss seeds and record TCP sender windows to compare repeated runs across builds.
+- **[Long-path benchmark](crates/yip-bench/results/345/README.md) (#345).** The high-RTT harness can replay matched loss seeds and record TCP sender windows to compare repeated runs across builds. It checks the actual sender algorithm, transfer durations and iperf3 status, retaining failed attempts with null rates.
 
 ### Fixed
 - **Missing ML-KEM Key Retry Flood (`bin/yipd`, #608).** `yipd` no longer retries handshakes on every tick for a peer or root whose ML-KEM public key is unknown: it skips the attempt, logs once per peer with the key prefix and remediation hint, applies exponential backoff (`1s`–`60s`) after any failed handshake start, and only charges the per-second relay send budget when a handshake datagram is actually emitted.

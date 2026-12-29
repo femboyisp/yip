@@ -37,7 +37,7 @@
 #   OUTPUT_JSON=           write results here
 #   TCP_INTERVALS=0        1: retain per-second sender rate, window, RTT and
 #                          retransmits in each valid OUTPUT_JSON row
-#   STRICT=0               1: exit 1 if any wire run is INVALID
+#   STRICT=0               1: exit 1 on invalid wire data or any failed TCP trial
 #   SETUPS="veth wire"     which setups run (see above)
 #   NETEM_SEED=            optional base seed, reused across builds and cells.
 #                          Run N adds 2*N at A and 2*N+1 at B (data sender).
@@ -60,6 +60,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/warmup-lib.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/netem-lib.sh"
 
 YIPD="${1:?usage: run-high-rtt.sh <path-to-yipd>}"
+TCP_PARSER="$(dirname "${BASH_SOURCE[0]}")/high_rtt.py"
 RTTS="${RTTS:-100 200 300}"
 LOSSES="${LOSSES:-0 1 5 10}"
 CCS="${CCS:-cubic bbr}"
@@ -99,7 +100,7 @@ min_goodput_pct() {
 MAX_CLEAN_WIRE_RATIO="1.25"
 MAX_STALL_S=2
 
-for tool in ip tc iperf3 jq ethtool; do
+for tool in ip tc iperf3 jq ethtool python3; do
     command -v "$tool" >/dev/null 2>&1 || { echo "[error] $tool not found" >&2; exit 2; }
 done
 [ "$(id -u)" -eq 0 ] || { echo "[error] needs root" >&2; exit 2; }
@@ -262,6 +263,7 @@ wire_bytes() { in_b cat /sys/class/net/e0/statistics/tx_bytes; }
 
 available_cc="$(sysctl -n net.ipv4.tcp_available_congestion_control)"
 FAILED=0
+tcp_failed=false
 RECORDS="$WORK/records"
 : >"$RECORDS"
 
@@ -336,7 +338,9 @@ for rtt in $RTTS; do
                 set_path "$rtt" "$loss" "$run"
                 queue_bytes=$((RATE_MBIT * 125 * QUEUE_MS)); bdp_bytes=$((RATE_MBIT * 125 * rtt))
                 sleep 1
-                in_a iperf3 -s -1 -J >"$WORK/server.json" 2>/dev/null &
+                # Start ip directly so $! still owns the server when a
+                # failed client leaves it waiting for a connection.
+                ip netns exec "$NS_A" iperf3 -s -1 -J >"$WORK/server.json" 2>/dev/null &
                 server=$!
                 # Start the client only once the server listens: a fixed wait
                 # was once too short, and the run failed with "Connection
@@ -361,7 +365,8 @@ for rtt in $RTTS; do
                     done >"$WORK/tcp.txt" 2>&1 &
                     sampler=$!
                 fi
-                out="$(in_b timeout $((DURATION + 30)) iperf3 -c 10.9.0.1 -C "$cc" -t "$DURATION" -J --get-server-output 2>"$WORK/client.err" || true)"
+                client_exit=0
+                out="$(in_b timeout -k 3 $((DURATION + 30)) iperf3 -c 10.9.0.1 -C "$cc" -t "$DURATION" -J --get-server-output 2>"$WORK/client.err")" || client_exit=$?
                 after="$(wire_bytes)"
                 valid=true; ack_loss=N/A; ack_why=-; NETEM_CELL_LOSS=N/A; NETEM_CELL_SKB=N/A; NETEM_CELL_QUEUE_DROPS=N/A
                 if [ "$SETUP" = wire ]; then
@@ -372,57 +377,40 @@ for rtt in $RTTS; do
                 fi
                 [ "$valid" = true ] || echo "[invalid] rtt=${rtt}ms loss=${loss}% cc=$cc run=$run: netem data ${NETEM_CELL_LOSS}% of $NETEM_CELL_PACKETS ($NETEM_CELL_LOSS_CHECK), $NETEM_CELL_DROPS dropped outside netem, ${NETEM_CELL_SKB} bytes/skb, $NETEM_CELL_IN skbs in, INVALID because: $NETEM_CELL_WHY; acks ${ack_loss}%, INVALID because: $ack_why"
                 [ -z "$sampler" ] || kill "$sampler" 2>/dev/null || true
-                kill "$server" 2>/dev/null || true
+                if jobs -pr | grep -Fxq "$server"; then
+                    kill -KILL "$server" 2>/dev/null || true
+                fi
                 wait "$server" 2>/dev/null || true
                 cell="rtt=${rtt}ms loss=${loss}% cc=$cc run=$run"
-                # Longest run of whole seconds in which the receiver got nothing.
-                # The sender's own intervals also read zero while a deep queue
-                # drains, which is not a stall.
-                if ! row="$(jq -er --argjson wire "$((after - before))" '
-                    [ (.end.sum_received.bits_per_second / 1e6 * 10 | round / 10),
-                      .end.sum_sent.retransmits,
-                      ($wire / .end.sum_received.bytes * 100 | round / 100),
-                      ($wire / .end.sum_sent.bytes * 100 | round / 100),
-                      (.end.streams[0].sender.mean_rtt / 1000 | round),
-                      (reduce (.server_output_json.intervals[] | select(.sum.seconds > 0.5) | .sum.bytes) as $b
-                          ({run: 0, max: 0};
-                           .run = (if $b == 0 then .run + 1 else 0 end) | .max = ([.max, .run] | max))
-                        | .max)
-                    ] | @tsv' <<<"$out" 2>/dev/null)"; then
+                tcp="$(python3 "$TCP_PARSER" "$cc" "$DURATION" "$client_exit" "$((after - before))" "$TCP_INTERVALS" <<<"$out")"
+                # Preserve every attempt, including malformed or missing client output.
+                # Neither a failed run nor a failed netem check contributes a rate.
+                jnum() { [[ "$1" =~ ^[0-9.]+$ ]] && echo "$1" || echo null; }
+                jq -c --arg setup "$SETUP" --argjson valid "$valid" \
+                    --argjson rtt "$rtt" --argjson loss "$loss" --arg cc "$cc" --argjson run "$run" \
+                    --argjson ml "$(jnum "$NETEM_CELL_LOSS")" --argjson al "$(jnum "$ack_loss")" --argjson skb "$(jnum "$NETEM_CELL_SKB")" \
+                    --argjson qd "$(jnum "$NETEM_CELL_QUEUE_DROPS")" --argjson qb "$queue_bytes" --argjson qms "$QUEUE_MS" --argjson bdp "$bdp_bytes" \
+                    '. + {setup:$setup,gating:($setup == "veth"),rtt_ms:$rtt,loss_pct:$loss,cc:$cc,run:$run,
+                          loss_measured_pct:$ml,ack_loss_measured_pct:$al,skb_mean_bytes:$skb,queue_bytes:$qb,queue_ms:$qms,bdp_bytes:$bdp,queue_drops:$qd,
+                          netem_valid:(if $setup == "wire" then $valid else null end)}
+                     | if ($valid and .tcp_error == null) then .
+                       else del(.sender_intervals) + {goodput_mbit:null,retransmits:null,wire_per_goodput:null,wire_per_sent:null,srtt_ms:null,stalled_s:null}
+                       end' <<<"$tcp" >>"$RECORDS"
+                if ! row="$(jq -er 'select(.tcp_error == null) | [.goodput_mbit,.retransmits,.wire_per_goodput,.wire_per_sent,.srtt_ms,.stalled_s] | @tsv' <<<"$tcp")"; then
                     echo "| $SETUP | $rtt | $loss | $cc | $run | FAILED | | | | | | | |"
-                    bad_run "$cell: iperf3 produced no result:" \
+                    bad_run "$cell: $(jq -r .tcp_error <<<"$tcp") (exit $client_exit)" \
                         "client: $(jq -r '.error // "no error"' <<<"$out" 2>/dev/null) $(head -c 200 "$WORK/client.err")" \
                         "server: $(jq -r '.error // "no error"' "$WORK/server.json" 2>/dev/null)"
+                    if [[ ${STRICT:-0} == 1 ]]; then tcp_failed=true; fi
+                    continue
+                fi
+                if [ "$valid" != true ]; then
+                    echo "| $SETUP | $rtt | $loss | $cc | $run | INVALID | - | - | - | - | ${NETEM_CELL_LOSS}, ${ack_loss} | ${NETEM_CELL_SKB} | ${NETEM_CELL_QUEUE_DROPS} |"
                     continue
                 fi
                 IFS=$'\t' read -r goodput retr ratio sent_ratio srtt stalled <<<"$row"
-                jnum() { [[ "$1" =~ ^[0-9.]+$ ]] && echo "$1" || echo null; }
-                if [ "$valid" != true ]; then
-                    echo "| $SETUP | $rtt | $loss | $cc | $run | INVALID | - | - | - | - | ${NETEM_CELL_LOSS}, ${ack_loss} | ${NETEM_CELL_SKB} | ${NETEM_CELL_QUEUE_DROPS} |"
-                    jq -nc --arg setup "$SETUP" --argjson rtt "$rtt" --argjson loss "$loss" --arg cc "$cc" --argjson run "$run" \
-                        --argjson ml "$(jnum "$NETEM_CELL_LOSS")" --argjson al "$(jnum "$ack_loss")" --argjson skb "$(jnum "$NETEM_CELL_SKB")" \
-                        --argjson qd "$(jnum "$NETEM_CELL_QUEUE_DROPS")" --argjson qb "$queue_bytes" --argjson qms "$QUEUE_MS" --argjson bdp "$bdp_bytes" \
-                        '{setup:$setup,gating:false,rtt_ms:$rtt,loss_pct:$loss,cc:$cc,run:$run,goodput_mbit:null,retransmits:null,wire_per_goodput:null,srtt_ms:null,stalled_s:null,
-                          loss_measured_pct:$ml,ack_loss_measured_pct:$al,skb_mean_bytes:$skb,queue_bytes:$qb,queue_ms:$qms,bdp_bytes:$bdp,queue_drops:$qd,netem_valid:false}' >>"$RECORDS"
-                    continue
-                fi
                 valid_runs=$((valid_runs + 1))
                 echo "| $SETUP | $rtt | $loss | $cc | $run | $goodput | $retr | $ratio | $srtt | $stalled | ${NETEM_CELL_LOSS}, ${ack_loss} | ${NETEM_CELL_SKB} | ${NETEM_CELL_QUEUE_DROPS} |"
-                jq -c --arg trace "$TCP_INTERVALS" --arg setup "$SETUP" --argjson gating "$([ "$SETUP" = veth ] && echo true || echo false)" \
-                    --argjson rtt "$rtt" --argjson loss "$loss" --arg cc "$cc" --argjson run "$run" \
-                    --argjson g "$goodput" --argjson r "$retr" --argjson w "$ratio" --argjson ws "$sent_ratio" \
-                    --argjson s "$srtt" --argjson st "$stalled" \
-                    --argjson ml "$(jnum "$NETEM_CELL_LOSS")" --argjson al "$(jnum "$ack_loss")" --argjson skb "$(jnum "$NETEM_CELL_SKB")" \
-                    --argjson qd "$(jnum "$NETEM_CELL_QUEUE_DROPS")" --argjson qb "$queue_bytes" --argjson qms "$QUEUE_MS" --argjson bdp "$bdp_bytes" \
-                    '{setup:$setup,gating:$gating,rtt_ms:$rtt,loss_pct:$loss,cc:$cc,run:$run,goodput_mbit:$g,retransmits:$r,wire_per_goodput:$w,wire_per_sent:$ws,srtt_ms:$s,stalled_s:$st,
-                      loss_measured_pct:$ml,ack_loss_measured_pct:$al,skb_mean_bytes:$skb,queue_bytes:$qb,queue_ms:$qms,bdp_bytes:$bdp,queue_drops:$qd,
-                      netem_valid:(if $setup == "wire" then true else null end)}
-                     + (if $trace == "1" then
-                          {sender_intervals:[.intervals[].streams[0] |
-                            {start_s:.start,seconds,mbit_s:(.bits_per_second/1e6),
-                             cwnd_bytes:.snd_cwnd,window_bytes:.snd_wnd,rtt_us:.rtt,retransmits}]}
-                        else {} end)' <<<"$out" \
-                    >>"$RECORDS"
                 # The clean-path gate compares this ratio (wire bytes per byte
                 # iperf3 sent) with MAX_CLEAN_WIRE_RATIO; print it either way.
                 echo "[ratio] $SETUP $cell: $sent_ratio wire bytes per byte sent (gate: max $MAX_CLEAN_WIRE_RATIO on a clean path, checked with ASSERT=true)"
@@ -473,6 +461,10 @@ if [ -n "$OUTPUT_JSON" ]; then
         "$RECORDS" >"$OUTPUT_JSON"
 fi
 
+if [[ $tcp_failed == true ]]; then
+    echo "[fail] STRICT=1: iperf3 measurement failed (FAILED rows above)"
+    exit 1
+fi
 if [ "$FAILED" -gt 0 ]; then
     echo "[fail] $FAILED check(s) failed"
     exit 1
