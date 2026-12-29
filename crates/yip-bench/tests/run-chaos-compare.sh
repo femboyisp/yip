@@ -136,6 +136,7 @@
 #                               or a list of names
 #   STREAMS="1 4 8"             iperf3 -P values
 #   IPERF_DURATION=10           seconds per iperf3 run
+#   IPERF_IDLE_SECONDS=0        pause before each measured run to test resuming traffic
 #   REPEATS=1                   iperf3 runs per cell (median reported)
 #   WARMUP_SECONDS=2            warm-up transfer after applying a profile (0: none)
 #   TCP_CC=cubic
@@ -280,6 +281,7 @@ if [ "$BERT_CHECK" = "1" ]; then
 fi
 STREAMS="${STREAMS:-1 4 8}"
 IPERF_DURATION="${IPERF_DURATION:-10}"
+IPERF_IDLE_SECONDS="${IPERF_IDLE_SECONDS:-0}"
 REPEATS="${REPEATS:-1}"
 WARMUP_SECONDS="${WARMUP_SECONDS:-2}"
 TCP_CC="${TCP_CC:-cubic}"
@@ -718,6 +720,9 @@ for CONTENDER in $CONTENDERS; do
             run_begin
             samples=(); retxs=()
             for _ in $(seq 1 "$REPEATS"); do
+                if [ "$IPERF_IDLE_SECONDS" != 0 ]; then
+                    sleep "$IPERF_IDLE_SECONDS"
+                fi
                 read -r m r <<< "$(measure_iperf "$SRV_NS" "$SRV_IP" "$CLI_NS" "$N")"
                 # measure_iperf's "no result after three attempts".
                 if [ "$CONTENDER_CANONICAL" = "yip" ] && [ "$m $r" = "0.0 100.0" ]; then
@@ -789,6 +794,9 @@ field() {
 render_md() {
     echo "## Chaos degradation benchmark"
     echo ""
+    if [ "$IPERF_IDLE_SECONDS" != 0 ]; then
+        echo "Each measured iperf3 transfer follows an idle pause of $IPERF_IDLE_SECONDS seconds. CPU averages include the pauses."
+    fi
     echo "Contenders: ${CONTENDERS}. iperf3 ${IPERF_DURATION}s per run, ${TCP_CC}; scp ${SCP_SIZE_MB} MB."
     echo "Profiles shape both underlay directions (delays are one-way). See run-chaos-compare.sh for the exact tc parameters."
     echo ""
@@ -898,13 +906,14 @@ render_json() {
     local invalid
     invalid="$(invalid_list)"
     awk -F'\t' -v invalid=" $invalid " -v ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)" -v streams="$STREAMS" -v scp_mb="$SCP_SIZE_MB" \
-        -v dur="$IPERF_DURATION" -v cc="$TCP_CC" '
+        -v dur="$IPERF_DURATION" -v idle="$IPERF_IDLE_SECONDS" -v cc="$TCP_CC" '
     # An INVALID cell keeps no numbers.
     function num(v) { return (inv || v == "N/A" || v == "" || v == "TIMEOUT") ? "null" : v }
     function str(v) { return (inv || v == "N/A" || v == "") ? "null" : "\"" v "\"" }
     BEGIN {
         printf "{\n  \"benchmark\": \"chaos-compare\",\n  \"timestamp\": \"%s\",\n", ts
         printf "  \"iperf_duration_s\": %s,\n  \"tcp_cc\": \"%s\",\n  \"scp_size_mb\": %s,\n", dur, cc, scp_mb
+        if (idle != 0) printf "  \"iperf_idle_s\": %g,\n", idle
         n = split(streams, s, " "); printf "  \"streams\": ["
         for (i = 1; i <= n; i++) printf "%s%s", (i > 1 ? ", " : ""), s[i]
         printf "],\n  \"results\": [\n"

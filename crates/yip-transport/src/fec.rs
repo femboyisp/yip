@@ -660,6 +660,10 @@ impl ObjectTable {
     pub fn new(capacity: usize) -> Self {
         let cap = capacity.max(1);
         let num_buckets = (cap * 2).next_power_of_two().max(16);
+        Self::with_buckets(cap, num_buckets)
+    }
+
+    fn with_buckets(cap: usize, num_buckets: usize) -> Self {
         let mask = num_buckets - 1;
         let mut buckets = Vec::with_capacity(num_buckets);
         for _ in 0..num_buckets {
@@ -865,7 +869,10 @@ impl FecReassembler {
         let max_obj = max_objects.max(1);
         let pool_cap = MAX_POOL_BUFFERS.min(max_obj);
         Self {
-            objects: ObjectTable::new(max_obj),
+            // In-order traffic needs just one entry, including the tombstone
+            // for a completed single-symbol object. Defer the full table
+            // until two objects actually overlap (#604).
+            objects: ObjectTable::with_buckets(1, MAX_PROBE_BUCKETS),
             order: VecDeque::with_capacity(max_obj + 1),
             max_objects: max_obj,
             recovered_count: 0,
@@ -878,6 +885,15 @@ impl FecReassembler {
     }
 
     fn insert_object(&mut self, object_key: u64, state: ObjState) {
+        // Both callers have run make_room. A remaining entry in the small
+        // table is still in flight. Move it with its buffers and deadline,
+        // keeping its position at the front of the eviction queue.
+        if self.objects.capacity() < self.max_objects && !self.objects.is_empty() {
+            let first = self.order[0];
+            let pending = self.objects.remove(&first).expect("sole in-flight object");
+            self.objects = ObjectTable::new(self.max_objects);
+            self.objects.insert(first, pending);
+        }
         if let Some(mut displaced) = self.objects.insert(object_key, state) {
             if !displaced.done {
                 self.unrecoverable_count = self.unrecoverable_count.saturating_add(1);
@@ -2906,6 +2922,32 @@ mod tests {
         let syms3 = enc.encode(&ct, params, 0);
         let borrowed = re.push_borrowed(12, &syms3[0], 201, 50).unwrap();
         assert_eq!(borrowed, ct.as_slice());
+        assert_eq!(re.objects.capacity(), 1, "serial objects share one slot");
+    }
+
+    #[test]
+    fn overlapping_objects_grow_the_table_without_losing_the_first() {
+        let params = FlowClass::Default.params();
+        let mut enc = FecEncoder::new();
+        let mut re = FecReassembler::new(params.symbol_size, 256);
+        let payload = ciphertext(2 * usize::from(params.symbol_size), 1);
+        let first = enc.encode(&payload, params, 1);
+        let second = enc.encode(b"second", params, 0);
+        assert!(re.push_zero_copy(42, &first[0], 10, 50).is_none());
+        assert_eq!(re.objects.capacity(), 1);
+        assert_eq!(
+            re.push_zero_copy(43, &second[0], 20, 50),
+            Some(b"second".as_slice())
+        );
+        assert_eq!(re.objects.capacity(), 256);
+        assert_eq!(re.objects[&42].expires_at_ms, 60);
+        assert!(re.push_zero_copy(43, &second[0], 21, 50).is_none());
+        assert_eq!(
+            re.push_zero_copy(42, &first[2], 30, 50),
+            Some(payload.as_slice())
+        );
+        assert_eq!(re.unrecoverable_count(), 0);
+        assert_eq!(re.recovered_count(), 1);
     }
 
     // --- Mismatched symbol sizes (#535) ---

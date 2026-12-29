@@ -191,7 +191,8 @@ impl PeerManager {
         // `HandshakingState`'s cold-start arm) or abandon it once
         // `HANDSHAKE_TOTAL_MS` elapses. `current` is never touched by either
         // path — abandoning just clears `epochs.rekey`, leaving the live
-        // session exactly as it was; `needs_rekey` tries again next interval.
+        // session exactly as it was. For an absent peer both retries and
+        // new rounds wait for activity. Keepalives and key steps continue.
         let (started_ms, last_sent_ms, retry_ms, target, rk_via_relay) = {
             let rekey = epochs.rekey.as_ref().expect("checked is_some above");
             (
@@ -204,9 +205,10 @@ impl PeerManager {
         };
         if now_ms.saturating_sub(started_ms) >= HANDSHAKE_TOTAL_MS {
             epochs.rekey = None;
+            epochs.rekey_timed_out = true;
             return;
         }
-        if now_ms.saturating_sub(last_sent_ms) < retry_ms {
+        if now_ms.saturating_sub(last_sent_ms) < retry_ms || epochs.rekey_paused(now_ms) {
             return;
         }
         let rekey = epochs.rekey.as_mut().expect("checked is_some above");
@@ -1164,6 +1166,65 @@ mod tests {
             "retransmit must resend the exact same Init bytes"
         );
         assert_eq!(established_tag(&pm, 0), Some(tag));
+    }
+
+    #[test]
+    fn silent_rekey_waits_through_timeout_and_restarts_on_data() {
+        let (mut pm, tag, _) = pm_with_established_peer([1; 32], [2; 32], 60_000);
+        let start = 60_000;
+        assert!(has_handshake_init(pm.tick(start)));
+        assert!(has_handshake_init(pm.tick(start + HANDSHAKE_RETRY_MS)));
+        let end = start + HANDSHAKE_TOTAL_MS;
+        for now in (start + 2 * HANDSHAKE_RETRY_MS..=end + 5_000).step_by(1_000) {
+            assert!(!has_handshake_init(pm.tick(now)), "retry at {now}");
+        }
+        assert_eq!(established_tag(&pm, 0), Some(tag));
+        let PeerSessionState::Established(epochs) = &pm.peers[0].state else {
+            panic!("expected a live session");
+        };
+        assert!(epochs.rekey.is_none(), "the pending handshake expired");
+        assert!(pm.idle_until_ms[0] > end + 5_000);
+        let now = end + 5_001;
+        assert!(!pm.on_tun(&dummy_tun_pkt(), now).is_empty());
+        assert!(has_handshake_init(pm.tick(now)), "data wakes the rekey");
+    }
+
+    #[test]
+    fn an_authenticated_keepalive_resumes_a_paused_rekey() {
+        let (mut a, mut b, ep_a, ep_b, ..) = established_pm_pair(20_000);
+        assert!(!a.on_tun(&dummy_tun_pkt(), 10).is_empty());
+        let start = 60_000;
+        assert!(has_handshake_init(a.tick(start)));
+        assert!(has_handshake_init(a.tick(start + HANDSHAKE_RETRY_MS)));
+        let now = start + 2 * HANDSHAKE_RETRY_MS;
+        assert!(!has_handshake_init(a.tick(now)));
+        assert!(a.idle_until_ms[0] > now);
+
+        let keepalive = b
+            .tick(now)
+            .unwrap()
+            .iter()
+            .find(|d| d.bytes.first() == Some(&(PacketType::Control as u8)))
+            .expect("idle peer sends control");
+        a.on_udp(ep_b, &keepalive.bytes, now + 1);
+        // Control leaves the idle tick cadence alone. It should release
+        // the pause by the next visit, without any data being sent.
+        let PeerSessionState::Established(epochs) = &a.peers[0].state else {
+            panic!("expected a live session");
+        };
+        assert!(!epochs.rekey_paused(now + 1));
+        assert!(!epochs.current().is_active(now + 1));
+        let now = now + IDLE_PEER_TICK_MS;
+        let init = a
+            .tick(now)
+            .unwrap()
+            .iter()
+            .find(|d| d.bytes.first() == Some(&(PacketType::HandshakeInit as u8)))
+            .expect("keepalive wakes the pending round");
+        let response = resp_bytes(&b.on_udp(ep_a, &init.bytes, now + 2));
+        assert_eq!(response.len(), 1);
+        a.on_udp(ep_b, &response[0], now + 3);
+        assert_eq!(a.metrics().snapshot(&[]).crypto.current_epoch, 2);
     }
 
     #[test]

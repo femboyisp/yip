@@ -6,6 +6,7 @@ All notable changes to this project are documented here, following
 ## [Unreleased]
 
 ### Fixed
+- **Idle peers after a burst of traffic (#604).** A hub allocates the full FEC table only for overlapping objects and reserves packet buffers when it needs to drain a reorder queue. Idle sessions finish pending MTU probes and wait for traffic before repeating the search. Scheduled rekeys still start on time. Retries pause for silent peers and resume on traffic or an authenticated keepalive. A keepalive under the new keys can also confirm a rekey if the first confirmation was lost. See the [mesh and capped-link measurements](crates/yip-bench/results/604/README.md).
 - **Container Images of 0.3.0 (`packaging`, `.github/workflows`).** The release run built and tested the images but could not push them: the skopeo image it pins had been deleted from quay.io. The pin is now one that stays, pull requests read every image archive with it, and the new `publish-images.yml` pushes the archives of a finished release run. The signature of the 0.3.0 images names that workflow; `docs/01-getting-started.md` has the command to verify them, and the one for later releases.
 
 ## [0.3.0] - 2026-12-28

@@ -7941,7 +7941,7 @@ impl PeerManager {
 
     /// Whether peer `i` must be ticked on this pass. Everything but an idle
     /// established peer is ticked every pass; an idle established peer (no
-    /// data within the feedback linger, no rekey, no previous epoch, no cover
+    /// data within the feedback linger, no active rekey, no previous epoch, no cover
     /// traffic) only every [`IDLE_PEER_TICK_MS`]. The first check reads only
     /// `idle_until_ms`, so skipping an idle peer does not touch its `Peer`.
     fn peer_tick_due(&mut self, i: usize, now_ms: u64) -> bool {
@@ -7953,7 +7953,7 @@ impl PeerManager {
         let idle = match &self.peers[i].state {
             PeerSessionState::Established(epochs) => {
                 !(cover
-                    || epochs.rekey.is_some()
+                    || (epochs.rekey.is_some() && !epochs.rekey_paused(now_ms))
                     || epochs.force_rekey
                     || epochs.previous.is_some()
                     || self.peers[i].roam.pending()

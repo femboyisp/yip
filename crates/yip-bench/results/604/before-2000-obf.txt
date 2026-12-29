@@ -1,0 +1,22 @@
+mesh_scale: hub with 2000 peers, 16 live spokes, obf=true
+  2000 peers: 2000 established; configured +6.6 MiB (3484 B/peer), established +278.1 MiB (145822 B/peer)
+  hub handshakes: 1.218505261s for 2000 = 1641/s on one core; 1872 went through a cookie
+  ingress ns/datagram, 16 vs 2000 peers, 5 rounds: 3631/3778, 2616/2820, 2563/2418, 2642/2339, 3537/4041
+  baseline (16 peers): ingress median 2642 ns/datagram (50000 delivered), tick 4.4 us
+  2000 peers: ingress median 2820 ns/datagram (50000 delivered, 1.07x baseline), tick 58.2 us (13.1x baseline)
+  [ok] 100.0% of peers established (>= 100%)
+  [ok] 142 KiB RSS per established peer (<= 256)
+  [ok] steady-state tick 29.1 ns per peer (<= 50)
+  [ok] handshakes 1641/s with 2000 peers vs 1334/s with 16 (1.23x, >= 0.5)
+  [ok] tick 13.1x baseline (<= inf)
+  idle tick egress: 17 datagrams/s with 2000 peers (0.0/s per peer); 18/s with 16
+  [ok] idle egress 0.00/s per peer beyond the baseline (<= 0.05)
+  [ok] hub delivered inner packets
+  [ok] ingress with 2000 peers is 1.07x the 16-peer baseline, medians of 5 (<= 1.5)
+  [ok] first packet delivered from 1984/1984 previously idle spokes
+  [FAIL] idle RSS per peer: 241 KiB before data, 652 KiB after (<= 256)
+  [FAIL] idle after data: +411.1 KiB RSS per peer (growth <= 48)
+  [FAIL] idle after data: tick 1224.1 ns per peer (<= 50)
+  [FAIL] idle after data: egress 1.230/s per peer (<= 0.05)
+  [ok] first packet after idle delivered from 16/16 live spokes
+mesh_scale: 4 budget(s) failed

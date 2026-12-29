@@ -3,7 +3,8 @@
 # Gates, with and without obfuscation: every peer establishes, packets are
 # delivered, memory per established peer, ingress cost against a 16-peer
 # mesh, steady-state tick cost per peer and handshake throughput against the
-# small mesh (#388).
+# small mesh (#388). After all spokes have sent data and gone idle, check
+# memory growth, tick cost, egress and delivery on resumption (#604).
 name: mesh-scale
 on:
   pull_request:
@@ -74,6 +75,7 @@ jobs:
           set -o pipefail
           taskset -c 0 cargo run --release -p yipd --example mesh_scale -- \
             --peers "$PEERS" --live 16 --packets 10000 \
+            --max-idle-growth-kib-per-peer 48 \
             --max-ratio 1.5 --max-kib-per-peer 256 --max-tick-ns-per-peer 50 \
             --min-handshake-ratio 0.5 --max-idle-egress-per-peer 0.05 --gate | tee mesh-plain.txt
       - name: obfuscated (gated)
@@ -81,6 +83,7 @@ jobs:
           set -o pipefail
           taskset -c 0 cargo run --release -p yipd --example mesh_scale -- \
             --peers "$PEERS" --live 16 --packets 10000 --obf \
+            --max-idle-growth-kib-per-peer 48 \
             --max-ratio 1.5 --max-kib-per-peer 256 --max-tick-ns-per-peer 50 \
             --min-handshake-ratio 0.5 --max-idle-egress-per-peer 0.05 --gate | tee mesh-obf.txt
       - name: summary

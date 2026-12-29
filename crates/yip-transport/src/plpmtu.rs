@@ -249,6 +249,18 @@ impl PlpmtuController {
         matches!(self.state, ControllerState::Converged)
     }
 
+    /// Finish a round already started, or give data since the last probe
+    /// one chance to start a pending tier. On a coarse tick, feedback can
+    /// take every send opportunity before the data goes idle.
+    pub fn probe_pending(&self, last_data_ms: u64) -> bool {
+        match self.state {
+            ControllerState::Probing { attempts, .. } => {
+                attempts > 0 || last_data_ms > self.last_probe_ms.unwrap_or(0)
+            }
+            ControllerState::Converged => false,
+        }
+    }
+
     /// Return the active candidate symbol size if probing.
     pub fn candidate_symbol_size(&self) -> Option<u16> {
         match self.state {

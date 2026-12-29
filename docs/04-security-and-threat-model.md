@@ -335,6 +335,8 @@ The in-epoch key steps described above use the same 15 s window (`PHASE_GRACE_MS
 
 Under lossy network conditions, handshake response datagrams can be dropped, leading the initiator to retransmit the rekey `HandshakeInit`. A responder that blindly mints a new session on every retransmission would create mismatched cryptographic state with an initiator that locked onto the first reply.
 
+The initiator sends the scheduled Init and allows at least one retry. After two full keepalive intervals without data or authenticated control, it pauses further retries if no repairs are outstanding. It still accepts late replies until the original handshake timeout. Once that timeout passes, a silent peer waits for activity before another round starts. Data, an authenticated keepalive or a forced rekey releases the pause. The key step clock and NAT keepalives continue throughout.
+
 To guarantee deterministic convergence, `EpochSet` records the initiator's ephemeral public key and the exact byte-level `HandshakeResp` in `NextEpoch` ([`bin/yipd/src/epoch.rs`](../bin/yipd/src/epoch.rs)). When a duplicate `HandshakeInit` with an identical ephemeral key is received, the responder resends the cached response verbatim without altering internal session state, preventing desynchronization.
 
 ### Zeroization & Secure Memory Erasure

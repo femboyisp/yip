@@ -1,0 +1,21 @@
+mesh_scale: hub with 5000 peers, 16 live spokes, obf=true
+  5000 peers: 5000 established; configured +15.9 MiB (3338 B/peer), established +681.8 MiB (142976 B/peer)
+  hub handshakes: 4.938489275s for 5000 = 1012/s on one core; 4872 went through a cookie
+  ingress ns/datagram, 16 vs 5000 peers, 5 rounds: 3658/4773, 5491/5536, 4072/3857, 5108/4333, 5608/5781
+  baseline (16 peers): ingress median 5108 ns/datagram (50000 delivered), tick 0.9 us
+  5000 peers: ingress median 4773 ns/datagram (50000 delivered, 0.93x baseline), tick 197.8 us (232.2x baseline)
+  [ok] 100.0% of peers established (>= 100%)
+  [ok] 140 KiB RSS per established peer (<= 256)
+  [ok] steady-state tick 39.6 ns per peer (<= 50)
+  [ok] handshakes 1012/s with 5000 peers vs 958/s with 16 (1.06x, >= 0.5)
+  [ok] tick 232.2x baseline (<= inf)
+  idle tick egress: 1 datagrams/s with 5000 peers (0.0/s per peer); 0/s with 16
+  [ok] idle egress 0.00/s per peer beyond the baseline (<= 0.05)
+  [ok] hub delivered inner packets
+  [ok] ingress with 5000 peers is 0.93x the 16-peer baseline, medians of 5 (<= 1.5)
+  [ok] first packet delivered from 4984/4984 previously idle spokes
+  [ok] idle RSS per peer: 153 KiB before data, 166 KiB after (<= 256)
+  [ok] idle after data: +13.1 KiB RSS per peer (growth <= 48)
+  [ok] idle after data: tick 30.7 ns per peer (<= 50)
+  [ok] idle after data: egress 0.045/s per peer (<= 0.05)
+  [ok] first packet after idle delivered from 16/16 live spokes

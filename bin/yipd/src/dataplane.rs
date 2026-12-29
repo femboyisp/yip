@@ -642,6 +642,9 @@ pub struct DataPlane {
     /// When this session last sent or received DATA (not control: counting
     /// control would let two idle peers keep each other's feedback going).
     last_traffic_ms: u64,
+    /// Authenticated control proves the peer is still there, even when
+    /// neither side has data to send. Keep it off the feedback clock.
+    last_control_ms: u64,
     /// The first and the newest data sent since anything the peer sealed was
     /// last heard; see [`Self::unanswered`].
     unanswered: Option<(u64, u64)>,
@@ -1143,6 +1146,7 @@ impl DataPlane {
             last_feedback_ms: 0,
             keepalive_wanted: false,
             last_traffic_ms: 0,
+            last_control_ms: 0,
             unanswered: None,
             last_sweep_ms: 0,
             obf_on,
@@ -2532,7 +2536,6 @@ impl DataPlane {
             single_is_inner = true;
             self.tun_drained_count = 1;
         } else {
-            warm_drained(&mut self.tun_drained);
             let l2 = self.l2;
             let tun_drained = &mut self.tun_drained;
             let tun_drained_count = &mut self.tun_drained_count;
@@ -2542,6 +2545,7 @@ impl DataPlane {
                     *tun_drained_count = 1;
                     return;
                 }
+                warm_drained(tun_drained);
                 if single_is_inner {
                     if !tun_drained.is_empty() {
                         tun_drained[0].clear();
@@ -2813,6 +2817,7 @@ impl DataPlane {
         ) {
             self.detector.on_control(counter, now_ms);
             self.control_heard = Some(ControlHeard { path_ack: None });
+            self.last_control_ms = now_ms;
             self.unanswered = None;
             return Outcome::None;
         }
@@ -2824,6 +2829,7 @@ impl DataPlane {
         // The detector saw this control counter; it is immediately resolved.
         self.detector.on_control(counter, now_ms);
         self.control_heard = Some(ControlHeard { path_ack: None });
+        self.last_control_ms = now_ms;
         self.unanswered = None;
 
         // Decode the ControlFrame.
@@ -3345,10 +3351,10 @@ impl DataPlane {
 
         self.refresh_reorder_hold();
         self.tick_tun_drained_count = 0;
-        warm_drained(&mut self.tick_tun_drained);
         let tick_drained = &mut self.tick_tun_drained;
         let tick_drained_count = &mut self.tick_tun_drained_count;
         self.reorder_buffer.poll_timeouts(now_ms, |pkt| {
+            warm_drained(tick_drained);
             if *tick_drained_count < tick_drained.len() {
                 tick_drained[*tick_drained_count].clear();
                 tick_drained[*tick_drained_count].extend_from_slice(pkt);
@@ -3421,8 +3427,11 @@ impl DataPlane {
         let since_feedback = now_ms.saturating_sub(self.last_feedback_ms);
         let quiet = !self.is_active(now_ms) && since_feedback < self.keepalive_gap();
         if !self.keepalive_wanted && (since_feedback < self.feedback_interval_ms || quiet) {
-            // Check if PLPMTUD has an in-band probe to emit between feedback ticks
-            let (probing, probe) = if self.symbol_pinned {
+            // Let pending probes finish. Wait for data to repeat the search:
+            // lost controls alone can keep feedback active on an idle path.
+            let (probing, probe) = if self.symbol_pinned
+                || (!self.recent_data(now_ms) && !self.plpmtu.probe_pending(self.last_traffic_ms))
+            {
                 (None, None)
             } else {
                 (
@@ -3455,14 +3464,24 @@ impl DataPlane {
         }
     }
 
-    /// How long a TCP gap is worth holding open for the peer to repair: the
-    /// first repair round, plus two retries in case a NACK or repair is lost.
+    fn recent_data(&self, now_ms: u64) -> bool {
+        now_ms.saturating_sub(self.last_traffic_ms) < FEEDBACK_LINGER_MS
+    }
+
     /// Whether this session moved data within [`FEEDBACK_LINGER_MS`], or still
     /// has repairs outstanding. Idle sessions get no periodic feedback, and
     /// `PeerManager::tick` visits them less often.
     pub fn is_active(&self, now_ms: u64) -> bool {
-        now_ms.saturating_sub(self.last_traffic_ms) < FEEDBACK_LINGER_MS
-            || self.detector.has_outstanding()
+        self.recent_data(now_ms) || self.detector.has_outstanding()
+    }
+
+    /// A connected idle peer sends a keepalive at least every 25 seconds.
+    /// Allow a lost keepalive before pausing unanswered rekey retries.
+    pub(crate) fn silent_for_rekey(&self, established_ms: u64, now_ms: u64) -> bool {
+        let last = established_ms
+            .max(self.last_traffic_ms)
+            .max(self.last_control_ms);
+        now_ms.saturating_sub(last) >= 2 * IDLE_KEEPALIVE_MS && !self.detector.has_outstanding()
     }
 
     /// Whether data (not control) moved under this epoch's keys, sent or
@@ -3503,6 +3522,8 @@ impl DataPlane {
         self.session.note_data();
     }
 
+    /// How long a TCP gap is worth holding open for the peer to repair: the
+    /// first repair round, plus two retries in case a NACK or repair is lost.
     fn repair_hold_ms(&self) -> u64 {
         let floor = yip_transport::reorder::DEFAULT_REORDER_DEADLINE_MS;
         if self.too_long_to_repair() {
@@ -4772,6 +4793,29 @@ mod tests {
     }
 
     #[test]
+    fn idle_path_defers_mtu_reprobes_until_traffic_resumes() {
+        let (mut a, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.settle_capabilities();
+        let mut probes = 0;
+        for now in (0..60_000).step_by(10) {
+            if let Some(sent) = a.tick(now) {
+                probes += sent.iter().filter(|d| d.bytes.len() >= 1_000).count();
+            }
+        }
+        assert_eq!(
+            probes,
+            usize::from(yip_transport::plpmtu::MAX_PROBE_ATTEMPTS)
+        );
+        assert!(a.plpmtu.is_converged());
+        assert!(!a.on_tun_packet(&[0x45; 60], 60_000).is_empty());
+        // The first tick can send feedback. An overdue probe follows it.
+        assert!((60_000..60_030).any(|now| a
+            .tick(now)
+            .is_some_and(|sent| sent.iter().any(|d| d.bytes.len() >= 1_000))));
+        assert!(!a.plpmtu.is_converged());
+    }
+
+    #[test]
     fn random_in_draws_every_value_of_the_range_and_nothing_else() {
         assert_eq!(random_in(5, 5), 5);
         let drawn: std::collections::HashSet<u64> = (0..200).map(|_| random_in(1, 2)).collect();
@@ -5160,6 +5204,8 @@ mod tests {
         );
         // Within the linger window, feedback flows on its 30 ms cadence.
         assert!(b.tick(200).is_some(), "active receiver sends feedback");
+        assert!(b.tun_drained.iter().all(|p| p.capacity() == 0));
+        assert!(b.tick_tun_drained.iter().all(|p| p.capacity() == 0));
         // Exactly every feedback interval while active.
         let small = |out: Option<&[yip_io::poll::EgressDatagram]>| {
             out.is_some_and(|o| o.iter().any(|d| d.bytes.len() < 1_000))
