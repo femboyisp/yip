@@ -239,3 +239,41 @@ for trial in 1 2 3; do
   SHORT=1 bash crates/yip-bench/results/522/trial.sh "$YIPD" random 0 "$trial"
 done
 ```
+
+## Loss checks after limiting startup copies
+
+These comparisons use the [pre-review build](review-before.jsonl)
+(`5536db5`) and [revised build](review-after.jsonl) (`a16b1a2`).
+Each pair ran the same 10-second test at 5% forward loss. The first
+pass used seeds 52202 and 52212 through 52216, in that order, for
+both burst and random loss. The builds alternated running first.
+The second pass repeated the burst seeds in reverse order. Both
+passes used CPUs 6–11 on a shared Linux host. Other builds, tests
+and network benchmarks ran concurrently. All 36 trials passed the
+forward and reverse netem checks with zero local oversize drops.
+
+The table reports median delivered Mbit/s and the full range, median
+wire bytes per byte delivered, and how often the revised build was faster.
+
+| Loss | Before, Mbit/s | After, Mbit/s | Wire before | Wire after | Faster pairs |
+|---|---:|---:|---:|---:|---:|
+| Random | 154.4 (112.4–192.1) | 156.7 (109.7–197.3) | 1.888 | 1.936 | 3/6 |
+| Burst, first pass | 182.9 (104.5–209.4) | 123.9 (95.6–206.8) | 1.826 | 1.984 | 1/6 |
+| Burst, second pass | 192.2 (169.1–206.7) | 183.5 (94.8–212.8) | 1.785 | 1.852 | 4/6 |
+| Burst, combined | 187.2 (104.5–209.4) | 176.7 (94.8–212.8) | 1.785 | 1.944 | 5/12 |
+
+The shorter transfer uses fewer wire bytes on a clean link. The loss
+results are mixed. At 5% random loss, the median rose 1.5%. Across
+both burst passes, the median fell 5.6% and the revised build sent
+more wire bytes per delivered byte. Seed 52202 varied from 195.5 to
+94.8 Mbit/s on the revised build. These local trials do not establish
+an improvement on the original AWS path.
+
+To repeat one pair, run this for each binary in the same isolated
+environment as above. Set `pattern` to `burst` or `random` and select
+a seed from the list. The trial number labels the output.
+
+```bash
+SEED="$seed" taskset -c 6-11 bash crates/yip-bench/results/522/trial.sh \
+  "$YIPD" "$pattern" 5 1
+```
