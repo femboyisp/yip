@@ -5197,22 +5197,26 @@ fn relayed_rekeys_yield_to_cold_starts_and_rotate_whole_flights() {
         .collect();
     let (mut pm, _) = pm_with_mock_rdv(&generate_keypair(), &peers);
     pm.relay_only = true;
+    pm.rekey_interval_ms = 100;
+    // All sessions have carried data and are now idle.
+    const START: u64 = 10_000;
     for (i, peer) in pm.peers.iter_mut().enumerate() {
         if i >= ESTABLISHED {
-            assert!(peer.path.skip_to_relay(0));
+            assert!(peer.path.skip_to_relay(START));
             continue;
         }
         let tag = u64::try_from(i + 1).unwrap();
         let dp = fake_established_dataplane(tag, mock_server());
-        let mut epochs = crate::epoch::EpochSet::new(Box::new(dp), 0);
-        epochs.force_rekey = true;
+        dp.note_data();
+        let epochs = crate::epoch::EpochSet::new(Box::new(dp), 0);
         peer.state = PeerSessionState::Established(Box::new(epochs));
         peer.relay = true;
         peer.path.committed(PathKind::Relayed);
     }
 
     let mut reached = HashSet::new();
-    for now in [0, 1_000, 2_000, 3_000] {
+    for offset in [0, 1_000, 2_000, 3_000] {
+        let now = START + offset;
         let mut fragments = HashMap::new();
         for msg in rdv_msgs_to(pm.tick(now).unwrap(), mock_server()) {
             if let yip_rendezvous::Message::RelaySend { dst, payload, .. } = msg {
@@ -5222,7 +5226,7 @@ fn relayed_rekeys_yield_to_cold_starts_and_rotate_whole_flights() {
             }
         }
         assert_eq!(pm.server_retries_in_window, SERVER_RETRY_BUDGET_PER_SEC);
-        let expected = if now == 0 {
+        let expected = if offset == 0 {
             SERVER_SEND_BUDGET_PER_SEC
         } else {
             SERVER_RETRY_BUDGET_PER_SEC
@@ -5236,7 +5240,8 @@ fn relayed_rekeys_yield_to_cold_starts_and_rotate_whole_flights() {
             assert_eq!(joined[0][0], u8::from(PacketType::HandshakeInit));
             reached.insert(dst);
         }
-        if now == 0 {
+        let _ = pm.tick(now + 10);
+        if offset == 0 {
             assert!(pm.peers[ESTABLISHED..]
                 .iter()
                 .all(|p| reached.contains(&p.node)));

@@ -8472,7 +8472,11 @@ impl PeerManager {
             self.claim_tick_egress(start, i);
         }
 
-        self.relay_retry_cursor = first_refused.unwrap_or(0);
+        // An idle peer with a deferred scheduled rekey may be skipped
+        // for a second. An intervening quiet tick must not lose its turn.
+        if let Some(i) = first_refused {
+            self.relay_retry_cursor = i;
+        }
 
         // ── proactive path advancement ────────────────────────────────────
         // Only with a rendezvous configured (pure-2a `tick` is byte-identical
