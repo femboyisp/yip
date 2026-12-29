@@ -195,6 +195,19 @@ impl EpochSet {
         &mut self.current
     }
 
+    /// The session that opened a queued item may now be the receive-only
+    /// predecessor. Its retirement tick may still be pending, so apply the
+    /// same deadline when dispatching queued work.
+    pub(crate) fn worker_epoch_mut(&mut self, epoch: u64, now_ms: u64) -> Option<&mut DataPlane> {
+        if epoch == self.epoch {
+            Some(&mut self.current)
+        } else if self.previous_epoch() == Some(epoch) && now_ms < self.previous_retire_ms {
+            self.previous.as_deref_mut()
+        } else {
+            None
+        }
+    }
+
     pub fn previous_mut(&mut self) -> Option<&mut DataPlane> {
         self.previous.as_deref_mut()
     }

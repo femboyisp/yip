@@ -6,7 +6,7 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use yip_crypto::session::ChaCha20Poly1305Cipher;
 use yip_crypto::{rekey_transport_key, split_wire_counter, PHASE_BIT};
@@ -837,6 +837,9 @@ pub struct DataPlane {
     prev_send_step_from: u64,
     /// The current receive step's cipher, for the pipeline inbound worker.
     pub recv_cipher: Arc<ChaCha20Poly1305Cipher>,
+    /// Identify work opened with the previous receive key during the ordinary
+    /// phase overlap. A weak reference keeps no key alive.
+    previous_worker_cipher: Weak<ChaCha20Poly1305Cipher>,
     pub outbound_pool: Option<OutboundCryptoPool>,
     pub crypto_workers: usize,
 }
@@ -1220,6 +1223,7 @@ impl DataPlane {
             prev_send_cipher: None,
             prev_send_step_from: 0,
             recv_cipher,
+            previous_worker_cipher: Weak::new(),
             outbound_pool: None,
             crypto_workers: 0,
         }
@@ -1699,8 +1703,7 @@ impl DataPlane {
             self.raw_recv_key.zeroize();
         }
         if step > self.session.recv_step() {
-            self.session.advance_recv_to(step);
-            self.refresh_recv_cipher();
+            self.advance_worker_receive_step(step);
             // See [`FallbackCipher`]: it goes once the receive step moves.
             self.fallback_cipher = None;
         }
@@ -1709,14 +1712,25 @@ impl DataPlane {
         // At step 0 there is no step before, and so nothing to erase.
         if self.ratchet_clock(now_ms) >= self.boundary(step).saturating_add(PHASE_GRACE_MS) {
             self.session.drop_previous_recv();
+            self.previous_worker_cipher = Weak::new();
             self.ctrl_codec.drop_previous_recv();
             self.prev_send_cipher = None;
         }
     }
 
-    /// Rebuild the pipeline workers' receive cipher from the session's
-    /// current receive key.
-    fn refresh_recv_cipher(&mut self) {
+    /// Match the session's receive step. A jump over more than one step
+    /// retires both existing worker identities.
+    fn advance_worker_receive_step(&mut self, step: u64) {
+        let current = self.session.recv_step();
+        if step <= current {
+            return;
+        }
+        self.previous_worker_cipher = if step - current == 1 {
+            Arc::downgrade(&self.recv_cipher)
+        } else {
+            Weak::new()
+        };
+        self.session.advance_recv_to(step);
         let mut key = *self.session.recv_key();
         let cipher = ChaCha20Poly1305Cipher::new(key);
         key.zeroize();
@@ -1776,13 +1790,7 @@ impl DataPlane {
             self.caps_learned_at = Some(counter);
         }
         let to = step.min(self.ratchet_step(now_ms));
-        // A no-op unless `to` is ahead of the receive step.
-        self.session.advance_recv_to(to);
-        // The pipeline workers open with `recv_cipher`: `step_keys` below
-        // finds the step already moved and would not refresh it. Rebuilt
-        // even when the step did not move: this runs once per lesson (it
-        // drops the fallback key that makes a packet open stepped).
-        self.refresh_recv_cipher();
+        self.advance_worker_receive_step(to);
         self.ctrl_codec.advance_recv_to(to);
         // No fallback from here on: its key goes.
         self.fallback_cipher = None;
@@ -2447,11 +2455,21 @@ impl DataPlane {
         &self.egress_scratch
     }
 
-    /// Process one received UDP datagram and return what the caller must do.
-    ///
-    /// The `Outcome` borrows internal reused buffers; the caller must consume
-    /// them before making the next `&mut self` call.
-    ///
+    /// Earlier packets in the same batch may have changed the receive
+    /// phase. The worker holds its Arc until dispatch, so the allocation
+    /// cannot have been reused.
+    pub(crate) fn accepts_worker_packet(
+        &mut self,
+        cipher: &Arc<ChaCha20Poly1305Cipher>,
+        counter: u64,
+        now_ms: u64,
+    ) -> bool {
+        self.step_keys(now_ms);
+        (Arc::ptr_eq(cipher, &self.recv_cipher)
+            || self.previous_worker_cipher.as_ptr() == Arc::as_ptr(cipher))
+            && self.check_replay(counter)
+    }
+
     /// Read-only replay-window check (used before committing via `on_preopened_single_symbol`).
     pub(crate) fn check_replay(&self, counter: u64) -> bool {
         self.session.check_replay(counter)

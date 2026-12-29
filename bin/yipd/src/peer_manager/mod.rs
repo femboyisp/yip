@@ -7009,12 +7009,20 @@ impl Dispatch for PeerManager {
                         counter,
                         class,
                         pt_len,
-                    } => Some((peer_idx, peer_pk, epoch, counter, class, pt_len)),
+                    } => Some((
+                        peer_idx,
+                        peer_pk,
+                        epoch,
+                        counter,
+                        class,
+                        pt_len,
+                        &item.recv_cipher,
+                    )),
                     InboundResult::Fallback => None,
                 }
             });
 
-        if let Some((peer_idx, peer_pk, epoch, counter, class, pt_len)) = preopened {
+        if let Some((peer_idx, peer_pk, epoch, counter, class, pt_len, cipher)) = preopened {
             // Re-validate peer identity in case `reload_config`/`remove_peer`
             // mutated `self.peers` while this batch was in flight. Never fall
             // back to `Dispatch::on_udp` here because `batch.bufs[index]` now
@@ -7026,11 +7034,16 @@ impl Dispatch for PeerManager {
                     None => return DispatchOut::None,
                 },
             };
-            if !matches!(
-                &self.peers[resolved_idx].state,
-                PeerSessionState::Established(e)
-                    if e.epoch() == epoch && e.current().check_replay(counter)
-            ) {
+            let PeerSessionState::Established(epochs) = &mut self.peers[resolved_idx].state else {
+                return DispatchOut::None;
+            };
+            // Epoch numbers restart from one when a session is replaced.
+            // Check the exact worker identity and that epoch's replay window
+            // before updating activity or delivering the plaintext.
+            if !epochs
+                .worker_epoch_mut(epoch, now_ms)
+                .is_some_and(|dp| dp.accepts_worker_packet(cipher, counter, now_ms))
+            {
                 return DispatchOut::None;
             }
             self.peers[resolved_idx].last_activity_ms = now_ms;
