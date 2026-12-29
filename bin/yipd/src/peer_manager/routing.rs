@@ -2110,9 +2110,22 @@ mod tests {
         let late = vec![segment(good, 1000, 140), segment(bad, 2000, 140)];
         assert!(epochs.current_mut().reorder_inner(late, 1_001).is_empty());
 
-        let _ = pm.tick(5_000);
         let mut out = Vec::new();
+        assert!(!pm.tun_drain_due);
         pm.drain_tun(&mut out);
+        assert!(out.is_empty());
+        let _ = pm.tick(5_000);
+        assert!(pm.tun_drain_due);
+        pm.drain_tun(&mut out);
+        assert_eq!(out, [segment(good, 1000, 140)]);
+        assert!(!pm.tun_drain_due);
+        pm.drain_tun(&mut out);
+        assert_eq!(out, [segment(good, 1000, 140)]);
+        // The next timer pass must rearm the scan, including idle ticks.
+        let _ = pm.tick(5_010);
+        assert!(pm.tun_drain_due);
+        pm.drain_tun(&mut out);
+        assert!(!pm.tun_drain_due);
         assert_eq!(out, [segment(good, 1000, 140)]);
     }
 }

@@ -6,6 +6,7 @@ All notable changes to this project are documented here, following
 ## [Unreleased]
 
 ### Changed
+- The threaded data plane plans up to four TUN batches at a time before checking worker completions, incoming feedback and timers. The peer manager now checks for packets released by reorder timers only once per tick (#491).
 - **Faster `yipctl status` on large meshes (`bin/yipd`, #621).** The daemon counts peers directly without collecting statistics for each one.
 - **Faster sync in restricted meshes (`bin/yip-ctrl`, #622).** Full snapshots read only visible peers. A presence update checks visibility for the affected peer alone.
 
