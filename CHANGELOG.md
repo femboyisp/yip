@@ -5,6 +5,10 @@ All notable changes to this project are documented here, following
 
 ## [Unreleased]
 
+### Changed
+- **Faster `yipctl status` on large meshes (`bin/yipd`, #621).** The daemon counts peers directly without collecting statistics for each one.
+- **Faster sync in restricted meshes (`bin/yip-ctrl`, #622).** Full snapshots read only visible peers. A presence update checks visibility for the affected peer alone.
+
 ### Fixed
 - **TCP startup and MTU probes on lossy paths (#522).** The tunnel can now retransmit a short opening TCP request and give early data a second copy once feedback shows loss on a long path with spare capacity. A fresh path starts with at most one proactive copy. Each shard limits periodic interface MTU lookups to 16 per tick when many peers resume together. Encryption workers preserve each packet’s protection settings. Probes fit the known local MTU after accounting for outer and relay headers. Recent failed probes no longer inflate the data loss estimate. See the [IPv6 tests and loss measurements](crates/yip-bench/results/522/README.md).
 - **Idle peers after a burst of traffic (#604).** A hub allocates the full FEC table only for overlapping objects and reserves packet buffers when it needs to drain a reorder queue. Idle sessions finish pending MTU probes and wait for traffic before repeating the search. Scheduled rekeys still start on time. Retries pause for silent peers and resume on traffic or an authenticated keepalive. A keepalive under the new keys can also confirm a rekey if the first confirmation was lost. See the [mesh and capped-link measurements](crates/yip-bench/results/604/README.md).
