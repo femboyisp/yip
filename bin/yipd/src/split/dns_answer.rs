@@ -159,26 +159,33 @@ fn read_rr(b: &[u8], at: usize) -> Result<(Rr, usize), AnswerError> {
     ))
 }
 
-/// The answer section's records and where the section starts.
-fn answers(b: &[u8]) -> Result<(String, u8, Vec<Rr>), AnswerError> {
+/// Check the question before applying the split table's answer limits.
+/// Upstream forwarding already verified that this is the original question.
+pub(super) fn question(b: &[u8]) -> Result<(String, usize), AnswerError> {
     if b.len() < 12 {
         return Err(AnswerError::Truncated);
     }
     let flags = u16_at(b, 2)?;
     let qd = u16_at(b, 4)?;
-    let an = usize::from(u16_at(b, 6)?);
     if flags & 0x8000 == 0 || qd != 1 {
         return Err(AnswerError::NotAReply);
     }
-    if an > MAX_ANSWERS {
-        return Err(AnswerError::TooManyAnswers);
-    }
-    let rcode = flags.to_be_bytes()[1] & 0x0f;
     let (qname, p) = read_name(b, 12)?;
-    let mut p = p + 4; // qtype, qclass
+    let p = p + 4; // qtype, qclass
     if b.len() < p {
         return Err(AnswerError::Truncated);
     }
+    Ok((qname, p))
+}
+
+/// The answer section's records and where the section starts.
+fn answers(b: &[u8]) -> Result<(String, u8, Vec<Rr>), AnswerError> {
+    let (qname, mut p) = question(b)?;
+    let an = usize::from(u16_at(b, 6)?);
+    if an > MAX_ANSWERS {
+        return Err(AnswerError::TooManyAnswers);
+    }
+    let rcode = b[3] & 0x0f;
     let mut rrs = Vec::with_capacity(an);
     for _ in 0..an {
         let (rr, next) = read_rr(b, p)?;

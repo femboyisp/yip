@@ -169,6 +169,13 @@ pub struct AppPolicy {
     pub hosts: BTreeSet<IpAddr>,
 }
 
+/// The two independently installed routing rules for each IP family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PolicyRule {
+    Unreachable,
+    Lookup,
+}
+
 /// What the kernel policy works with. The real one runs `nft`, `ip` and
 /// `systemctl`; tests use a fake.
 pub trait AppOps: Send + Sync {
@@ -189,10 +196,8 @@ pub trait AppOps: Send + Sync {
     fn set_table(&mut self, v6: bool, routes: &[String]) -> Result<(), String>;
     /// Empties [`TABLE`] for a family.
     fn flush_table(&mut self, v6: bool) -> Result<(), String>;
-    /// Adds both rules of a family (the `unreachable` one first).
-    fn add_rules(&mut self, v6: bool) -> Result<(), String>;
-    /// Removes both rules of a family.
-    fn del_rules(&mut self, v6: bool) -> Result<(), String>;
+    /// Install or remove exactly one rule so rollback sees partial progress.
+    fn set_rule(&mut self, v6: bool, rule: PolicyRule, present: bool) -> Result<(), String>;
     /// Loads an nft ruleset in one transaction.
     fn load_nft(&mut self, ruleset: &str) -> Result<(), String>;
     /// Deletes [`NFT_TABLE`]; `Ok` if it is not there.
@@ -310,8 +315,9 @@ fn table_routes(
 struct KState {
     /// [`TABLE`]'s routes, IPv4 then IPv6 (`None`: not yipd's yet).
     table: [Option<Vec<String>>; 2],
-    /// Both rules of a family are in.
-    rules: [bool; 2],
+    /// Keep these separate. Either system command can fail independently.
+    lookup: [bool; 2],
+    unreachable: [bool; 2],
     /// The loaded nft ruleset: its mode and the (path, id) it marks.
     nft: Option<(SplitMode, Vec<(String, u64)>)>,
     mesh: Vec<(IpAddr, u8)>,
@@ -441,9 +447,13 @@ impl AppKernel {
         }
         for v6 in [false, true] {
             let f = usize::from(v6);
-            if !self.k.rules[f] {
-                ops.add_rules(v6)?;
-                self.k.rules[f] = true;
+            if !self.k.unreachable[f] {
+                ops.set_rule(v6, PolicyRule::Unreachable, true)?;
+                self.k.unreachable[f] = true;
+            }
+            if !self.k.lookup[f] {
+                ops.set_rule(v6, PolicyRule::Lookup, true)?;
+                self.k.lookup[f] = true;
             }
         }
         let want = Some((policy.mode, cgroups));
@@ -494,10 +504,14 @@ impl AppKernel {
             self.k.hosts.clear();
         }
         for v6 in [false, true] {
-            let active = &mut self.k.rules[usize::from(v6)];
-            if *active {
-                ops.del_rules(v6)?;
-                *active = false;
+            let f = usize::from(v6);
+            if self.k.lookup[f] {
+                ops.set_rule(v6, PolicyRule::Lookup, false)?;
+                self.k.lookup[f] = false;
+            }
+            if self.k.unreachable[f] {
+                ops.set_rule(v6, PolicyRule::Unreachable, false)?;
+                self.k.unreachable[f] = false;
             }
         }
         for v6 in [false, true] {
@@ -965,82 +979,39 @@ impl AppOps for SysAppOps {
         }
     }
 
-    fn add_rules(&mut self, v6: bool) -> Result<(), String> {
-        let fw = format!("{MARK:#x}/{MASK:#x}");
-        let (p0, p1, t) = (PRIO.to_string(), (PRIO + 1).to_string(), TABLE.to_string());
-        let f = Self::fam(v6);
-        if !v6 {
-            // The reverse-path check uses the mark (replies restored from
-            // the connection's), as wg-quick does; left on at exit.
+    fn set_rule(&mut self, v6: bool, rule: PolicyRule, present: bool) -> Result<(), String> {
+        if present && !v6 && rule == PolicyRule::Unreachable {
+            // Restore connection marks for the IPv4 reverse-path check.
             std::fs::write(&self.valid_mark, "1")
                 .map_err(|e| format!("cannot set net.ipv4.conf.all.src_valid_mark: {e}"))?;
         }
-        (self.command)(
-            "ip",
-            &[
-                f,
-                "rule",
-                "add",
-                "priority",
-                &p1,
-                "fwmark",
-                &fw,
-                "unreachable",
-            ],
-            None,
-        )?;
-        if let Err(e) = (self.command)(
-            "ip",
-            &[
-                f, "rule", "add", "priority", &p0, "fwmark", &fw, "lookup", &t,
-            ],
-            None,
-        ) {
-            let _ = (self.command)(
-                "ip",
-                &[
-                    f,
-                    "rule",
-                    "del",
-                    "priority",
-                    &p1,
-                    "fwmark",
-                    &fw,
-                    "unreachable",
-                ],
-                None,
-            );
-            return Err(e);
-        }
-        Ok(())
-    }
-
-    fn del_rules(&mut self, v6: bool) -> Result<(), String> {
-        let f = Self::fam(v6);
         let fw = format!("{MARK:#x}/{MASK:#x}");
-        let (lookup, block, table) = (PRIO.to_string(), (PRIO + 1).to_string(), TABLE.to_string());
-        // Never remove another application's rule by priority alone.
-        for args in [
-            &[
-                f, "rule", "del", "priority", &lookup, "fwmark", &fw, "lookup", &table,
-            ][..],
-            &[
-                f,
-                "rule",
-                "del",
-                "priority",
-                &block,
-                "fwmark",
-                &fw,
-                "unreachable",
-            ][..],
-        ] {
-            match (self.command)("ip", args, None) {
-                Err(e) if !e.contains("No such file") && !e.contains("not exist") => return Err(e),
-                _ => {}
-            }
+        let priority = match rule {
+            PolicyRule::Lookup => PRIO,
+            PolicyRule::Unreachable => PRIO + 1,
         }
-        Ok(())
+        .to_string();
+        let table = TABLE.to_string();
+        let action = if present { "add" } else { "del" };
+        // Always identify the exact rule on removal, including its mark.
+        let mut args = vec![
+            Self::fam(v6),
+            "rule",
+            action,
+            "priority",
+            &priority,
+            "fwmark",
+            &fw,
+        ];
+        match rule {
+            PolicyRule::Lookup => args.extend(["lookup", &table]),
+            PolicyRule::Unreachable => args.push("unreachable"),
+        }
+        match (self.command)("ip", &args, None) {
+            Ok(_) => Ok(()),
+            Err(e) if !present && (e.contains("No such file") || e.contains("not exist")) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     fn load_nft(&mut self, ruleset: &str) -> Result<(), String> {
@@ -1106,6 +1077,7 @@ pub(crate) mod fake {
         pub main: [Vec<String>; 2],
         pub table: [Vec<String>; 2],
         pub rules: [bool; 2],
+        pub terminal: [bool; 2],
         /// Cgroup ids the loaded nft ruleset marks (resolved at load).
         pub nft_marks: Option<Vec<u64>>,
         pub nft_text: String,
@@ -1168,14 +1140,24 @@ pub(crate) mod fake {
             k.table[usize::from(v6)].clear();
             Ok(())
         }
-        fn add_rules(&mut self, v6: bool) -> Result<(), String> {
-            let mut k = self.step(if v6 { "rules6" } else { "rules4" })?;
-            k.rules[usize::from(v6)] = true;
-            Ok(())
-        }
-        fn del_rules(&mut self, v6: bool) -> Result<(), String> {
-            let mut k = self.step("delrules")?;
-            k.rules[usize::from(v6)] = false;
+        fn set_rule(&mut self, v6: bool, rule: PolicyRule, present: bool) -> Result<(), String> {
+            let name = match (rule, present, v6) {
+                (PolicyRule::Unreachable, true, false) => "block4",
+                (PolicyRule::Unreachable, true, true) => "block6",
+                (PolicyRule::Lookup, true, false) => "rules4",
+                (PolicyRule::Lookup, true, true) => "rules6",
+                (PolicyRule::Lookup, false, _) => "delrules",
+                (PolicyRule::Unreachable, false, false) => "delblock4",
+                (PolicyRule::Unreachable, false, true) => "delblock6",
+            };
+            let mut k = self.step(name)?;
+            let current = match rule {
+                PolicyRule::Unreachable => &mut k.terminal,
+                PolicyRule::Lookup => &mut k.rules,
+            };
+            let installed = &mut current[usize::from(v6)];
+            assert_ne!(*installed, present, "duplicate step {name}");
+            *installed = present;
             Ok(())
         }
         fn load_nft(&mut self, ruleset: &str) -> Result<(), String> {
@@ -1228,13 +1210,19 @@ pub(crate) mod fake {
         pub fn route(&self, id: u64, v6: bool, main_path: Path) -> Path {
             let marked = self.nft_marks.as_ref().is_some_and(|m| m.contains(&id));
             let f = usize::from(v6);
-            if !marked || !self.rules[f] {
+            if !marked {
                 return main_path;
             }
-            match (self.table[f].is_empty(), self.nft_mode) {
-                (true, _) => Path::Blocked,
-                (false, Some(SplitMode::Include)) => Path::Tunnel,
-                (false, _) => Path::Outside,
+            if !self.rules[f] || self.table[f].is_empty() {
+                return if self.terminal[f] {
+                    Path::Blocked
+                } else {
+                    main_path
+                };
+            }
+            match self.nft_mode {
+                Some(SplitMode::Include) => Path::Tunnel,
+                _ => Path::Outside,
             }
         }
     }
@@ -1419,6 +1407,31 @@ mod tests {
     }
 
     #[test]
+    fn failed_terminal_removal_restores_only_the_missing_rules() {
+        for failure in ["delrules", "delblock4", "delblock6"] {
+            let mut ops = kernel();
+            let mut k = AppKernel::new("yip0");
+            k.apply(&mut ops, Some(&policy(SplitMode::Include, &["a.service"])))
+                .unwrap();
+            ops.0.lock().unwrap().fail = Some(failure);
+            assert!(k.apply(&mut ops, None).unwrap_err().contains(failure));
+            {
+                let state = ops.0.lock().unwrap();
+                assert_eq!(state.rules, [true; 2]);
+                assert_eq!(state.terminal, [true; 2]);
+                for v6 in [false, true] {
+                    assert_eq!(state.route(100, v6, Path::Outside), Path::Tunnel);
+                }
+            }
+            ops.0.lock().unwrap().fail = None;
+            k.apply(&mut ops, None).unwrap();
+            let state = ops.0.lock().unwrap();
+            assert_eq!(state.rules, [false; 2]);
+            assert_eq!(state.terminal, [false; 2]);
+        }
+    }
+
+    #[test]
     fn routes_from_main_are_copied_without_the_tunnels() {
         let f = |l| underlay_route_args(l, "yip0");
         assert_eq!(
@@ -1463,7 +1476,9 @@ mod tests {
                     "table4",
                     "underlay",
                     "table6",
+                    "block4",
                     "rules4",
+                    "block6",
                     "rules6",
                     "nft"
                 ]
@@ -1478,7 +1493,18 @@ mod tests {
         ops.0.lock().unwrap().log.clear();
         k.apply(&mut o, None).unwrap();
         let g = ops.0.lock().unwrap();
-        assert_eq!(g.log, ["delnft", "delrules", "delrules", "flush", "flush"]);
+        assert_eq!(
+            g.log,
+            [
+                "delnft",
+                "delrules",
+                "delblock4",
+                "delrules",
+                "delblock6",
+                "flush",
+                "flush"
+            ]
+        );
         assert!(g.nft_marks.is_none() && !g.rules[0] && g.table[0].is_empty());
     }
 
@@ -1491,7 +1517,9 @@ mod tests {
             "underlay",
             "table4",
             "table6",
+            "block4",
             "rules4",
+            "block6",
             "rules6",
             "nft",
         ] {
@@ -1505,7 +1533,7 @@ mod tests {
             {
                 let g = ops.0.lock().unwrap();
                 assert!(
-                    g.nft_marks.is_none() && !g.rules[0] && !g.rules[1],
+                    g.nft_marks.is_none() && g.rules == [false; 2] && g.terminal == [false; 2],
                     "{step}"
                 );
             }
@@ -1522,7 +1550,7 @@ mod tests {
                 .unwrap();
             ops.0.lock().unwrap().fail = Some(step);
             let e = k.apply(&mut o, Some(&policy(SplitMode::Exclude, &["a.service"])));
-            if step.starts_with("rules") {
+            if step.starts_with("rules") || step.starts_with("block") {
                 // The rules are the same for both modes: already in.
                 assert!(e.is_ok(), "{step}");
                 continue;
@@ -1872,14 +1900,18 @@ mod linux_tests {
         let routes = ops.underlay_routes(false, "yip0").unwrap();
         assert_eq!(routes, ["default via 192.0.2.1 dev eth0"]);
         ops.set_table(false, &routes).unwrap();
-        ops.add_rules(true).unwrap();
+        ops.set_rule(true, PolicyRule::Unreachable, true).unwrap();
+        ops.set_rule(true, PolicyRule::Lookup, true).unwrap();
         assert!(!ops.valid_mark.exists());
-        ops.add_rules(false).unwrap();
+        ops.set_rule(false, PolicyRule::Unreachable, true).unwrap();
+        ops.set_rule(false, PolicyRule::Lookup, true).unwrap();
         assert_eq!(std::fs::read_to_string(&ops.valid_mark).unwrap(), "1");
         ops.load_nft("table inet yip_split {}").unwrap();
         ops.del_nft().unwrap();
-        ops.del_rules(true).unwrap();
-        ops.del_rules(false).unwrap();
+        ops.set_rule(true, PolicyRule::Lookup, false).unwrap();
+        ops.set_rule(true, PolicyRule::Unreachable, false).unwrap();
+        ops.set_rule(false, PolicyRule::Lookup, false).unwrap();
+        ops.set_rule(false, PolicyRule::Unreachable, false).unwrap();
         ops.flush_table(true).unwrap();
         assert_eq!(
             *calls.lock().unwrap(),
@@ -1910,7 +1942,13 @@ mod linux_tests {
                 ops.flush_table(true).is_ok(),
                 err == "FIB table does not exist"
             );
-            assert_eq!(ops.del_rules(false).is_ok(), err != "access denied");
+            for rule in [PolicyRule::Lookup, PolicyRule::Unreachable] {
+                assert_eq!(
+                    ops.set_rule(false, rule, false).is_ok(),
+                    err != "access denied"
+                );
+                assert!(ops.set_rule(false, rule, true).is_err());
+            }
             assert_eq!(ops.del_nft().is_ok(), err == "No such file");
         }
         assert_eq!(run("echo", &["ok"], None).unwrap(), "ok\n");

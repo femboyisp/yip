@@ -228,12 +228,15 @@ fn refused_addr(
     None
 }
 
-struct Table {
-    rules: DomainRules,
-    limits: Limits,
-    entries: HashMap<IpAddr, Entry>,
+#[derive(Default)]
+struct Refused {
     deny: Vec<(IpAddr, u8)>,
     underlay: HashSet<IpAddr>,
+}
+
+struct Table {
+    limits: Limits,
+    entries: HashMap<IpAddr, Entry>,
     routes: Box<dyn DomainRoutes>,
     servfails: u64,
     last_refusal: Option<String>,
@@ -274,6 +277,10 @@ impl Table {
 
 /// Domain rules, their learned entries and the matcher they publish to.
 pub struct DomainSplit {
+    rules: DomainRules,
+    // The packet loop refreshes these while DNS workers may be waiting for
+    // a kernel transaction. Hold this lock only to copy or swap a snapshot.
+    refused: RwLock<Arc<Refused>>,
     table: Mutex<Table>,
     learned: Arc<LearnedSet>,
 }
@@ -295,12 +302,11 @@ impl DomainSplit {
     ) -> Self {
         learned.publish(HashSet::new());
         Self {
+            rules,
+            refused: RwLock::default(),
             table: Mutex::new(Table {
-                rules,
                 limits,
                 entries: HashMap::new(),
-                deny: Vec::new(),
-                underlay: HashSet::new(),
                 routes,
                 servfails: 0,
                 last_refusal: None,
@@ -317,9 +323,12 @@ impl DomainSplit {
     /// Sets the ranges no answer may add (the mesh overlay) and the
     /// underlay addresses yipd itself uses.
     pub fn set_refused(&self, deny: Vec<(IpAddr, u8)>, underlay: HashSet<IpAddr>) {
-        if let Ok(mut t) = self.table.lock() {
-            t.deny = deny;
-            t.underlay = underlay.into_iter().map(|i| i.to_canonical()).collect();
+        let next = Arc::new(Refused {
+            deny,
+            underlay: underlay.into_iter().map(|i| i.to_canonical()).collect(),
+        });
+        if let Ok(mut current) = self.refused.write() {
+            *current = next;
         }
     }
 
@@ -341,10 +350,20 @@ impl DomainSplit {
     /// Runs on each forwarded reply, before it goes back to the client.
     /// May lower the reply's TTLs in place.
     pub fn on_answer(&self, reply: &mut [u8], now: Instant) -> Verdict {
+        // Unrelated answers do not need the table or its record limits.
+        // A malformed question still goes through the normal refusal path.
+        if self.rules.is_empty()
+            || dns_answer::question(reply).is_ok_and(|(name, _)| !self.rules.matches(&name))
+        {
+            return Verdict::Release;
+        }
         let Ok(mut t) = self.table.lock() else {
             return Verdict::ServFail("domain table lock poisoned".into());
         };
-        let v = Self::decide(&mut t, &self.learned, reply, now);
+        let Ok(refused) = self.refused.read().map(|r| Arc::clone(&r)) else {
+            return Verdict::ServFail("domain refusals lock poisoned".into());
+        };
+        let v = Self::decide(&mut t, &self.learned, &refused, reply, now);
         if let Verdict::ServFail(why) = &v {
             t.servfails += 1;
             t.last_refusal = Some(why.clone());
@@ -352,16 +371,19 @@ impl DomainSplit {
         v
     }
 
-    fn decide(t: &mut Table, set: &LearnedSet, reply: &mut [u8], now: Instant) -> Verdict {
-        if t.rules.is_empty() {
-            return Verdict::Release;
-        }
+    fn decide(
+        t: &mut Table,
+        set: &LearnedSet,
+        refused: &Refused,
+        reply: &mut [u8],
+        now: Instant,
+    ) -> Verdict {
         let ans = match dns_answer::parse(reply) {
             Ok(a) => a,
             // It might carry a rule's addresses: fail closed.
             Err(e) => return Verdict::ServFail(format!("unreadable reply: {e}")),
         };
-        if !t.rules.matches(&ans.qname) || ans.addrs.is_empty() {
+        if ans.addrs.is_empty() {
             return Verdict::Release;
         }
         let q = &ans.qname;
@@ -376,7 +398,7 @@ impl DomainSplit {
             ));
         }
         for &ip in &ans.addrs {
-            if let Some(why) = refused_addr(ip, &t.deny, &t.underlay) {
+            if let Some(why) = refused_addr(ip, &refused.deny, &refused.underlay) {
                 return Verdict::ServFail(format!("{q}: {ip} is {why}"));
             }
         }
@@ -738,6 +760,27 @@ mod tests {
         // LAN addresses are fine.
         let mut r = build_reply("x.example.com", &[("x.example.com", 60, a("192.168.1.5"))]);
         assert_eq!(s.on_answer(&mut r, t0), Verdict::Release);
+    }
+
+    #[test]
+    fn large_replies_are_limited_only_for_matching_questions() {
+        let (s, _) = split(&["example.com"], Limits::default());
+        let large = |name| {
+            build_reply(
+                name,
+                &vec![(name, 7200, a("192.0.2.1")); dns_answer::MAX_ANSWERS + 1],
+            )
+        };
+        let mut other = large("other.net");
+        let original = other.clone();
+        assert_eq!(s.on_answer(&mut other, Instant::now()), Verdict::Release);
+        assert_eq!(other, original);
+        assert!(matches!(
+            s.on_answer(&mut large("WWW.Example.COM"), Instant::now()),
+            Verdict::ServFail(reason) if reason.contains("too many answer records")
+        ));
+        assert!(s.learned().is_empty());
+        assert_eq!(s.status().1, 1);
     }
 
     #[test]

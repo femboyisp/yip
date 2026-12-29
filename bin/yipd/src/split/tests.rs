@@ -460,3 +460,125 @@ fn domains_without_the_dns_stub_and_apps_off_linux_are_refused() {
         assert!(r.unwrap_err().contains("need Linux"));
     }
 }
+
+#[test]
+fn packet_ticks_progress_during_blocked_dns_install_and_expiry() {
+    use std::sync::mpsc;
+
+    struct DelayedRoutes {
+        started: mpsc::Sender<&'static str>,
+        resume: mpsc::Receiver<()>,
+    }
+
+    impl DelayedRoutes {
+        fn wait(&self, operation: &'static str) -> Result<(), String> {
+            self.started.send(operation).unwrap();
+            self.resume
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| "packet loop waited for kernel update".to_owned())
+        }
+    }
+
+    impl DomainRoutes for DelayedRoutes {
+        fn add(&mut self, _: &[IpAddr]) -> Result<(), String> {
+            self.wait("install")
+        }
+        fn remove(&mut self, _: &[IpAddr]) -> Result<(), String> {
+            self.wait("remove")
+        }
+    }
+
+    let (started, pending) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let hook = Arc::new(DomainSplit::new(
+        domains::DomainRules::parse(&["x.test".into()]).unwrap(),
+        Limits {
+            min_ttl: Duration::ZERO,
+            grace: Duration::ZERO,
+            ..Limits::default()
+        },
+        Arc::default(),
+        Box::new(DelayedRoutes { started, resume }),
+    ));
+    let mut runtime = super::SplitRuntime {
+        domains: Some(hook.clone()),
+        sweeper: Some(super::DomainSweeper::spawn().unwrap()),
+        ..Default::default()
+    };
+    let packet_tick = |rt: &mut super::SplitRuntime, ms| {
+        let active = rt.tick(ms).unwrap();
+        active.set_refused(Vec::new(), HashSet::from([ip("192.0.2.8")]));
+        // Never expose the entry to the wrong path, even while nft is busy.
+        assert!(active.learned().contains(ip("192.0.2.7")));
+        assert!(!active.learned().contains(ip("192.0.2.8")));
+    };
+    let worker = hook.clone();
+    let install = std::thread::spawn(move || {
+        let mut reply = build_reply(
+            "x.test",
+            &[("x.test", 0, Rdata::A("192.0.2.7".parse().unwrap()))],
+        );
+        worker.on_answer(&mut reply, Instant::now())
+    });
+    let deadline = Duration::from_secs(5);
+    assert_eq!(pending.recv_timeout(deadline).unwrap(), "install");
+    packet_tick(&mut runtime, 1000);
+    release.send(()).unwrap();
+    assert_eq!(install.join().unwrap(), Verdict::Release);
+
+    assert_eq!(pending.recv_timeout(deadline).unwrap(), "remove");
+    // Repeated ticks while the transaction is pending cannot queue indefinitely.
+    for tick in 2..=10 {
+        packet_tick(&mut runtime, tick * 1000);
+    }
+    release.send(()).unwrap();
+    assert_eq!(hook.status(), (0, 0, None));
+    assert!(hook.learned().is_empty());
+    let mut refused = build_reply(
+        "x.test",
+        &[("x.test", 60, Rdata::A("192.0.2.8".parse().unwrap()))],
+    );
+    assert!(matches!(
+        hook.on_answer(&mut refused, Instant::now()),
+        Verdict::ServFail(why) if why.contains("underlay")
+    ));
+}
+
+#[test]
+fn a_sweep_that_already_holds_the_old_policy_cannot_reinstall_it() {
+    let ops = FakeOps::default();
+    let mut runtime = super::SplitRuntime {
+        dns_stub: true,
+        app_ops: Some(Box::new(ops.clone())),
+        ..Default::default()
+    };
+    let original = SplitTunnelState {
+        enabled: true,
+        domains: vec!["old.test".into()],
+        ..Default::default()
+    };
+    runtime.apply(&Default::default(), &original).unwrap();
+    let hook = runtime.dns_hook().unwrap();
+    let now = Instant::now();
+    let mut reply = build_reply(
+        "old.test",
+        &[("old.test", 30, Rdata::A("192.0.2.1".parse().unwrap()))],
+    );
+    assert_eq!(hook.on_answer(&mut reply, now), Verdict::Release);
+    // Model a worker that upgraded its Weak just before reconfiguration.
+    let held = runtime.applied.clone().unwrap();
+    let replacement = original
+        .with_changes(None, None, None, Some(vec!["new.test".into()]), None)
+        .unwrap();
+    runtime.apply(&original, &replacement).unwrap();
+    let fresh = runtime.dns_hook().unwrap();
+    let mut reply = build_reply(
+        "new.test",
+        &[("new.test", 30, Rdata::A("192.0.2.2".parse().unwrap()))],
+    );
+    assert_eq!(fresh.on_answer(&mut reply, now), Verdict::Release);
+    hook.sweep(now + Duration::from_secs(151));
+    assert!(held.lock().unwrap().is_none());
+    assert!(ops.0.lock().unwrap().nft_text.contains("192.0.2.2"));
+    assert!(fresh.learned().contains(ip("192.0.2.2")));
+}

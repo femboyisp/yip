@@ -1479,11 +1479,14 @@ teach it no addresses.
 
 `yipd` keeps addresses for the shortest TTL in the chain, bounded to
 30 seconds through one hour, plus two minutes of grace. It lowers longer
-TTLs in the reply. It returns `SERVFAIL` if it cannot install the policy,
-if a reply would exceed 32 addresses or the table's 4096 addresses, or
-if it contains an address the policy refuses, such as a loopback, link-local,
-mesh or peer endpoint address. An excluded address that still reaches the
-tunnel is dropped.
+TTLs in the reply. For matching names, the stub returns `SERVFAIL` when
+a reply exceeds 64 answer records or 32 distinct addresses, would push
+the table over 4,096 addresses, or requires a route it cannot install.
+It also refuses loopback, link-local, mesh and peer endpoint addresses.
+Unrelated names are exempt from these split-routing limits. A background
+worker removes expired routes. If removal fails, the matcher keeps the
+address until a retry succeeds. An excluded address that still reaches
+the tunnel is dropped.
 
 **Linux routing requirements.** App and domain rules need cgroup v2 at
 `/sys/fs/cgroup`, `nft`, iproute2 and permission to change network policy.

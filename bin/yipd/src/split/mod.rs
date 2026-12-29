@@ -18,12 +18,12 @@ pub mod dns_answer;
 pub mod domains;
 
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::time::Instant;
 
 use crate::control::SplitTunnelState;
 
-/// How often expired domain entries are swept from the packet loop.
+/// How often the packet loop schedules a domain sweep.
 const SWEEP_EVERY_MS: u64 = 1000;
 
 /// The split-tunnel parts that live outside the data path: the app policy
@@ -41,24 +41,62 @@ pub struct SplitRuntime {
     pub dns_stub: bool,
     /// Tests: the app ops to use instead of the system's.
     pub app_ops: Option<Box<dyn apps::AppOps>>,
+    sweeper: Option<DomainSweeper>,
     apps: Option<Arc<apps::AppSync>>,
-    applied: Option<Arc<Mutex<apps::AppPolicy>>>,
+    applied: Option<Arc<Mutex<Option<apps::AppPolicy>>>>,
     domains: Option<Arc<domains::DomainSplit>>,
     last_sweep_ms: u64,
+}
+
+/// A sweep may wait for a DNS install and for the app worker's kernel
+/// transaction. Keep both waits off the packet loop. One pending request
+/// suffices while a sweep is in progress. Recheck expiry when it runs.
+struct DomainSweeper {
+    tx: Option<mpsc::SyncSender<Weak<domains::DomainSplit>>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DomainSweeper {
+    fn spawn() -> Result<Self, String> {
+        let (tx, rx) = mpsc::sync_channel::<Weak<domains::DomainSplit>>(1);
+        let worker = std::thread::Builder::new()
+            .name("yipd-split-dns".into())
+            .spawn(move || {
+                while let Ok(weak) = rx.recv() {
+                    if let Some(domains) = weak.upgrade() {
+                        domains.sweep(Instant::now());
+                    }
+                }
+            })
+            .map_err(|e| format!("cannot start the split-tunnel DNS expiry thread: {e}"))?;
+        Ok(Self {
+            tx: Some(tx),
+            worker: Some(worker),
+        })
+    }
+}
+
+impl Drop for DomainSweeper {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 /// The DNS workers hold weak references so an obsolete hook cannot
 /// resurrect rules after a replacement or keep the kernel policy alive.
 struct HostRoutes {
     sync: Weak<apps::AppSync>,
-    policy: Weak<Mutex<apps::AppPolicy>>,
+    policy: Weak<Mutex<Option<apps::AppPolicy>>>,
 }
 
 impl HostRoutes {
     fn change(&self, ips: &[IpAddr], add: bool) -> Result<(), String> {
         let policy = self.policy.upgrade().ok_or("split policy replaced")?;
         let mut current = policy.lock().map_err(|_| "split policy lock poisoned")?;
-        let mut next = current.clone();
+        let mut next = current.clone().ok_or("split policy replaced")?;
         for ip in ips {
             if add {
                 next.hosts.insert(*ip);
@@ -70,7 +108,7 @@ impl HostRoutes {
             .upgrade()
             .ok_or("split routing stopped")?
             .apply(Some(next.clone()))?;
-        *current = next;
+        *current = Some(next);
         Ok(())
     }
 }
@@ -128,17 +166,18 @@ impl SplitRuntime {
         if active && self.apps.is_none() {
             self.apps = Some(Arc::new(self.spawn_apps()?));
         }
+        if active_domains && self.sweeper.is_none() {
+            self.sweeper = Some(DomainSweeper::spawn()?);
+        }
         let same_domains = active_domains && self.domains.is_some() && next.domains == cur.domains;
         let previous = self.applied.clone();
         let mut current = previous
             .as_ref()
             .map(|p| p.lock().map_err(|_| "split policy lock poisoned"))
             .transpose()?;
+        let installed = current.as_deref().and_then(Option::as_ref);
         let hosts = if same_domains {
-            current
-                .as_deref()
-                .map(|p| p.hosts.clone())
-                .unwrap_or_default()
+            installed.map(|p| p.hosts.clone()).unwrap_or_default()
         } else {
             Default::default()
         };
@@ -148,35 +187,39 @@ impl SplitRuntime {
             mesh: self.mesh.clone(),
             hosts,
         });
-        if desired.as_ref() != current.as_deref() {
+        if desired.as_ref() != installed {
             if let Some(a) = &self.apps {
                 a.apply(desired.clone())?;
             }
         }
-        if let Some(policy) = desired {
+        // A queued sweep may already have upgraded its weak reference
+        // and be waiting for this lock. Retire the old policy under the
+        // lock only after a successful transaction.
+        if let Some(old) = current.as_deref_mut() {
             if same_domains {
-                if let Some(old) = current.as_deref_mut() {
-                    *old = policy;
-                }
-            } else {
-                let applied = Arc::new(Mutex::new(policy));
-                if active_domains {
-                    let sync = self
-                        .apps
-                        .as_ref()
-                        .expect("active split policy has a worker");
-                    self.domains = Some(Arc::new(domains::DomainSplit::new(
-                        rules,
-                        domains::Limits::default(),
-                        Arc::clone(&next.learned),
-                        Box::new(HostRoutes {
-                            sync: Arc::downgrade(sync),
-                            policy: Arc::downgrade(&applied),
-                        }),
-                    )));
-                }
-                self.applied = Some(applied);
+                *old = desired;
+                return Ok(());
             }
+            *old = None;
+        }
+        if let Some(policy) = desired {
+            let applied = Arc::new(Mutex::new(Some(policy)));
+            if active_domains {
+                let sync = self
+                    .apps
+                    .as_ref()
+                    .expect("active split policy has a worker");
+                self.domains = Some(Arc::new(domains::DomainSplit::new(
+                    rules,
+                    domains::Limits::default(),
+                    Arc::clone(&next.learned),
+                    Box::new(HostRoutes {
+                        sync: Arc::downgrade(sync),
+                        policy: Arc::downgrade(&applied),
+                    }),
+                )));
+            }
+            self.applied = Some(applied);
         } else {
             self.applied = None;
         }
@@ -200,15 +243,17 @@ impl SplitRuntime {
         apps::AppSync::spawn(apps::system_app_ops()?, device)
     }
 
-    /// Sweeps expired domain entries, at most once a second; returns the
-    /// domain table when it did, so the caller can refresh what it refuses.
+    /// Schedule expiry at most once per second. Refresh the refused
+    /// addresses on this cadence even when a previous sweep is unfinished.
     pub fn tick(&mut self, now_ms: u64) -> Option<Arc<domains::DomainSplit>> {
         if now_ms.saturating_sub(self.last_sweep_ms) < SWEEP_EVERY_MS {
             return None;
         }
         self.last_sweep_ms = now_ms;
         let d = self.domains.clone()?;
-        d.sweep(Instant::now());
+        if let Some(tx) = self.sweeper.as_ref().and_then(|s| s.tx.as_ref()) {
+            let _ = tx.try_send(Arc::downgrade(&d));
+        }
         Some(d)
     }
 
