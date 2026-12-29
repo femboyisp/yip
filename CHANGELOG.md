@@ -6,6 +6,7 @@ All notable changes to this project are documented here, following
 ## [Unreleased]
 
 ### Changed
+- **Faster sync in restricted meshes (`bin/yip-ctrl`, #622).** Full snapshots read only visible peers. A presence update checks visibility for the affected peer alone.
 - **Faster configuration loading (`bin/yipd`, #623).** Checking peer aliases for duplicates now takes one pass over the peers.
 
 ### Fixed
