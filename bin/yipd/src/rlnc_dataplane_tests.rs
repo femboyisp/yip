@@ -932,24 +932,32 @@ fn the_newest_counter_opened_follows_every_receive_path() {
 }
 
 #[test]
-fn uncopied_packets_do_not_enter_an_active_send_window() {
+fn only_eligible_copies_enter_an_active_send_window() {
     let mut ring = SourceRing::default();
-    for (counter, owed) in [(1, 1), (2, 0), (3, 2)] {
+    let packets = [
+        (1, FlowClass::Bulk, 1, 16, true),
+        (2, FlowClass::Bulk, 0, 16, false),
+        (3, FlowClass::Default, 2, 1_200, true),
+        (4, FlowClass::Ack, 1, 16, false),
+        (5, FlowClass::Realtime, 1, 16, false),
+        (6, FlowClass::Default, 1, 1_201, false),
+    ];
+    for (counter, class, owed, len, _) in packets {
         rlnc_keep_into(
             &mut ring,
             counter,
             false,
-            FlowClass::Bulk,
-            &[1; 16],
+            class,
+            &vec![1; len],
             true,
             owed,
-            1200,
+            1_200,
             100,
         );
     }
-    assert!(ring.get(1).is_some());
-    assert!(ring.get(2).is_none());
-    assert!(ring.get(3).is_some());
+    for (counter, _, _, _, kept) in packets {
+        assert_eq!(ring.get(counter).is_some(), kept, "counter {counter}");
+    }
 }
 
 #[test]
@@ -1005,4 +1013,52 @@ fn already_delivered_windows_leave_pipeline_sources_unsealed() {
         .iter()
         .all(|p| !b.rlnc_rx.get(p.counter).unwrap().sealed));
     assert_eq!(b.transport.rlnc_decoder().pending(), 0);
+}
+
+/// When every member has arrived, the decoder is skipped. Only a recent,
+/// well-sized repair can extend the lifetime of the receive ring.
+#[test]
+fn a_complete_window_refreshes_the_ring_only_for_a_valid_recent_repair() {
+    use yip_transport::rlnc_window::{encode_repair, source_meta, RepairHeader, MAX_CODED_LEN};
+
+    let header = RepairHeader::new(11, 1, 1, 0).unwrap();
+    let (object_id, payload_id) = header.to_wire();
+    let mut data = Vec::new();
+    let meta = source_meta(MAX_CODED_LEN, false, 1);
+    let sources = [
+        (&[1; MAX_CODED_LEN][..], meta),
+        (&[2; MAX_CODED_LEN][..], meta),
+    ];
+    let coded = encode_repair(&header, &sources, &mut data).unwrap();
+    for (len, latest, refreshed) in [
+        (0, 11, false),
+        (MAX_CODED_LEN + 1, 11, false),
+        (MAX_CODED_LEN, 1_000, false),
+        (MAX_CODED_LEN, 11, true),
+    ] {
+        let (_, mut b) = pair(true, true);
+        b.rx_newest = latest;
+        b.rlnc_rx.mark_active(1_000);
+        for (counter, (bytes, _)) in (10..=11).zip(sources) {
+            b.rlnc_rx.keep(counter, false, 1, bytes, true, 0);
+        }
+        let mut sym = yip_transport::Symbol {
+            object_id,
+            object_size: u32::from_be_bytes(coded),
+            payload_id,
+            data: data.clone(),
+        };
+        sym.data.resize(len, 0);
+        let deadline = 1_000 + rlnc_glue::ACTIVE_MS;
+        assert!(!b.rlnc_rx.is_active(deadline));
+        assert!(matches!(
+            b.on_rlnc_repair(&sym, header.newest(), deadline - 1),
+            Outcome::None
+        ));
+        assert_eq!(
+            b.rlnc_rx.is_active(deadline),
+            refreshed,
+            "len {len}, latest {latest}"
+        );
+    }
 }
