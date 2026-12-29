@@ -200,6 +200,24 @@ impl EpochSet {
         &mut self.current
     }
 
+    /// The receive loop can drain packets before the next retirement tick.
+    /// Enforce the deadline at the point of use on every receive path.
+    fn previous_for_receive(&mut self, now_ms: u64) -> Option<&mut DataPlane> {
+        self.retire_previous_if_due(now_ms);
+        self.previous.as_deref_mut()
+    }
+
+    /// The session that opened a queued item may now be receive-only.
+    pub(crate) fn worker_epoch_mut(&mut self, epoch: u64, now_ms: u64) -> Option<&mut DataPlane> {
+        if epoch == self.epoch {
+            Some(&mut self.current)
+        } else if self.previous_epoch() == Some(epoch) {
+            self.previous_for_receive(now_ms)
+        } else {
+            None
+        }
+    }
+
     pub fn previous_mut(&mut self) -> Option<&mut DataPlane> {
         self.previous.as_deref_mut()
     }
@@ -395,7 +413,7 @@ impl EpochSet {
             );
         }
         if self.epoch == epoch.saturating_add(1) {
-            if let Some(prev) = self.previous.as_mut() {
+            if let Some(prev) = self.previous_for_receive(now_ms) {
                 let out =
                     Self::own(prev.on_preopened_single_symbol(counter, class, plaintext, now_ms));
                 let waiting = prev.has_outstanding_repairs();
@@ -461,11 +479,11 @@ impl EpochSet {
                 return Self::from_owned_into(self.reorder_through_current(out, now_ms), tun_buf);
             }
         }
-        if let Some(prev) = self.previous.as_mut() {
+        if let Some(prev) = self.previous_for_receive(now_ms) {
             let out = Self::own(prev.on_udp_datagram(dg, now_ms));
+            let waiting = prev.has_outstanding_repairs();
             // One epoch opening it is enough.
             self.unproven &= !prev.last_opened();
-            let waiting = prev.has_outstanding_repairs();
             self.current.set_held_for_previous(waiting);
             return Self::from_owned_into(self.reorder_through_current(out, now_ms), tun_buf);
         }
@@ -504,11 +522,11 @@ impl EpochSet {
         }
         // previous (grace): its inner packets go through current's reorder
         // buffer, which holds what the old epoch left behind a gap.
-        if let Some(prev) = self.previous.as_mut() {
+        if let Some(prev) = self.previous_for_receive(now_ms) {
             let out = Self::own(prev.on_udp_datagram(dg, now_ms));
+            let waiting = prev.has_outstanding_repairs();
             // One epoch opening it is enough.
             self.unproven &= !prev.last_opened();
-            let waiting = prev.has_outstanding_repairs();
             self.current.set_held_for_previous(waiting);
             return self.reorder_through_current(out, now_ms);
         }
@@ -649,6 +667,7 @@ impl EpochSet {
         payload: &[u8],
         now_ms: u64,
     ) -> EpochInbound {
+        self.retire_previous_if_due(now_ms);
         let dp = self.epochs_mut().find(|dp| dp.conn_tag() == conn_tag);
         dp.map_or(EpochInbound::None, |dp| {
             Self::own(dp.on_shared_control(counter, payload, now_ms))
@@ -721,7 +740,7 @@ impl EpochSet {
         }
 
         // previous (grace)
-        if let Some(prev) = self.previous.as_mut() {
+        if let Some(prev) = self.previous_for_receive(now_ms) {
             let prev_res = Self::open_control(prev, dg, now_ms);
             if prev_res.is_ok() {
                 return prev_res;
@@ -1694,6 +1713,32 @@ mod tests {
             "no promotion occurred"
         );
         assert!(set.next.is_some(), "next remains installed, unused");
+    }
+
+    #[test]
+    fn data_obeys_previous_deadline_before_the_retirement_tick() {
+        let (mut old, us) = epoch_pair();
+        let mut set = EpochSet::new(us, 0);
+        set.promote_from_rekey(epoch_pair().1, 1000);
+        let deadline = set.previous_retire_ms;
+        assert!(matches!(
+            feed(&mut old, &mut set, &[0x77; 32], deadline),
+            EpochInbound::None
+        ));
+    }
+
+    #[test]
+    fn control_obeys_previous_deadline_before_the_retirement_tick() {
+        let (old, us) = epoch_pair();
+        let mut set = EpochSet::new(us, 0);
+        set.promote_from_rekey(epoch_pair().1, 1000);
+        let deadline = set.previous_retire_ms;
+        let seal = |n| {
+            old.ctrl_codec
+                .seal(n, crate::control_codec::INNER_TYPE_GOSSIP, b"hello", 0)
+        };
+        assert!(set.inbound_open_control(&seal(0), deadline - 1).is_ok());
+        assert!(set.inbound_open_control(&seal(1), deadline).is_err());
     }
 
     #[test]

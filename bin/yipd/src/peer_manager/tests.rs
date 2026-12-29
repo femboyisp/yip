@@ -7099,6 +7099,161 @@ fn is_shard0_control_datagram_obf_types_rdv_and_roam_budget() {
     );
 }
 
+/// The responder still sends under the old keys until it sees confirmation.
+/// A worker can open that data before the dispatcher processes the response
+/// at the front of the same batch.
+#[test]
+fn pipeline_delivers_old_epoch_data_batched_with_a_rekey_reply_once() {
+    use yip_io::pipeline::{Batch, Direction, StageWork};
+    use yip_io::poll::Dispatch;
+
+    let (mut a, mut b, ep_a, ep_b, _, kp_b) = established_pm_pair(u64::MAX);
+    let old = established_tag(&a, 0);
+    a.trigger_rekey(&crate::config::hex_encode(&kp_b.public), 100)
+        .unwrap();
+    let mut batch = Batch::new();
+    for init in a.drain_tick_egress() {
+        if let DispatchOut::Udp(response) = b.on_udp(ep_a, &init.bytes, 101) {
+            for dg in response {
+                assert!(batch.push(&dg.bytes, ep_b));
+            }
+        }
+    }
+    let data_index = batch.count;
+    assert!(data_index > 0);
+    let inner = dummy_tun_pkt();
+    let old_data = b.on_tun(&inner, 102)[0].bytes.clone();
+    assert!(batch.push(&old_data, ep_b));
+    assert!(batch.push(&old_data, ep_b));
+    Dispatch::prepare_inbound_batch(&mut a, &mut batch);
+    crate::pipeline_work::PipelineStageWork.process(Direction::Inbound, &mut batch);
+    assert_eq!(
+        &batch.bufs[data_index][..inner.len()],
+        inner,
+        "worker opened the old packet"
+    );
+
+    let mut out = Vec::new();
+    for i in 0..data_index {
+        Dispatch::on_udp_batch_item(&mut a, ep_b, &mut batch, i, 103, &mut out);
+    }
+    assert_ne!(established_tag(&a, 0), old);
+    a.idle_until_ms[0] = 1000;
+    let opened = Dispatch::on_udp_batch_item(&mut a, ep_b, &mut batch, data_index, 104, &mut out);
+    assert!(matches!(opened, DispatchOut::Tun(p) | DispatchOut::Both(p, _) if p == inner));
+    assert_eq!(a.peers[0].last_activity_ms, 104);
+    assert_eq!(a.idle_until_ms[0], 0);
+    a.idle_until_ms[0] = 1000;
+    let duplicate =
+        Dispatch::on_udp_batch_item(&mut a, ep_b, &mut batch, data_index + 1, 105, &mut out);
+    assert!(matches!(duplicate, DispatchOut::None));
+    assert_eq!(a.peers[0].last_activity_ms, 104);
+    assert_eq!(a.idle_until_ms[0], 1000);
+    assert!(matches!(a.on_udp(ep_b, &old_data, 106), DispatchOut::None));
+}
+
+/// Reusing the peer's slot, public key, epoch number and even connection
+/// tag must not admit worker output from a retired session.
+#[test]
+fn pipeline_rejects_a_replaced_session_with_the_same_epoch_number() {
+    use yip_io::pipeline::{Batch, Direction, StageWork};
+    use yip_io::poll::Dispatch;
+    let (mut a, mut b, ep_a, _, _, _) = established_pm_pair(u64::MAX);
+    let mut batch = Batch::new();
+    assert!(batch.push(&a.on_tun(&dummy_tun_pkt(), 10)[0].bytes, ep_a));
+    Dispatch::prepare_inbound_batch(&mut b, &mut batch);
+    crate::pipeline_work::PipelineStageWork.process(Direction::Inbound, &mut batch);
+    let tag = established_tag(&b, 0).unwrap();
+    let replacement = fake_established_dataplane(tag, ep_a);
+    b.peers[0].state = PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(
+        Box::new(replacement),
+        11,
+    )));
+    let rx = b.peers[0].rx_packets;
+    let mut out = Vec::new();
+    assert!(matches!(
+        Dispatch::on_udp_batch_item(&mut b, ep_a, &mut batch, 0, 12, &mut out),
+        DispatchOut::None
+    ));
+    assert_eq!(b.peers[0].rx_packets, rx);
+}
+
+fn opened_data_pair(
+    a: &mut PeerManager,
+    b: &mut PeerManager,
+    ep_a: SocketAddr,
+) -> Box<yip_io::pipeline::Batch> {
+    use yip_io::pipeline::{Batch, Direction, StageWork};
+    use yip_io::poll::Dispatch;
+    let mut batch = Batch::new();
+    let inner = dummy_tun_pkt();
+    for t in [10, 11] {
+        assert!(batch.push(&a.on_tun(&inner, t)[0].bytes, ep_a));
+    }
+    Dispatch::prepare_inbound_batch(b, &mut batch);
+    crate::pipeline_work::PipelineStageWork.process(Direction::Inbound, &mut batch);
+    for i in 0..batch.count {
+        assert_eq!(&batch.bufs[i][..inner.len()], inner, "worker opened packet");
+    }
+    batch
+}
+
+fn assert_worker_grace_deadline(
+    b: &mut PeerManager,
+    ep_a: SocketAddr,
+    batch: &mut yip_io::pipeline::Batch,
+    expires: u64,
+) {
+    use yip_io::poll::Dispatch;
+    let mut out = Vec::new();
+    assert!(matches!(
+        Dispatch::on_udp_batch_item(b, ep_a, batch, 0, expires - 1, &mut out),
+        DispatchOut::Tun(_) | DispatchOut::Both(_, _)
+    ));
+    assert!(matches!(
+        Dispatch::on_udp_batch_item(b, ep_a, batch, 1, expires, &mut out),
+        DispatchOut::None
+    ));
+}
+
+/// If workers pick up a batch after promotion, the previous session's
+/// packets take the normal receive path. It has the same expiry instant.
+#[test]
+fn pipeline_fallback_obeys_previous_deadline_before_the_retirement_tick() {
+    use yip_io::pipeline::{Batch, Direction, StageWork};
+    use yip_io::poll::Dispatch;
+    let (mut a, mut b, ep_a, ep_b, _, _) = established_pm_pair(u64::MAX);
+    let mut batch = Batch::new();
+    for t in [10, 11] {
+        assert!(batch.push(&a.on_tun(&dummy_tun_pkt(), t)[0].bytes, ep_a));
+    }
+    rekey_pair(&mut b, &mut a, ep_b, 20);
+    Dispatch::prepare_inbound_batch(&mut b, &mut batch);
+    crate::pipeline_work::PipelineStageWork.process(Direction::Inbound, &mut batch);
+    let expires = 20 + crate::epoch::PREVIOUS_EPOCH_GRACE_MS;
+    assert_worker_grace_deadline(&mut b, ep_a, &mut batch, expires);
+}
+
+#[test]
+fn pipeline_refuses_a_previous_epoch_at_its_grace_deadline() {
+    let (mut a, mut b, ep_a, ep_b, _, _) = established_pm_pair(u64::MAX);
+    let mut batch = opened_data_pair(&mut a, &mut b, ep_a);
+    rekey_pair(&mut b, &mut a, ep_b, 20);
+    let expires = 20 + crate::epoch::PREVIOUS_EPOCH_GRACE_MS;
+    assert_worker_grace_deadline(&mut b, ep_a, &mut batch, expires);
+}
+
+#[test]
+fn pipeline_refuses_a_previous_key_phase_at_its_grace_deadline() {
+    let (mut a, mut b, ep_a, _, _, _) = established_pm_pair(u64::MAX);
+    current_dp_mut(&mut b).settle_capabilities();
+    let mut batch = opened_data_pair(&mut a, &mut b, ep_a);
+    let step =
+        crate::epoch::rekey_interval_for(crate::dataplane::RATCHET_MS, current_dp(&b).conn_tag());
+    let expires = step + crate::dataplane::PHASE_GRACE_MS;
+    assert_worker_grace_deadline(&mut b, ep_a, &mut batch, expires);
+}
+
 #[test]
 fn prepare_inbound_batch_and_on_udp_batch_item_guards() {
     use yip_io::pipeline::Batch;
