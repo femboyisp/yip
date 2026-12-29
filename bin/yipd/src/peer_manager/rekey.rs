@@ -1,5 +1,6 @@
 //! Epoch rekey: scheduling, initiator/responder rekey Init/Resp cores, rekey egress.
 use super::*;
+use crate::epoch::RekeyRetry;
 
 impl PeerManager {
     /// How many shards peer `idx` sends from, as its current epoch knows:
@@ -165,6 +166,7 @@ impl PeerManager {
                 sent_us: (self.ping_clock)(),
                 retry_ms,
                 target,
+                retry_policy: RekeyRetry::Normal,
                 via_relay: relay,
             });
             epochs.force_rekey = false;
@@ -209,13 +211,13 @@ impl PeerManager {
         if now_ms.saturating_sub(last_sent_ms) < retry_ms {
             return;
         }
-        // A LAN address may belong to an unrelated host on an overlapping
-        // private network (#600). Make one attempt. The relay stays live.
-        if relay && !rk_via_relay && crate::membership::is_local(target.ip()) {
+        let rekey = epochs.rekey.as_mut().expect("checked is_some above");
+        // Signed endpoints and relay observations may also be private.
+        // Only a LAN hint (#600) limits the upgrade to one attempt.
+        if rekey.retry_policy == RekeyRetry::SingleAttempt {
             epochs.rekey = None;
             return;
         }
-        let rekey = epochs.rekey.as_mut().expect("checked is_some above");
         // As for a cold start (#568): a peer that started after the Init was
         // made refuses it, so one that goes unanswered gets a new timestamp,
         // after 4, 12, 28... s.
@@ -272,6 +274,7 @@ impl PeerManager {
         &mut self,
         idx: usize,
         target: SocketAddr,
+        retry_policy: RekeyRetry,
         now_ms: u64,
     ) -> Vec<EgressDatagram> {
         if (self.num_shards > 1 && self.shard_id != 0) || self.relay_only || !self.peers[idx].relay
@@ -351,6 +354,7 @@ impl PeerManager {
             sent_us: (self.ping_clock)(),
             retry_ms,
             target,
+            retry_policy,
             via_relay: false,
         });
         let frag_len = handshake_frag_len_for(self.max_egress_len);
@@ -468,6 +472,7 @@ impl PeerManager {
                     sent_us: (self.ping_clock)(),
                     retry_ms,
                     target: target_ep,
+                    retry_policy: RekeyRetry::Normal,
                     via_relay: relay,
                 });
                 epochs.epoch()
@@ -1236,6 +1241,7 @@ mod tests {
                 sent_us: 0,
                 retry_ms: 1000,
                 target: ep_b,
+                retry_policy: RekeyRetry::Normal,
                 via_relay: false,
             });
         }
@@ -1366,6 +1372,7 @@ mod tests {
                 sent_us: 0,
                 retry_ms: 1000,
                 target: ep_b,
+                retry_policy: RekeyRetry::Normal,
                 via_relay: false,
             });
         }
@@ -1497,6 +1504,7 @@ mod tests {
                 sent_us: 0,
                 retry_ms: 1000,
                 target: ep_b,
+                retry_policy: RekeyRetry::Normal,
                 via_relay: false,
             });
         }
@@ -1740,6 +1748,7 @@ mod tests {
                 sent_us: 0,
                 retry_ms: 1000,
                 target: ep_b,
+                retry_policy: RekeyRetry::Normal,
                 via_relay: false,
             });
         }

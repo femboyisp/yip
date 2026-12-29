@@ -1783,6 +1783,7 @@ mod tests {
                 sent_us: 0,
                 retry_ms: 1000,
                 target: mock_server(), // unused: the relay path overrides addressing
+                retry_policy: crate::epoch::RekeyRetry::Normal,
                 via_relay: true,
             });
         }
@@ -1880,6 +1881,7 @@ mod tests {
                 sent_us: 0,
                 retry_ms: 1000,
                 target: mock_server(), // unused: this test never reaches addressing
+                retry_policy: crate::epoch::RekeyRetry::Normal,
                 via_relay: true,
             });
         }

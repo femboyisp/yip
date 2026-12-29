@@ -45,6 +45,7 @@ use yip_membership::Record;
 use yip_rendezvous::{encode, Message, NatObservations};
 
 use super::{PeerManager, PeerSessionState};
+use crate::epoch::RekeyRetry;
 use crate::nat::{Filtering, NatProber, Prediction, PREDICT_INTERVAL_MS, PREDICT_PORTS};
 use crate::path::{PathStage, PUNCH_MS};
 
@@ -505,7 +506,12 @@ impl PeerManager {
                     let pk = self.peers[idx].pubkey;
                     if !self.nat_relay_at_once(idx) {
                         if let Some(target) = self.nat_direct_target(&pk) {
-                            let dgs = self.start_direct_upgrade_rekey(idx, target, now_ms);
+                            let dgs = self.start_direct_upgrade_rekey(
+                                idx,
+                                target,
+                                RekeyRetry::Normal,
+                                now_ms,
+                            );
                             self.tick_egress.extend(dgs);
                         } else {
                             self.nat.direct_upgrade_pending.insert(pk);
@@ -554,7 +560,9 @@ impl PeerManager {
             return Vec::new();
         }
         match self.nat_direct_target(&pk) {
-            Some(target) => self.start_direct_upgrade_rekey(idx, target, now_ms),
+            Some(target) => {
+                self.start_direct_upgrade_rekey(idx, target, RekeyRetry::Normal, now_ms)
+            }
             None => Vec::new(),
         }
     }
@@ -1164,7 +1172,7 @@ impl PeerManager {
 pub(super) mod tests {
     use super::super::testutil::*;
     use super::super::*;
-    use super::{ANSWER_WAIT_MS, HOLD_GAP_MS, PEER_NAT_TTL_MS};
+    use super::{RekeyRetry, ANSWER_WAIT_MS, HOLD_GAP_MS, PEER_NAT_TTL_MS};
     use crate::handshake::PacketType;
     use crate::nat::{PREDICT_INTERVAL_MS, PREDICT_PORTS};
     use yip_crypto::generate_keypair;
@@ -5592,6 +5600,26 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_signed_private_endpoint_still_retries_after_a_lost_upgrade_init() {
+        let (mut pm, _, peer, tag) = established_relay_pm(60_000);
+        pm.set_lan_discovery(false);
+        let dst: SocketAddr = "192.168.10.3:443".parse().unwrap();
+        let pn = pm.nat.peers.entry(peer.public).or_default();
+        pn.signed = Some(vec![dst]);
+        pn.at_ms = 10;
+        pm.nat.direct_upgrade_pending.insert(peer.public);
+        let first = pm.maybe_start_pending_direct_upgrade(0, 10);
+        assert!(first.iter().any(|d| d.dst == dst));
+
+        // Drop the first Init. A private address in a signed record gets
+        // the same retry as a public one, even with discovery disabled.
+        let out = pm.tick(10 + HANDSHAKE_RETRY_MS).unwrap_or_default();
+        assert!(out.iter().any(|d| d.dst == dst));
+        assert!(pm.peers[0].relay);
+        assert_eq!(established_tag(&pm, 0), Some(tag));
+    }
+
+    #[test]
     fn predictable_symmetric_relayed_peer_upgrades_to_direct_on_nat_classified() {
         let ep: SocketAddr = "198.51.100.80:51820".parse().unwrap();
         let ip = ep.ip();
@@ -5882,21 +5910,27 @@ pub(super) mod tests {
         // 4a. Non-zero shard (num_shards = 2, shard_id = 1) -> empty.
         pm.num_shards = 2;
         pm.shard_id = 1;
-        assert!(pm.start_direct_upgrade_rekey(0, ep, 400).is_empty());
+        assert!(pm
+            .start_direct_upgrade_rekey(0, ep, RekeyRetry::Normal, 400)
+            .is_empty());
 
         // 4b. relay_only = true on shard 0 -> empty.
         pm.shard_id = 0;
         pm.relay_only = true;
-        assert!(pm.start_direct_upgrade_rekey(0, ep, 410).is_empty());
+        assert!(pm
+            .start_direct_upgrade_rekey(0, ep, RekeyRetry::Normal, 410)
+            .is_empty());
         pm.relay_only = false;
 
         // 4c. relay = false -> empty.
         pm.peers[0].relay = false;
-        assert!(pm.start_direct_upgrade_rekey(0, ep, 420).is_empty());
+        assert!(pm
+            .start_direct_upgrade_rekey(0, ep, RekeyRetry::Normal, 420)
+            .is_empty());
         pm.peers[0].relay = true;
 
         // 4d. Happy path with num_shards = 2, shard_id = 0 -> non-empty (kills `&& -> ||` & `!= -> ==`).
-        let dgs = pm.start_direct_upgrade_rekey(0, ep, 430);
+        let dgs = pm.start_direct_upgrade_rekey(0, ep, RekeyRetry::Normal, 430);
         assert!(
             !dgs.is_empty(),
             "shard 0 with num_shards = 2 must start direct upgrade rekey"
@@ -5908,7 +5942,7 @@ pub(super) mod tests {
         }
         pm.num_shards = 1;
         pm.shard_id = 1;
-        let dgs2 = pm.start_direct_upgrade_rekey(0, ep, 435);
+        let dgs2 = pm.start_direct_upgrade_rekey(0, ep, RekeyRetry::Normal, 435);
         assert!(
             !dgs2.is_empty(),
             "num_shards = 1 must not trigger multi-shard guard even if shard_id != 0"
@@ -5918,7 +5952,8 @@ pub(super) mod tests {
 
         // 4e. Already has rekey in flight (`has_rekey == true`) -> empty.
         assert!(
-            pm.start_direct_upgrade_rekey(0, ep, 440).is_empty(),
+            pm.start_direct_upgrade_rekey(0, ep, RekeyRetry::Normal, 440)
+                .is_empty(),
             "start_direct_upgrade_rekey must bail when rekey is already in flight"
         );
 
@@ -5944,7 +5979,8 @@ pub(super) mod tests {
         // 4f. Idle peer (`!Established`, `has_rekey == false`) -> empty.
         pm.peers[0].state = PeerSessionState::Idle;
         assert!(
-            pm.start_direct_upgrade_rekey(0, ep, 460).is_empty(),
+            pm.start_direct_upgrade_rekey(0, ep, RekeyRetry::Normal, 460)
+                .is_empty(),
             "start_direct_upgrade_rekey must bail when peer is Idle"
         );
     }

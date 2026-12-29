@@ -7,6 +7,7 @@
 //! An older peer ignores the unknown type and the relayed session continues.
 
 use super::*;
+use crate::epoch::RekeyRetry;
 use crate::membership::{is_local, not_own, publishable_ip};
 use yip_io::LocalInterfaceInfo;
 
@@ -190,7 +191,8 @@ impl PeerManager {
             if let Some(dst) = target(reply, &ifaces, m.own_cert()) {
                 // The address is a hint only. Commit it after an authenticated
                 // response to a fresh direct handshake while the relay works.
-                self.egress = self.start_direct_upgrade_rekey(i, dst, now_ms);
+                self.egress =
+                    self.start_direct_upgrade_rekey(i, dst, RekeyRetry::SingleAttempt, now_ms);
             }
         }
         if self.egress.is_empty() {

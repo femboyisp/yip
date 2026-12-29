@@ -124,6 +124,7 @@ fn start_rekey(
         sent_us: 100_000,
         retry_ms: 1000,
         target,
+        retry_policy: crate::epoch::RekeyRetry::Normal,
         via_relay,
     });
     init

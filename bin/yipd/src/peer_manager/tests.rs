@@ -4484,6 +4484,7 @@ fn fec_off_reaches_packets_a_rekey_primes() {
                 sent_us: 0,
                 retry_ms: 1000,
                 target: ep_b,
+                retry_policy: crate::epoch::RekeyRetry::Normal,
                 via_relay: false,
             });
         }

@@ -435,6 +435,7 @@ fn rekey(
         sent_us: 0,
         retry_ms: 1_000,
         target: b.ep,
+        retry_policy: crate::epoch::RekeyRetry::Normal,
         via_relay: false,
     });
     let observed = observed.map(|s| s.parse().unwrap());

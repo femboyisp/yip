@@ -362,6 +362,7 @@ fn rekey_with_a_clock_that_went_back_completes_by_cookie() {
             retry_ms: 1000,
             target: ep_b,
             sent_us: 0,
+            retry_policy: crate::epoch::RekeyRetry::Normal,
             via_relay: false,
         });
     }
@@ -430,6 +431,7 @@ fn a_rekey_completed_by_cookie_times_no_round_trip() {
             retry_ms: 1000,
             target: ep_b,
             sent_us: 0,
+            retry_policy: crate::epoch::RekeyRetry::Normal,
             via_relay: false,
         });
     }
@@ -1905,6 +1907,7 @@ fn handshakes_put_together_from_relayed_fragments_are_handled_by_type() {
             sent_us: 0,
             retry_ms: 1000,
             target: mock_server(),
+            retry_policy: crate::epoch::RekeyRetry::Normal,
             via_relay: true,
         });
     }
