@@ -56,7 +56,7 @@ const SPRAY_PER_TICK: usize = 4;
 // A full queue drains within one punch window.
 const _: () = assert!((MAX_SPRAY_QUEUE as u64) * PREDICT_INTERVAL_MS < PUNCH_MS);
 /// How long what a peer published is kept.
-const PEER_NAT_TTL_MS: u64 = 60_000;
+pub(super) const PEER_NAT_TTL_MS: u64 = 60_000;
 /// After a member looks this node up, how long this node leaves the
 /// handshake to it: its Init (sent at once and retried after a second)
 /// reaches an idle node through the hole the junk datagram opened, and is
@@ -79,6 +79,8 @@ const REOPEN_GLARE_MS: u64 = 3_000;
 /// What we know of a peer's NAT (#568).
 #[derive(Debug, Clone, Default)]
 pub(super) struct PeerNat {
+    /// The LAN hint exchange expires with the peer's NAT observation.
+    pub(super) lan: super::lan::LanExchange,
     /// Where the relay sees the peer (from a lookup answer or its
     /// observations).
     pub(super) seen: Option<SocketAddr>,
@@ -99,6 +101,7 @@ struct Hold {
 /// The peer manager's NAT state.
 pub(super) struct NatState {
     pub(super) prober: NatProber,
+    pub(super) lan_enabled: bool,
     /// `nat_port_prediction`: open our NAT toward a peer's predicted ports.
     pub(super) prediction: bool,
     /// The relay's other addresses, which probe answers come from; worker
@@ -159,6 +162,7 @@ impl Default for NatState {
     fn default() -> Self {
         Self {
             prober: NatProber::new(),
+            lan_enabled: true,
             prediction: true,
             probe_addrs: Vec::new(),
             published: Vec::new(),
@@ -588,6 +592,7 @@ impl PeerManager {
         let pk = self.peers[idx].pubkey;
         let pn = self.nat.peers.entry(pk).or_default();
         pn.seen = Some(addr);
+        pn.lan.seen_by = Some(relay);
         pn.at_ms = now_ms;
     }
 
@@ -620,6 +625,9 @@ impl PeerManager {
         let pn = self.nat.peers.entry(pk).or_default();
         if observation_ok(seen, Some(relay)) {
             pn.seen = Some(seen);
+            pn.lan.seen_by = Some(relay);
+        } else {
+            pn.lan.seen_by = None;
         }
         pn.signed = Some(record.endpoints.clone());
         pn.at_ms = now_ms;
@@ -671,6 +679,7 @@ impl PeerManager {
         if seen.is_some() {
             pn.seen = seen;
         }
+        pn.lan.seen_by = seen.map(|_| relay);
         pn.at_ms = now_ms;
         if matches!(self.peers[idx].state, PeerSessionState::Established(_))
             || self.nat_retarget_active(idx)
@@ -758,6 +767,31 @@ impl PeerManager {
         }
         self.nat.reopened.insert(pk, now_ms);
         self.nat.reopen_seq.insert(pk, seq);
+        self.retire_relay_attempt(idx, now_ms);
+        self.peers[idx].path.reset(now_ms);
+        eprintln!("yipd: NAT: a peer on the relay came online: trying a direct path again");
+        true
+    }
+
+    /// A static peer sent a fresh direct Init during our relay attempt
+    /// (#603). Retry only the configured address, even if the packet came
+    /// from somewhere else. One direct window per outstanding relay attempt
+    /// lets a one-way path fall back to the relay.
+    pub(super) fn retry_static_endpoint(&mut self, idx: usize, now_ms: u64) -> Option<SocketAddr> {
+        if self.membership.is_some()
+            || self.nat_has_retired(idx, now_ms)
+            || !self.peers[idx].path.retry_direct(now_ms)
+        {
+            return None;
+        }
+        self.retire_relay_attempt(idx, now_ms);
+        self.peers[idx].path.candidate()
+    }
+
+    /// The peer may already have answered this Init. Keep it until its
+    /// original deadline, in case the direct attempt does not work.
+    fn retire_relay_attempt(&mut self, idx: usize, now_ms: u64) {
+        let pk = self.peers[idx].pubkey;
         if let PeerSessionState::Handshaking(h) =
             std::mem::replace(&mut self.peers[idx].state, PeerSessionState::Idle)
         {
@@ -776,9 +810,6 @@ impl PeerManager {
             );
         }
         self.peers[idx].relay = false;
-        self.peers[idx].path.reset(now_ms);
-        eprintln!("yipd: NAT: a peer on the relay came online: trying a direct path again");
-        true
     }
 
     /// A relayed handshake to peer `idx` ran out of its window unanswered
@@ -1130,7 +1161,7 @@ impl PeerManager {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::testutil::*;
     use super::super::*;
     use super::{ANSWER_WAIT_MS, HOLD_GAP_MS, PEER_NAT_TTL_MS};
@@ -1742,7 +1773,7 @@ mod tests {
     }
 
     /// Two mesh nodes that trust `ca`, `small` with the smaller key.
-    fn mesh_pair(
+    pub(in crate::peer_manager) fn mesh_pair(
         ca: &ed25519_dalek::SigningKey,
         peer_ca: &ed25519_dalek::SigningKey,
     ) -> (
@@ -2302,6 +2333,114 @@ mod tests {
         (now, init.unwrap())
     }
 
+    /// Both key orders, including a reply to the old relayed attempt
+    /// crossing the new direct attempt. Neither side has membership.
+    #[test]
+    fn configured_late_joiner_converges_directly_in_both_key_orders() {
+        for (starts_small, crossed) in [(false, false), (true, false), (true, true)] {
+            let mut a = generate_keypair();
+            let mut b = generate_keypair();
+            if (a.public < b.public) != starts_small {
+                std::mem::swap(&mut a, &mut b);
+            }
+            let ep_a = "198.51.100.60:51820".parse().unwrap();
+            let ep_b = "198.51.100.50:51820".parse().unwrap();
+            let mut cfg_a = peer(&a);
+            cfg_a.endpoint = Some(ep_a);
+            let mut cfg_b = peer(&b);
+            cfg_b.endpoint = Some(ep_b);
+            let (mut first, _) = pm_with_mock_rdv(&a, &[cfg_b]);
+            let (mut late, _) = pm_with_mock_rdv(&b, &[cfg_a]);
+            let (now, old) = s_on_the_relay(&mut first);
+            let init = tick_init_to(&mut late, 1, ep_a).unwrap();
+            let reply = if crossed {
+                let out = udp_of(&late.on_udp(mock_server(), &relay_deliver(&a, old), 2));
+                Some(relayed(&out, PacketType::HandshakeResp).remove(0))
+            } else {
+                None
+            };
+            let direct = udp_of(&first.on_udp(ep_b, &init, now));
+            assert!(direct.iter().all(|d| d.dst == ep_b));
+            if starts_small {
+                let retry = direct
+                    .iter()
+                    .find(|d| is_init_to(d, ep_b))
+                    .expect("direct retry");
+                assert!(first.nat_has_retired(0, now));
+                if let Some(reply) = reply {
+                    first.on_udp(mock_server(), &relay_deliver(&b, reply), now + 1);
+                    assert!(established_tag(&first, 0).is_none());
+                }
+                let resp = resp_bytes(&late.on_udp(ep_a, &retry.bytes, 3));
+                let confirm = udp_of(&first.on_udp(ep_b, &resp[0], now + 2));
+                for d in confirm {
+                    late.on_udp(ep_a, &d.bytes, 4);
+                }
+                assert!(!first.nat_has_retired(0, now + 2));
+            } else {
+                late.on_udp(ep_a, &direct[0].bytes, 3);
+            }
+            assert!(!first.peers[0].relay && !late.peers[0].relay);
+            assert!(established_tag(&first, 0).is_some());
+            assert_eq!(established_tag(&first, 0), established_tag(&late, 0));
+        }
+    }
+
+    /// A one-way direct path cannot repeatedly preempt a working relay
+    /// attempt. A delayed answer to the original Init still completes it.
+    #[test]
+    fn configured_late_joiner_falls_back_to_the_original_relay_session() {
+        let ca = test_ca();
+        let (_, _, a, b) = mesh_pair(&ca, &ca);
+        let ep_a = "198.51.100.60:51820".parse().unwrap();
+        let ep_b = "198.51.100.50:51820".parse().unwrap();
+        let mut cfg_a = peer(&a);
+        cfg_a.endpoint = Some(ep_a);
+        let mut cfg_b = peer(&b);
+        cfg_b.endpoint = Some(ep_b);
+        let (mut first, _) = pm_with_mock_rdv(&a, &[cfg_b]);
+        let (mut late, _) = pm_with_mock_rdv(&b, &[cfg_a]);
+        let (now, old) = s_on_the_relay(&mut first);
+        let init = tick_init_to(&mut late, 1, ep_a).unwrap();
+        let out = udp_of(&late.on_udp(mock_server(), &relay_deliver(&a, old), 2));
+        let response = relayed(&out, PacketType::HandshakeResp).remove(0);
+        let other = "198.51.100.80:51820".parse().unwrap();
+        let retry = udp_of(&first.on_udp(other, &init, now));
+        assert!(retry.iter().any(|d| is_init_to(d, ep_b)));
+        assert!(retry.iter().all(|d| d.dst == ep_b));
+        // Lose every direct packet. After one bounded window the relay
+        // is eligible again, even if direct Inits keep arriving.
+        let deadline = now + crate::path::DIRECT_MS + crate::path::PUNCH_MS + 500;
+        for t in (now..deadline).step_by(50) {
+            first.tick(t);
+            if relayed_init_in_flight(&first).is_some() {
+                break;
+            }
+        }
+        assert!(relayed_init_in_flight(&first).is_some());
+        assert!(first.nat_has_retired(0, deadline));
+        assert!(first.retry_static_endpoint(0, deadline).is_none());
+        first.on_udp(mock_server(), &relay_deliver(&b, response), deadline);
+        assert!(first.peers[0].relay && late.peers[0].relay);
+        assert!(established_tag(&first, 0).is_some());
+        assert_eq!(established_tag(&first, 0), established_tag(&late, 0));
+    }
+
+    #[test]
+    fn configured_late_joiner_requires_a_static_endpoint_and_no_membership() {
+        let ca = test_ca();
+        let (mut pm, _, _, _) = mesh_pair(&ca, &ca);
+        let (now, init) = s_on_the_relay(&mut pm);
+        pm.peers[0]
+            .path
+            .on_direct_addr("198.51.100.5:443".parse().unwrap());
+        assert_eq!(pm.retry_static_endpoint(0, now), None);
+        pm.membership = None;
+        pm.peers[0].path.clear_direct();
+        assert_eq!(pm.retry_static_endpoint(0, now), None);
+        assert_eq!(relayed_init_in_flight(&pm), Some(init));
+    }
+
     /// A peer that comes online later than this node: this node gave up
     /// on it for the relay (and keeps a relayed handshake going). The
     /// peer's lookup brings its observations: this node, the smaller key,
@@ -2691,7 +2830,7 @@ mod tests {
 
     /// S and L on one session over the relay (S's relayed Init, L's
     /// relayed answer). Returns the time.
-    fn relayed_session(
+    pub(in crate::peer_manager) fn relayed_session(
         pm_s: &mut PeerManager,
         pm_l: &mut PeerManager,
         small: &yip_crypto::Keypair,
@@ -4726,6 +4865,7 @@ mod tests {
         pm.nat.peers.insert(
             peer_kp.public,
             super::PeerNat {
+                lan: Default::default(),
                 seen: Some(ep),
                 signed: None,
                 obs: Vec::new(),
@@ -4897,6 +5037,7 @@ mod tests {
         // nat_relay_at_once and nat_unreachable guards (lines 887, 892, 918)
         let (mut pm_u, _local, peer_kp_u, _tag) = established_relay_pm(100);
         let pn_empty = super::PeerNat {
+            lan: Default::default(),
             seen: Some(ep),
             signed: Some(Vec::new()),
             obs: Vec::new(),
@@ -4945,6 +5086,7 @@ mod tests {
         pm_e.nat.peers.insert(
             pk_e.public,
             super::PeerNat {
+                lan: Default::default(),
                 seen: Some(SocketAddr::new(ip, 50_000)),
                 signed: None,
                 obs: vec![
@@ -5372,6 +5514,7 @@ mod tests {
         pm_r.nat.peers.insert(
             pr.public,
             super::PeerNat {
+                lan: Default::default(),
                 seen: Some(ep),
                 signed: None, // makes nat_unreachable return false
                 obs: vec![SocketAddr::new(ip, 50_002)],
@@ -5571,6 +5714,7 @@ mod tests {
         pm.nat.peers.insert(
             other_pk,
             super::PeerNat {
+                lan: Default::default(),
                 seen: None,
                 signed: Some(vec![
                     "0.0.0.0:51820".parse().unwrap(),
@@ -5634,6 +5778,7 @@ mod tests {
         pm.nat.peers.insert(
             peer_kp.public,
             super::PeerNat {
+                lan: Default::default(),
                 seen: Some(ep),
                 signed: Some(vec!["10.0.0.5:51820".parse().unwrap()]),
                 obs: vec![SocketAddr::new(ip, 51_002), SocketAddr::new(ip, 51_050)],

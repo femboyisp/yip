@@ -209,6 +209,12 @@ impl PeerManager {
         if now_ms.saturating_sub(last_sent_ms) < retry_ms {
             return;
         }
+        // A LAN address may belong to an unrelated host on an overlapping
+        // private network (#600). Make one attempt. The relay stays live.
+        if relay && !rk_via_relay && crate::membership::is_local(target.ip()) {
+            epochs.rekey = None;
+            return;
+        }
         let rekey = epochs.rekey.as_mut().expect("checked is_some above");
         // As for a cold start (#568): a peer that started after the Init was
         // made refuses it, so one that goes unanswered gets a new timestamp,

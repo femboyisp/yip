@@ -754,6 +754,37 @@ A member behind NAT (or on a cloud VM whose interface shows only a private addre
 
 Two members behind NAT then dial each other at their published addresses. With a NAT that keeps the source port and lets in only replies to flows it has seen (most home routers; a Linux router with `MASQUERADE` whose firewall drops unsolicited packets from the internet), the tunnel comes up directly once both sides send to each other, usually when both have traffic for the other. A Linux router that *accepts* an unsolicited packet to its own address keeps a connection-tracking entry for it, and then gives the member's own flow toward that peer a different source port than the one published: toward that peer it behaves like a symmetric NAT. A NAT that maps each destination to a different port (symmetric NAT) gives every peer a different address, so no address is agreed and nothing is published; such members still need a rendezvous server and its relay. Learning needs every node on yip 0.3.0 or later: an older member cannot read a newer member's handshake response.
 
+#### Private LAN discovery
+
+With a wildcard `listen`, `lan_discovery=true` (the default) lets two
+members behind a router without NAT hairpinning move an existing relayed
+session onto their LAN. Both members must see the same public IPv4 address
+for themselves and the other member at their primary UDP relay. This
+requires membership certificates and a relay that answers NAT probes.
+Setting `lan_discovery=false` on either member disables the exchange.
+The setting applies on reload. An explicit `advertise=`, a specific listen
+address or relay-only mode also disables discovery.
+
+The member with the smaller public key requests a hint over the encrypted
+session. Only that member gets the reply with the other's UDP listen port
+and up to four private IPv4 addresses (RFC 1918 or 100.64.0.0/10). The
+relay carries ciphertext. Other members receive no hint through the
+directory or gossip. The responder learns the requester's LAN address
+when it receives the direct handshake.
+
+Sharing a public IP does not guarantee a shared LAN. Another authenticated
+member behind the same carrier NAT may learn these addresses. The requester
+tries at most one address on a directly attached subnet, with one handshake
+attempt per observation. If the LANs overlap, an unrelated host at that
+address could receive the initial handshake. Only an authenticated reply
+can move traffic. If the attempt fails or the peer runs an older version,
+traffic continues through the relay. No multicast service is needed.
+
+For configured peers without membership, a fresh direct handshake from a
+peer that comes online late lets the waiting node retry its configured
+endpoint. If the direct path works in only one direction, the relay
+attempt remains available.
+
 #### NAT classification and port prediction
 
 A node with a UDP `rendezvous=` classifies its NAT against that (primary) relay, by RFC 4787's mapping and filtering behaviour (#568), and uses the result to pick how it reaches peers:

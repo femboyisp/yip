@@ -113,6 +113,7 @@ mod cookie_limit;
 pub(crate) use cert_renewal::{save_cert, write_private_atomic};
 mod gossip;
 mod handshake;
+mod lan;
 mod nat;
 mod obf;
 pub(crate) mod ping;
@@ -6418,6 +6419,7 @@ impl PeerManager {
         }
         self.set_learn_address(new_config.learn_address);
         self.set_nat_port_prediction(new_config.nat_port_prediction);
+        self.set_lan_discovery(new_config.discover_lan());
 
         // 5. Update the static allowed_ips tables. `mtu` is not applied
         // here: the interface keeps its MTU, so `reload_config` reports it.
@@ -8348,6 +8350,9 @@ impl PeerManager {
                 other => other,
             };
             self.peers[i].state = new_state;
+            if relay {
+                self.request_lan_hint(i, now_ms);
+            }
             self.claim_tick_egress(start, i);
         }
 

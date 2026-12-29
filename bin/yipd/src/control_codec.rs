@@ -31,8 +31,10 @@ pub const INNER_TYPE_MDNS: u8 = 0x04;
 /// Inner payload type for bit error rate test negotiation (#557,
 /// [`crate::bert::msg::BertMsg`]). A peer that predates it drops the frame.
 pub const INNER_TYPE_BERT: u8 = 0x05;
+/// Pairwise LAN address request or reply between relayed members (#600).
+pub const INNER_TYPE_LAN: u8 = 0x06;
 
-// Next free inner type: 0x06. Every inner type above must stay distinct
+// Next free inner type: 0x07. Every inner type above must stay distinct
 // (`inner_types_are_distinct`); a peer drops any type it does not know.
 
 /// Minimum valid length for an encrypted control frame:
@@ -373,10 +375,11 @@ mod tests {
             super::INNER_TYPE_ECHO_REPLY,
             super::INNER_TYPE_MDNS,
             super::INNER_TYPE_BERT,
+            super::INNER_TYPE_LAN,
         ];
         let set: std::collections::BTreeSet<u8> = all.iter().copied().collect();
         assert_eq!(set.len(), all.len(), "{all:?}");
-        assert!(!all.contains(&0x06), "0x06 is next free");
+        assert!(!all.contains(&0x07), "0x07 is next free");
     }
 
     use super::*;
