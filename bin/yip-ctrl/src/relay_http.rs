@@ -1207,6 +1207,9 @@ mod tests {
         m.upserts[0].obf_psks_hex = vec![String::new(); u16::MAX as usize + 1];
         assert!(sign_manifest(&key, m).is_err());
         let mut m = manifest();
+        m.upserts[0].obf_psks_hex = vec![String::new(); u16::MAX as usize];
+        assert!(sign_manifest(&key, m).is_ok());
+        let mut m = manifest();
         m.upserts[0].obf_psks_hex = vec!["a".repeat(u16::MAX as usize + 1)];
         assert!(sign_manifest(&key, m).is_err());
         let mut m = manifest();

@@ -110,6 +110,8 @@ pub fn derive_obf_psks_hex(psks_hex: &[String]) -> Result<Vec<[u8; 16]>, String>
 ///
 /// Refuses non-regular files and (on Unix) files that are group-writable or
 /// world-accessible (`mode & 0o027 != 0`, allowing `0600` or `0640`).
+const MAX_OBF_PSK_READ_BYTES: u64 = 513;
+
 pub fn read_obf_psk_file(path: &Path) -> Result<Vec<[u8; 16]>, String> {
     let pre = std::fs::metadata(path).map_err(|e| format!("stat: {e}"))?;
     if !pre.is_file() {
@@ -137,7 +139,7 @@ pub fn read_obf_psk_file(path: &Path) -> Result<Vec<[u8; 16]>, String> {
     }
     let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(128));
     (&mut f)
-        .take(MAX_OBF_PSK_FILE_BYTES + 1)
+        .take(MAX_OBF_PSK_READ_BYTES)
         .read_to_end(&mut buf)
         .map_err(|e| format!("read: {e}"))?;
     if buf.len() as u64 > MAX_OBF_PSK_FILE_BYTES {
@@ -644,6 +646,15 @@ mod tests {
         assert!(parse_obf_psk_file(&format!("{k1}\n{k1}\n")).is_err());
         assert!(parse_obf_psk_file(&format!("{k1}\n{k2}\n{k3}\n")).is_err());
         assert!(parse_obf_psk_file("not-hex").is_err());
+
+        // Single-key derive_obf_psks_hex succeeds (kills `> 2` -> `< 2`).
+        assert_eq!(
+            derive_obf_psks_hex(std::slice::from_ref(&k1))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(derive_obf_psks_hex(&[k1, k2, k3]).is_err());
     }
 
     #[test]
@@ -951,9 +962,10 @@ mod tests {
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(read_obf_psk_file(&p).is_ok());
 
-        // Exact 512-byte file is accepted; 513-byte file is rejected.
-        let key_line = format!("{}\n", "aa".repeat(32));
-        let pad_512 = format!("#{}\n{key_line}", "x".repeat(512 - key_line.len() - 2));
+        // Exact 512-byte file ending with the final hex digit (no trailing
+        // newline) is accepted; 513-byte file is rejected.
+        let key_hex = "aa".repeat(32);
+        let pad_512 = format!("#{}\n{key_hex}", "x".repeat(512 - key_hex.len() - 2));
         assert_eq!(pad_512.len(), 512);
         std::fs::write(&p, &pad_512).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();

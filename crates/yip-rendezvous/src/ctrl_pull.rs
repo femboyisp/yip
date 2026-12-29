@@ -2967,10 +2967,25 @@ mod tests {
         assert!(!psk_path.exists());
         assert!(!orphan_psk.exists());
 
+        // Re-apply with keys, then verify a full snapshot that omits `net`
+        // (without listing it in `removals`) removes both .roots and .obf-psk
+        // and records `obf_removed` once.
+        let _ = apply_manifest(&dir, &m1).unwrap();
+        let m_empty_snap = RelayManifest {
+            rev: 3,
+            upserts: vec![],
+            removals: vec![],
+            ..m1.clone()
+        };
+        let applied_empty = apply_manifest(&dir, &m_empty_snap).unwrap();
+        assert_eq!(applied_empty.removed, vec![net]);
+        assert_eq!(applied_empty.obf_removed, vec![net]);
+        assert!(!psk_path.exists());
+
         // Re-apply with keys, then clear obf_psks_hex to remove .obf-psk.
         let _ = apply_manifest(&dir, &m1).unwrap();
         let m2 = RelayManifest {
-            rev: 3,
+            rev: 4,
             upserts: vec![entry(&net, &[rs])],
             ..m1
         };
