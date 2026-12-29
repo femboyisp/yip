@@ -8,6 +8,7 @@ All notable changes to this project are documented here, following
 ### Changed
 - **Faster `yipctl status` on large meshes (`bin/yipd`, #621).** The daemon counts peers directly without collecting statistics for each one.
 - **Faster sync in restricted meshes (`bin/yip-ctrl`, #622).** Full snapshots read only visible peers. A presence update checks visibility for the affected peer alone.
+- **Faster configuration loading (`bin/yipd`, #623).** Checking peer aliases for duplicates now takes one pass over the peers.
 - **[Long-path benchmark](crates/yip-bench/results/345/README.md) (#345).** The high-RTT harness can replay matched loss seeds and record TCP sender windows to compare repeated runs across builds.
 
 ### Fixed
