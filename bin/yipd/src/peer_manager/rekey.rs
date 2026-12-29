@@ -911,11 +911,13 @@ impl PeerManager {
             pending
                 .iter()
                 .flat_map(|inner| {
-                    self.peers[idx].tx_bytes += inner.len() as u64;
+                    let bytes = u64::try_from(inner.len()).expect("packet length fits u64");
+                    self.peers[idx].tx_bytes += bytes;
                     self.peers[idx].tx_packets += 1;
-                    self.metrics.record_tx(inner.len() as u64, 1);
+                    self.metrics.record_tx(bytes, 1);
                     let out = dp.on_tun_packet(inner, now_ms);
-                    self.metrics.record_fec_tx(out.len() as u64);
+                    self.metrics
+                        .record_fec_tx(u64::try_from(out.len()).expect("datagram count fits u64"));
                     out.to_vec()
                 })
                 .collect()
@@ -1138,7 +1140,7 @@ mod tests {
         let out = pm.tick(100).map(<[EgressDatagram]>::to_vec).unwrap();
         let first_init = out
             .iter()
-            .find(|d| d.bytes.first() == Some(&(PacketType::HandshakeInit as u8)))
+            .find(|d| d.bytes.first() == Some(&u8::from(PacketType::HandshakeInit)))
             .expect("rekey Init on the triggering tick")
             .bytes
             .clone();
@@ -1159,7 +1161,7 @@ mod tests {
             .unwrap();
         let retransmit = out2
             .iter()
-            .find(|d| d.bytes.first() == Some(&(PacketType::HandshakeInit as u8)) && d.dst == ep)
+            .find(|d| d.bytes.first() == Some(&u8::from(PacketType::HandshakeInit)) && d.dst == ep)
             .expect("retransmitted rekey Init");
         assert_eq!(
             retransmit.bytes, first_init,
@@ -1204,7 +1206,7 @@ mod tests {
             .tick(now)
             .unwrap()
             .iter()
-            .find(|d| d.bytes.first() == Some(&(PacketType::Control as u8)))
+            .find(|d| d.bytes.first() == Some(&u8::from(PacketType::Control)))
             .expect("idle peer sends control");
         a.on_udp(ep_b, &keepalive.bytes, now + 1);
         // Control leaves the idle tick cadence alone. It should release
@@ -1219,7 +1221,7 @@ mod tests {
             .tick(now)
             .unwrap()
             .iter()
-            .find(|d| d.bytes.first() == Some(&(PacketType::HandshakeInit as u8)))
+            .find(|d| d.bytes.first() == Some(&u8::from(PacketType::HandshakeInit)))
             .expect("keepalive wakes the pending round");
         let response = resp_bytes(&b.on_udp(ep_a, &init.bytes, now + 2));
         assert_eq!(response.len(), 1);
@@ -1265,7 +1267,7 @@ mod tests {
         // it (the grace window).
         let old_payload = vec![0xAAu8; 24];
         let old_frame = pm_b.on_tun(&old_payload, 50)[0].bytes.clone();
-        assert_eq!(old_frame[0], PacketType::Data as u8);
+        assert_eq!(old_frame[0], u8::from(PacketType::Data));
 
         // Drive a rekey `Init` directly (bypassing `tick`'s glare-winner
         // scheduling, which depends on the random keypair ordering — Task 4
@@ -1696,7 +1698,7 @@ mod tests {
         // B still sends on the OLD epoch (current untouched throughout): a
         // frame it emits now still carries the OLD tag.
         let still_old = pm_b.on_tun(&dummy_tun_pkt(), 100_000);
-        assert_eq!(still_old[0].bytes[0], PacketType::Data as u8);
+        assert_eq!(still_old[0].bytes[0], u8::from(PacketType::Data));
     }
 
     #[test]
@@ -1896,7 +1898,7 @@ mod tests {
             .collect();
         for t in (10..interval * 4).step_by(5) {
             for (from_a, d) in std::mem::take(&mut wire) {
-                if d.bytes.first() == Some(&(PacketType::HandshakeInit as u8)) {
+                if d.bytes.first() == Some(&u8::from(PacketType::HandshakeInit)) {
                     inits += 1;
                 }
                 let back = if from_a {

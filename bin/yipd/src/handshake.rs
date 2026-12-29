@@ -56,6 +56,13 @@ pub enum PacketType {
     HandshakeInitCookie = 11,
 }
 
+impl From<PacketType> for u8 {
+    fn from(kind: PacketType) -> Self {
+        // The repr(u8) discriminant is the wire prefix.
+        kind as u8
+    }
+}
+
 const _: () =
     assert!(PacketType::HandshakeCookie as u8 == yip_wire::cookie::PACKET_TYPE_HANDSHAKE_COOKIE);
 const _: () = assert!(
@@ -187,7 +194,7 @@ pub fn run_initiator_with_kem(
     // Build the outgoing init message once; we may send it multiple times.
     let msg1 = handshake.write_message(&[]).map_err(crypto_err)?;
     let mut init_pkt = Vec::with_capacity(1 + msg1.len() + yip_wire::cookie::MAC1_LEN);
-    init_pkt.push(PacketType::HandshakeInit as u8);
+    init_pkt.push(u8::from(PacketType::HandshakeInit));
     init_pkt.extend_from_slice(&msg1);
     seal_init(&mut init_pkt, peer_pub);
 
@@ -677,7 +684,7 @@ impl HandshakeState {
 
         let msg1 = handshake.write_message(payload).map_err(crypto_err)?;
         let mut init_pkt = Vec::with_capacity(1 + msg1.len() + yip_wire::cookie::MAC1_LEN);
-        init_pkt.push(PacketType::HandshakeInit as u8);
+        init_pkt.push(u8::from(PacketType::HandshakeInit));
         init_pkt.extend_from_slice(&msg1);
         seal_init(&mut init_pkt, peer_pub);
 
@@ -750,7 +757,7 @@ impl HandshakeState {
             Some(c) => yip_wire::cookie::encode_init_with_cookie(c, &msg1),
             None => {
                 let mut p = Vec::with_capacity(1 + msg1.len() + yip_wire::cookie::MAC1_LEN);
-                p.push(PacketType::HandshakeInit as u8);
+                p.push(u8::from(PacketType::HandshakeInit));
                 p.extend_from_slice(&msg1);
                 p
             }
@@ -860,7 +867,7 @@ impl HandshakeState {
 
         let msg2 = handshake.write_message(resp_payload).map_err(crypto_err)?;
         let mut resp_pkt = Vec::with_capacity(1 + msg2.len());
-        resp_pkt.push(PacketType::HandshakeResp as u8);
+        resp_pkt.push(u8::from(PacketType::HandshakeResp));
         resp_pkt.extend_from_slice(&msg2);
 
         // Capture the initiator's static key, raw split keys, and the channel binding BEFORE
