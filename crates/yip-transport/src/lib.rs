@@ -44,8 +44,8 @@ pub use pmtu::{
 
 pub mod fec;
 pub use fec::{
-    hash_key, shard_for_fec_symbol, FecCodec, FecEncoder, FecReassembler, FecScratchArena,
-    ObjState, ObjectTable, Symbol,
+    hash_key, shard_for_fec_symbol, FecEncoder, FecReassembler, FecScratchArena, ObjState,
+    ObjectTable, Symbol,
 };
 
 pub mod gf256;
@@ -72,6 +72,23 @@ pub use reorder::{
 };
 
 use std::time::Duration;
+
+/// The FEC codec a session codes with, chosen at the encode/decode boundary
+/// (#570). Each symbol's `payload_id[0]` names its codec, so a receiver tells
+/// them apart per symbol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FecCodec {
+    /// Systematic Reed-Solomon within each object (RS-v1): every object, and
+    /// the copies of one-symbol objects. The default, and what a session
+    /// falls back to when the peer does not support RLNC.
+    #[default]
+    Rs,
+    /// RS-v1 for every object's own symbols, but the proactive copies of
+    /// one-symbol objects become sliding-window RLNC repairs over recent
+    /// one-symbol objects ([`crate::rlnc_window`]). Only when both peers say
+    /// they support it.
+    Rlnc,
+}
 
 /// Latency/reliability class assigned to a flow by the classifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

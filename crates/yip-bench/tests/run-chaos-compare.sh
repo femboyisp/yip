@@ -137,6 +137,8 @@
 #   STREAMS="1 4 8"             iperf3 -P values
 #   IPERF_DURATION=10           seconds per iperf3 run
 #   REPEATS=1                   iperf3 runs per cell (median reported)
+#   NETEM_SEED=""               optional per-profile seed for A-B (B-A uses
+#                               seed + 1). Default: independent random seeds.
 #   WARMUP_SECONDS=2            warm-up transfer after applying a profile (0: none)
 #   TCP_CC=cubic
 #   SCP_SIZE_MB=20              0 disables the scp leg
@@ -281,6 +283,11 @@ fi
 STREAMS="${STREAMS:-1 4 8}"
 IPERF_DURATION="${IPERF_DURATION:-10}"
 REPEATS="${REPEATS:-1}"
+NETEM_SEED="${NETEM_SEED:-}"
+if [[ -n "$NETEM_SEED" && ! "$NETEM_SEED" =~ ^[1-9][0-9]{0,8}$ ]]; then
+    echo "[error] NETEM_SEED must be a positive decimal with up to nine digits" >&2
+    exit 1
+fi
 WARMUP_SECONDS="${WARMUP_SECONDS:-2}"
 TCP_CC="${TCP_CC:-cubic}"
 IPERF_STREAMS=1
@@ -416,15 +423,18 @@ underlay_check() {
 apply_profile() {
     local ns_a="$1" ns_b="$2" va="$3" vb="$4" profile="$5" ns dev
     local netem="${PROFILE_NETEM[$profile]}" tbf="${PROFILE_TBF[$profile]:-}"
+    local -a seed=()
+    if [[ -n "$NETEM_SEED" ]]; then seed=(seed "$NETEM_SEED"); fi
     for pair in "$ns_a $va" "$ns_b $vb"; do
         # shellcheck disable=SC2086 # "<ns> <veth>"
         read -r ns dev <<<"$(netem_where $pair)"
         ip netns exec "$ns" tc qdisc del dev "$dev" root 2>/dev/null || true
         # shellcheck disable=SC2086 # the profile strings are tc argument lists
-        if ! ip netns exec "$ns" tc qdisc add dev "$dev" root handle 1: netem $netem limit "$NETEM_LIMIT"; then
+        if ! ip netns exec "$ns" tc qdisc add dev "$dev" root handle 1: netem $netem limit "$NETEM_LIMIT" "${seed[@]}"; then
             echo "[error] tc rejected netem '$netem' on $ns/$dev" >&2
             return 1
         fi
+        if [[ -n "$NETEM_SEED" ]]; then seed=(seed "$((NETEM_SEED + 1))"); fi
         if [ -n "$tbf" ]; then
             # shellcheck disable=SC2086
             if ! ip netns exec "$ns" tc qdisc add dev "$dev" parent 1:1 handle 10: tbf $tbf; then
@@ -910,13 +920,15 @@ underlay_md() {
 render_json() {
     local invalid
     invalid="$(invalid_list)"
-    awk -F'\t' -v invalid=" $invalid " -v ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)" -v streams="$STREAMS" -v scp_mb="$SCP_SIZE_MB" \
+    awk -v repeats="$REPEATS" -v seed="$NETEM_SEED" \
+        -F'\t' -v invalid=" $invalid " -v ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)" -v streams="$STREAMS" -v scp_mb="$SCP_SIZE_MB" \
         -v dur="$IPERF_DURATION" -v cc="$TCP_CC" '
     # An INVALID cell keeps no numbers.
     function num(v) { return (inv || v == "N/A" || v == "" || v == "TIMEOUT") ? "null" : v }
     function str(v) { return (inv || v == "N/A" || v == "") ? "null" : "\"" v "\"" }
     BEGIN {
         printf "{\n  \"benchmark\": \"chaos-compare\",\n  \"timestamp\": \"%s\",\n", ts
+        printf "  \"repeats\": %d,\n  \"netem_seed\": %s,\n", repeats, num(seed)
         printf "  \"iperf_duration_s\": %s,\n  \"tcp_cc\": \"%s\",\n  \"scp_size_mb\": %s,\n", dur, cc, scp_mb
         n = split(streams, s, " "); printf "  \"streams\": ["
         for (i = 1; i <= n; i++) printf "%s%s", (i > 1 ? ", " : ""), s[i]

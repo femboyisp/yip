@@ -691,6 +691,31 @@ fn a_late_source_completes_a_waiting_repair() {
     }
 }
 
+/// The caller only switches to the drained delivery path when there are
+/// recovered members to open. A late source may leave a row underdetermined.
+#[test]
+fn a_late_source_signals_only_newly_solved_members() {
+    let (mut a, mut b) = pair(true, true);
+    let (sent, repairs) = capture(&mut a, 24, 1_000);
+    let _ = deliver_until_waiting(&mut b, &sent, &repairs, &[3, 4, 5], true, 1_010);
+    for (packet, solved) in [(&sent[4], false), (&sent[3], true)] {
+        assert_eq!(
+            b.rlnc_on_source(
+                packet.counter,
+                false,
+                packet.class,
+                &packet.inner,
+                false,
+                1_020
+            ),
+            solved
+        );
+    }
+    let recovered = b.transport.rlnc_decoder_mut().pop_recovered().unwrap();
+    assert_eq!(recovered.counter, sent[2].counter);
+    assert!(b.transport.rlnc_decoder_mut().pop_recovered().is_none());
+}
+
 /// Three losses under one repair: one arriving late is delivered alone and
 /// the repair goes on waiting for the other two.
 #[test]

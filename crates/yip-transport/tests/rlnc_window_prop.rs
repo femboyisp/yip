@@ -83,7 +83,7 @@ proptest! {
         let counters: Vec<u64> = c.members.iter().map(|m| m.0).collect();
         let mut planned = [0u64; MAX_WINDOW];
         let (newest, mask, n) =
-            plan_window(c.first, c.stride, &mut planned, |x| counters.contains(&x));
+            plan_window(c.first, c.stride, u64::MAX, &mut planned, |x| counters.contains(&x));
         prop_assert_eq!(&planned[..n], &counters[..]);
         let metas: Vec<[u8; 4]> = c
             .members

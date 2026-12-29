@@ -233,9 +233,12 @@ impl RepairHeader {
 /// all and at most [`MASK_SLOTS`] strides from the first. Returns the header
 /// fields `(newest, mask)` and the members, oldest first, in `out`, with
 /// their count. `target` itself is not checked: the caller has it.
+/// Stop at `send_counter`, the next unreserved counter. This avoids up to
+/// 24 empty lookups on a sparse stream without changing the coded window.
 pub fn plan_window(
     target: u64,
     stride: u64,
+    send_counter: u64,
     out: &mut [u64; MAX_WINDOW],
     mut is_member: impl FnMut(u64) -> bool,
 ) -> (u64, u32, usize) {
@@ -249,6 +252,9 @@ pub fn plan_window(
         let Some(c) = k.checked_mul(stride).and_then(|d| target.checked_add(d)) else {
             break;
         };
+        if c >= send_counter {
+            break;
+        }
         if is_member(c) {
             out[n] = c;
             n += 1;
@@ -690,7 +696,7 @@ mod tests {
     #[test]
     fn plan_window_starts_at_the_target_and_fits_the_mask() {
         let mut out = [0; MAX_WINDOW];
-        let (newest, mask, n) = plan_window(10, 2, &mut out, |c| c % 4 == 2);
+        let (newest, mask, n) = plan_window(10, 2, u64::MAX, &mut out, |c| c % 4 == 2);
         assert_eq!(
             &out[..n],
             &[10, 14, 18, 22, 26, 30, 34, 38, 42, 46, 50, 54, 58]
@@ -700,11 +706,26 @@ mod tests {
         assert_eq!(h.members(&mut m), n);
         assert_eq!(m[..n], out[..n]);
         // Capped at MAX_WINDOW.
-        let (_, _, n) = plan_window(0, 1, &mut out, |_| true);
+        let (_, _, n) = plan_window(0, 1, u64::MAX, &mut out, |_| true);
         assert_eq!(n, MAX_WINDOW);
         // Nothing else: just the target.
-        let (newest, mask, n) = plan_window(7, 1, &mut out, |_| false);
+        let (newest, mask, n) = plan_window(7, 1, u64::MAX, &mut out, |_| false);
         assert_eq!((newest, mask, n), (7, 0, 1));
+    }
+
+    #[test]
+    fn a_sparse_window_never_looks_up_unsent_counters() {
+        let mut out = [0; MAX_WINDOW];
+        let mut visited = Vec::new();
+        let plan = plan_window(5, 4, 17, &mut out, |counter| {
+            visited.push(counter);
+            counter == 13
+        });
+        assert_eq!(visited, [9, 13]);
+        assert_eq!(plan, (13, 0b10, 2));
+        assert_eq!(out[..2], [5, 13]);
+        let only = plan_window(13, 4, 17, &mut out, |_| unreachable!());
+        assert_eq!(only, (13, 0, 1));
     }
 
     #[test]
@@ -727,7 +748,9 @@ mod tests {
         let counters = [5u64, 6, 8, 9];
         let lens = [100usize, 1416, 7, 900];
         let cts: Vec<Vec<u8>> = counters.iter().zip(lens).map(|(&c, l)| ct(c, l)).collect();
-        let (newest, mask, n) = plan_window(5, 1, &mut [0; MAX_WINDOW], |c| counters.contains(&c));
+        let (newest, mask, n) = plan_window(5, 1, u64::MAX, &mut [0; MAX_WINDOW], |c| {
+            counters.contains(&c)
+        });
         assert_eq!(n, 4);
         let h = RepairHeader::new(newest, mask, 1, 42).unwrap();
         let srcs: Vec<(&[u8], [u8; 4])> = cts
@@ -797,7 +820,9 @@ mod tests {
             .map(|&c| ct(c, 300 + usize::try_from(c).unwrap()))
             .collect();
         let metas: Vec<[u8; 4]> = cts.iter().map(|d| source_meta(d.len(), false, 2)).collect();
-        let (newest, mask, _) = plan_window(10, 1, &mut [0; MAX_WINDOW], |c| counters.contains(&c));
+        let (newest, mask, _) = plan_window(10, 1, u64::MAX, &mut [0; MAX_WINDOW], |c| {
+            counters.contains(&c)
+        });
         let h = RepairHeader::new(newest, mask, 1, 1).unwrap();
         let srcs: Vec<(&[u8], [u8; 4])> = cts
             .iter()

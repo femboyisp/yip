@@ -2340,14 +2340,20 @@ impl DataPlane {
         let stride = self.session.stride();
         let mut members = [0u64; MAX_WINDOW];
         let ring = &self.rlnc_tx;
-        let (newest, mask, n) = plan_window(counter, stride, &mut members, |c| {
-            // One repair does not recover two losses: a member must be owed
-            // a repair of its own, so the window holds as many repairs as
-            // members, as the RS copies would. A packet owed none
-            // (copies below one per packet, as an ARQ class spends them) is
-            // left out, and left to ARQ as under RS.
-            ring.get(c).is_some_and(|e| e.ct_len() <= limit)
-        });
+        let (newest, mask, n) = plan_window(
+            counter,
+            stride,
+            self.session.send_counter(),
+            &mut members,
+            |c| {
+                // One repair does not recover two losses: a member must be owed
+                // a repair of its own, so the window holds as many repairs as
+                // members, as the RS copies would. A packet owed none
+                // (copies below one per packet, as an ARQ class spends them) is
+                // left out, and left to ARQ as under RS.
+                ring.get(c).is_some_and(|e| e.ct_len() <= limit)
+            },
+        );
         if !rlnc_glue::worth_coding(n) {
             return false;
         }
@@ -3950,12 +3956,6 @@ impl DataPlane {
         self.refresh_egress_df_clear();
         // Also before: an interface too narrow for the data must not wait.
         self.check_local_mtu(now_ms);
-        // RLNC windows let go of what they kept once repairs stop (#570).
-        self.rlnc_tx.sweep(now_ms);
-        self.rlnc_rx.sweep(now_ms);
-        if self.transport.rlnc_decoder().pending() != 0 {
-            self.transport.rlnc_decoder_mut().expire(now_ms);
-        }
         if self.tun_drained.len() > DRAINED_SCRATCH_CAP {
             self.tun_drained.truncate(DRAINED_SCRATCH_CAP);
             self.tun_drained.shrink_to_fit();
@@ -3975,6 +3975,13 @@ impl DataPlane {
         }
         if self.syn_clamp_buf.capacity() > SCRATCH_BUFFER_MAX_CAP {
             self.syn_clamp_buf.shrink_to(SCRATCH_BUFFER_MAX_CAP);
+        }
+
+        // RLNC windows let go of what they kept once repairs stop (#570).
+        self.rlnc_tx.sweep(now_ms);
+        self.rlnc_rx.sweep(now_ms);
+        if self.transport.rlnc_decoder().pending() != 0 {
+            self.transport.rlnc_decoder_mut().expire(now_ms);
         }
 
         self.refresh_reorder_hold();
