@@ -20,6 +20,7 @@
 #   PLAIN_N=2        plain TCP without yip per kind and RTT, the reference
 #   MIN_PKTS=5000    fewest packets netem must see A -> B for a cell to count
 #   RERUNS=2         reruns of a voided round, then the round stays void
+#   KEEP_BACKLOG=1   retain the host backlog limit in a private user namespace
 #   LOAD_MAX=4       a cell whose load (see FLOAD) reaches this is void
 #   FLOAD=<fload.py> count foreign load in cores instead of the load average
 #   PROCWATCH=<procwatch.py> a run is void if a cargo, rustc or
@@ -72,16 +73,19 @@ done
 mkdir -p "$OUT/rows" "$OUT/plain"
 MAN="$( { for b in "${BINS[@]}"; do md5sum "$b" | cut -d' ' -f1; done; echo "${LABS[*]}"
          md5sum "${BASH_SOURCE[0]}" "$NETEM_LIB" | cut -d' ' -f1
-         echo "$KINDS|$RTTS|$RATE_MBIT|$TCP_SECS|$N_DEEP/$N_POLICER/$N_SHALLOW/$PLAIN_N|$MIN_PKTS|$DEEP_QUEUE_BDP|$SHALLOW_QUEUE_BDP|$POLICER_LIMIT_FACTOR|$EXPECT_RETX_COUNTER"; } | tr '\n' ' ')"
+         echo "$KINDS|$RTTS|$RATE_MBIT|$TCP_SECS|$N_DEEP/$N_POLICER/$N_SHALLOW/$PLAIN_N|$MIN_PKTS|$DEEP_QUEUE_BDP|$SHALLOW_QUEUE_BDP|$POLICER_LIMIT_FACTOR|$EXPECT_RETX_COUNTER|${KEEP_BACKLOG:-0}"; } | tr '\n' ' ')"
 if [ -e "$OUT/manifest" ]; then
     [ "$(cat "$OUT/manifest")" = "$MAN" ] || { echo "[error] $OUT/manifest differs (other binaries, scripts or knobs); not resuming" >&2; exit 5; }
 else echo "$MAN" > "$OUT/manifest"; fi
 
 T="$(private_dir)" || exit 2
-OLD_BACKLOG="$(sysctl -n net.core.netdev_max_backlog)" || exit 2
+OLD_BACKLOG=
+if [[ ${KEEP_BACKLOG:-0} != 1 ]]; then
+    OLD_BACKLOG="$(sysctl -n net.core.netdev_max_backlog)" || exit 2
+fi
 cleanup() {
     teardown
-    sysctl -qw net.core.netdev_max_backlog="$OLD_BACKLOG" >/dev/null && echo "netdev_max_backlog restored to $OLD_BACKLOG" >> "$OUT/run.log"
+    [[ -n $OLD_BACKLOG ]] && sysctl -qw net.core.netdev_max_backlog="$OLD_BACKLOG" >/dev/null && echo "netdev_max_backlog restored to $OLD_BACKLOG" >> "$OUT/run.log"
     rm -rf -- "$T"
 }
 teardown() {
@@ -95,8 +99,13 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM
 # The hop's own capacity: veth_xmit drops what the receiver's backlog has no
 # room for. Host-wide, so the old value is noted and put back.
-sysctl -qw net.core.netdev_max_backlog=10000 || { echo "[error] cannot set net.core.netdev_max_backlog (root?)" >&2; exit 2; }
-echo "$(date -Is) start; netdev_max_backlog $OLD_BACKLOG -> 10000; netem-lib $(md5sum "$NETEM_LIB" | cut -d' ' -f1)" >> "$OUT/run.log"
+if [[ -n $OLD_BACKLOG ]]; then
+    sysctl -qw net.core.netdev_max_backlog=10000 || { echo "[error] cannot set net.core.netdev_max_backlog (root?)" >&2; exit 2; }
+    backlog="$OLD_BACKLOG -> 10000"
+else
+    backlog=unchanged
+fi
+echo "$(date -Is) start; netdev_max_backlog $backlog; netem-lib $(md5sum "$NETEM_LIB" | cut -d' ' -f1)" >> "$OUT/run.log"
 
 # Load: the 1-min load average, or with FLOAD=<fload.py> the foreign load in
 # cores (the machine's busy time less this script's own process tree, so the

@@ -299,6 +299,11 @@ impl AdaptiveController {
     ///
     /// Applies a velocity boost when a sharp loss surge is detected.
     pub fn observe_loss(&mut self, loss_fraction: f32) {
+        // Do not train the loss estimate or raise adaptive parity on
+        // bottleneck drops. Clean reports can still unwind prior loss.
+        if self.queue_standing && loss_fraction > 0.0 {
+            return;
+        }
         let loss = loss_fraction.clamp(0.0, 1.0);
         let velocity = if self.initialized {
             loss - self.prev_loss
@@ -851,6 +856,26 @@ mod tests {
             emitted(&mut at(50, false), 1, objects) < 1_000,
             "off: the ceiling"
         );
+    }
+
+    #[test]
+    fn standing_queue_cannot_train_higher_adaptive_parity() {
+        let mut c = AdaptiveController::new_for(FlowClass::Bulk.params());
+        c.set_ratio(0.1);
+        c.set_queue_standing(true);
+        c.observe_loss(0.5);
+        assert_eq!(c.ratio(), 0.1);
+        assert!(!c.is_initialized());
+        c.observe_loss(0.0);
+        assert!(c.is_initialized());
+        let decayed = c.ratio();
+        assert!(decayed < 0.1);
+        c.observe_loss(0.5);
+        assert_eq!(c.ratio(), decayed);
+        assert_eq!(c.ewma_loss(), 0.0);
+        c.set_queue_standing(false);
+        c.observe_loss(0.5);
+        assert!(c.ratio() > 0.1);
     }
 
     /// #522: a queue's own drops do not count as the path's loss, and heavy loss

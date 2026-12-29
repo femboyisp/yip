@@ -6,6 +6,7 @@ All notable changes to this project are documented here, following
 ## [Unreleased]
 
 ### Changed
+- **Bulk repairs on congested links (`bin/yipd`, `crates/yip-transport`, #601).** A standing queue limits extra parity and time spent waiting for repairs. A burst of missing packets with rising delay on a low-loss path gives TCP a chance to slow down before the tunnel resumes retransmitting.
 - **Faster sync in restricted meshes (`bin/yip-ctrl`, #622).** Full snapshots read only visible peers. A presence update checks visibility for the affected peer alone.
 
 ### Fixed

@@ -28,6 +28,10 @@ const FLOOR_WINDOW_MS: u64 = 300_000;
 /// the jitter of the peer's feedback timer.
 const HEADROOM_SLACK_MS: u64 = 25;
 
+/// Shallow bottlenecks can overflow well before the standing-queue threshold.
+/// Use this smaller rise only in conjunction with concentrated packet loss.
+const QUEUE_RISE_MS: u64 = 5;
+
 /// The round trip above which a path with this floor counts as loaded.
 fn loaded_above(floor: u64) -> u64 {
     floor.saturating_add(HEADROOM_SLACK_MS.max(floor / 4))
@@ -196,6 +200,13 @@ impl RttEstimator {
     pub fn queue_standing(&self) -> bool {
         smaller(self.floor_current, self.floor_previous)
             .is_some_and(|floor| self.srtt_ms().max(self.last_sample) > Some(loaded_above(floor)))
+    }
+
+    /// Whether delay has risen at least five milliseconds above the recent minimum.
+    pub fn queue_rising(&self) -> bool {
+        self.min_ms().is_some_and(|floor| {
+            self.srtt_ms().max(self.last_sample) >= Some(floor.saturating_add(QUEUE_RISE_MS))
+        })
     }
 
     /// Time by which a round trip has almost certainly completed:
@@ -421,8 +432,25 @@ mod tests {
         assert!(r.has_headroom(), "a longer route");
     }
 
+    #[test]
+    fn queue_rising_measures_delay_above_a_known_floor() {
+        let mut r = RttEstimator::new();
+        assert!(!r.queue_rising());
+        sample(&mut r, 1, 1, 100);
+        sample(&mut r, 2, 201, 104);
+        assert!(!r.queue_rising());
+        sample(&mut r, 3, 401, 105);
+        assert!(r.queue_rising());
+        assert!(!r.queue_standing());
+        sample(&mut r, 4, 601, 100);
+        assert!(!r.queue_rising());
+        sample(&mut r, 5, 801, 145);
+        sample(&mut r, 6, 1_001, 100);
+        assert!(r.queue_rising(), "smoothed delay remains over the floor");
+    }
+
     /// A queue stands as soon as one round trip is well over the floor, and
-    /// until the smoothed one is back; a new session of the path knows as much.
+    /// until the smoothed one is back. A new session of the path knows as much.
     #[test]
     fn a_standing_queue_shows_in_the_newest_or_the_smoothed_round_trip() {
         let mut r = RttEstimator::new();
