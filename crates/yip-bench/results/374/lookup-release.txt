@@ -1,0 +1,6 @@
+x86_64
+model name	: AMD Ryzen 5 7640U w/ Radeon 760M Graphics
+rustc 1.100.1 (20ddd0171 2026-11-25)
+rules=2048 lookups=2000000 hits=1000000 elapsed_ns=102832956 ns_per_lookup=51 allocations=0 reallocations=0 deallocations=0
+rules=2048 lookups=2000000 hits=1000000 elapsed_ns=102024567 ns_per_lookup=51 allocations=0 reallocations=0 deallocations=0
+rules=2048 lookups=2000000 hits=1000000 elapsed_ns=71944560 ns_per_lookup=35 allocations=0 reallocations=0 deallocations=0

@@ -30,3 +30,14 @@ fn policy_test_requires_true_assertions_and_never_needs_a_daemon() {
     assert!(String::from_utf8_lossy(&empty.stderr).contains("no assertions"));
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn non_policy_commands_forward_arguments_to_the_sibling_daemon() {
+    let version = |bin: &str| Command::new(bin).arg("--version").output().unwrap();
+    let direct = version(env!("CARGO_BIN_EXE_yipd"));
+    let forwarded = version(env!("CARGO_BIN_EXE_yip"));
+    assert!(direct.status.success());
+    assert_eq!(forwarded.status, direct.status);
+    assert_eq!(forwarded.stdout, direct.stdout);
+    assert_eq!(forwarded.stderr, direct.stderr);
+}
