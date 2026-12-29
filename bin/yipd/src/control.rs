@@ -1472,7 +1472,6 @@ pub fn dispatch_cmd(
             )
         }
         ControlCmd::Status => {
-            let stats = pm.peer_stats();
             let spsc_drops =
                 crate::sharding::SPSC_QUEUE_DROPS.load(std::sync::atomic::Ordering::Relaxed);
             ControlResponse::Status {
@@ -1483,7 +1482,7 @@ pub fn dispatch_cmd(
                 public_key: pm.local_pub_hex(),
                 listen_port: pm.listen_port(),
                 network_id: pm.network_id_hex(),
-                peers_count: stats.len(),
+                peers_count: pm.peer_count(),
                 uptime_secs: start_time.elapsed().as_secs(),
                 ca_status: Some(
                     if pm.membership().is_some() {
@@ -6372,6 +6371,29 @@ mod tests {
         ] {
             with(state, colour);
         }
+    }
+
+    #[test]
+    fn status_counts_idle_peers_after_add_and_remove() {
+        let (mut pm, start) = setup_test_peer_manager();
+        let check = |pm: &mut PeerManager, expected: usize| {
+            assert_eq!(pm.peer_count(), pm.peer_stats().len());
+            let response = dispatch_cmd(pm, ControlCmd::Status, "yip0", start);
+            assert!(
+                matches!(
+                    response,
+                    ControlResponse::Status { peers_count, .. } if peers_count == expected
+                ),
+                "expected {expected} peers in {response:?}"
+            );
+        };
+        let first = pm.peer_pubkey(0).expect("fixture has one peer");
+        pm.add_peer(PeerConfig::new([2; 32], None))
+            .expect("distinct peer");
+        check(&mut pm, 2);
+        pm.remove_peer(&first).expect("remove original peer");
+        pm.remove_peer(&[2; 32]).expect("remove remaining peer");
+        check(&mut pm, 0);
     }
 
     #[test]
