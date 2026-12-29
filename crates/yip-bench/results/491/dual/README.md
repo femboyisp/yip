@@ -248,6 +248,43 @@ SHA-256 digests `e947da2284c3c0ed2561c4a0972184348a385af941280b8b66f2df694a76459
 and `0335c433eebd6bd1eef621fee5b4a05988231ad6605d1fd653ca31c0272eaf7a`
 in base and updated order.
 
+## Keeping Default history during a standing queue
+
+[Twelve UDP pairs](queue-history.tsv) compare `base` (e200d8a plus
+the retry counters) with `new`, an experiment that kept spare retry
+history during a queue while the previous loss estimate remained
+positive. Both builds kept the 100 ms deadline, blocked retries while
+queued and required fresh credit after the queue cleared.
+
+Each 10% row covers four trials across IPv4 and IPv6 with seeds 57011
+and 57012. The builds alternated order by family and seed. Rates are
+medians in Mbit/s. The last two columns count [sender decisions](../rate/README.md)
+including repeated requests for the same gap.
+
+| Target | Build | Offered | Delivered | Missing / sent | No history | Path blocked |
+|---|---|---:|---:|---:|---:|---:|
+| 200 | base | 191.56 | 190.73 | 368 / 250,000 | 2,586 | 29 |
+| 200 | new | 188.55 | 188.19 | 17 / 250,000 | 76 | 15 |
+| 500 | base | 354.43 | 341.50 | 20,741 / 625,000 | 147,634 | 2,148 |
+| 500 | new | 384.98 | 365.52 | 30,241 / 625,000 | 161,172 | 49,103 |
+
+The experiment missed fewer packets in two of four pairs at 200 Mbit/s
+and one of four at 500 Mbit/s. All eight clean controls delivered every
+payload. All wire checks passed. No endpoint drops, UDP buffer errors,
+corruption or duplicates were recorded. Load varied on this shared host.
+`busy_cores_before` measures CPU use over the two seconds before each
+run, from 3.95 to 11.52 of 12 cores. The offered rates differed and
+the higher target exposed much greater loss. The sender keeps its
+existing queue policy.
+
+Use the UDP setup below with `YIP_UDP_GAPS=1`, two flows, one shard,
+hybrid on both ends, no wire cap, 5 ms delay each way and the family,
+seed, rate and loss in the TSV. Each trial sent three seconds' worth
+of 1,200-byte payloads. The local release executable SHA-256 digests
+were `c345048828366178b18ffbf1acfb35f71e45ab29fca8ea2a0f3fa6d38cd2a122`
+and `d3740c4eab8511b1f9581d680483a52a66079713ea83d7e4b840a1f19a6c5743`
+in base and experimental order.
+
 ## Measured binaries
 
 | Trial name | SHA-256 of local release executable |

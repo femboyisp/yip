@@ -1711,6 +1711,54 @@ fn hybrid_adaptive_default_retries_are_timely_single_symbol_and_authenticated() 
 }
 
 #[test]
+fn hybrid_adaptive_default_reports_retry_decisions() {
+    let (mut a, mut b) = pair_offers(FecCodec::Hybrid, FecCodec::Hybrid);
+    a.transport.clear_fec_repair_floor();
+    a.rtt.reset();
+    a.retx = RetxBuffer::new(16, RETX_BUFFER_TTL_MS);
+    let first = a.session.send_counter();
+    for id in 0..66 {
+        let _ = a.on_tun_packet(&adaptive_packet(id, 1_000), 100);
+    }
+    let high = first + 65;
+    let registry = crate::metrics::MetricsRegistry::new();
+    let count = |decision: &str| -> u64 {
+        let prefix = format!("yip_default_retry_total{{decision=\"{decision}\"}} ");
+        registry
+            .render_prometheus(&[])
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix)?.parse().ok())
+            .expect(decision)
+    };
+
+    // Sixteen fast sends fund two replies. The evicted first packet
+    // and the third retained gap take different paths through one report.
+    let history = count("no_history");
+    let credit = count("credit");
+    let scheduled = count("scheduled");
+    let gaps = vec![first, high - 4, high - 3, high - 2];
+    assert_eq!(request_gap(&mut a, &mut b, high, gaps, 110).len(), 2);
+    // Other tests can increase the process totals concurrently.
+    assert!(count("no_history") > history);
+    assert!(count("credit") > credit);
+    assert!(count("scheduled") >= scheduled + 2);
+
+    // A repeated request still has to clear the original path, age
+    // and symbol checks before it can spend byte credit.
+    let budget = count("budget");
+    a.retx_budget = a.retx_reserved;
+    assert!(request_gap(&mut a, &mut b, high, vec![high - 2], 120).is_empty());
+    assert!(count("budget") > budget);
+    let window = count("window");
+    assert!(request_gap(&mut a, &mut b, high, vec![high - 2], 191).is_empty());
+    assert!(count("window") > window);
+    let path = count("path");
+    a.rtt.reset();
+    assert!(request_gap(&mut a, &mut b, 0, vec![high - 2], 192).is_empty());
+    assert!(count("path") > path);
+}
+
+#[test]
 fn hybrid_adaptive_default_retry_cannot_cross_epoch_mtu_or_mode_boundaries() {
     for case in [
         "rekey", "mtu", "legacy", "shards", "queue", "rtt", "off", "floor", "budget",

@@ -151,6 +151,27 @@ static RLNC_RECOVERED: AtomicU64 = AtomicU64::new(0);
 static RLC_REPAIRS_SENT: AtomicU64 = AtomicU64::new(0);
 static RLC_RECOVERED: AtomicU64 = AtomicU64::new(0);
 
+// Count selected decisions on authenticated Default NACKs. These are
+// requests, including repeats, not distinct packets or final losses.
+static DEFAULT_NO_HISTORY: AtomicU64 = AtomicU64::new(0);
+static DEFAULT_PATH: AtomicU64 = AtomicU64::new(0);
+static DEFAULT_WINDOW: AtomicU64 = AtomicU64::new(0);
+static DEFAULT_BUDGET: AtomicU64 = AtomicU64::new(0);
+static DEFAULT_CREDIT: AtomicU64 = AtomicU64::new(0);
+static DEFAULT_SCHEDULED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn default_retry_totals() -> [(&'static str, u64); 6] {
+    [
+        ("no_history", &DEFAULT_NO_HISTORY),
+        ("path", &DEFAULT_PATH),
+        ("window", &DEFAULT_WINDOW),
+        ("budget", &DEFAULT_BUDGET),
+        ("credit", &DEFAULT_CREDIT),
+        ("scheduled", &DEFAULT_SCHEDULED),
+    ]
+    .map(|(name, count)| (name, count.load(Ordering::Relaxed)))
+}
+
 /// RLC-v1 repairs sent and authenticated recoveries, across all sessions.
 pub fn rlc_totals() -> (u64, u64) {
     (
@@ -3851,6 +3872,10 @@ impl DataPlane {
                 // A copy that may go out as an RLNC repair does not promise
                 // its own packet: it holds no NACK back (#570).
                 let rlnc_copies = self.rlnc_send_ok(now_ms);
+                let hybrid = self.caps.rlc
+                    && rlnc_copies
+                    && self.transport.fec_codec() == FecCodec::Hybrid
+                    && !self.reorder_passthrough;
 
                 for &missing_counter in &report.missing {
                     if self
@@ -3872,19 +3897,25 @@ impl DataPlane {
                         .get_with_kind(missing_counter, now_ms)
                         .map(|(ct, cls, oid, is_pt)| (ct.len(), cls, oid, is_pt))
                     else {
+                        // The send log can outlive retry history. It also
+                        // excludes control frames and other shards' NACKs.
+                        if hybrid {
+                            if let Some(FlowClass::Default) = self.sent_log.get(missing_counter) {
+                                DEFAULT_NO_HISTORY.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
                         continue;
                     };
                     // Default is normally proactive-only. A negotiated
                     // high-rate session can answer an authenticated gap
                     // while the original one-symbol source remains useful.
-                    let timed_default = cls == FlowClass::Default
-                        && self.caps.rlc
-                        && rlnc_copies
-                        && self.transport.fec_codec() == FecCodec::Hybrid
-                        && !self.reorder_passthrough
-                        && self.rtt.has_headroom()
-                        && !self.rtt.queue_standing()
-                        && self.rtt.srtt_ms().is_some_and(|rtt| {
+                    let timed_default = cls == FlowClass::Default && hybrid;
+                    if timed_default {
+                        if !self.rtt.has_headroom() || self.rtt.queue_standing() {
+                            DEFAULT_PATH.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        let in_window = self.rtt.srtt_ms().is_some_and(|rtt| {
                             self.retx.default_retry_timely(missing_counter, now_ms, rtt)
                                 && !self.retx.recently_retransmitted(
                                     missing_counter,
@@ -3892,7 +3923,11 @@ impl DataPlane {
                                     rtt.max(1),
                                 )
                         });
-                    if !cls.params().arq && !timed_default {
+                        if !in_window {
+                            DEFAULT_WINDOW.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                    } else if !cls.params().arq {
                         continue;
                     }
                     if is_plaintext
@@ -3927,17 +3962,24 @@ impl DataPlane {
                         .saturating_add(extra_repair)
                         .saturating_mul(RETX_COST_PER_SYMBOL);
                     let Some(left) = self.retx_budget.checked_sub(cost) else {
+                        if timed_default {
+                            DEFAULT_BUDGET.fetch_add(1, Ordering::Relaxed);
+                        }
                         break;
                     };
                     let retry_len = if timed_default {
                         let Ok(len) = u16::try_from(wire_len) else {
                             continue;
                         };
-                        if source != 1
-                            || len > self.transport.params_for(cls).symbol_size
-                            || left < self.retx_reserved
-                            || !self.transport.can_slide_retry(len, now_ms)
-                        {
+                        if source != 1 || len > self.transport.params_for(cls).symbol_size {
+                            continue;
+                        }
+                        if left < self.retx_reserved {
+                            DEFAULT_BUDGET.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        if !self.transport.can_slide_retry(len, now_ms) {
+                            DEFAULT_CREDIT.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
                         Some(len)
@@ -3952,6 +3994,7 @@ impl DataPlane {
                         if !self.transport.take_sliding_retry(len, now_ms) {
                             continue;
                         }
+                        DEFAULT_SCHEDULED.fetch_add(1, Ordering::Relaxed);
                     } else {
                         self.retx_reserved = self.retx_reserved.saturating_sub(cost);
                     }

@@ -273,6 +273,33 @@ repairs=-
 if [[ "$tool" == yip ]]; then
     "$YIPD" metrics --control "$YIP_CTL_B" >"$TMPDIR_TEST/after"
     repairs=$(awk '/^yip_rl(n)?c_repairs_sent_total / {x[$1] = $2 - x[$1]} END{print x["yip_rlc_repairs_sent_total"]+0","x["yip_rlnc_repairs_sent_total"]+0}' "$TMPDIR_TEST/metrics" "$TMPDIR_TEST/after")
+    if [[ ${YIP_UDP_GAPS:-0} == 1 ]]; then
+        # Older comparison binaries lack these counters. Never turn a
+        # missing snapshot or a reset into a zero retry count.
+        awk '
+            /^yip_default_retry_total\{decision="[a-z_]+"\} / {
+                split($1, parts, /"/)
+                key = parts[2]
+                if (NF != 2 || $2 !~ /^[0-9]+$/) invalid = 1
+                if (FILENAME == ARGV[1]) {
+                    if (key in before) invalid = 1
+                    before[key] = $2
+                } else {
+                    if (key in after) invalid = 1
+                    after[key] = $2
+                }
+            }
+            END {
+                n = split("no_history path window budget credit scheduled", keys)
+                for (i = 1; i <= n; ++i) {
+                    key = keys[i]
+                    if (!(key in before) || !(key in after) || after[key] < before[key]) invalid = 1
+                    row = row sprintf(" %s=%.0f", key, after[key] - before[key])
+                }
+                print "udp-retries sender" (invalid ? " unavailable" : row)
+            }
+        ' "$TMPDIR_TEST/metrics" "$TMPDIR_TEST/after" >&2
+    fi
 fi
 row=$(awk -v tool="$tool" -v scenario="$scenario" -v rate="$rate" -v n="$total" -v g="$good" -v dup="$dup" -v bad="$bad" -v start="$start" -v end="$finish" -v last="$last" -v rx="$recvbuf" -v bytes="$((end_bytes-start_bytes))" -v per="$NETEM_CELL_LOSS" -v why="$NETEM_CELL_WHY" -v repairs="$repairs" 'BEGIN {
     span=((last>end?last:end)-start)/1e9

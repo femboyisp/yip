@@ -204,6 +204,20 @@ to the original UDP output. Use `bash run.sh --header` for the new schema.
   before and after each trial. Subtract the two readings on the same
   interface to distinguish TUN drops from underlay drops. The TSV
   schema stays the same.
+- For YIP, `YIP_UDP_GAPS=1` also prints sender deltas for
+  `yip_default_retry_total` on stderr. The counters cover selected
+  decisions on authenticated hybrid Default requests across the process.
+  Repeated requests count again. The values cannot be added up to find
+  distinct application losses. Older builds without these metrics show
+  `unavailable`.
+  - `no_history` means the send log still knows the class, but there is
+    no live retry record. This includes sources never retained.
+  - `path` means RTT is unknown or queue backoff applies. `window` covers
+    a failed timing, spacing or retry-limit check on a retained record.
+  - `budget` means insufficient unreserved session symbols. `credit`
+    means adaptive byte credit is unavailable or inactive.
+  - `scheduled` counts retries funded after sealing. Delivery is measured
+    separately by the receiving probe.
 - `offered_mbps` uses the first sender start and last sender completion.
   `goodput_mbps` counts unique intact bytes through the later of send
   completion and last unique delivery. `wire_mbps` uses that same interval
