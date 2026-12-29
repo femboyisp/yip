@@ -9,9 +9,9 @@ def udp_result(report):
     if report.get("error"):
         raise ValueError("iperf3 reported a failed run")
     end = report["end"]
-    # Older iperf3 reports only sum. Never fill holes in a receiver
-    # summary with sender or interval values from elsewhere in the report.
-    if "sum_received" in end:
+    # Only legacy reports have neither directional summary. Modern sum
+    # can pair the sender's offered rate with the receiver's loss.
+    if "sum_received" in end or "sum_sent" in end:
         summary = end["sum_received"]
         if summary.get("sender", False) is not False:
             raise ValueError("expected the receiver summary")
