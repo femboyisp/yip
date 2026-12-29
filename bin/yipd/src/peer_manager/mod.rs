@@ -7046,8 +7046,8 @@ impl Dispatch for PeerManager {
             {
                 return DispatchOut::None;
             }
-            self.peers[resolved_idx].last_activity_ms = now_ms;
-            self.wake_peer(resolved_idx);
+            // As on the ordinary path, heard_data records activity and wakes
+            // the peer only after the owning session commits the counter.
             let disp = self.dispatch_preopened(
                 resolved_idx,
                 src,

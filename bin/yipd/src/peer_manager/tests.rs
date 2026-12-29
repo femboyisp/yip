@@ -7016,12 +7016,18 @@ fn pipeline_delivers_old_epoch_data_batched_with_a_rekey_reply_once() {
         Dispatch::on_udp_batch_item(&mut a, ep_b, &mut batch, i, 103, &mut out);
     }
     assert_ne!(established_tag(&a, 0), old);
-    let opened = Dispatch::on_udp_batch_item(&mut a, ep_b, &mut batch, data_index, 103, &mut out);
+    a.idle_until_ms[0] = 1000;
+    let opened = Dispatch::on_udp_batch_item(&mut a, ep_b, &mut batch, data_index, 104, &mut out);
     assert!(matches!(opened, DispatchOut::Tun(p) | DispatchOut::Both(p, _) if p == inner));
+    assert_eq!(a.peers[0].last_activity_ms, 104);
+    assert_eq!(a.idle_until_ms[0], 0);
+    a.idle_until_ms[0] = 1000;
     let duplicate =
-        Dispatch::on_udp_batch_item(&mut a, ep_b, &mut batch, data_index + 1, 103, &mut out);
+        Dispatch::on_udp_batch_item(&mut a, ep_b, &mut batch, data_index + 1, 105, &mut out);
     assert!(matches!(duplicate, DispatchOut::None));
-    assert!(matches!(a.on_udp(ep_b, &old_data, 104), DispatchOut::None));
+    assert_eq!(a.peers[0].last_activity_ms, 104);
+    assert_eq!(a.idle_until_ms[0], 1000);
+    assert!(matches!(a.on_udp(ep_b, &old_data, 106), DispatchOut::None));
 }
 
 /// Reusing the peer's slot, public key, epoch number and even connection
@@ -7086,6 +7092,24 @@ fn assert_worker_grace_deadline(
         Dispatch::on_udp_batch_item(b, ep_a, batch, 1, expires, &mut out),
         DispatchOut::None
     ));
+}
+
+/// If workers pick up a batch after promotion, the previous session's
+/// packets take the normal receive path. It has the same expiry instant.
+#[test]
+fn pipeline_fallback_obeys_previous_deadline_before_the_retirement_tick() {
+    use yip_io::pipeline::{Batch, Direction, StageWork};
+    use yip_io::poll::Dispatch;
+    let (mut a, mut b, ep_a, ep_b, _, _) = established_pm_pair(u64::MAX);
+    let mut batch = Batch::new();
+    for t in [10, 11] {
+        assert!(batch.push(&a.on_tun(&dummy_tun_pkt(), t)[0].bytes, ep_a));
+    }
+    rekey_pair(&mut b, &mut a, ep_b, 20);
+    Dispatch::prepare_inbound_batch(&mut b, &mut batch);
+    crate::pipeline_work::PipelineStageWork.process(Direction::Inbound, &mut batch);
+    let expires = 20 + crate::epoch::PREVIOUS_EPOCH_GRACE_MS;
+    assert_worker_grace_deadline(&mut b, ep_a, &mut batch, expires);
 }
 
 #[test]
