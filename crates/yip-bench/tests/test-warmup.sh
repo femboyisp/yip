@@ -87,6 +87,13 @@ small='{"bits_per_second":200000000,"packets":10000,"lost_packets":1,"lost_perce
 [ "$(udp_result "{\"end\":{\"sum\":$valid}}")" = "123.4 0.0" ] || fail "legacy UDP summary"
 [ "$(udp_result "{\"end\":{\"sum_received\":$small,\"sum\":$valid}}")" = "200.0 0.01" ] || fail "small UDP loss"
 
+# A modern report's aggregate can contain the sender rate and receiver loss.
+# Dropping just the receiver summary must invalidate the entire measurement.
+modern="{\"end\":{\"sum_sent\":$valid,\"sum\":$valid,\"sum_received\":$small}}"
+[ "$(udp_result "$modern")" = "200.0 0.01" ] || fail "modern UDP receiver summary"
+run udp_result "$(jq -c 'del(.end.sum_received)' <<<"$modern")"
+[ "$RC" != 0 ] && [ ! -s "$OUT" ] || fail "accepted modern UDP report without receiver"
+
 # Sender and aggregate values must never patch an invalid receiver.
 for edit in 'del(.lost_percent)' '.lost_percent=null' '.lost_percent=false' '.lost_percent="0"' \
             '.lost_percent=-1' '.lost_percent=101' '.lost_packets=1' '.lost_packets=-1' \

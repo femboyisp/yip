@@ -320,8 +320,9 @@ When running `crates/yip-bench/tests/run-iperf-compare.sh`, any contender whose 
 
 The iperf comparison and driver matrix use Python 3 to read iperf3 UDP reports.
 They require positive throughput, packet counts and a loss percentage in the
-receiver summary (or the aggregate summary on older iperf3). An invalid report
-triggers a retry. After three failed attempts both UDP fields show `N/A`,
+receiver summary. Only older reports without either `end.sum_sent` or
+`end.sum_received` can use `end.sum`. An invalid report triggers a retry.
+After three failed attempts both UDP fields show `N/A`,
 and a missing YIP result fails the sweep. Loss thresholds use the reported
 percentage without rounding small losses to zero. High-RTT CSV and Markdown
 summaries show `N/A` for UDP when the runs contain no valid UDP measurements.
