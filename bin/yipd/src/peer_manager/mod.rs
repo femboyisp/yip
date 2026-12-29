@@ -562,6 +562,15 @@ struct Peer {
     rtt_us: Option<u64>,
     /// The path `rtt_us` was measured on: (relayed, endpoint).
     rtt_path: (bool, Option<SocketAddr>),
+    /// Whether we already logged once that this peer's ML-KEM public key is
+    /// unknown (#608), so repeated ticks do not flood stderr.
+    missing_pq_key_logged: bool,
+    /// Earliest `now_ms` at which `begin_handshake` may be retried after a
+    /// start failure (#608). `None` when no start failure is active.
+    handshake_fail_backoff_until_ms: Option<u64>,
+    /// Consecutive `begin_handshake` start failures (drives exponential
+    /// backoff in #608; cleared on a successful start).
+    handshake_fail_streak: u32,
     daita_engine: Option<yip_obf::DaitaEngine>,
 }
 
@@ -683,6 +692,17 @@ pub struct PeerManager {
     /// budget turned away, so every peer gets its turn.
     lookup_cursor: usize,
     lookup_refused_at: Option<usize>,
+    /// Test-only switch to disable the synthetic PQ key fallback in
+    /// `begin_handshake_inner` so unit tests can exercise missing-key paths (#608).
+    #[cfg(test)]
+    disable_test_pq_fallback: bool,
+    /// Test-only counters for #608 assertions.
+    #[cfg(test)]
+    missing_pq_key_log_count: usize,
+    #[cfg(test)]
+    handshake_start_fail_log_count: usize,
+    #[cfg(test)]
+    handshake_start_attempts: usize,
     /// The configured rendezvous+relay clients (one or two, #386), each with
     /// its own registration timer and liveness; empty for a pure-2a
     /// (direct-only) deployment and on worker shards. When empty,
@@ -1502,6 +1522,9 @@ impl PeerManager {
                 rx_packets: 0,
                 rtt_us: None,
                 rtt_path: (false, None),
+                missing_pq_key_logged: false,
+                handshake_fail_backoff_until_ms: None,
+                handshake_fail_streak: 0,
                 daita_engine: None,
             });
         }
@@ -1529,6 +1552,14 @@ impl PeerManager {
             server_retries_in_window: 0,
             lookup_cursor: 0,
             lookup_refused_at: None,
+            #[cfg(test)]
+            disable_test_pq_fallback: false,
+            #[cfg(test)]
+            missing_pq_key_log_count: 0,
+            #[cfg(test)]
+            handshake_start_fail_log_count: 0,
+            #[cfg(test)]
+            handshake_start_attempts: 0,
             rdv_server_addrs: rendezvous.iter().map(|r| r.server_addr()).collect(),
             nat: nat::NatState::default(),
             relay_rx_pending: None,
@@ -1883,6 +1914,9 @@ impl PeerManager {
             rx_packets: 0,
             rtt_us: None,
             rtt_path: (false, None),
+            missing_pq_key_logged: false,
+            handshake_fail_backoff_until_ms: None,
+            handshake_fail_streak: 0,
             daita_engine: None,
         });
         self.idle_until_ms.push(0);
@@ -5948,6 +5982,9 @@ impl PeerManager {
             rx_packets: 0,
             rtt_us: None,
             rtt_path: (false, None),
+            missing_pq_key_logged: false,
+            handshake_fail_backoff_until_ms: None,
+            handshake_fail_streak: 0,
             daita_engine: None,
         });
         self.idle_until_ms.push(0);
@@ -7715,8 +7752,11 @@ impl PeerManager {
             // packet waits for that session (#568).
             PathAction::Probe(_) if self.nat_answer_wait(idx, now_ms) => None,
             PathAction::Probe(addr) => {
-                self.nat_note_own_start(idx);
-                self.begin_handshake(idx, addr, false, now_ms)
+                let dgs = self.begin_handshake(idx, addr, false, now_ms);
+                if dgs.is_some() {
+                    self.nat_note_own_start(idx);
+                }
+                dgs
             }
             PathAction::Relay => {
                 let server = self.server_addr();
@@ -7730,10 +7770,10 @@ impl PeerManager {
         }
     }
 
-    /// Take one unit of the per-second server send budget for peer `idx`
-    /// (`retry`: a relayed-handshake retry, capped separately). On refusal
-    /// the peer is remembered so the next pass starts with it.
-    pub(super) fn take_server_budget(&mut self, idx: usize, now_ms: u64, retry: bool) -> bool {
+    /// Check whether one unit of the per-second server send budget is
+    /// available for peer `idx` without charging it yet (#608). Refreshes the
+    /// 1-second window when due and records `lookup_refused_at` on refusal.
+    pub(super) fn has_server_budget(&mut self, idx: usize, now_ms: u64, retry: bool) -> bool {
         if now_ms.saturating_sub(self.lookup_window_start_ms) >= 1_000 {
             self.lookup_window_start_ms = now_ms;
             self.lookups_in_window = 0;
@@ -7747,10 +7787,26 @@ impl PeerManager {
             }
             return false;
         }
+        true
+    }
+
+    /// Charge one unit of the per-second server send budget after checking
+    /// [`Self::has_server_budget`] and confirming there is a datagram to send.
+    pub(super) fn charge_server_budget(&mut self, retry: bool) {
         self.lookups_in_window += 1;
         if retry {
             self.server_retries_in_window += 1;
         }
+    }
+
+    /// Take one unit of the per-second server send budget for peer `idx`
+    /// (`retry`: a relayed-handshake retry, capped separately). On refusal
+    /// the peer is remembered so the next pass starts with it.
+    pub(super) fn take_server_budget(&mut self, idx: usize, now_ms: u64, retry: bool) -> bool {
+        if !self.has_server_budget(idx, now_ms, retry) {
+            return false;
+        }
+        self.charge_server_budget(retry);
         true
     }
 
@@ -8156,8 +8212,9 @@ impl PeerManager {
                         // Paced: if the server budget is spent, the peer stays
                         // Idle in the Relaying stage and `drive_path_idle`
                         // starts the relayed handshake when its turn comes.
-                        if self.take_server_budget(i, now_ms, false) {
+                        if self.has_server_budget(i, now_ms, false) {
                             if let Some(dgs) = self.begin_handshake(i, server, true, now_ms) {
+                                self.charge_server_budget(false);
                                 self.tick_egress.extend(dgs);
                             }
                         }

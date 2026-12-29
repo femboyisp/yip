@@ -436,8 +436,8 @@ impl PeerManager {
                 }) {
                     if let Some(dgs) = self.begin_handshake(i, addr, false, now_ms) {
                         self.tick_egress.extend(dgs);
+                        break;
                     }
-                    break;
                 }
             }
         }
@@ -552,11 +552,11 @@ impl PeerManager {
                 && !self.peers[i].relay
                 && !self.reflexive.has_report(&pk)
             {
-                self.learn_dial_ms = Some(now_ms);
                 if let Some(dgs) = self.begin_handshake(i, addr, false, now_ms) {
+                    self.learn_dial_ms = Some(now_ms);
                     self.tick_egress.extend(dgs);
+                    return;
                 }
-                return;
             }
         }
     }
