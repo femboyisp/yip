@@ -65,9 +65,13 @@ curl --fail --header @admin-header -X PUT --data-binary @policy.json "$base/poli
 
 GET returns `null` until the first installation. PUT replaces the entire
 policy in one transaction and returns the mesh revision. The controller
-checks the 16,384-rule budget for each receiver before committing policy,
-enrollment or route changes, reserving room even for peers hidden by a
-separate visibility ACL.
+checks both the 16,384-rule limit per receiver and the 16 MiB signed
+snapshot budget before committing changes to policy, enrollment, certificates,
+routes or DNS. It reserves space for the longest endpoint and rule encodings,
+key rotation, relay changes and the largest records the projection could
+include, even when a separate visibility ACL hides some peers. A change
+can therefore be refused before the current snapshot reaches 16 MiB.
+A refusal leaves the previous revision intact.
 
 Only the controller and the local CLI evaluate selectors. A small typed
 grant evaluator keeps packet handling independent of a policy interpreter

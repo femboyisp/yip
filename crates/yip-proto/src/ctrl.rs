@@ -14,6 +14,10 @@ pub const CTRL_REQ_CONTEXT: &[u8] = b"YIP-CTRL-REQ-V1";
 /// Maximum clock skew (seconds) accepted for `YipSig` request timestamps.
 pub const CTRL_AUTH_SKEW_SECS: u64 = 300;
 
+/// Maximum HTTP response body or single NDJSON frame (including its newline)
+/// accepted by the sync client and budgeted by the controller.
+pub const MAX_CTRL_BODY_BYTES: usize = 16 * 1024 * 1024;
+
 /// A peer entry delivered to a node inside a [`NetmapDelta`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CtrlPeer {
