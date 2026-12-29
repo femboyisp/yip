@@ -49,6 +49,9 @@ pub fn now_unix() -> u64 {
         .as_secs()
 }
 
+const LOAD_MESH_POLICY: &str = "SELECT p.policy_json FROM meshes m LEFT JOIN mesh_policies p
+                                ON p.mesh_id = m.id WHERE m.id = ?1";
+
 /// Public error returned by store operations, mapped to HTTP status codes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StoreError {
@@ -1611,10 +1614,7 @@ fn load_mesh_policy(
     mesh_id: &str,
 ) -> Result<Option<yip_proto::policy::Policy>, StoreError> {
     let json: Option<String> = conn
-        .prepare_cached(
-            "SELECT p.policy_json FROM meshes m LEFT JOIN mesh_policies p
-             ON p.mesh_id = m.id WHERE m.id = ?1",
-        )
+        .prepare_cached(LOAD_MESH_POLICY)
         .and_then(|mut q| q.query_row([mesh_id], |row| row.get(0)))
         .optional()
         .map_err(|e| StoreError::Internal(e.to_string()))?
@@ -1634,10 +1634,23 @@ pub fn policy_edge_access(
     origin: &str,
     port: u16,
 ) -> Result<Option<bool>, StoreError> {
-    Ok(match load_mesh_policy(conn, mesh_id)? {
-        None => Some(false),
-        Some(policy) => policy.edge_access(edge, origin, port),
-    })
+    Ok(EdgePolicy::load(conn, mesh_id)?.access(edge, origin, port))
+}
+
+/// One validated snapshot for all grants handled by a single edge operation.
+pub(crate) struct EdgePolicy(Option<Policy>);
+
+impl EdgePolicy {
+    pub(crate) fn load(conn: &Connection, mesh_id: &str) -> Result<Self, StoreError> {
+        load_mesh_policy(conn, mesh_id).map(Self)
+    }
+
+    pub(crate) fn access(&self, edge: &str, origin: &str, port: u16) -> Option<bool> {
+        match &self.0 {
+            None => Some(false),
+            Some(policy) => policy.edge_access(edge, origin, port),
+        }
+    }
 }
 
 fn mesh_allows_all(conn: &Connection, mesh_id: &str) -> Result<bool, StoreError> {
@@ -2304,6 +2317,45 @@ fn op_update_mesh_dns(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edge_polls_load_policy_once_across_all_active_domains() {
+        use crate::edge::{execute, Action};
+        use rusqlite::StatementStatus;
+
+        let db = mem();
+        db.execute_batch(
+            "INSERT INTO nodes(mesh_id,node_id,pubkey_hex,sign_pubkey_hex,ipv6,created_at)
+            VALUES ('m','edge','a','a','fd00::1',0), ('m','web','b','b','fd00::2',0);",
+        )
+        .unwrap();
+        let list = || execute(&db, "m", Action::List("edge".into())).unwrap();
+        // SQLite keeps the run count on a statement across cache checkouts.
+        let reads = || {
+            db.prepare_cached(LOAD_MESH_POLICY)
+                .unwrap()
+                .reset_status(StatementStatus::Run)
+        };
+        assert!(list().is_empty());
+        assert_eq!(reads(), 0);
+        for i in 0..32 {
+            db.execute(
+                "INSERT INTO edge_grants (mesh, domain, edge, origin, port, passthrough, oidc, active)
+                 VALUES ('m', ?1, 'edge', 'web', 8080, 0, 0, 1)",
+                [format!("app{i}.test")],
+            )
+            .unwrap();
+        }
+        assert_eq!(list().len(), 32);
+        assert_eq!(reads(), 1);
+        db.execute(
+            "INSERT INTO mesh_policies VALUES ('m', ?1)",
+            [r#"{"grants":[]}"#],
+        )
+        .unwrap();
+        assert!(list().is_empty());
+        assert_eq!(reads(), 1);
+    }
 
     #[test]
     fn edge_routes_respect_the_optional_mesh_policy() {

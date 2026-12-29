@@ -8,7 +8,7 @@ use yip_proto::edge::{domain, Expose, Grant, Mode, Route};
 use crate::http::{
     check_admin_auth, map_store_error, verify_node_auth, CtrlServerState, HttpRequest,
 };
-use crate::store::{policy_edge_access, StoreError};
+use crate::store::{EdgePolicy, StoreError};
 
 pub(crate) enum Action {
     Reserve(String, Grant),
@@ -184,6 +184,8 @@ fn routes(
     let mut rows = query
         .query(params![mesh, expose.is_some(), actor])
         .map_err(db)?;
+    // An idle edge with no grants should pay only for the route query.
+    let mut policy = None;
     let mut result = Vec::new();
     while let Some(row) = rows.next().map_err(db)? {
         let host: String = row.get(0).map_err(db)?;
@@ -200,7 +202,11 @@ fn routes(
         }) {
             continue;
         }
-        let Some(required) = policy_edge_access(conn, mesh, &edge, &origin, port)? else {
+        let snapshot = match &policy {
+            Some(snapshot) => snapshot,
+            None => policy.insert(EdgePolicy::load(conn, mesh)?),
+        };
+        let Some(required) = snapshot.access(&edge, &origin, port) else {
             continue;
         };
         let oidc = required || row.get::<_, bool>(5).map_err(db)?;

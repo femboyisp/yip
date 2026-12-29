@@ -311,7 +311,7 @@ async fn tls_and_oidc_reach_only_the_granted_host() {
         exchange(tls, req).await
     };
     assert_eq!(request("attacker.test", "/").await.0, 421);
-    let respond = |listener: TcpListener, response: &'static [u8]| {
+    let respond = |listener: Arc<TcpListener>, response: &'static [u8]| {
         tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut bytes = Vec::new();
@@ -322,15 +322,30 @@ async fn tls_and_oidc_reach_only_the_granted_host() {
             String::from_utf8(bytes).unwrap()
         })
     };
-    let auth = respond(auth, b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n");
+    // The proxy may refresh a split session in a successful auth check.
+    // Keep both parts (and all attributes) even when the origin also sets cookies.
+    let auth = Arc::new(auth);
+    let check = respond(
+        Arc::clone(&auth),
+        b"HTTP/1.1 202 Accepted\r\n\
+        Set-Cookie: _oauth2_proxy=fresh; Secure; HttpOnly\r\n\
+        Set-Cookie: _oauth2_proxy_1=tail; Secure; HttpOnly\r\n\
+        Set-Cookie: app=wrong\r\nContent-Length: 0\r\n\r\n",
+    );
     let response = b"HTTP/1.1 200 OK\r\nSet-Cookie: _oauth2_proxy=overwritten\r\nSet-Cookie: app=changed\r\nContent-Length: 4\r\n\r\ndone";
-    let origin = respond(app, response);
+    let origin = respond(Arc::new(app), response);
     let (status, headers, body) = request("app.test", "/private?x=1").await;
     assert_eq!(status, 200);
     assert_eq!(body, "done");
-    assert_eq!(headers.get_all("set-cookie").iter().count(), 1);
-    assert_eq!(headers["set-cookie"], "app=changed");
-    let auth_request = timeout(HANDSHAKE, auth)
+    assert_eq!(
+        headers.get_all("set-cookie").iter().collect::<Vec<_>>(),
+        [
+            "app=changed",
+            "_oauth2_proxy=fresh; Secure; HttpOnly",
+            "_oauth2_proxy_1=tail; Secure; HttpOnly",
+        ]
+    );
+    let auth_request = timeout(HANDSHAKE, check)
         .await
         .expect("expected an OIDC proxy request")
         .unwrap();
@@ -342,8 +357,20 @@ async fn tls_and_oidc_reach_only_the_granted_host() {
         .unwrap();
     assert!(app_request.starts_with("GET /private?x=1 HTTP/1.1"));
     assert!(app_request.contains("app=public"));
-    assert!(!app_request.contains("secret"));
-    assert_eq!(request("app.test", "/").await.0, 502);
+    assert!(!app_request.contains("_oauth2_proxy"));
+    // The single-use origin has stopped. Keep the session even on a 502.
+    let check = respond(
+        auth,
+        b"HTTP/1.1 202 Accepted\r\nSet-Cookie: _oauth2_proxy=renewed\r\nContent-Length: 0\r\n\r\n",
+    );
+    let (status, headers, _) = request("app.test", "/").await;
+    assert_eq!(status, 502);
+    assert_eq!(headers["set-cookie"], "_oauth2_proxy=renewed");
+    timeout(HANDSHAKE, check).await.unwrap().unwrap();
+    // With the proxy itself down, no session can be refreshed.
+    let (status, headers, _) = request("app.test", "/").await;
+    assert_eq!(status, 502);
+    assert!(!headers.contains_key("set-cookie"));
 
     // Relaxing policy must not expose a previous session to the origin.
     let app = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -363,7 +390,7 @@ async fn tls_and_oidc_reach_only_the_granted_host() {
         request("app.test", "/oauth2/callback?code=example").await.0,
         404
     );
-    let origin = respond(app, response);
+    let origin = respond(Arc::new(app), response);
     let (status, headers, _) = request("app.test", "/").await;
     assert_eq!(status, 200);
     assert_eq!(headers.get_all("set-cookie").iter().count(), 1);

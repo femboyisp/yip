@@ -121,10 +121,11 @@ directory. Replace `challenge` with one of the following when needed.
   removes only that value at cleanup. Each invocation has a 90-second
   limit. Keep provider credentials with the hook.
 
-Each name orders and renews independently. The edge checks for renewal
-hourly after two thirds of the certificate lifetime has elapsed. Failed
-orders back off from 30 seconds to an hour. DNS propagation and public
-CA turnaround affect the time until first use.
+Each name orders and renews independently. The edge checks at least
+hourly and schedules renewal when two thirds of the certificate lifetime
+has elapsed. Failed orders back off from 30 seconds to an hour, with
+shorter waits close to expiry. DNS propagation and public CA turnaround
+affect the time until first use.
 
 ### Protect a domain with OIDC
 
@@ -143,11 +144,12 @@ off public interfaces. Add this top-level member to the edge config.
 The proxy handles browser sign-in and verifies the session. The edge
 forwards the start and callback requests to that proxy. It allows the
 application request only when the proxy's `/oauth2/auth` endpoint
-returns HTTP 202. A 401 starts login at the site root. Application
-cookies stay separate from proxy cookies. Keep the proxy mapping in
-place if dropping the sign-in requirement. This keeps existing proxy
-cookies and pending callbacks away from the application. A missing
-or unreachable proxy blocks protected requests.
+returns HTTP 202. The edge forwards refreshed session cookies from
+that response to the browser, including split cookies. A 401 starts login
+at the site root. Application cookies stay separate from proxy cookies.
+Keep the proxy mapping in place if dropping the sign-in requirement.
+This keeps existing proxy cookies and pending callbacks away from the
+application. A missing or unreachable proxy blocks protected requests.
 
 ## Activate from the origin
 

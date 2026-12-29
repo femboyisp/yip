@@ -62,6 +62,21 @@ impl Certificate {
     fn current(&self, now: i64) -> Option<Arc<ServerConfig>> {
         (now < self.expires).then(|| Arc::clone(&self.config))
     }
+
+    // None means start an order now, including at the exact renewal time.
+    fn next_check(&self, now: i64) -> Option<Duration> {
+        (now < self.renew).then(|| Duration::from_secs(self.renew.abs_diff(now).min(3600)))
+    }
+
+    // Leave half the remaining lifetime for another attempt. After expiry
+    // there is no longer a valid certificate to serve, so resume normal backoff.
+    fn retry_after(&self, now: i64, limit: Duration) -> Duration {
+        if now < self.expires {
+            limit.min(Duration::from_secs((self.expires.abs_diff(now) / 2).max(1)))
+        } else {
+            limit
+        }
+    }
 }
 
 async fn refresh(edge: &Edge, site: &Site) -> Result<Duration> {
@@ -82,17 +97,23 @@ async fn refresh(edge: &Edge, site: &Site) -> Result<Duration> {
             *site.certificate.write().await = Some(cert);
         }
     }
-    if site
+    let now = ASN1Time::now().timestamp();
+    if let Some(delay) = site
         .certificate
         .read()
         .await
         .as_ref()
-        .is_none_or(|c| c.renew <= ASN1Time::now().timestamp())
+        .and_then(|c| c.next_check(now))
     {
-        let cert = issuer.issue(edge, site).await?;
-        *site.certificate.write().await = Some(cert);
+        return Ok(delay);
     }
-    Ok(Duration::from_secs(3600))
+    let cert = issuer.issue(edge, site).await?;
+    let now = ASN1Time::now().timestamp();
+    let delay = cert
+        .next_check(now)
+        .unwrap_or_else(|| cert.retry_after(now, Duration::from_secs(3600)));
+    *site.certificate.write().await = Some(cert);
+    Ok(delay)
 }
 
 pub(crate) async fn provision(edge: Arc<Edge>, site: Arc<Site>) {
@@ -105,7 +126,14 @@ pub(crate) async fn provision(edge: Arc<Edge>, site: Arc<Site>) {
             }
             Err(e) => {
                 eprintln!("certificate for {} unavailable: {e}", site.route.domain);
-                let delay = retry;
+                let delay = site
+                    .certificate
+                    .read()
+                    .await
+                    .as_ref()
+                    .map_or(retry, |cert| {
+                        cert.retry_after(ASN1Time::now().timestamp(), retry)
+                    });
                 retry = (retry * 2).min(Duration::from_secs(3600));
                 delay
             }
@@ -202,6 +230,28 @@ mod tests {
         assert!(cert.current(end + 1).is_none());
     }
 
+    #[test]
+    fn short_lived_certificates_bound_polling_and_retry() {
+        let pair = rcgen::generate_simple_self_signed(vec!["app.test".into()]).unwrap();
+        let key = pair.signing_key.serialize_pem();
+        let mut cert =
+            Certificate::parse("app.test", pair.cert.pem().as_bytes(), key.as_bytes()).unwrap();
+        // A 30-minute leaf becomes due after 20 minutes. Model time directly
+        // so the deadline checks are independent of the host's wall clock.
+        cert.renew = 1200;
+        cert.expires = 1800;
+        let secs = Duration::from_secs;
+        assert_eq!(cert.next_check(0), Some(secs(1200)));
+        assert_eq!(cert.next_check(1199), Some(secs(1)));
+        assert_eq!(cert.next_check(1200), None);
+        assert_eq!(cert.next_check(1201), None);
+        assert_eq!(cert.retry_after(1200, secs(3600)), secs(300));
+        assert_eq!(cert.retry_after(1200, secs(30)), secs(30));
+        assert_eq!(cert.retry_after(1601, secs(3600)), secs(99));
+        assert_eq!(cert.retry_after(1799, secs(3600)), secs(1));
+        assert_eq!(cert.retry_after(1800, secs(3600)), secs(3600));
+    }
+
     #[tokio::test]
     async fn a_fresh_cached_certificate_needs_no_new_order() {
         let dir = tempfile::tempdir().unwrap();
@@ -231,7 +281,10 @@ mod tests {
             refresh(&edge, &site).await.unwrap(),
             Duration::from_secs(3600)
         );
-        assert!(site.certificate.read().await.is_some());
+        // Simulate reloading a short-lived leaf that is close to renewal.
+        site.certificate.write().await.as_mut().unwrap().renew = ASN1Time::now().timestamp() + 120;
+        let delay = refresh(&edge, &site).await.unwrap();
+        assert!((1..=120).contains(&delay.as_secs()));
         assert!(edge.account.get().is_none());
     }
 }
