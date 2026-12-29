@@ -136,7 +136,7 @@ impl PeerManager {
             .as_mut()
             .expect("refused above without carriers");
         if t == TransportMode::Tls {
-            carriers.ensure_tls_listener()?;
+            carriers.prepare_tls(&self.peers[idx].pubkey)?;
         }
         let pubkey = self.peers[idx].pubkey;
         let endpoint = self.peers[idx].endpoint;
@@ -183,7 +183,7 @@ impl PeerManager {
             .as_mut()
             .expect("refused above without carriers");
         if t == TransportMode::Tls {
-            carriers.ensure_tls_listener()?;
+            carriers.prepare_tls(&self.peers[idx].pubkey)?;
         }
         let pubkey = self.peers[idx].pubkey;
         let endpoint = self.peers[idx].endpoint;
@@ -338,6 +338,77 @@ impl PeerManager {
         self.ingress_carrier = TransportMode::RawUdp;
     }
 
+    /// A stream shared by several possible TLS peers stays unassigned
+    /// until the ordinary inner protocol proves its sender. Send challenges
+    /// back down the same stream, never to its ephemeral port over UDP.
+    fn deliver_pending_tls(
+        &mut self,
+        now_ms: u64,
+        out: &mut Vec<EgressDatagram>,
+        tun: &mut Vec<Vec<u8>>,
+    ) {
+        let Some(c) = self.carriers.as_mut() else {
+            return;
+        };
+        let frames = c.take_pending_tls();
+        self.ingress_carrier = TransportMode::Tls;
+        for (token, datagrams) in frames {
+            let mut bound = None;
+            for d in datagrams {
+                let src = bound.unwrap_or(d.src);
+                let start = out.len();
+                let before = tun.len();
+                collect_out(self.on_udp(src, &d.bytes, now_ms), tun, out);
+                if bound.is_some() {
+                    continue;
+                }
+                let sender = self.take_proven_sender();
+                let c = self
+                    .carriers
+                    .as_mut()
+                    .expect("delivering from a TLS carrier");
+                let Some(pubkey) = sender else {
+                    // on_udp may also release scheduled traffic for other peers.
+                    for dg in out.extract_if(start.., |d| d.dst == src) {
+                        c.reply_pending_tls(token, &dg.bytes);
+                    }
+                    tun.truncate(before);
+                    continue;
+                };
+                let Some(endpoint) = c.attach_tls(token, &pubkey, Instant::now()) else {
+                    out.truncate(start);
+                    tun.truncate(before);
+                    break;
+                };
+                self.bind_peer_endpoint(&pubkey, endpoint);
+                for dg in &mut out[start..] {
+                    if dg.dst == src {
+                        dg.dst = endpoint;
+                    }
+                }
+                bound = Some(endpoint);
+            }
+        }
+    }
+
+    /// On a new dialed stream speak first, even when the only queued
+    /// application packet is at the server. The server may have no way
+    /// to select our slot until it receives this Init or keepalive.
+    fn tls_stream_up(&mut self, pubkey: &[u8; 32], now_ms: u64, out: &mut Vec<EgressDatagram>) {
+        let Some(idx) = self.index_of_pubkey(pubkey) else {
+            return;
+        };
+        if matches!(self.peers[idx].state, PeerSessionState::Idle) {
+            if let Some(ep) = self.peers[idx].endpoint {
+                if let Some(init) = self.begin_handshake(idx, ep, false, now_ms) {
+                    out.extend(init);
+                }
+            }
+        } else {
+            self.stream_up(pubkey);
+        }
+    }
+
     /// Move the yip egress in `out[start..]` for costume peers onto their
     /// carriers. `out[start..]` must hold no carrier output.
     pub(super) fn carrier_egress(
@@ -362,8 +433,12 @@ impl PeerManager {
         let mut wire = std::mem::take(&mut self.carrier_wire);
         if let Some(c) = self.carriers.as_mut() {
             c.poll(now, &mut wire);
+            for peer in c.take_tls_connected() {
+                self.tls_stream_up(&peer, now_ms, out);
+            }
         }
         let mut tun = std::mem::take(&mut self.carrier_tun);
+        self.deliver_pending_tls(now_ms, out, &mut tun);
         self.deliver_carrier_inbound(now_ms, out, &mut tun, &mut wire);
         self.carrier_tun = tun;
         self.carrier_egress(now, out, start);

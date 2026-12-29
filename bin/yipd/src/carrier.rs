@@ -19,9 +19,10 @@
 //!   when it is a QUIC v1 Initial and some peer uses QUIC
 //!   ([`Carriers::ingest_udp`]). Anything else is a raw yip datagram. TLS
 //!   connections are accepted while the listener runs and matched to a TLS
-//!   peer by IP.
+//!   server slot by IP. Shared-IP peers must prove the inner sender before
+//!   claiming a stream, including on reconnect.
 //! - **Probing.** quinn accepts connections only while some peer uses QUIC,
-//!   and the TCP listener is bound only when a peer first uses TLS, so a node
+//!   and the TCP listener is bound only while a TLS server slot exists. A node
 //!   whose peers are all on UDP answers neither.
 //! - **Roles.** As in the whole-daemon loops, the smaller static key dials and
 //!   the larger accepts, so both ends of a pair must use the same transport.
@@ -52,7 +53,7 @@ const TOKEN_LISTENER: u64 = 1;
 /// First nested-epoll token of a TLS stream; each slot gets its own, never
 /// reused, so a stale readiness can't reach a new slot.
 const TOKEN_SLOT_BASE: u64 = 100;
-/// TLS connections accepted but not through their TLS handshake, at most.
+/// TLS connections awaiting their handshake or peer identity, at most.
 /// Past it a new connection is closed at once; peers' streams are untouched.
 pub(crate) const TLS_HALF_OPEN_MAX: usize = 16;
 /// Of those, from one source IP.
@@ -103,18 +104,15 @@ struct TlsSlot {
 
 impl TlsSlot {
     fn accepts(&self, ip: IpAddr) -> bool {
-        self.role == Role::Server && self.addr.ip() == ip
+        self.role == Role::Server && self.addr.ip().to_canonical() == ip.to_canonical()
     }
 }
 
-/// An accepted TLS connection still in its TLS handshake. It holds no peer
-/// slot: only a finished handshake replaces a peer's stream, so connecting
-/// and saying nothing (or little) costs the node one bounded entry for
-/// [`tls::HANDSHAKE_TIMEOUT`] and never touches a live stream.
+/// A bounded incoming connection. Finishing the outer TLS handshake
+/// alone does not identify which of several same-IP peers dialed us.
 struct HalfOpen {
-    stream: boring::ssl::SslStream<std::net::TcpStream>,
+    conn: PeerConn,
     from: SocketAddr,
-    start: Instant,
 }
 
 /// A yip datagram a carrier received, for `PeerManager::on_udp`.
@@ -142,6 +140,12 @@ pub(crate) struct Carriers {
     acceptor: Option<SslAcceptor>,
     slots: HashMap<u64, TlsSlot>,
     half_open: HashMap<u64, HalfOpen>,
+    /// Hold the listener across a batch of route removals and additions.
+    defer_tls_cleanup: bool,
+    /// First frames waiting for inner protocol authentication, by stream.
+    pending_tls: Vec<(u64, Vec<Inbound>)>,
+    /// Dialers that can now send an Init or a keepalive on a fresh stream.
+    tls_connected: Vec<[u8; 32]>,
     /// Streams whose read budget ran out with data left (in the socket or
     /// inside the TLS layer, which epoll can't see): read on the next poll.
     reread: Vec<u64>,
@@ -174,6 +178,9 @@ impl Carriers {
             acceptor: None,
             slots: HashMap::new(),
             half_open: HashMap::new(),
+            defer_tls_cleanup: false,
+            pending_tls: Vec::new(),
+            tls_connected: Vec::new(),
             reread: Vec::new(),
             next_token: TOKEN_SLOT_BASE,
             inbound: Vec::new(),
@@ -233,6 +240,45 @@ impl Carriers {
         self.listener = Some(listener);
         self.acceptor = Some(acceptor);
         Ok(())
+    }
+
+    /// Only the larger key accepts TLS connections.
+    pub(crate) fn prepare_tls(&mut self, peer: &[u8; 32]) -> Result<(), String> {
+        if tls::connection_role(&self.local_pub, peer).map_err(|e| e.to_string())? == Role::Server {
+            self.ensure_tls_listener()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn defer_tls_cleanup(&mut self, defer: bool) {
+        self.defer_tls_cleanup = defer;
+        if !defer {
+            self.release_unused_tls();
+        }
+    }
+
+    /// Reconcile the listener and pending connections with the current
+    /// server slots. A reload can temporarily remove every slot in a swap.
+    fn release_unused_tls(&mut self) {
+        if self.defer_tls_cleanup || self.listener.is_none() {
+            return;
+        }
+        self.half_open.retain(|_, h| {
+            if self.slots.values().any(|s| s.accepts(h.from.ip())) {
+                return true;
+            }
+            if let Some(fd) = h.conn.raw_fd() {
+                let _ = self.poller.remove(fd);
+            }
+            false
+        });
+        if !self.slots.values().any(|s| s.role == Role::Server) {
+            if let Some(listener) = self.listener.take() {
+                let _ = self.poller.remove(listener.as_raw_fd());
+            }
+            self.acceptor = None;
+            self.pending_tls.clear();
+        }
     }
 
     /// Release the address and its connection before reassigning routes.
@@ -299,6 +345,7 @@ impl Carriers {
                 TransportMode::RawUdp => {}
             }
         }
+        self.release_unused_tls();
         // Admission counts configured peers, including distinct endpoints
         // behind the same NAT. Refresh on removals and endpoint moves too.
         self.quic.set_peer_ips(
@@ -632,14 +679,13 @@ impl Carriers {
         let expired: Vec<u64> = self
             .half_open
             .iter()
-            .filter(|(_, h)| now.saturating_duration_since(h.start) >= tls::HANDSHAKE_TIMEOUT)
+            .filter(|(_, h)| {
+                h.conn.is_handshake_timeout(now) || h.conn.is_inner_handshake_timeout(now)
+            })
             .map(|(&t, _)| t)
             .collect();
         for token in expired {
-            if let Some(h) = self.half_open.remove(&token) {
-                eprintln!("carrier: TLS handshake from {} timed out", h.from);
-                let _ = self.poller.remove(h.stream.get_ref().as_raw_fd());
-            }
+            self.close_half_open(token);
         }
         // Handshakes in flight, and their deadline.
         let pending: Vec<u64> = self
@@ -655,10 +701,7 @@ impl Carriers {
                 self.teardown(token, now);
                 continue;
             }
-            if let Err(e) = slot.conn.drive_handshake(now, false) {
-                eprintln!("carrier: TLS handshake with {} failed: {e}", slot.addr);
-                self.teardown(token, now);
-            }
+            self.drive_dial(token, now);
         }
         self.flush_tls(now);
     }
@@ -679,10 +722,23 @@ impl Carriers {
             return;
         }
         slot.conn = PeerConn::Connecting { stream, start: now };
-        if let Err(e) = slot.conn.drive_handshake(now, false) {
-            eprintln!("carrier: TLS handshake with {} failed: {e}", slot.addr);
-            self.teardown(token, now);
+        self.drive_dial(token, now);
+    }
+
+    fn drive_dial(&mut self, token: u64, now: Instant) {
+        let slot = self.slots.get_mut(&token).expect("dialing a listed peer");
+        match slot.conn.drive_handshake(now, false) {
+            Ok(true) => self.tls_connected.push(slot.pubkey),
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("carrier: TLS handshake with {} failed: {e}", slot.addr);
+                self.teardown(token, now);
+            }
         }
+    }
+
+    pub(crate) fn take_tls_connected(&mut self) -> Vec<[u8; 32]> {
+        std::mem::take(&mut self.tls_connected)
     }
 
     /// Take every pending connection. One from an address that is no TLS
@@ -709,7 +765,7 @@ impl Carriers {
             let from_ip = self
                 .half_open
                 .values()
-                .filter(|h| h.from.ip() == from.ip())
+                .filter(|h| h.from.ip().to_canonical() == from.ip().to_canonical())
                 .count();
             if self.half_open.len() >= TLS_HALF_OPEN_MAX || from_ip >= TLS_HALF_OPEN_PER_IP {
                 eprintln!("carrier: too many TLS handshakes pending; closed the one from {from}");
@@ -739,107 +795,149 @@ impl Carriers {
             self.half_open.insert(
                 token,
                 HalfOpen {
-                    stream,
+                    conn: PeerConn::Connecting { stream, start: now },
                     from,
-                    start: now,
                 },
             );
             self.drive_half_open(token, now);
         }
     }
 
-    /// Advance a half-open connection's TLS handshake. Once it is through,
-    /// it becomes the stream of the TLS peer at its IP (one whose stream is
-    /// down first), replacing that peer's old stream: a peer that dials
-    /// again has lost its old one.
+    fn close_half_open(&mut self, token: u64) {
+        if let Some(h) = self.half_open.remove(&token) {
+            if let Some(fd) = h.conn.raw_fd() {
+                let _ = self.poller.remove(fd);
+            }
+            self.pending_tls.retain(|(t, _)| *t != token);
+        }
+    }
+
+    /// A single, unused slot is unambiguous. With multiple candidates,
+    /// including already connected peers that may be reconnecting, keep
+    /// the stream provisional until the inner protocol identifies it.
     fn drive_half_open(&mut self, token: u64, now: Instant) {
         let Some(h) = self.half_open.get_mut(&token) else {
             return;
         };
-        match h.stream.do_handshake() {
-            Ok(()) => {}
-            Err(e) => {
-                if matches!(e.code(), ErrorCode::WANT_READ | ErrorCode::WANT_WRITE) {
-                    return;
+        match h.conn.drive_handshake(now, false) {
+            Ok(true) => {
+                let mut candidates = self.slots.values().filter(|s| s.accepts(h.from.ip()));
+                if let Some(slot) = candidates.next() {
+                    if candidates.next().is_none() && !slot.conn.is_connected() {
+                        let pk = slot.pubkey;
+                        self.attach_tls(token, &pk, now);
+                        return;
+                    }
                 }
-                eprintln!("carrier: TLS handshake from {} failed: {e}", h.from);
-                let h = self.half_open.remove(&token).expect("present");
-                let _ = self.poller.remove(h.stream.get_ref().as_raw_fd());
+            }
+            Ok(false) => {}
+            Err(_) => {
+                self.close_half_open(token);
                 return;
             }
         }
-        let h = self.half_open.remove(&token).expect("present");
-        // Peers behind one NAT can share an address. Prefer a free
-        // server slot over replacing an already connected stream.
-        let Some(slot_token) = self
-            .slots
-            .iter()
-            .filter(|(_, s)| s.accepts(h.from.ip()))
-            .min_by_key(|(_, s)| s.conn.is_connected())
-            .map(|(&token, _)| token)
-        else {
-            // Its peer left TLS meanwhile.
-            let _ = self.poller.remove(h.stream.get_ref().as_raw_fd());
+        let mut frames = Vec::new();
+        match read_conn(&mut h.conn, &mut self.read_buf, h.from, &mut frames) {
+            Ok(true) => self.reread.push(token),
+            Ok(false) => {}
+            Err(_) => {
+                self.close_half_open(token);
+                return;
+            }
+        }
+        if !frames.is_empty() {
+            self.pending_tls.push((token, frames));
+        }
+    }
+
+    pub(crate) fn take_pending_tls(&mut self) -> Vec<(u64, Vec<Inbound>)> {
+        std::mem::take(&mut self.pending_tls)
+    }
+
+    /// A cookie challenge can precede peer identification. Reply on
+    /// this stream only. A short write cannot leave a partial frame.
+    pub(crate) fn reply_pending_tls(&mut self, token: u64, dg: &[u8]) {
+        let Some(h) = self.half_open.get_mut(&token) else {
             return;
         };
-        // Re-register the fd under the slot's own token.
-        let fd = h.stream.get_ref().as_raw_fd();
+        let mut buf = Vec::new();
+        if tls::frame_datagram(dg, &mut buf).is_err()
+            || !matches!(h.conn.stream_mut().map(|s| s.ssl_write(&buf)), Some(Ok(n)) if n == buf.len())
+        {
+            self.close_half_open(token);
+        }
+    }
+
+    pub(crate) fn attach_tls(
+        &mut self,
+        token: u64,
+        pubkey: &[u8; 32],
+        now: Instant,
+    ) -> Option<SocketAddr> {
+        let h = self.half_open.remove(&token)?;
+        let fd = h.conn.raw_fd()?;
         let _ = self.poller.remove(fd);
-        self.teardown(slot_token, now);
+        let slot_token = self.slot_token(pubkey)?;
+        if !self.slots[&slot_token].accepts(h.from.ip()) {
+            return None;
+        }
         if let Err(e) = self.poller.add(fd, slot_token) {
             eprintln!("carrier: cannot watch the TLS stream from {}: {e}", h.from);
-            return;
+            return None;
         }
+        self.teardown(slot_token, now);
         let slot = self.slots.get_mut(&slot_token).expect("token listed");
-        slot.conn = PeerConn::Connected {
-            stream: h.stream,
-            reader: FrameReader::default(),
-            start: now,
-            inner_confirmed: false,
-            was_established: false,
-        };
-        // Data may already be waiting behind the handshake.
+        slot.conn = h.conn;
+        // The TLS reader may already have buffered more data.
         self.reread.push(slot_token);
+        Some(slot.addr)
     }
 
     fn read_tls(&mut self, token: u64, now: Instant) {
+        if self
+            .slots
+            .get(&token)
+            .is_some_and(|s| s.conn.is_connecting())
+        {
+            self.drive_dial(token, now);
+        }
         let Some(slot) = self.slots.get_mut(&token) else {
             return;
         };
-        if slot.conn.is_connecting() {
-            if let Err(e) = slot.conn.drive_handshake(now, false) {
-                eprintln!("carrier: TLS handshake with {} failed: {e}", slot.addr);
-                self.teardown(token, now);
-                return;
-            }
-        }
-        let addr = slot.addr;
-        let PeerConn::Connected { stream, reader, .. } = &mut slot.conn else {
-            return;
-        };
-        let result =
-            read_frames(
-                reader,
-                &mut self.read_buf,
-                addr,
-                &mut self.inbound,
-                |buf| match stream.ssl_read(buf) {
-                    Ok(n) => Ok(n),
-                    Err(e) => match e.code() {
-                        ErrorCode::WANT_READ | ErrorCode::WANT_WRITE => Ok(0),
-                        _ => Err(io::Error::other(e.to_string())),
-                    },
-                },
-            );
-        match result {
+        match read_conn(
+            &mut slot.conn,
+            &mut self.read_buf,
+            slot.addr,
+            &mut self.inbound,
+        ) {
             Ok(true) => self.reread.push(token),
             Ok(false) => {}
             Err(e) => {
-                eprintln!("carrier: TLS stream with {addr} closed: {e}");
+                eprintln!("carrier: TLS stream with {} closed: {e}", slot.addr);
                 self.teardown(token, now);
             }
         }
     }
+}
+
+fn read_conn(
+    conn: &mut PeerConn,
+    scratch: &mut [u8],
+    addr: SocketAddr,
+    inbound: &mut Vec<Inbound>,
+) -> io::Result<bool> {
+    let PeerConn::Connected { stream, reader, .. } = conn else {
+        return Ok(false);
+    };
+    read_frames(reader, scratch, addr, inbound, |buf| {
+        match stream.ssl_read(buf) {
+            Ok(n) => Ok(n),
+            Err(e) => match e.code() {
+                ErrorCode::WANT_READ | ErrorCode::WANT_WRITE => Ok(0),
+                _ => Err(io::Error::other(e.to_string())),
+            },
+        }
+    })
 }
 
 /// Retry an interrupted accept. Only WouldBlock means the nonblocking
@@ -1262,6 +1360,52 @@ mod tests {
             c.poll(now, &mut out);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn removing_last_tls_server_releases_pending_streams_and_listener() {
+        let (mut c, listen) = tls_server(2);
+        let now = Instant::now();
+        let a = silent_client("127.0.0.11", listen);
+        let b = silent_client("127.0.0.12", listen);
+        poll_n(&mut c, now, 3);
+        assert_eq!(c.half_open.len(), 2);
+        let client_ep = "127.0.0.13:9".parse().unwrap();
+        c.set_route(pk(201), Some(client_ep), TransportMode::Tls, now);
+        c.set_route(pk(1), None, TransportMode::RawUdp, now);
+        assert!(c.tls_listening());
+        assert!(closed_by_server(&a));
+        assert_eq!(c.half_open.len(), 1);
+        let server_ep = "127.0.0.12:9".parse().unwrap();
+        c.set_route(pk(2), Some(server_ep), TransportMode::RawUdp, now);
+        assert!(!c.tls_listening());
+        assert!(c.acceptor.is_none() && c.half_open.is_empty());
+        assert!(closed_by_server(&b));
+        assert_eq!(c.kind_to(client_ep), Some(TransportMode::Tls));
+        drop(TcpListener::bind(listen).expect("the old listener still holds the port"));
+        c.ensure_tls_listener().unwrap();
+        c.set_route(pk(2), Some(server_ep), TransportMode::Tls, now);
+        let _again = silent_client("127.0.0.12", listen);
+        poll_n(&mut c, now, 3);
+        assert_eq!(c.half_open.len(), 1);
+    }
+
+    #[test]
+    fn tls_listener_lives_through_reload_but_closes_after_the_last_removal() {
+        let (mut c, addr) = tls_server(1);
+        let now = Instant::now();
+        let peer = "127.0.0.11:42".parse().unwrap();
+        c.defer_tls_cleanup(true);
+        c.set_route(pk(1), None, TransportMode::RawUdp, now);
+        assert!(c.tls_listening());
+        c.set_route(pk(1), Some(peer), TransportMode::Tls, now);
+        c.defer_tls_cleanup(false);
+        assert!(c.tls_listening());
+        c.defer_tls_cleanup(true);
+        c.set_route(pk(1), None, TransportMode::RawUdp, now);
+        c.defer_tls_cleanup(false);
+        assert!(!c.tls_listening());
+        drop(TcpListener::bind(addr).unwrap());
     }
 
     /// A client that connects and says nothing must not stall the loop (the

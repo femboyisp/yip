@@ -6387,6 +6387,11 @@ impl PeerManager {
         let mut disowned = false;
         let mut taken_from_ctrl = Vec::new();
 
+        // Route swaps may temporarily remove the last accepting TLS peer.
+        if let Some(c) = self.carriers.as_mut() {
+            c.defer_tls_cleanup(true);
+        }
+
         // 1. Remove static peers that are in self.peers but missing from new_config.peers.
         // Dynamic mesh peers (admitted via membership gossip or CA roots with is_static: false) are preserved.
         let to_remove: Vec<[u8; 32]> = self
@@ -6565,6 +6570,9 @@ impl PeerManager {
                     self.peers[idx].alias = Some(old);
                 }
             }
+        }
+        if let Some(c) = self.carriers.as_mut() {
+            c.defer_tls_cleanup(false);
         }
         if disowned {
             self.refresh_allowed_ips();

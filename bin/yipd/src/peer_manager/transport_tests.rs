@@ -217,6 +217,60 @@ fn only_authenticated_inner_traffic_proves_an_accepted_quic_connection() {
     assert!(nodes[1].pm.carriers.as_ref().unwrap().quic_proven(client));
 }
 
+/// Two dialers behind the same NAT. Configure both routes before the
+/// first dial so assigning the first socket by IP alone is ambiguous.
+#[test]
+fn tls_dialers_at_one_ip_keep_their_own_streams_in_both_orders() {
+    for (first, second) in [(0, 1), (1, 0)] {
+        let mut nodes = mesh(3);
+        nodes.sort_by_key(|n| n.public);
+        let mut now_ms = 0;
+        let server = 2;
+        if first == 1 {
+            // Force a challenge before the inner sender is known.
+            nodes[server].pm.set_handshake_cookie_threshold(0);
+        }
+        for client in [first, second] {
+            let idx = idx_of(&nodes[server], &nodes[client]);
+            nodes[server]
+                .pm
+                .init_peer_transport(idx, TransportMode::Tls)
+                .unwrap();
+        }
+        for client in [first, second] {
+            let idx = idx_of(&nodes[client], &nodes[server]);
+            nodes[client]
+                .pm
+                .init_peer_transport(idx, TransportMode::Tls)
+                .unwrap();
+            // The server has the first application packet.
+            assert!(ping(&mut nodes, server, client, &mut now_ms));
+            assert!(ping(&mut nodes, client, server, &mut now_ms));
+            if client == first {
+                let c = nodes[server].pm.carriers.as_ref().unwrap();
+                assert!(c.is_up(&nodes[first].public));
+                assert!(!c.is_up(&nodes[second].public));
+            }
+        }
+        let other = idx_of(&nodes[server], &nodes[second]);
+        let tag = established_tag(&nodes[server].pm, other).unwrap();
+        let key = nodes[server].public;
+        let ep = nodes[server].ep;
+        // Reconnect one client, leaving the server's routes untouched.
+        let c = nodes[first].pm.carriers.as_mut().unwrap();
+        let now = std::time::Instant::now();
+        c.set_route(key, None, TransportMode::RawUdp, now);
+        c.set_route(key, Some(ep), TransportMode::Tls, now);
+        pump(&mut nodes, &mut now_ms, 120);
+        for client in [second, first] {
+            assert!(ping(&mut nodes, server, client, &mut now_ms));
+            assert!(ping(&mut nodes, client, server, &mut now_ms));
+        }
+        assert_eq!(established_tag(&nodes[server].pm, other), Some(tag));
+        assert_eq!(take_raw_from_costume(&mut nodes), 0);
+    }
+}
+
 #[test]
 fn a_pair_moves_udp_to_quic_to_tls_and_traffic_flows() {
     let mut nodes = mesh(2);
@@ -334,14 +388,22 @@ fn adding_a_peer_installs_only_its_carrier_before_the_first_handshake() {
         assert!(pm.carriers_engaged());
         let c = pm.carriers.as_ref().unwrap();
         assert_eq!(c.kind_to(ep), Some(mode));
-        assert_eq!(c.tls_listening(), mode == TransportMode::Tls);
+        assert_eq!(
+            c.tls_listening(),
+            mode == TransportMode::Tls && pm.local_pub > pk
+        );
         assert_eq!(pm.peer_transport_at(0), TransportMode::RawUdp);
     }
 }
 
 #[test]
 fn a_busy_tls_port_preserves_the_session_and_rolls_back_a_peer_add() {
-    let (mut pm, _b, _ep_a, _ep_b, _kp_a, _kp_b) = established_pm_pair(u64::MAX);
+    let (a, b, ..) = established_pm_pair(u64::MAX);
+    let (mut pm, mut dialer) = if a.local_pub > b.local_pub {
+        (a, b)
+    } else {
+        (b, a)
+    };
     let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let listen = busy.local_addr().unwrap();
     pm.enable_carriers(
@@ -355,7 +417,7 @@ fn a_busy_tls_port_preserves_the_session_and_rolls_back_a_peer_add() {
     assert_eq!(established_tag(&pm, 0), Some(tag));
     assert_eq!(pm.peer_transport_at(0), TransportMode::RawUdp);
 
-    let cfg = peer_cfg(2, "127.0.0.1:41002");
+    let cfg = peer_cfg(0, "127.0.0.1:41002");
     let pk = cfg.public_key;
     let err = pm
         .add_peer_with_transport(cfg, Some(TransportMode::Tls))
@@ -364,6 +426,16 @@ fn a_busy_tls_port_preserves_the_session_and_rolls_back_a_peer_add() {
     assert!(pm.index_of_pubkey(&pk).is_none());
     assert_eq!(pm.peer_count(), 1);
     assert!(!pm.carriers_engaged());
+
+    // The client needs no local listener and can switch with its TCP port busy.
+    dialer.enable_carriers(
+        crate::carrier::Carriers::new(dialer.local_pub, listen, crate::config::DEFAULT_TLS_SNI)
+            .unwrap(),
+    );
+    dialer
+        .set_peer_transport(&pm.local_pub, TransportMode::Tls)
+        .unwrap();
+    assert!(!dialer.carriers.as_ref().unwrap().tls_listening());
 }
 
 #[test]

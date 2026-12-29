@@ -343,6 +343,11 @@ impl PeerManager {
     }
 
     fn challenge(&mut self, idx: usize, addr: SocketAddr, now_ms: u64) {
+        // A carrier's observed source port may be ephemeral. It is never
+        // a candidate destination for a raw UDP path challenge.
+        if self.carriers.is_some() && self.peer_transport_at(idx).is_costume() {
+            return;
+        }
         let id = self.peers[idx].roam.fresh_id(challenge_id);
         if self.peers[idx].roam.start(addr, id, now_ms) {
             self.wake_peer(idx);
