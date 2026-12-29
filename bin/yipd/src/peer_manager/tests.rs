@@ -4309,6 +4309,9 @@ impl ShardedPair {
                             ShardMsg::SharedControl(c) => {
                                 let _ = pm.on_shared_control(c, now_ms);
                             }
+                            ShardMsg::PathHint(h) => {
+                                pm.on_shared_path_hint(h, now_ms);
+                            }
                             ShardMsg::PeerRoamed { peer_pk, addr } => {
                                 pm.follow_roam(peer_pk, *addr)
                             }
@@ -5067,6 +5070,8 @@ fn a_control_packet_is_shared_once_and_replays_reach_no_shard() {
     // The shard that sent the missing packet answers the report.
     let out = pair.a[1].on_shared_control(msg, 102);
     assert!(matches!(out, DispatchOut::Udp(_)), "no retransmission");
+    // Drain any PathHint emitted by shard 1 before checking replay silence.
+    let _ = pair.a[1].drain_shard_msgs().count();
 
     for shard in 0..4 {
         let _ = pair.a[shard].on_udp(pair.ep_b, &control, 103);
