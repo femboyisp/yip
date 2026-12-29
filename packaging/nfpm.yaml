@@ -35,6 +35,10 @@ contents:
   - src: ./yip-ctrl
     dst: /usr/bin/yip-ctrl
     file_info: { mode: 0755 }
+  # yipd runs as the control client when called as yipctl.
+  - src: yipd
+    dst: /usr/bin/yipctl
+    type: symlink
 
   - dst: /etc/yip
     type: dir
@@ -133,16 +137,25 @@ contents:
     packager: apk
     file_info: { mode: 0755 }
 
+# postinstall.sh never starts or restarts a service; preremove.sh stops them
+# on removal only, not on upgrade.
+# yipd runs `ip` for its routes, and `nft` for an exit route on a host with
+# strict reverse-path filtering.
 overrides:
   deb:
+    recommends: [iproute2, nftables]
     scripts:
       postinstall: ./postinstall.sh
+      preremove: ./preremove.sh
   rpm:
+    recommends: [iproute, nftables]
     scripts:
       postinstall: ./postinstall.sh
+      preremove: ./preremove.sh
   apk:
     scripts:
       postinstall: ./postinstall.sh
+      preremove: ./preremove.sh
 
 # apk runs post-install on a fresh install only; an upgrade from a release
 # without the control groups needs them too. (nFPM takes upgrade scripts

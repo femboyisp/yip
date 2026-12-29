@@ -34,8 +34,11 @@ WORKSPACE_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 BENCH_DIR="$WORKSPACE_ROOT/crates/yip-bench"
 
 # ── tmpdir ────────────────────────────────────────────────────────────────────
-TMPDIR_TEST="$(mktemp -d /dev/shm/yip-compare.XXXXXX 2>/dev/null || mktemp -d /tmp/yip-compare.XXXXXX)"
-chmod 777 "$TMPDIR_TEST"
+# Keys, configs and logs of a script that runs as root: a 0700 folder, never a
+# world-writable one (see private_dir in netem-lib.sh).
+# shellcheck source=./netem-lib.sh
+source "$SCRIPT_DIR/netem-lib.sh"
+TMPDIR_TEST="$(private_dir /dev/shm 2>/dev/null || private_dir /tmp)"
 
 # ── yip netns/veth ───────────────────────────────────────────────────────────
 NS_A="yipA"
@@ -100,9 +103,11 @@ GENKEY_B="$("$YIPD" --genkey)"
 
 PRIV_A="$(echo "$GENKEY_A" | grep '^private=' | cut -d= -f2)"
 PUB_A="$(echo "$GENKEY_A" | grep '^public=' | cut -d= -f2)"
+PQ_SEED_A="$(echo "$GENKEY_A" | grep '^local_pq_seed=' | cut -d= -f2)"
 PQ_PUB_A="$(echo "$GENKEY_A" | grep '^pq_public=' | cut -d= -f2)"
 PRIV_B="$(echo "$GENKEY_B" | grep '^private=' | cut -d= -f2)"
 PUB_B="$(echo "$GENKEY_B" | grep '^public=' | cut -d= -f2)"
+PQ_SEED_B="$(echo "$GENKEY_B" | grep '^local_pq_seed=' | cut -d= -f2)"
 PQ_PUB_B="$(echo "$GENKEY_B" | grep '^pq_public=' | cut -d= -f2)"
 
 CFG_A="$TMPDIR_TEST/yipA.conf"
@@ -112,24 +117,24 @@ cat > "$CFG_A" <<EOF
 # yipA — responder
 local_private=${PRIV_A}
 local_public=${PUB_A}
+local_pq_seed=${PQ_SEED_A}
 peer_public=${PUB_B}
 pq_public_key=${PQ_PUB_B}
 listen=${VETH_A_IP}:${PORT_A}
 peer_endpoint=${VETH_B_IP}:${PORT_B}
 device=${TUN_DEV}
-initiate=false
 EOF
 
 cat > "$CFG_B" <<EOF
 # yipB — initiator
 local_private=${PRIV_B}
 local_public=${PUB_B}
+local_pq_seed=${PQ_SEED_B}
 peer_public=${PUB_A}
 pq_public_key=${PQ_PUB_A}
 listen=${VETH_B_IP}:${PORT_B}
 peer_endpoint=${VETH_A_IP}:${PORT_A}
 device=${TUN_DEV}
-initiate=true
 EOF
 
 echo "[yip] creating namespaces and veth pair"
@@ -258,7 +263,7 @@ setup_wg() {
     WG_PRIV_B_FILE="$TMPDIR_TEST/wg_priv_b"
     printf '%s' "$WG_PRIV_A" > "$WG_PRIV_A_FILE"
     printf '%s' "$WG_PRIV_B" > "$WG_PRIV_B_FILE"
-    chmod 644 "$WG_PRIV_A_FILE" "$WG_PRIV_B_FILE"
+    chmod 600 "$WG_PRIV_A_FILE" "$WG_PRIV_B_FILE"
 
     echo "[wg] configuring wgA (listen-port ${WG_PORT_A}, peer = wgB)"
     ip netns exec "$NS_WGA" wg set wg0 \

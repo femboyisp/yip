@@ -124,6 +124,26 @@ pub struct CtrlHeartbeat {
     pub listen_port: Option<u16>,
 }
 
+/// One controller-distributed split-DNS forwarding rule (#375).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CtrlSplitDnsRule {
+    /// Multi-label DNS domain suffix (e.g. `corp.example`).
+    pub domain: String,
+    /// Upstream resolver addresses (`ip` or `ip:port` / `[ipv6]:port`).
+    pub upstreams: Vec<String>,
+}
+
+/// Optional DNS configuration distributed to a mesh inside [`NetmapDelta`] (#375).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CtrlDnsConfig {
+    /// Optional mesh network name (used when the node does not override `network_name` locally).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_name: Option<String>,
+    /// Per-domain split-DNS forwarding rules for this mesh.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub split_dns: Vec<CtrlSplitDnsRule>,
+}
+
 /// One NDJSON frame emitted on `GET /v1/meshes/{mesh_id}/sync?since=<rev>`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetmapDelta {
@@ -152,6 +172,10 @@ pub struct NetmapDelta {
     /// means "unchanged / not controller-managed".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relays: Option<Vec<RelayEndpoint>>,
+    /// Controller-managed DNS and split-DNS configuration for this mesh (#375).
+    /// `None` means "unchanged / not controller-managed".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<CtrlDnsConfig>,
 }
 
 /// One NDJSON line of a node's sync stream (#464): a [`NetmapDelta`] (its
@@ -258,6 +282,7 @@ pub fn netmap_signing_bytes(
         remove_peers,
         keepalive,
         relays,
+        dns,
     } = delta;
     let mut out = Vec::new();
     out.extend_from_slice(NETMAP_FRAME_CONTEXT);
@@ -310,6 +335,22 @@ pub fn netmap_signing_bytes(
                 put_str(&mut out, id);
                 put_str(&mut out, uri);
             }
+        }
+    }
+    // Rolling-upgrade wire compatibility (#375): append the canonical `dns`
+    // section ONLY when `dns` is `Some`, so frames with `dns: None` produce
+    // 100% byte-identical signing bytes to prior versions.
+    if let Some(CtrlDnsConfig {
+        mesh_name,
+        split_dns,
+    }) = dns
+    {
+        out.push(1);
+        put_opt(&mut out, mesh_name);
+        out.extend_from_slice(&len32(split_dns.len()));
+        for CtrlSplitDnsRule { domain, upstreams } in split_dns {
+            put_str(&mut out, domain);
+            put_list(&mut out, upstreams);
         }
     }
     out
@@ -883,6 +924,7 @@ mod tests {
             remove_peers: vec!["33".repeat(32)],
             keepalive: false,
             relays: None,
+            dns: None,
         };
         let json = serde_json::to_string(&delta).unwrap();
         let back: NetmapDelta = serde_json::from_str(&json).unwrap();
@@ -900,6 +942,7 @@ mod tests {
             remove_peers: vec![],
             keepalive: false,
             relays: None,
+            dns: None,
         };
         let json = serde_json::to_string(&d).unwrap();
         assert!(!json.contains("\"relays\""), "{json}");
@@ -948,6 +991,7 @@ mod tests {
                     id: "r".into(),
                     uri: "u".into(),
                 }]),
+                dns: None,
             },
             seq: 3,
             base_rev: 6,
@@ -1001,6 +1045,28 @@ mod tests {
         }
         assert_eq!(netmap_signing_bytes("m1", "n1", "abc", &f), want);
 
+        // With `dns: Some(...)`, canonical DNS bytes are appended deterministically
+        // without changing the `dns: None` prefix.
+        let mut with_dns = f.clone();
+        with_dns.delta.dns = Some(CtrlDnsConfig {
+            mesh_name: Some("corp".into()),
+            split_dns: vec![CtrlSplitDnsRule {
+                domain: "corp.example".into(),
+                upstreams: vec!["10.0.0.53:53".into()],
+            }],
+        });
+        let mut want_dns = want.clone();
+        for part in [
+            &b"\x01"[..],                                         // dns: Some
+            &b"\x01\x00\x00\x00\x04corp"[..],                     // mesh_name: Some("corp")
+            &b"\x00\x00\x00\x01"[..],                             // 1 split rule
+            &b"\x00\x00\x00\x0ccorp.example"[..],                 // domain
+            &b"\x00\x00\x00\x01\x00\x00\x00\x0c10.0.0.53:53"[..], // 1 upstream
+        ] {
+            want_dns.extend_from_slice(part);
+        }
+        assert_eq!(netmap_signing_bytes("m1", "n1", "abc", &with_dns), want_dns);
+
         let empty = NetmapFrame {
             delta: NetmapDelta {
                 rev: 0,
@@ -1011,6 +1077,7 @@ mod tests {
                 remove_peers: vec![],
                 keepalive: false,
                 relays: None,
+                dns: None,
             },
             seq: 0,
             base_rev: 0,
@@ -1062,6 +1129,12 @@ mod tests {
             |f| f.delta.relays = Some(vec![]),
             |f| f.delta.relays.as_mut().unwrap()[0].id = "s".into(),
             |f| f.delta.relays.as_mut().unwrap()[0].uri = "v".into(),
+            |f| {
+                f.delta.dns = Some(CtrlDnsConfig {
+                    mesh_name: None,
+                    split_dns: vec![],
+                });
+            },
         ];
         for (i, edit) in edits.iter().enumerate() {
             let mut f = sample_frame();
@@ -1076,6 +1149,59 @@ mod tests {
             sig: "c".into(),
         });
         assert_eq!(netmap_signing_bytes("m", "n", "x", &f), base);
+    }
+
+    #[test]
+    fn netmap_signing_bytes_bind_all_dns_fields() {
+        let mut base_frame = sample_frame();
+        base_frame.delta.dns = Some(CtrlDnsConfig {
+            mesh_name: Some("corp".into()),
+            split_dns: vec![CtrlSplitDnsRule {
+                domain: "corp.example".into(),
+                upstreams: vec!["10.0.0.53".into(), "10.0.0.54:5353".into()],
+            }],
+        });
+        let base = netmap_signing_bytes("m", "n", "x", &base_frame);
+
+        let dns_edits: Vec<fn(&mut NetmapFrame)> = vec![
+            |f| f.delta.dns = None,
+            |f| f.delta.dns.as_mut().unwrap().mesh_name = None,
+            |f| f.delta.dns.as_mut().unwrap().mesh_name = Some("acme".into()),
+            |f| f.delta.dns.as_mut().unwrap().split_dns.clear(),
+            |f| f.delta.dns.as_mut().unwrap().split_dns[0].domain = "evil.example".into(),
+            |f| f.delta.dns.as_mut().unwrap().split_dns[0].upstreams[0] = "10.0.0.99".into(),
+            |f| {
+                f.delta.dns.as_mut().unwrap().split_dns[0].upstreams.pop();
+            },
+            |f| {
+                f.delta
+                    .dns
+                    .as_mut()
+                    .unwrap()
+                    .split_dns
+                    .push(CtrlSplitDnsRule {
+                        domain: "lab.example".into(),
+                        upstreams: vec!["10.1.0.53".into()],
+                    });
+            },
+        ];
+        for (i, edit) in dns_edits.iter().enumerate() {
+            let mut f = base_frame.clone();
+            edit(&mut f);
+            assert_ne!(
+                netmap_signing_bytes("m", "n", "x", &f),
+                base,
+                "dns edit {i}"
+            );
+        }
+
+        // JSON roundtrip and rolling-upgrade omission when `dns: None`.
+        let json_none = serde_json::to_string(&sample_frame().delta).unwrap();
+        assert!(!json_none.contains("\"dns\""), "{json_none}");
+        let json_some = serde_json::to_string(&base_frame.delta).unwrap();
+        assert!(json_some.contains("\"dns\""), "{json_some}");
+        let rt: NetmapDelta = serde_json::from_str(&json_some).unwrap();
+        assert_eq!(rt, base_frame.delta);
     }
 
     #[test]

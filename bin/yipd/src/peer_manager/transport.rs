@@ -40,21 +40,11 @@ pub(crate) mod no_carriers {
          host per-peer transports; put transport= in the peer's [peer] block and restart";
     /// `pipeline = on`.
     pub(crate) const PIPELINE: &str =
-        "this node can't switch a peer's transport: pipeline = on does not host \
+        "this node can't switch a peer's transport: the threaded pipeline does not host \
          per-peer transports; put transport= in the peer's [peer] block and restart";
 }
 
 impl PeerManager {
-    /// The node-wide `transport=`: the transport of every datagram when there
-    /// are no carriers (`run_quic`/`run_tls` set it to theirs), so status
-    /// shows the real one.
-    pub fn set_node_transport(&mut self, t: TransportMode) {
-        self.node_transport = t;
-        if self.carriers.is_none() {
-            self.ingress_carrier = t;
-        }
-    }
-
     /// Host per-peer QUIC/TLS carriers (the single-shard poll driver only).
     pub(crate) fn enable_carriers(&mut self, carriers: Carriers) {
         self.carriers = Some(Box::new(carriers));
@@ -80,18 +70,12 @@ impl PeerManager {
 
     /// The transport peer `idx`'s traffic rides.
     pub(crate) fn peer_transport_at(&self, idx: usize) -> TransportMode {
-        self.peers[idx].transport.unwrap_or(self.node_transport)
+        self.peers[idx].transport.unwrap_or(self.transport_mode)
     }
 
     /// Whether any peer rides QUIC or TLS.
     pub(crate) fn any_costume_peer(&self) -> bool {
         (0..self.peers.len()).any(|i| self.peer_transport_at(i).is_costume())
-    }
-
-    /// Whether traffic defense (DAITA, padding, cover) is on.
-    pub(crate) fn traffic_defense_on(&self) -> bool {
-        self.traffic_defense.preset != yip_obf::TrafficDefensePreset::Off
-            || self.traffic_defense.daita_profile != yip_obf::DaitaProfile::Off
     }
 
     /// Why peer `idx` can't ride `t` on this node, if it can't.
@@ -102,8 +86,8 @@ impl PeerManager {
         crate::config::peer_transport_refusal(
             t,
             self.obf_key.is_some(),
-            self.cover_traffic_ms.is_some(),
-            self.traffic_defense_on(),
+            self.traffic_defense.cover_interval_ms.is_some(),
+            self.traffic_defense.is_enabled(),
             self.peers[idx].endpoint.is_some(),
         )
     }
@@ -128,6 +112,14 @@ impl PeerManager {
         Ok(format!("peer moved to {}; rehandshaking", t.as_str()))
     }
 
+    /// A pending Init belongs to the route it was created for. If the
+    /// route changes or is removed before the next poll, discard that Init.
+    pub(super) fn discard_pending_handshake(&mut self, idx: usize) {
+        if let Some(endpoint) = self.peers[idx].endpoint {
+            self.carrier_pending.retain(|dg| dg.dst != endpoint);
+        }
+    }
+
     /// [`PeerManager::set_peer_transport`] for peer `idx`, already known to
     /// differ from its transport now.
     pub(crate) fn apply_peer_transport(
@@ -149,9 +141,12 @@ impl PeerManager {
         let pubkey = self.peers[idx].pubkey;
         let endpoint = self.peers[idx].endpoint;
         carriers.set_route(pubkey, endpoint, t, Instant::now());
+        self.discard_pending_handshake(idx);
         self.peers[idx].transport = Some(t);
         self.peers[idx].path.set_direct_only(t.is_costume(), now_ms);
         self.peers[idx].relay = false;
+        self.peers[idx].rtt_us = None;
+        self.peers[idx].path_transport = None;
         // The old session's `DataPlane` keeps its symbol size for life, and
         // its path is the old carrier: start over on the new one.
         if !matches!(self.peers[idx].state, PeerSessionState::Idle) {
@@ -173,7 +168,7 @@ impl PeerManager {
         idx: usize,
         t: TransportMode,
     ) -> Result<(), String> {
-        if t == self.peer_transport_at(idx) && self.peers[idx].transport.is_some() {
+        if self.peers[idx].transport == Some(t) {
             return Ok(());
         }
         if let Some(why) = self.transport_refusal(idx, t) {
@@ -297,6 +292,11 @@ impl PeerManager {
             self.ingress_carrier = d.via;
             let disp = self.on_udp(d.src, &d.bytes, now_ms);
             collect_out(disp, tun, out);
+            if d.via == TransportMode::Quic && self.take_proven_sender().is_some() {
+                if let Some(c) = self.carriers.as_mut() {
+                    c.prove_quic(d.src);
+                }
+            }
         }
         self.ingress_carrier = TransportMode::RawUdp;
     }
@@ -335,7 +335,7 @@ impl PeerManager {
         self.carrier_timeout_hint_ms = self.carrier_timeout_ms();
     }
 
-    /// The carriers' next timer, for `Dispatch::next_timeout_ms`.
+    /// The carriers' next timer, for `Dispatch::next_tick_ms`.
     fn carrier_timeout_ms(&mut self) -> Option<u64> {
         self.carriers
             .as_mut()

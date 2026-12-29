@@ -367,7 +367,9 @@ fn test_live_ephemeral_http_scraper_endpoints() {
     assert!(m_body.contains("# TYPE yip_traffic_tx_packets_total counter"));
     assert!(m_body.contains("# HELP yip_traffic_rx_packets_total Total packets received"));
     assert!(m_body.contains("# TYPE yip_traffic_rx_packets_total counter"));
-    assert!(m_body.contains("# HELP yip_traffic_dropped_packets_total Packets dropped due to route errors or queue overflow"));
+    assert!(m_body.contains(
+        "# HELP yip_traffic_dropped_packets_total Packets and datagrams that delivered nothing"
+    ));
     assert!(m_body.contains("# TYPE yip_traffic_dropped_packets_total counter"));
     assert!(
         m_body.ends_with('\n'),
@@ -666,11 +668,16 @@ fn test_metrics_registry_cached_peer_stats_fallback_in_http_scraper() {
         rx_packets: 24,
         fec_recovered: 5,
         transport: "Direct UDP".to_string(),
-        rtt_ms: Some(15),
+        rtt_ms: Some(15.0),
         fec_ratio_pct: 3,
         cert_status: "CA valid".to_string(),
         alias: None,
+        controller_name: None,
         allowed_ips: Vec::new(),
+        path: None,
+        name: None,
+        name_source: None,
+        name_collision: false,
     };
     registry.update_peer_stats(vec![peer]);
 

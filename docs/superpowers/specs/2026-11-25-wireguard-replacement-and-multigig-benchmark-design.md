@@ -6,6 +6,8 @@ Status: Draft / In Review
 Branch: feat/bench-docs-aws-wan-sync-263
 Tracking Issues: #263
 
+> **Correction (#561):** this is a dated draft design record, kept as written. Its 2 Gbps matrix (1,980/1,940/1,910/1,880 Mbit/s and the WireGuard figures) was never measured and has no raw data or harness; `route_mode = "ExitNode"` is not a `yipd` config key (there is no exit-node mode, #298); yip has no STUN client. Do not cite figures or features from this file.
+
 ---
 
 ## 1. Problem Statement & Motivation

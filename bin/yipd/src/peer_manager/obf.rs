@@ -24,7 +24,7 @@ pub(super) enum Reading {
 }
 
 /// Types an established session sends under its session obfuscation key.
-fn is_session_type(ptype: u8) -> bool {
+pub(super) fn is_session_type(ptype: u8) -> bool {
     ptype == PacketType::Data as u8
         || ptype == PacketType::SteeredData as u8
         || ptype == PacketType::Control as u8
@@ -123,7 +123,8 @@ impl PeerManager {
     ///
     /// Order:
     /// (a) If `src` is a known `Established` peer, try that peer's session
-    ///     keys; accept only session types and junk.
+    ///     keys (each peer's, up to a small limit, when several roamed to one
+    ///     address); accept only session types and junk.
     /// (b) Otherwise, or if (a) did not yield one of those, try the network
     ///     `obf_key`; accept only handshakes, whole or fragmented, and junk.
     ///     This covers a brand-new peer's `Init` and a re-handshake from a
@@ -158,9 +159,10 @@ impl PeerManager {
             return Reading::NoMatch;
         }
         // (a) established peer whose endpoint matches src.
-        let known = self.established_at(src);
-        if let Some(reading) =
-            known.and_then(|idx| self.session_reading(idx, dg, &mut { u32::MAX }))
+        if let Some(reading) = self
+            .all_established_at(src)
+            .chain(self.trial_hint(src))
+            .find_map(|idx| self.session_reading(idx, dg, &mut { u32::MAX }))
         {
             return reading;
         }
@@ -173,8 +175,9 @@ impl PeerManager {
             }
         }
         // (a') roaming fallback, budgeted.
+        let known: Vec<usize> = self.all_established_at(src).collect();
         for (idx, peer) in self.peers.iter().enumerate() {
-            if Some(idx) == known || !matches!(peer.state, PeerSessionState::Established(_)) {
+            if known.contains(&idx) || !matches!(peer.state, PeerSessionState::Established(_)) {
                 continue;
             }
             if *roam_budget == 0 {
@@ -269,25 +272,32 @@ impl PeerManager {
 
     /// The obfuscation key to wrap an egress datagram to `dst` whose plaintext
     /// leads with `ptype`: the network `obf_key` for handshakes (pre-session);
-    /// otherwise the current epoch obf key of the `Established` peer reached at
-    /// `dst`. Falls back to the network key when no session key is found (e.g. a
+    /// otherwise the current epoch obf key of the `Established` peer it is for:
+    /// `owner`, or if that is unknown the first one at `dst`. Falls back to the network key when no session key is found (e.g. a
     /// gossip digest to a not-yet-`Established` root) so wrapping never silently
     /// drops a datagram.
-    pub fn obf_key_for_egress(&self, dst: SocketAddr, ptype: u8) -> Option<[u8; 16]> {
+    pub fn obf_key_for_egress(
+        &self,
+        owner: Option<usize>,
+        dst: SocketAddr,
+        ptype: u8,
+    ) -> Option<[u8; 16]> {
         if is_handshake_type(ptype) {
             return self.obf_key;
         }
-        self.peers
-            .iter()
-            .find_map(|p| {
-                if p.endpoint == Some(dst) {
-                    if let PeerSessionState::Established(ref epochs) = p.state {
-                        return epochs.current_obf_key().or(p.session_obf_key);
-                    }
-                }
-                None
-            })
-            .or(self.obf_key)
+        let session = |p: &Peer| match &p.state {
+            PeerSessionState::Established(epochs) => epochs.current_obf_key().or(p.session_obf_key),
+            _ => None,
+        };
+        match owner.and_then(|i| self.peers.get(i)) {
+            Some(p) => session(p),
+            None => self
+                .peers
+                .iter()
+                .filter(|p| p.endpoint == Some(dst))
+                .find_map(session),
+        }
+        .or(self.obf_key)
     }
 
     /// Wrap every egress datagram in `dgs` in place via `yip_obf::obfuscate`
@@ -306,22 +316,52 @@ impl PeerManager {
     /// as a stray zero-length datagram. `tick_gossip`'s digest chunking
     /// already keeps every gossip datagram well under this cap, so in
     /// practice this is defense-in-depth, not the expected path.
+    ///
+    /// All of `dgs` is for `egress_peer`, which this clears.
     pub(super) fn obf_egress(&mut self, dgs: &mut Vec<EgressDatagram>) {
+        let owner = self.egress_peer.take();
+        self.obf_egress_by(dgs, |_| owner);
+    }
+
+    /// [`obf_egress`](Self::obf_egress) for datagrams to several peers:
+    /// `owner(n)` is the peer the `n`th is for, if known.
+    pub(super) fn obf_egress_by(
+        &mut self,
+        dgs: &mut Vec<EgressDatagram>,
+        owner: impl Fn(usize) -> Option<usize>,
+    ) {
         // At most two relays (#386); copied out so the closure below does not
         // borrow `self` whole, and without allocating on this hot path.
         let servers = [
             self.rdv_server_addrs.first().copied(),
             self.rdv_server_addrs.get(1).copied(),
         ];
+        // The primary relay's other addresses (#568): a NAT probe to one is
+        // a relay message, chosen by what it is, not where it goes (a peer
+        // may share the address).
+        let probe_addrs = [
+            self.nat.probe_addrs.first().copied(),
+            self.nat.probe_addrs.get(1).copied(),
+            self.nat.probe_addrs.get(2).copied(),
+        ];
         let defense_active = self.traffic_defense.preset != yip_obf::TrafficDefensePreset::Off
             && !self.traffic_defense.buckets.is_empty();
         let max_budget = 1420.max(OBF_MTU_BUDGET);
 
+        let mut n = 0;
         dgs.retain_mut(|d| {
+            let owner = owner(n);
+            n += 1;
             if d.bytes.is_empty() {
                 return true;
             }
-            if servers.contains(&Some(d.dst)) {
+            let nat_probe = probe_addrs.contains(&Some(d.dst))
+                && d.bytes.len() == yip_rendezvous::REFLECT_LEN
+                && matches!(
+                    yip_rendezvous::decode(&d.bytes),
+                    Some(yip_rendezvous::Message::Reflect { .. })
+                );
+            if servers.contains(&Some(d.dst)) || nat_probe {
                 let Some(key) = self.obf_key else {
                     return true;
                 };
@@ -353,7 +393,7 @@ impl PeerManager {
                 }
             } else {
                 let ptype = d.bytes[0];
-                let Some(key) = self.obf_key_for_egress(d.dst, ptype) else {
+                let Some(key) = self.obf_key_for_egress(owner, d.dst, ptype) else {
                     return true;
                 };
                 let body_len = d.bytes.len().saturating_sub(1);
@@ -395,6 +435,15 @@ impl PeerManager {
                 } else {
                     random_pad(obf_pad_max(ptype, d.bytes.len()))
                 };
+                // #566: a cookie reply must stay no larger than the Init it
+                // answers, so its padding is drawn within that bound (never
+                // drawn wide and then clamped, which would pile replies up
+                // at the cap).
+                let pad = if ptype == PacketType::HandshakeCookie as u8 {
+                    self.cookie_reply_pad(raw_wire, defense_active)
+                } else {
+                    pad
+                };
                 if yip_obf::obfuscate_into(&key, ptype, &d.bytes[1..], pad, &mut self.obf_scratch) {
                     std::mem::swap(&mut d.bytes, &mut self.obf_scratch);
                     if ptype == yip_obf::JUNK_TYPE {
@@ -412,6 +461,38 @@ impl PeerManager {
                 }
             }
         });
+    }
+
+    /// #566: the padding of an obfuscated cookie reply whose unpadded wire
+    /// length is `raw_wire`. Uniform up to [`COOKIE_REPLY_MAX_WIRE`] (or the
+    /// Init's length, if smaller). With traffic-defense buckets, a bucket
+    /// drawn uniformly from those that fit under that bound, else from
+    /// those no larger than the Init, so the reply stays on a bucket. Only
+    /// when no bucket fits under the Init's length is it padded off-bucket.
+    /// The Init's length is its plaintext length (`cookie_reply_cap`),
+    /// which its own obfuscation only adds to.
+    pub(super) fn cookie_reply_pad(&mut self, raw_wire: usize, defense_active: bool) -> usize {
+        let limit = self.cookie_reply_cap.max(raw_wire);
+        let soft = COOKIE_REPLY_MAX_WIRE.min(limit).max(raw_wire);
+        if defense_active {
+            let fits = |hi: usize, buckets: &[usize]| -> Vec<usize> {
+                buckets
+                    .iter()
+                    .copied()
+                    .filter(|&b| b >= raw_wire && b <= hi)
+                    .collect()
+            };
+            let mut choices = fits(soft, &self.traffic_defense.buckets);
+            if choices.is_empty() {
+                choices = fits(limit, &self.traffic_defense.buckets);
+            }
+            if !choices.is_empty() {
+                let last = u64::try_from(choices.len() - 1).unwrap_or(0);
+                let i = usize::try_from(self.junk_rng.gen_range(0, last)).unwrap_or(0);
+                return choices[i] - raw_wire;
+            }
+        }
+        random_pad(soft - raw_wire)
     }
 
     /// Obfuscate egress datagrams and apply micro-jitter scheduling to outbound data datagrams.
@@ -591,8 +672,11 @@ mod tests {
             PacketType::HandshakeInit,
             PacketType::HandshakeResp,
             PacketType::HandshakeFrag,
+            PacketType::HandshakeCookie,
+            PacketType::HandshakeInitCookie,
         ] {
             assert!(!is_session_type(t as u8), "type {}", t as u8);
+            assert!(is_handshake_type(t as u8), "type {}", t as u8);
         }
         assert!(!is_session_type(yip_obf::JUNK_TYPE));
     }
@@ -1163,6 +1247,9 @@ mod tests {
         let pubkey = pm.peers[0].pubkey;
         next || !pm.route_table_v4.cert_routes_for(&pubkey).is_empty()
             || !pm.drain_new_epochs().is_empty()
+            || pm
+                .drain_shard_msgs()
+                .any(|m| matches!(m, crate::sharding::ShardMsg::SessionEpoch(_)))
     }
 
     /// Any type the old worker check kept on the worker, at a nonce where the
@@ -1337,7 +1424,7 @@ mod tests {
         let k_next = dp_next.obf_key().unwrap();
         assert_ne!(k_curr, k_next);
 
-        epochs.install_next(Box::new(dp_next), [1u8; 32], vec![], 0);
+        epochs.install_next(Box::new(dp_next), [1u8; 32], vec![], None, 0);
         pm.peers[0].state = PeerSessionState::Established(Box::new(epochs));
         // pm.peers[0].session_obf_key is deliberately left None or pointing to k_curr
         pm.peers[0].session_obf_key = Some(k_curr);
@@ -1476,7 +1563,7 @@ mod tests {
         let dp_next = fake_established_dataplane_with_obf(102, peer_ep, true);
         let next_obf = dp_next.obf_key().unwrap();
         assert_ne!(curr_obf, next_obf);
-        epochs.install_next(Box::new(dp_next), [1u8; 32], vec![], 100);
+        epochs.install_next(Box::new(dp_next), [1u8; 32], vec![], None, 100);
         pm.peers[0].state = PeerSessionState::Established(Box::new(epochs));
         pm.peers[0].session_obf_key = Some(curr_obf);
 
@@ -1659,7 +1746,7 @@ mod tests {
 
         // 6. Session-key EncryptedControl on worker shard -> ForwardToShard0.
         let sess_key = pm_b
-            .obf_key_for_egress(ep_a, PacketType::EncryptedControl as u8)
+            .obf_key_for_egress(None, ep_a, PacketType::EncryptedControl as u8)
             .expect("session obf_key");
         let ctrl_obf = yip_obf::obfuscate(
             &sess_key,
@@ -1699,5 +1786,62 @@ mod tests {
             pm_b.on_udp_for_shard(1, ep_a, &plain_data, 106),
             ShardUdpOutcome::Local(_)
         ));
+    }
+
+    #[test]
+    fn obf_egress_wraps_only_reflect_to_nat_probe_addrs() {
+        let (mut pm, _local, _peer_kp, _tag) = established_relay_pm(100);
+        let psk = [0x33u8; 32];
+        let key = yip_obf::derive_key(&psk);
+        pm.set_obf_psk(Some(psk));
+        let probe_addr: SocketAddr = "198.51.100.61:51821".parse().unwrap();
+        let other_addr: SocketAddr = "198.51.100.62:51821".parse().unwrap();
+        pm.set_nat_probe_addrs(vec![probe_addr]);
+
+        let mut reflect = Vec::new();
+        yip_rendezvous::encode(
+            &yip_rendezvous::Message::Reflect {
+                txid: [5u8; 8],
+                change: 0,
+            },
+            &mut reflect,
+        );
+        let mut not_found = Vec::new();
+        yip_rendezvous::encode(
+            &yip_rendezvous::Message::NotFound { node: [1u8; 16] },
+            &mut not_found,
+        );
+
+        let mut dgs = vec![
+            EgressDatagram {
+                fate: 0,
+                dst: probe_addr,
+                bytes: reflect.clone(),
+                df_clear: true,
+            },
+            EgressDatagram {
+                fate: 0,
+                dst: probe_addr,
+                bytes: not_found.clone(),
+                df_clear: true,
+            },
+            EgressDatagram {
+                fate: 0,
+                dst: other_addr,
+                bytes: reflect.clone(),
+                df_clear: true,
+            },
+        ];
+        pm.obf_egress_by(&mut dgs, |_| None);
+        // 1. Reflect to probe_addr -> wrapped under RDV_TYPE
+        let (ptype, body) = yip_obf::deobfuscate(&key, &dgs[0].bytes).expect("rdv obf");
+        assert_eq!(ptype, yip_obf::RDV_TYPE);
+        assert_eq!(body, reflect);
+        // 2. Non-Reflect to probe_addr -> NOT wrapped as RDV_TYPE
+        let (ptype1, _) = yip_obf::deobfuscate(&key, &dgs[1].bytes).expect("peer obf");
+        assert_ne!(ptype1, yip_obf::RDV_TYPE);
+        // 3. Reflect to non-probe_addr -> NOT wrapped as RDV_TYPE
+        let (ptype2, _) = yip_obf::deobfuscate(&key, &dgs[2].bytes).expect("peer obf");
+        assert_ne!(ptype2, yip_obf::RDV_TYPE);
     }
 }

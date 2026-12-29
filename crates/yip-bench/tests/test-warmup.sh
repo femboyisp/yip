@@ -52,7 +52,7 @@ SH
 fake yipd <<'SH'
 #!/usr/bin/env bash
 if [ "$1" = --genkey ]; then
-    printf 'private=a\npublic=b\npq_public=c\n'
+    printf 'private=a\npublic=b\nlocal_pq_seed=d\npq_public=c\n'
     exit
 fi
 echo "fake yipd started"

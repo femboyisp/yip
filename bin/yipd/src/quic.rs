@@ -45,7 +45,7 @@
 //! through [`PeerManager::on_tun`] the same way; [`PeerManager::tick`] fires on
 //! cadence.
 
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::Arc;
 use std::time::Instant;
@@ -56,7 +56,8 @@ use quinn_proto::congestion;
 use quinn_proto::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn_proto::{
     ClientConfig, ConnectError, Connection, ConnectionHandle, DatagramEvent, Endpoint,
-    EndpointConfig, Event, RttEstimator, SendDatagramError, ServerConfig, TransportConfig,
+    EndpointConfig, EndpointEvent, Event, RttEstimator, SendDatagramError, ServerConfig,
+    TransportConfig,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
@@ -68,6 +69,7 @@ use yip_io::MAX_WIRE_DATAGRAM;
 use yip_transport::plpmtu::PLPMTU_LADDER;
 
 use crate::handshake::PacketType;
+use crate::net_group::net_group;
 use crate::peer_manager::PeerManager;
 
 // ── tunables shared with the Task-1 spike (proven; do NOT re-derive) ──────────
@@ -159,6 +161,20 @@ const MAX_QUIC_CONNS: usize = 256;
 
 /// Timeout for inbound unestablished QUIC handshakes before pruning (#49).
 const QUIC_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long an accepted connection may go without carrying a datagram that a
+/// peer's keys vouch for: quinn's idle timeout, so a quiet connection of a
+/// peer's is kept no shorter than before, and longer than the keepalive
+/// interval of a session.
+const QUIC_UNPROVEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Unproven connections from addresses no peer is configured at, at most.
+/// They do not count against [`MAX_QUIC_CONNS`].
+const QUIC_UNPROVEN_MAX: usize = 64;
+
+/// Unproven connections from one address (or IPv6 /64). A peer's configured
+/// address has as many of its own for each peer there, outside the total.
+const QUIC_UNPROVEN_PER_IP: usize = 4;
 
 /// FEC symbol size for a QUIC connection whose `max_datagram_size` is `mds`:
 /// `min(QUIC_SYMBOL_CAP, mds − QUIC_YIP_OVERHEAD)`. At the fixed
@@ -412,6 +428,18 @@ struct ConnEntry {
     /// Closed by us ([`QuicEndpoint::close_to`]): no longer carries egress,
     /// reaped once quinn has drained it.
     closing: bool,
+    /// We dialed it, so it goes to a peer's configured address.
+    dialed: bool,
+    /// It carried a datagram that a peer's keys vouch for
+    /// ([`QuicEndpoint::prove`]). QUIC itself authenticates nobody.
+    proven: bool,
+}
+
+impl ConnEntry {
+    /// Whether it may be anybody's.
+    fn unproven(&self) -> bool {
+        !self.dialed && !self.proven
+    }
 }
 
 /// A single `quinn-proto` [`Endpoint`] multiplexing every peer connection. The
@@ -424,6 +452,29 @@ pub(crate) struct QuicEndpoint {
     server: Option<Arc<ServerConfig>>,
     /// Whether the endpoint holds a server config (accepts connections).
     accepting: bool,
+    /// The addresses peers are configured at, once for each peer.
+    peer_ips: Vec<IpAddr>,
+}
+
+/// What to do with a new connection.
+#[derive(Debug, PartialEq, Eq)]
+enum Admission {
+    Accept,
+    /// Accept it in place of this older one.
+    Replace(ConnectionHandle),
+    /// Have it prove its address first, which holds no place meanwhile.
+    Retry,
+    Refuse,
+}
+
+/// Tell the endpoint that `entry` is gone, so that it forgets it too.
+fn forget(endpoint: &mut Endpoint, entry: &mut ConnEntry) {
+    while let Some(ev) = entry.conn.poll_endpoint_events() {
+        let _ = endpoint.handle_event(entry.handle, ev);
+    }
+    if !entry.conn.is_drained() {
+        let _ = endpoint.handle_event(entry.handle, EndpointEvent::drained());
+    }
 }
 
 impl QuicEndpoint {
@@ -441,6 +492,69 @@ impl QuicEndpoint {
             conns: Vec::new(),
             server: Some(server),
             accepting: true,
+            peer_ips: Vec::new(),
+        }
+    }
+
+    /// The addresses peers are configured at, once for each peer.
+    pub(crate) fn set_peer_ips(&mut self, ips: impl Iterator<Item = IpAddr>) {
+        self.peer_ips = ips.map(|ip| ip.to_canonical()).collect();
+    }
+
+    /// The connection from `addr` carried a datagram that a peer's keys
+    /// vouch for: it keeps its place from now on.
+    pub(crate) fn prove(&mut self, addr: SocketAddr) {
+        for c in self.conns.iter_mut().filter(|c| c.peer_addr == addr) {
+            c.proven = true;
+        }
+    }
+
+    /// Judge a new connection from `ip`; `validated` if it is known to
+    /// receive there. A newcomer is never refused because of unproven
+    /// connections: the oldest of them gives way, once the newcomer has
+    /// shown that it is not a forged source address.
+    fn admit(&self, ip: IpAddr, validated: bool) -> Admission {
+        let ip = ip.to_canonical();
+        let peers_at = |ip: IpAddr| {
+            let ip = ip.to_canonical();
+            self.peer_ips.iter().filter(|&&p| p == ip).count()
+        };
+        let known = peers_at(ip);
+        let strangers: Vec<&ConnEntry> = self
+            .conns
+            .iter()
+            .filter(|c| c.unproven() && peers_at(c.peer_addr.ip()) == 0)
+            .collect();
+        if self.conns.len() - strangers.len() >= MAX_QUIC_CONNS {
+            return Admission::Refuse;
+        }
+        let same: Vec<&ConnEntry> = if known > 0 {
+            self.conns
+                .iter()
+                .filter(|c| c.unproven() && c.peer_addr.ip().to_canonical() == ip)
+                .collect()
+        } else {
+            strangers
+                .iter()
+                .copied()
+                .filter(|c| net_group(c.peer_addr.ip()) == net_group(ip))
+                .collect()
+        };
+        // `conns` is in order of arrival.
+        let gives_way = if same.len() >= QUIC_UNPROVEN_PER_IP * known.max(1) {
+            same.first()
+        } else if known == 0 && strangers.len() >= QUIC_UNPROVEN_MAX {
+            strangers.first()
+        } else {
+            None
+        };
+        let crowded = gives_way.is_some()
+            || same.iter().any(|c| !c.up)
+            || (known == 0 && strangers.len() >= QUIC_UNPROVEN_MAX / 2);
+        match gives_way {
+            _ if crowded && !validated => Admission::Retry,
+            Some(c) => Admission::Replace(c.handle),
+            None => Admission::Accept,
         }
     }
 
@@ -454,6 +568,7 @@ impl QuicEndpoint {
             conns: Vec::new(),
             server: None,
             accepting: false,
+            peer_ips: Vec::new(),
         }
     }
 
@@ -525,6 +640,8 @@ impl QuicEndpoint {
             dead: false,
             created_at: now,
             closing: false,
+            dialed: true,
+            proven: false,
         });
         Ok(())
     }
@@ -563,16 +680,13 @@ impl QuicEndpoint {
         out: &mut Vec<OutPacket>,
         respond: bool,
     ) -> bool {
-        let Self {
-            endpoint, conns, ..
-        } = self;
         let mut resp = Vec::new();
-        let Some(event) = endpoint.handle(now, from, None, None, data, &mut resp) else {
+        let Some(event) = self.endpoint.handle(now, from, None, None, data, &mut resp) else {
             return false;
         };
         match event {
             DatagramEvent::ConnectionEvent(ch, ev) => {
-                if let Some(entry) = conns.iter_mut().find(|c| c.handle == ch) {
+                if let Some(entry) = self.conns.iter_mut().find(|c| c.handle == ch) {
                     entry.conn.handle_event(ev);
                 }
                 true
@@ -587,23 +701,37 @@ impl QuicEndpoint {
                 false
             }
             DatagramEvent::NewConnection(incoming) => {
-                // Prune expired unestablished connections first
-                conns.retain(|c| {
-                    !(now.saturating_duration_since(c.created_at) > QUIC_HANDSHAKE_TIMEOUT && !c.up)
-                });
-                if conns.len() >= MAX_QUIC_CONNS {
-                    // Capacity reached; cleanly refuse to protect against accept-flood state exhaustion
-                    let mut buf = Vec::new();
-                    let t = endpoint.refuse(incoming, &mut buf);
-                    out.push(OutPacket {
-                        dst: t.destination,
-                        bytes: buf[..t.size].to_vec(),
-                    });
-                    return true;
+                let answer = |t: quinn_proto::Transmit, buf: &[u8]| OutPacket {
+                    dst: t.destination,
+                    bytes: buf[..t.size].to_vec(),
+                };
+                match self.admit(from.ip(), incoming.remote_address_validated()) {
+                    Admission::Accept => {}
+                    Admission::Replace(old) => {
+                        if let Some(i) = self.conns.iter().position(|c| c.handle == old) {
+                            let mut entry = self.conns.remove(i);
+                            forget(&mut self.endpoint, &mut entry);
+                        }
+                    }
+                    Admission::Retry => {
+                        let mut buf = Vec::new();
+                        // It can only fail for a client that has already
+                        // been through one, and that one is validated.
+                        if let Ok(t) = self.endpoint.retry(incoming, &mut buf) {
+                            out.push(answer(t, &buf));
+                        }
+                        return true;
+                    }
+                    Admission::Refuse => {
+                        let mut buf = Vec::new();
+                        let t = self.endpoint.refuse(incoming, &mut buf);
+                        out.push(answer(t, &buf));
+                        return true;
+                    }
                 }
                 let mut buf = Vec::new();
-                match endpoint.accept(incoming, now, &mut buf, None) {
-                    Ok((handle, conn)) => conns.push(ConnEntry {
+                match self.endpoint.accept(incoming, now, &mut buf, None) {
+                    Ok((handle, conn)) => self.conns.push(ConnEntry {
                         handle,
                         conn,
                         peer_addr: from,
@@ -611,6 +739,8 @@ impl QuicEndpoint {
                         dead: false,
                         created_at: now,
                         closing: false,
+                        dialed: false,
+                        proven: false,
                     }),
                     Err(e) => {
                         if let Some(t) = e.response {
@@ -670,14 +800,21 @@ impl QuicEndpoint {
                 }
             }
 
-            if !entry.up && now.saturating_duration_since(entry.created_at) > QUIC_HANDSHAKE_TIMEOUT
+            let age = now.saturating_duration_since(entry.created_at);
+            if (!entry.up && age > QUIC_HANDSHAKE_TIMEOUT)
+                || (entry.unproven() && age > QUIC_UNPROVEN_TIMEOUT)
             {
                 entry.dead = true;
             }
 
             drain_transmits(&mut entry.conn, now, out);
         }
-        conns.retain(|c| !c.dead && !(c.closing && c.conn.is_drained()));
+        conns.retain_mut(|c| {
+            if c.dead {
+                forget(endpoint, c);
+            }
+            !c.dead && !(c.closing && c.conn.is_drained())
+        });
     }
 
     /// Hand one yip egress datagram to the connection for `dst`.
@@ -704,25 +841,33 @@ impl QuicEndpoint {
         now: Instant,
         out: &mut Vec<OutPacket>,
     ) -> Result<(), QuicSendError> {
-        let budget = self
-            .live_conn(dst)
-            .and_then(|c| c.conn.datagrams().max_size());
+        // The packet type is the plaintext first byte: `transport=quic` and
+        // `obf_psk` are mutually exclusive (config.rs refuses both), so no
+        // datagram reaching here is obfuscated.
         let splittable = matches!(
             bytes.first(),
             Some(&t) if t == PacketType::HandshakeInit as u8
+                || t == PacketType::HandshakeInitCookie as u8
                 || t == PacketType::HandshakeResp as u8
                 || t == PacketType::EncryptedControl as u8
         );
+        // One lookup per datagram, not one for the budget and one per send.
+        let entry = self.live_conn(dst).ok_or(QuicSendError::NoConnection)?;
+        let budget = if splittable {
+            entry.conn.datagrams().max_size()
+        } else {
+            None
+        };
         match budget {
             // `chunk_handshake_datagram` returns a datagram that fits whole.
-            Some(budget) if splittable => {
+            Some(budget) => {
                 let id = flight_id(bytes);
                 for frag in yip_wire::fragment::chunk_handshake_datagram(bytes, budget, id) {
-                    self.send_datagram(dst, Bytes::from(frag), now, out)?;
+                    send_on(entry, Bytes::from(frag), now, out)?;
                 }
                 Ok(())
             }
-            _ => self.send_datagram(dst, Bytes::copy_from_slice(bytes), now, out),
+            None => send_on(entry, Bytes::copy_from_slice(bytes), now, out),
         }
     }
 
@@ -738,13 +883,7 @@ impl QuicEndpoint {
         out: &mut Vec<OutPacket>,
     ) -> Result<(), QuicSendError> {
         let entry = self.live_conn(dst).ok_or(QuicSendError::NoConnection)?;
-        entry
-            .conn
-            .datagrams()
-            .send(payload, false)
-            .map_err(QuicSendError::Datagram)?;
-        drain_transmits(&mut entry.conn, now, out);
-        Ok(())
+        send_on(entry, payload, now, out)
     }
 
     /// The established (1-RTT), live connection to `dst`, if any.
@@ -885,11 +1024,9 @@ pub fn run_quic(
     let poller = Epoll::new(sock.as_raw_fd(), tun_fd)?;
 
     let mut qe = QuicEndpoint::new();
+    qe.set_peer_ips(peers.iter().map(|(_, addr)| addr.ip()));
     let start = Instant::now();
-    // The DATAGRAM budget at the fixed MTU, from the start: a handshake Init
-    // built from TUN traffic before any connection is up must already be cut
-    // to it. Refined from the connection's `max_size()` below.
-    manager.set_max_egress_len(QUIC_DATAGRAM_BUDGET);
+    size_for_quic(manager);
 
     // Client-role peers we must dial; server-role peers are reached by accepting.
     let mut client_peers: Vec<ClientPeer> = peers
@@ -901,13 +1038,12 @@ pub fn run_quic(
         })
         .collect();
 
-    // Symbol size is set once, when the first connection reaches 1-RTT, before
-    // the inner yip handshake builds any DataPlane (received frames — which
-    // trigger the inner handshake — are processed after this point each loop).
-    let mut symbol_set = false;
     let mut tun_batch = Vec::new();
 
     loop {
+        if manager.should_stop() {
+            return Ok(());
+        }
         let now = Instant::now();
         let mut out: Vec<OutPacket> = Vec::new();
 
@@ -928,7 +1064,8 @@ pub fn run_quic(
         }
 
         // Wait for I/O or the next quinn timer / 10 ms tick, whichever is sooner.
-        let timeout_ms = qe.next_timeout_ms(now);
+        // ...or the next FEC copy owed (#522).
+        let timeout_ms = clamp_to_copy(qe.next_timeout_ms(now), manager, &start);
         let ready = poller.wait(timeout_ms)?;
         // Recompute the clock after the (up-to-10 ms) wait so the manager's
         // `now_ms` and quinn's `now` agree for this iteration's work.
@@ -942,27 +1079,26 @@ pub fn run_quic(
 
         // 2. Drive connections: events + received DATAGRAM frames + transmits.
         let mut recv: Vec<(SocketAddr, Bytes)> = Vec::new();
-        let mut newly_up: Vec<usize> = Vec::new();
-        qe.drive(now, &mut out, &mut recv, &mut newly_up);
+        qe.drive(now, &mut out, &mut recv, &mut Vec::new());
 
-        // 3. Symbol size: set once, from the first established connection's MDS.
-        adopt_first_mds(manager, &mut symbol_set, &newly_up);
-
-        // 4. Each received DATAGRAM frame is a plain yip datagram → PeerManager.
+        // 3. Each received DATAGRAM frame is a plain yip datagram → PeerManager.
         for (peer_addr, payload) in recv {
             let (tun, egress) = owned_out(manager.on_udp(peer_addr, &payload, now_ms));
+            if manager.take_proven_sender().is_some() {
+                qe.prove(peer_addr);
+            }
             for inner in tun {
                 write_tun(tun_fd, &inner);
             }
             send_egress(&mut qe, &egress, now, &mut out);
         }
 
-        // 5. TUN frames → PeerManager → QUIC egress.
+        // 4. TUN frames → PeerManager → QUIC egress.
         if ready.tun {
             drain_tun(tun_fd, manager, &mut qe, now, now_ms, &mut out);
         }
 
-        // 6. Cadence tick (feedback / keepalive / handshake retry / cover).
+        // 5. Cadence tick (feedback / keepalive / handshake retry / cover).
         let ticked = manager.tick(now_ms).map(|dgs| dgs.to_vec());
         if let Some(egress) = ticked {
             send_egress(&mut qe, &egress, now, &mut out);
@@ -972,30 +1108,56 @@ pub fn run_quic(
             write_tun(tun_fd, &inner);
         }
 
-        // 7. Flush any transmits the sends/handshake progression produced.
+        // 6. Flush any transmits the sends/handshake progression produced.
         qe.flush_transmits(now, &mut out);
 
-        // 8. Put everything on the wire.
+        // 7. Put everything on the wire.
         for p in &out {
-            let _ = sock.send_to(&p.bytes, p.dst);
+            send_packet(&sock, p);
         }
     }
 }
 
-/// Step 3 of [`run_quic`]: the first connection to reach 1-RTT sets the
-/// session symbol size (pinned) and the egress limit from its DATAGRAM size
-/// `mds`; `symbol_set` records that it happened, and later connections
-/// change nothing.
-fn adopt_first_mds(manager: &mut PeerManager, symbol_set: &mut bool, newly_up: &[usize]) {
-    for &mds in newly_up {
-        if !*symbol_set {
-            manager.pin_data_symbol_size(quic_symbol_size(mds));
-            // Handshake fragments, control-frame padding and gossip
-            // batches must fit one DATAGRAM too (#533).
-            manager.set_max_egress_len(mds);
-            *symbol_set = true;
-        }
+/// [`QuicEndpoint::send_datagram`] on a connection already looked up.
+fn send_on(
+    entry: &mut ConnEntry,
+    payload: Bytes,
+    now: Instant,
+    out: &mut Vec<OutPacket>,
+) -> Result<(), QuicSendError> {
+    entry
+        .conn
+        .datagrams()
+        .send(payload, false)
+        .map_err(QuicSendError::Datagram)?;
+    drain_transmits(&mut entry.conn, now, out);
+    Ok(())
+}
+
+/// `wait_ms`, or less if a FEC copy falls due sooner (#522): a copy owed to
+/// the last packet of a flight must not wait out a whole tick.
+pub(crate) fn clamp_to_copy(wait_ms: i32, manager: &PeerManager, start: &Instant) -> i32 {
+    let now_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match manager.next_copy_delay_ms(now_ms) {
+        Some(d) => wait_ms.min(i32::try_from(d).unwrap_or(i32::MAX)),
+        None => wait_ms,
     }
+}
+
+/// Send one packet; one that cannot be sent is dropped and counted.
+fn send_packet(sock: &UdpSocket, p: &OutPacket) {
+    if let Err(e) = sock.send_to(&p.bytes, p.dst) {
+        yip_io::send_error::note_dropped(&e, 1);
+    }
+}
+
+/// Size what `manager` sends for the QUIC costume: every session's symbols,
+/// pinned, and the longest datagram, both for the fixed MTU and before any
+/// connection is up. Never from a connection's own limit: the peer names that
+/// one, and QUIC does not say who the peer is.
+fn size_for_quic(manager: &mut PeerManager) {
+    manager.pin_data_symbol_size(quic_symbol_size(QUIC_DATAGRAM_BUDGET));
+    manager.set_max_egress_len(QUIC_DATAGRAM_BUDGET);
 }
 
 /// Drain pending datagrams from the UDP socket (non-blocking) into the
@@ -1007,15 +1169,30 @@ fn recv_all_udp(
     now: Instant,
     out: &mut Vec<OutPacket>,
 ) -> io::Result<()> {
+    drain_udp_with(
+        |buf| sock.recv_from(buf),
+        |from, bytes| qe.handle_datagram(now, from, bytes, out),
+    )
+}
+
+/// [`recv_all_udp`]'s loop: `recv` until it would block, handing each
+/// datagram to `handle`.
+fn drain_udp_with(
+    mut recv: impl FnMut(&mut [u8]) -> io::Result<(usize, SocketAddr)>,
+    mut handle: impl FnMut(SocketAddr, BytesMut),
+) -> io::Result<()> {
     let mut buf = [0u8; MAX_WIRE_DATAGRAM];
+    let mut errors = yip_io::send_error::RecvErrors::new();
     // Bounded, like `drain_tun`, so that neither source starves the other.
     for _ in 0..yip_io::poll::MAX_UDP_BATCHES_PER_WAKE * yip_io::MAX_DATAGRAM_BATCH {
-        match sock.recv_from(&mut buf) {
+        match recv(&mut buf) {
             Ok((n, from)) => {
-                qe.handle_datagram(now, from, BytesMut::from(&buf[..n]), out);
+                errors.received();
+                handle(from, BytesMut::from(&buf[..n]));
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            // Interrupted, or another error that leaves the socket usable.
+            Err(e) if errors.soft(&e) => continue,
             Err(e) => return Err(e),
         }
     }
@@ -1054,9 +1231,84 @@ fn drain_tun(
 // ── tests ──────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+mod listener_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// An empty socket ends the drain at the first receive: it does not
+    /// spin to the bound on would-block.
+    #[test]
+    fn drain_udp_stops_at_the_first_would_block() {
+        let mut calls = 0;
+        let mut handled = 0;
+        let r = drain_udp_with(
+            |_| {
+                calls += 1;
+                Err(io::Error::from_raw_os_error(libc::EAGAIN))
+            },
+            |_, _| handled += 1,
+        );
+        assert!(r.is_ok());
+        assert_eq!((calls, handled), (1, 0));
+    }
+
+    /// A socket that never runs dry is read at most
+    /// `MAX_UDP_BATCHES_PER_WAKE * MAX_DATAGRAM_BATCH` times per wake, so the
+    /// TUN side still gets its turn.
+    #[test]
+    fn drain_udp_stops_after_its_bound() {
+        use yip_io::{poll::MAX_UDP_BATCHES_PER_WAKE as B, MAX_DATAGRAM_BATCH as D};
+        // Else a bound of `B + D` would pass too.
+        assert_ne!(B * D, B + D);
+        let from: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let mut calls = 0;
+        let mut handled = 0;
+        let r = drain_udp_with(
+            |_| {
+                calls += 1;
+                Ok((1, from))
+            },
+            |_, _| handled += 1,
+        );
+        assert!(r.is_ok());
+        assert_eq!((calls, handled), (B * D, B * D));
+    }
+
+    /// An interrupted receive is retried, each datagram handed on, and an
+    /// error that leaves the socket unusable ends the drain with it.
+    #[test]
+    fn drain_udp_retries_soft_errors_and_returns_hard_ones() {
+        let from: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let mut script = vec![
+            Err(io::Error::from_raw_os_error(libc::EINTR)),
+            Ok(3),
+            Err(io::Error::from_raw_os_error(libc::EAGAIN)),
+        ]
+        .into_iter();
+        let mut calls = 0;
+        let mut got = Vec::new();
+        let r = drain_udp_with(
+            |buf| {
+                calls += 1;
+                let n = script.next().unwrap()?;
+                buf[..n].copy_from_slice(b"abc");
+                Ok((n, from))
+            },
+            |src, b| got.push((src, b.to_vec())),
+        );
+        assert!(r.is_ok());
+        assert_eq!(calls, 3);
+        assert_eq!(got, vec![(from, b"abc".to_vec())]);
+
+        let r = drain_udp_with(
+            |_| Err(io::Error::from_raw_os_error(libc::EBADF)),
+            |_, _| panic!("nothing to hand on"),
+        );
+        assert_eq!(r.unwrap_err().raw_os_error(), Some(libc::EBADF));
+    }
 
     /// An in-process client+server pair driven synchronously (no real sockets,
     /// no netns): packets are shuttled by destination address, `now` advances
@@ -1215,6 +1467,47 @@ mod tests {
             self.pending.extend(out);
             r
         }
+    }
+
+    #[test]
+    fn closing_a_carrier_disables_only_that_live_destination() {
+        let mut pair = TestPair::new();
+        let target = pair.server_addr;
+        let other = pair.client_addr;
+        assert!(pair.client.any_conn_to(target));
+        assert!(pair.client.has_conn_to(target));
+        assert!(!pair.client.is_up_to(target), "no handshake yet");
+        pair.run(300);
+        assert!(pair.client.is_up_to(target));
+        assert!(!pair.client.any_conn_to(other));
+        assert!(!pair.client.has_conn_to(other));
+        assert!(!pair.client.is_up_to(other));
+
+        pair.client.close_to(other, pair.now);
+        assert!(pair.client.is_up_to(target));
+        pair.client.close_to(target, pair.now);
+        pair.client.close_to(target, pair.now);
+        assert!(pair.client.any_conn_to(target), "still draining");
+        assert!(!pair.client.has_conn_to(target));
+        assert!(!pair.client.is_up_to(target));
+        assert!(pair.client.live_conn(target).is_none());
+        pair.run(1_000);
+        assert!(!pair.client.any_conn_to(target));
+        assert_eq!(pair.client.conn_count(), 0);
+    }
+
+    #[test]
+    fn a_dead_connection_cannot_route_or_carry_another_datagram() {
+        let mut pair = TestPair::new();
+        pair.run(300);
+        let addr = pair.server_addr;
+        pair.client.conns[0].dead = true;
+        assert!(!pair.client.any_conn_to(addr));
+        assert!(!pair.client.has_conn_to(addr));
+        assert!(!pair.client.is_up_to(addr));
+        assert!(pair.client.live_conn(addr).is_none());
+        pair.round();
+        assert_eq!(pair.client.conn_count(), 0);
     }
 
     #[test]
@@ -1516,6 +1809,8 @@ mod tests {
 
             for (ptype, len) in [
                 (PacketType::HandshakeInit, 1336usize),
+                // #566: an Init rebuilt with a cookie is 24 bytes longer.
+                (PacketType::HandshakeInitCookie, 1360),
                 (PacketType::HandshakeResp, 1196),
                 // A gossip frame holding one record with a post-quantum cert.
                 (PacketType::EncryptedControl, 1520),
@@ -1566,6 +1861,15 @@ mod tests {
             let first = ids(&mut pair);
             assert!(first.len() > 1 && first.iter().all(|&id| id == first[0]));
             assert_eq!(ids(&mut pair), first, "a retransmit reuses the id");
+
+            // #566: a cookie reply is small and goes whole.
+            let mut cookie = vec![0x22u8; yip_wire::cookie::COOKIE_REPLY_LEN];
+            cookie[0] = PacketType::HandshakeCookie as u8;
+            pair.recvd.clear();
+            pair.send_client_yip(&cookie)
+                .expect("a cookie reply goes whole");
+            pair.run(30);
+            assert!(pair.recvd.iter().any(|(_, b)| *b == cookie));
 
             // Anything else still goes whole, or not at all: data, and a
             // `HandshakeFrag` (already split by `PeerManager`, never re-split).
@@ -1684,25 +1988,44 @@ mod tests {
         assert_eq!(flight_id(b"foobar"), 0xbf9c_f968);
     }
 
-    /// The first connection to come up sets the pinned symbol size and the
-    /// egress limit; later ones change neither.
+    /// The sizes are the fixed MTU's, and set before anyone connects.
     #[test]
-    fn the_first_connection_up_sets_symbol_and_egress_limit() {
+    fn the_node_is_sized_for_the_fixed_mtu() {
         let mut pm = manager();
-        let mut symbol_set = false;
-        adopt_first_mds(&mut pm, &mut symbol_set, &[]);
-        assert!(!symbol_set);
-        assert_eq!(pm.data_symbol(), (1200, false));
-        assert_eq!(pm.control_bucket(), 1420);
+        size_for_quic(&mut pm);
+        assert_eq!(pm.data_symbol(), (QUIC_SYMBOL_CAP, true));
+        assert_eq!(pm.control_bucket(), QUIC_DATAGRAM_BUDGET);
+    }
 
-        adopt_first_mds(&mut pm, &mut symbol_set, &[1000, 1162]);
-        assert!(symbol_set);
-        assert_eq!(pm.data_symbol(), (quic_symbol_size(1000), true));
-        assert_eq!(pm.control_bucket(), 1000);
+    /// An earlier send's error does not end the receive, an unusable socket
+    /// does, and a packet that cannot be sent is counted.
+    #[test]
+    fn udp_errors_of_the_quic_loop() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_nonblocking(true).unwrap();
+        let mut qe = QuicEndpoint::with_endpoint_config(EndpointConfig::default());
+        let mut out = Vec::new();
+        let before = yip_io::send_error::dropped(yip_io::send_error::DropReason::Refused);
+        send_packet(
+            &sock,
+            &OutPacket {
+                dst: "255.255.255.255:9".parse().unwrap(),
+                bytes: b"x".to_vec(),
+            },
+        );
+        assert!(yip_io::send_error::dropped(yip_io::send_error::DropReason::Refused) > before);
 
-        adopt_first_mds(&mut pm, &mut symbol_set, &[1162]);
-        assert_eq!(pm.data_symbol(), (quic_symbol_size(1000), true));
-        assert_eq!(pm.control_bucket(), 1000);
+        // An address no other test binds.
+        let closed = UdpSocket::bind("127.0.0.97:0").unwrap();
+        sock.connect(closed.local_addr().unwrap()).unwrap();
+        drop(closed);
+        sock.send(b"x").unwrap();
+        recv_all_udp(&sock, &mut qe, Instant::now(), &mut out).expect("goes on");
+
+        let null = std::fs::File::open("/dev/null").unwrap();
+        let null = UdpSocket::from(std::os::fd::OwnedFd::from(null));
+        let e = recv_all_udp(&null, &mut qe, Instant::now(), &mut out).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::ENOTSOCK));
     }
 
     /// `run_quic` returns the error when it cannot watch its fds, rather

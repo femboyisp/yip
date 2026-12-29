@@ -697,6 +697,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "errno"
+version = "0.3.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
+dependencies = [
+ "libc",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
 name = "ff"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1893,6 +1903,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "signal-hook-registry"
+version = "1.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c4db69cba1110affc0e9f7bcd48bbf87b3f4fc7c61fc9155afd4c469eb3d6c1b"
+dependencies = [
+ "errno",
+ "libc",
+]
+
+[[package]]
 name = "signature"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2091,6 +2111,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2 0.6.5",
  "tokio-macros",
  "windows-sys 0.61.2",
@@ -2504,12 +2525,13 @@ dependencies = [
 
 [[package]]
 name = "yip-ca"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "ed25519-dalek",
  "frost-core",
  "frost-ed25519",
  "getrandom 0.4.3",
+ "libc",
  "postcard",
  "rand 0.8.8",
  "rand_core 0.10.1",
@@ -2518,11 +2540,12 @@ dependencies = [
  "thiserror",
  "tokio",
  "yip-membership",
+ "zeroize",
 ]
 
 [[package]]
 name = "yip-crypto"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "chacha20poly1305",
@@ -2536,10 +2559,17 @@ dependencies = [
 
 [[package]]
 name = "yip-device"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "libc",
  "thiserror",
+]
+
+[[package]]
+name = "yip-dns"
+version = "0.3.0"
+dependencies = [
+ "yip-membership",
 ]
 
 [[package]]
@@ -2548,6 +2578,7 @@ version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "serde_json",
+ "yip-dns",
  "yip-membership",
  "yip-obf",
  "yip-proto",
@@ -2560,7 +2591,7 @@ dependencies = [
 
 [[package]]
 name = "yip-io"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "crossbeam-utils",
  "io-uring",
@@ -2571,7 +2602,7 @@ dependencies = [
 
 [[package]]
 name = "yip-membership"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "ed25519-dalek",
@@ -2579,7 +2610,7 @@ dependencies = [
 
 [[package]]
 name = "yip-obf"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "enum-map",
@@ -2592,7 +2623,7 @@ dependencies = [
 
 [[package]]
 name = "yip-proto"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "base64",
  "blake3",
@@ -2603,7 +2634,7 @@ dependencies = [
 
 [[package]]
 name = "yip-rendezvous"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "ed25519-dalek",
@@ -2614,7 +2645,7 @@ dependencies = [
 
 [[package]]
 name = "yip-transport"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "rustc-hash",
  "zeroize",
@@ -2622,7 +2653,7 @@ dependencies = [
 
 [[package]]
 name = "yip-utls"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "chacha20poly1305",
  "der",
@@ -2639,7 +2670,7 @@ dependencies = [
 
 [[package]]
 name = "yip-wire"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "siphasher",
  "subtle",
@@ -2648,7 +2679,7 @@ dependencies = [
 
 [[package]]
 name = "yipd"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "boring",
@@ -2668,6 +2699,7 @@ dependencies = [
  "yip-ca",
  "yip-crypto",
  "yip-device",
+ "yip-dns",
  "yip-io",
  "yip-membership",
  "yip-obf",

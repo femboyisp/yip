@@ -16,8 +16,8 @@ The `yip-mesh` crate provides modular facade access to all underlying protocol c
 - **`membership`** (default): Cryptographic node identity, self-certifying IPv6 mesh addresses, certificate verification, root sets, and anti-entropy gossip.
 - **`device`**: TUN/TAP virtual network device abstractions across Linux.
 - **`io`**: High-throughput I/O engines supporting Linux `epoll` and `io_uring` with ring buffer pools.
-- **`rendezvous`**: STUN/TURN-independent symmetric NAT traversal with authenticated ticket exchange.
-- **`obf`**: Steganographic wire framing, padding transforms, and timing-jitter obfuscation.
+- **`rendezvous`**: Rendezvous and relay control protocol (node-id derivation, wire codec, server state machine, NAT classification probes and signed NAT observations). No STUN client.
+- **`obf`**: Obfuscation envelope, padding, and timing jitter.
 - **`utls`**: TLS 1.3 browser mimicry and REALITY camouflage transport.
 - **`ca`**: RFC 9591 FROST threshold certificate authority signer and coordinator protocols.
 - **`full`**: Enables all modules above.
@@ -28,12 +28,23 @@ Add `yip-mesh` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-yip-mesh = { version = "0.1", features = ["full"] }
+yip-mesh = { version = "0.3", features = ["full"] }
 ```
 
 ### Self-Certifying Mesh Address Generation
 
 ```rust
-use yip_mesh::membership::cert::Cert;
-use yip_mesh::membership::addr::MeshAddr;
+use yip_mesh::membership::{node_addr, node_id};
+
+// A node's X25519 public key (`public=` from `yipd --genkey`).
+let public_key = [7u8; 32];
+
+// Its overlay address is `fd` and the first 15 bytes of a BLAKE3 hash of the
+// key, so no authority has to assign it, and anyone can check it.
+let addr = node_addr(&public_key);
+assert_eq!(addr.octets()[0], 0xfd);
+assert_eq!(addr, node_addr(&public_key));
+
+// The id it registers under with a rendezvous server.
+assert_eq!(node_id(&public_key).len(), 16);
 ```

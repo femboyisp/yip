@@ -97,6 +97,20 @@ fn peer_add_sends_every_field_and_prints_the_ack() {
 }
 
 #[test]
+fn peer_add_dispatches_transport_as_an_option() {
+    let r = run(
+        "peer-add-flag",
+        &["peer", "add", KEY, "192.0.2.1:51820", "--transport", "quic"],
+        ACK,
+    );
+    assert!(r.success, "{}", r.stderr);
+    assert_eq!(r.requests.len(), 1);
+    assert_eq!(r.requests[0]["cmd"], "add_peer");
+    assert_eq!(r.requests[0]["transport"], "quic");
+    assert_eq!(r.requests[0]["endpoint"], "192.0.2.1:51820");
+}
+
+#[test]
 fn peer_add_reports_the_daemons_error_as_the_exit_error() {
     let r = run("peer-add-err", &["peer", "add", KEY], ERR);
     assert!(!r.success);
@@ -273,7 +287,7 @@ fn cert_status_json_and_errors() {
     );
 }
 
-const FEC_STATUS: &str = r#"{"ok":true,"preset":"adaptive","redundancy_pct":25,"data_shards":8,"parity_shards":2,"total_symbols_tx":1000,"recovered_symbols_rx":12,"unrecoverable_burst_drops":3,"loss_recovery_rate_pct":97.5}"#;
+const FEC_STATUS: &str = r#"{"ok":true,"preset":"adaptive","redundancy_pct":25,"total_symbols_tx":1000,"recovered_symbols_rx":12,"unrecoverable_burst_drops":3,"loss_recovery_rate_pct":97.5}"#;
 
 #[test]
 fn fec_status_is_the_default_and_prints_every_field() {
@@ -285,7 +299,6 @@ fn fec_status_is_the_default_and_prints_every_field() {
         "\x1b[1;38;5;208m●\x1b[0m \x1b[1mReed-Solomon FEC Controller\x1b[0m\n\
          \x20 Preset:              \x1b[1;36madaptive\x1b[0m\n\
          \x20 Redundancy Ratio:    \x1b[1;32m25%\x1b[0m\n\
-         \x20 Shards (K/M):        \x1b[1m8\x1b[0m data / \x1b[1m2\x1b[0m parity\n\
          \x20 Symbols Transmitted: 1000\n\
          \x20 Symbols Recovered:   \x1b[1;32m12\x1b[0m\n\
          \x20 Unrecoverable Drops: \x1b[1;31m3\x1b[0m\n\
@@ -324,15 +337,13 @@ fn fec_status_json_and_errors() {
 fn fec_set_sends_every_option_and_prints_the_ack() {
     let r = run(
         "fec-set",
-        &[
-            "fec", "set", "--preset", "hostile", "-r", "30", "--k", "10", "--m", "4",
-        ],
+        &["fec", "set", "--preset", "hostile", "-r", "30"],
         ACK,
     );
     assert_eq!(
         r.requests,
         [json(
-            r#"{"cmd":"set_fec_config","preset":"hostile","redundancy_pct":30,"data_shards":10,"parity_shards":4}"#
+            r#"{"cmd":"set_fec_config","preset":"hostile","redundancy_pct":30}"#
         )]
     );
     assert!(r.success);

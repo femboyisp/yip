@@ -1,10 +1,40 @@
 //! Relay/rendezvous path: relay-wrapping egress, rendezvous events, relayed handshake/data handling.
 use super::gossip::seal_gossip_reply;
+use super::handshake::InitVerdict;
 use super::*;
 use crate::relay_set::MAX_RELAYS;
 
 /// Bytes a `RelaySend` wrap adds to a datagram: a tag and two node ids.
 pub(super) const RELAY_SEND_OVERHEAD: u32 = 1 + 16 + 16;
+
+const PUNCH_TO_BURST: u32 = 16;
+const PUNCH_TO_REFILL_PER_SEC: u64 = 8;
+
+/// Validate a relay-supplied peer candidate or punch target address.
+/// Rejects port 0, `0.0.0.0/8`, unspecified, loopback, multicast, broadcast,
+/// link-local, and IPv4-mapped IPv6 equivalents.
+pub(super) fn is_valid_relay_candidate_addr(addr: SocketAddr) -> bool {
+    if addr.port() == 0 {
+        return false;
+    }
+    let v4_ok = |ip: std::net::Ipv4Addr| {
+        ip.octets()[0] != 0
+            && !ip.is_loopback()
+            && !ip.is_multicast()
+            && !ip.is_broadcast()
+            && !ip.is_link_local()
+    };
+    match addr.ip() {
+        std::net::IpAddr::V4(ip) => v4_ok(ip),
+        std::net::IpAddr::V6(ip) => {
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                return v4_ok(v4);
+            }
+            let is_link_local = (ip.segments()[0] & 0xffc0) == 0xfe80;
+            !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast() && !is_link_local
+        }
+    }
+}
 
 /// What a peer's relays know of it (#386), per relay slot. Keyed by slot
 /// index, so [`PeerManager::replace_relays`] remaps it.
@@ -24,7 +54,7 @@ pub(super) struct RelayTrack {
     pub(super) relookup_ms: Option<u64>,
     /// The relay whose answer drove punching in the current lookup round;
     /// later answers from other relays only add to `found`.
-    answered_by: Option<usize>,
+    pub(super) answered_by: Option<usize>,
     /// The relay address this peer's relayed egress goes to. Shard 0: the
     /// last one announced to worker shards (`ShardMsg::RelayVia`); a worker
     /// shard: the last one announced to it (else the first relay address).
@@ -139,6 +169,9 @@ impl PeerManager {
     /// `None` if no relay is configured (should not happen for a peer marked
     /// `relay`).
     pub(super) fn relay_wrap(&mut self, idx: usize, raw: Vec<u8>) -> Option<EgressDatagram> {
+        if self.peers[idx].path.is_direct_only() {
+            return None;
+        }
         let node = self.peers[idx].node;
         let local = self.local_node_id;
         if !self.relays.is_empty() {
@@ -158,7 +191,7 @@ impl PeerManager {
     /// [`LOOKUP_INTERVAL_MS`] and one server-budget unit per round. Returns
     /// `None` if throttled or no relay is configured.
     pub(super) fn maybe_lookup(&mut self, idx: usize, now_ms: u64) -> Option<Vec<EgressDatagram>> {
-        if self.relays.is_empty() {
+        if self.relays.is_empty() || self.relays.first_registration_pending() {
             return None;
         }
         let due = match self.peers[idx].last_lookup_ms {
@@ -218,6 +251,24 @@ impl PeerManager {
             Some(now_ms.saturating_add(self.relays.refresh_interval_ms()));
     }
 
+    fn allow_punch_to(&mut self, now_ms: u64) -> bool {
+        let elapsed_ms = now_ms.saturating_sub(self.punch_to_refill_ms);
+        let added = u32::try_from(elapsed_ms.saturating_mul(PUNCH_TO_REFILL_PER_SEC) / 1_000)
+            .unwrap_or(u32::MAX);
+        if added > 0 {
+            self.punch_to_tokens = self
+                .punch_to_tokens
+                .saturating_add(added)
+                .min(PUNCH_TO_BURST);
+            self.punch_to_refill_ms = now_ms;
+        }
+        if self.punch_to_tokens == 0 {
+            return false;
+        }
+        self.punch_to_tokens -= 1;
+        true
+    }
+
     /// Demux a datagram that arrived from the relay at `src`: parse it into
     /// an [`RdvEvent`] and drive the path SM / relay path accordingly. Every
     /// path-SM mutation is guarded to affect only a non-`Established` peer
@@ -235,6 +286,15 @@ impl PeerManager {
             Some(r) => r.parse(dg),
             None => return DispatchOut::None,
         };
+        // It read our obfuscation key's traffic and answered in kind: its
+        // address is good for the next start.
+        if self.obf_key.is_some()
+            && !matches!(ev, RdvEvent::Ignored)
+            && !self.confirmed_relays.contains(&src)
+        {
+            self.confirmed_relays.push(src);
+            crate::known::confirm(src.ip());
+        }
         match ev {
             RdvEvent::PeerCandidate { node, .. } if node == self.local_node_id => {
                 // Ignored unless a self-lookup to that relay is in flight.
@@ -242,25 +302,16 @@ impl PeerManager {
                 DispatchOut::None
             }
             RdvEvent::PeerCandidate { node, addr, record } => {
-                // Mesh mode (membership configured): a candidate carrying a
-                // record must verify against our roots before we act on it —
-                // an unverifiable/forged record drops the candidate entirely
-                // (no probe). Non-mesh (no membership) or a candidate with no
-                // record (legacy server) keeps today's unauthenticated
-                // behavior (#37 Task 5).
-                //
-                // The record must also be FOR the peer we resolved: `verify_record`
-                // proves the record is a valid member record (cert chains to a
-                // root, signature valid, node_id binds its own cert), but the
-                // outer `PeerInfo.node` and `record.node_id` are independent on
-                // the wire. Binding them here stops a server from answering
-                // `Lookup(Y)` with a genuine record belonging to some other
-                // member X — otherwise a valid-but-wrong-identity record would
-                // pass and let the server steer a probe for Y at an arbitrary
-                // address.
+                if !is_valid_relay_candidate_addr(addr) {
+                    return DispatchOut::None;
+                }
+                // Mesh mode (membership configured): a candidate must carry a
+                // record that verifies against our roots and binds `node` before
+                // we act on it.
                 let record_ok = match (self.membership.as_ref(), &record) {
                     (Some(m), Some(r)) => r.node_id == node && m.verify_record(r, now_secs()),
-                    _ => true,
+                    (Some(m), None) => m.has_verified_node(&node, now_secs()),
+                    (None, _) => true,
                 };
                 if record_ok {
                     if let Some(&idx) = self.by_node.get(&node) {
@@ -269,21 +320,51 @@ impl PeerManager {
                         // Within a lookup round the first relay to answer
                         // drives punching; the others only add to `found`.
                         let first = *track.answered_by.get_or_insert(slot) == slot;
-                        if first
-                            && !matches!(self.peers[idx].state, PeerSessionState::Established(_))
-                        {
+                        // A handshake moved to where the peer's Init came
+                        // from (#568) is not moved back meanwhile.
+                        let est = matches!(self.peers[idx].state, PeerSessionState::Established(_));
+                        if first && !est && !self.nat_retarget_active(idx) {
+                            // Where the relay sees the peer, checked like any
+                            // observation (#568): a private address only
+                            // from a private relay.
+                            let addr_ok = super::nat::observation_ok(addr, Some(src));
                             match (self.membership.as_ref(), record.as_deref()) {
                                 (Some(_), Some(r)) => {
-                                    self.peers[idx].path.on_peer_candidate(addr, now_ms);
+                                    if addr_ok {
+                                        self.peers[idx].path.on_peer_candidate(addr, now_ms);
+                                    }
                                     for ep in r.endpoints.iter().rev() {
-                                        if !ep.ip().is_unspecified() && ep.port() != 0 {
+                                        if is_valid_relay_candidate_addr(*ep) {
                                             self.peers[idx].path.on_peer_candidate(*ep, now_ms);
                                         }
                                     }
+                                    self.nat_on_peer_record(idx, src, addr, r, now_ms);
                                 }
                                 _ => {
-                                    self.peers[idx].path.on_peer_candidate(addr, now_ms);
+                                    self.nat_note_seen(idx, src, addr, now_ms);
+                                    if addr_ok {
+                                        self.peers[idx].path.on_peer_candidate(addr, now_ms);
+                                    }
                                 }
+                            }
+                        } else if first && est && self.peers[idx].relay {
+                            // Relayed Established peer: record its current NAT
+                            // address without touching the live session, and
+                            // launch a pending direct-upgrade probe if our NAT
+                            // just classified as predictable symmetric.
+                            match (self.membership.as_ref(), record.as_deref()) {
+                                (Some(_), Some(r)) => {
+                                    self.nat_on_peer_record(idx, src, addr, r, now_ms);
+                                }
+                                _ => {
+                                    self.nat_note_seen(idx, src, addr, now_ms);
+                                }
+                            }
+                            let dgs = self.maybe_start_pending_direct_upgrade(idx, now_ms);
+                            if !dgs.is_empty() {
+                                self.egress.clear();
+                                self.egress.extend(dgs);
+                                return DispatchOut::Udp(&self.egress);
                             }
                         }
                     }
@@ -291,6 +372,9 @@ impl PeerManager {
                 DispatchOut::None
             }
             RdvEvent::PunchTo { node, addr } => {
+                if !is_valid_relay_candidate_addr(addr) {
+                    return DispatchOut::None;
+                }
                 let Some(&idx) = self.by_node.get(&node) else {
                     return DispatchOut::None;
                 };
@@ -312,13 +396,29 @@ impl PeerManager {
                     }
                     // As for a lookup answer: the first relay to hint in a
                     // round drives punching; the others only add to `found`.
-                    if verified && *track.answered_by.get_or_insert(slot) == slot {
-                        self.peers[idx].path.on_peer_candidate(addr, now_ms);
+                    if verified
+                        && *track.answered_by.get_or_insert(slot) == slot
+                        && !self.nat_retarget_active(idx)
+                        && super::nat::observation_ok(addr, Some(src))
+                    {
+                        self.nat_note_seen(idx, src, addr, now_ms);
                         // Open our own binding toward `addr` immediately so the
                         // two NATs punch simultaneously — but only if we are not
-                        // already probing (keep the in-flight ephemeral).
-                        if matches!(self.peers[idx].state, PeerSessionState::Idle) {
-                            if let Some(dgs) = self.begin_handshake(idx, addr, false, now_ms) {
+                        // already probing (keep the in-flight ephemeral), and
+                        // subject to per-peer cooldown + global token bucket.
+                        let cooled_down = self.peers[idx]
+                            .last_punch_to_ms
+                            .is_none_or(|t| now_ms.saturating_sub(t) >= crate::path::PUNCH_MS);
+                        let idle = matches!(self.peers[idx].state, PeerSessionState::Idle);
+                        if !idle {
+                            // A dial under way goes there with its next try.
+                            self.peers[idx].path.on_peer_candidate(addr, now_ms);
+                        } else if cooled_down && self.allow_punch_to(now_ms) {
+                            self.peers[idx].path.on_peer_candidate(addr, now_ms);
+                            self.peers[idx].last_punch_to_ms = Some(now_ms);
+                            if let Some(dgs) =
+                                self.begin_handshake_inner(idx, addr, false, false, now_ms)
+                            {
                                 self.egress.clear();
                                 self.egress.extend(dgs);
                                 return DispatchOut::Udp(&self.egress);
@@ -348,6 +448,50 @@ impl PeerManager {
                 }
                 DispatchOut::None
             }
+            RdvEvent::Reflected(m) => {
+                self.nat.prober.on_reflected(src, &m);
+                DispatchOut::None
+            }
+            RdvEvent::NatObs { seen, obs } => match self.nat_on_peer_obs(src, seen, &obs, now_ms) {
+                Some(dgs) => {
+                    self.egress.clear();
+                    self.egress.extend(dgs);
+                    DispatchOut::Udp(&self.egress)
+                }
+                None => DispatchOut::None,
+            },
+            RdvEvent::RegChallenge {
+                relay_id,
+                transport,
+                nonce,
+            } => {
+                // Only one we asked for, once: an answer costs signatures.
+                if transport != yip_rendezvous::REG_TRANSPORT_UDP
+                    || !self.relays.take_challenge(slot, now_ms)
+                {
+                    return DispatchOut::None;
+                }
+                let seq = self.next_reg_seq();
+                let Some(m) = self.membership.as_ref() else {
+                    return DispatchOut::None;
+                };
+                let (record, reg_sig) = m.sign_registration_v2(seq, &relay_id, transport, &nonce);
+                let obs = m.sign_nat_obs(seq, &self.nat.published);
+                self.egress.clear();
+                if let Some(r) = self.relays.get(slot) {
+                    if let Some(dg) = r.register_v2(record, relay_id, transport, nonce, reg_sig) {
+                        self.egress.push(dg);
+                    }
+                    if let Some(dg) = r.nat_obs(obs) {
+                        self.egress.push(dg);
+                        self.lookups_in_window = self.lookups_in_window.saturating_add(1);
+                    }
+                }
+                if !self.egress.is_empty() {
+                    return DispatchOut::Udp(&self.egress);
+                }
+                DispatchOut::None
+            }
             RdvEvent::Ignored => DispatchOut::None,
         }
     }
@@ -363,12 +507,13 @@ impl PeerManager {
         let Some(&idx) = self.by_node.get(&src_node) else {
             return DispatchOut::None;
         };
-        // Mark this peer as relay-reached before producing any egress — but only
-        // while it is not Established (anti-hijack: never re-route a live
-        // session onto the relay from an unauthenticated server message).
-        if !matches!(self.peers[idx].state, PeerSessionState::Established(_)) {
-            self.peers[idx].relay = true;
+        // The peer may still be trying its old path after a live switch.
+        // Do not commit a relayed session or send a reply outside its carrier.
+        if self.peers[idx].path.is_direct_only() {
+            return DispatchOut::None;
         }
+        // Nothing here is proof that the peer is reached through the relay:
+        // the handlers below mark it so once its handshake shows it.
 
         if payload[0] == PacketType::HandshakeFrag as u8 {
             // Every relayed datagram comes from the server's address: tell the
@@ -382,16 +527,21 @@ impl PeerManager {
                 _ => return DispatchOut::None,
             };
             match full.first() {
-                Some(&t) if t == PacketType::HandshakeInit as u8 => {
-                    self.relayed_handshake_init(idx, &full, now_ms)
+                Some(&t)
+                    if t == PacketType::HandshakeInit as u8
+                        || t == PacketType::HandshakeInitCookie as u8 =>
+                {
+                    self.relayed_handshake_init_any(idx, &full, now_ms)
                 }
                 Some(&t) if t == PacketType::HandshakeResp as u8 => {
                     self.relayed_handshake_resp(idx, &full, now_ms)
                 }
                 _ => DispatchOut::None,
             }
-        } else if payload[0] == PacketType::HandshakeInit as u8 {
-            self.relayed_handshake_init(idx, payload, now_ms)
+        } else if payload[0] == PacketType::HandshakeInit as u8
+            || payload[0] == PacketType::HandshakeInitCookie as u8
+        {
+            self.relayed_handshake_init_any(idx, payload, now_ms)
         } else if payload[0] == PacketType::HandshakeResp as u8 {
             self.relayed_handshake_resp(idx, payload, now_ms)
         } else if payload[0] == PacketType::EncryptedControl as u8 {
@@ -407,10 +557,53 @@ impl PeerManager {
         }
     }
 
+    /// A relayed Init, plain or with a cookie (#566), its `mac1` checked
+    /// first like a direct one's. An initiator that got a cookie and then
+    /// moved to the relay resends its cookie-bearing Init there. The cookie
+    /// is bound to the address the initiator had on the direct path, and a
+    /// relayed Init's source is the relay, so it grants nothing here: the
+    /// Init is judged like a plain one, its payload read past the cookie.
+    /// Its payload must still say it carries a cookie, and that cookie
+    /// must be the one outside; otherwise it is dropped.
+    fn relayed_handshake_init_any(
+        &mut self,
+        idx: usize,
+        dg: &[u8],
+        now_ms: u64,
+    ) -> DispatchOut<'_> {
+        if !crate::handshake::init_mac1_ok(&self.mac1_key, dg) {
+            self.note_bad_mac1(now_ms);
+            return DispatchOut::None;
+        }
+        if dg[0] == PacketType::HandshakeInit as u8 {
+            return self.relayed_handshake_init(idx, dg, None, now_ms);
+        }
+        let Some(body) = yip_wire::cookie::split_mac1(dg) else {
+            return DispatchOut::None;
+        };
+        let Some((outer, msg1)) = yip_wire::cookie::decode_init_with_cookie(body) else {
+            return DispatchOut::None;
+        };
+        let mut plain = Vec::with_capacity(1 + msg1.len() + yip_wire::cookie::MAC1_LEN);
+        plain.push(PacketType::HandshakeInit as u8);
+        plain.extend_from_slice(msg1);
+        plain.extend_from_slice(&dg[body.len()..]);
+        self.relayed_handshake_init(idx, &plain, Some(outer), now_ms)
+    }
+
     /// Relay-path counterpart of [`handle_handshake_init`]: admit a relayed
-    /// `[HandshakeInit]` from peer `idx`, reply and drain via the relay, and
-    /// commit `PathKind::Relayed`.
-    fn relayed_handshake_init(&mut self, idx: usize, dg: &[u8], now_ms: u64) -> DispatchOut<'_> {
+    /// `[HandshakeInit]` from peer `idx` (its `mac1` already checked),
+    /// reply and drain via the relay, and commit `PathKind::Relayed`.
+    /// `outer_cookie`: the Init came as `HandshakeInitCookie` with this
+    /// cookie outside, so its msg1 payload must be the cookie form carrying
+    /// the same cookie.
+    fn relayed_handshake_init(
+        &mut self,
+        idx: usize,
+        dg: &[u8],
+        outer_cookie: Option<yip_crypto::cookie::Cookie>,
+        now_ms: u64,
+    ) -> DispatchOut<'_> {
         // Present our cert in msg2 (2c mutual proof); empty when membership is
         // None. The relayed peer was resolved via `by_node`, so it is already a
         // configured/root/admitted peer (always-admit) — the `remote_static`
@@ -422,8 +615,9 @@ impl PeerManager {
             .map(Membership::own_cert_bytes)
             .unwrap_or_default();
         let (established, resp_pkt, remote_static, initiator_payload) =
-            match HandshakeState::start_responder_with_kem(
+            match HandshakeState::start_responder_with_kem_and_seed(
                 &self.local_priv,
+                self.local_pq_seed.as_deref(),
                 dg,
                 &resp_payload,
                 self.default_kem,
@@ -438,14 +632,22 @@ impl PeerManager {
             return DispatchOut::None;
         }
 
-        // #34: the msg1 payload is [ts || cert]. Split the anti-replay label
-        // off; the cert remainder is what admission checks. Too short to hold
-        // the label ⇒ malformed ⇒ fail closed.
-        let Some((init_ts, initiator_cert)) =
-            crate::handshake::parse_init_payload(&initiator_payload)
-        else {
+        // #34: the msg1 payload is [form || ts || cert]. Split the
+        // anti-replay label off; the cert remainder is what admission checks.
+        // Too short to hold the label ⇒ malformed ⇒ fail closed. #566: the
+        // form byte must match the outer type (the outer type is not
+        // authenticated), and a cookie form's cookie must be the outer one.
+        let parsed = match outer_cookie {
+            Some(outer) => crate::handshake::parse_init_payload_with_cookie(&initiator_payload)
+                .filter(|(_, inner, _)| yip_crypto::cookie::cookies_equal(inner, &outer))
+                .map(|(ts, _, cert)| (ts, cert)),
+            None => crate::handshake::parse_init_payload(&initiator_payload),
+        };
+        let Some((init_ts, initiator_cert)) = parsed else {
             return DispatchOut::None;
         };
+
+        let newest = self.note_init_seen(idx, init_ts);
 
         match &self.peers[idx].state {
             // Established (9a/relay-path completion, #91 Task 2): route
@@ -485,13 +687,24 @@ impl PeerManager {
                 // (mesh mode). A revoked/expired member presenting a stale cert
                 // loses its session within a rekey interval instead of at process
                 // restart. Checked before the #34/#36 adoption so a revoked peer
-                // is never adopted onto the relay.
-                if !self.is_root(remote_static)
-                    && !self.responder_cert_ok(initiator_cert, remote_static)
-                {
-                    self.revoke_session(idx, now_ms);
-                    return DispatchOut::None;
-                }
+                // is never adopted onto the relay. A payload that holds no
+                // certificate at all proves nothing about revocation: drop it.
+                let fresh =
+                    match self.judge_init(idx, &init_eph, &init_ts, None, newest, initiator_cert) {
+                        // `rekey_init_core` answers it from the cache.
+                        InitVerdict::Repeat => false,
+                        InitVerdict::Stale => return DispatchOut::None,
+                        InitVerdict::Refused { ends_session } => {
+                            if ends_session {
+                                self.revoke_session(idx, now_ms);
+                            }
+                            return DispatchOut::None;
+                        }
+                        InitVerdict::Fresh if self.rekey_init_rate_limited(idx, now_ms) => {
+                            return DispatchOut::None;
+                        }
+                        InitVerdict::Fresh => true,
+                    };
                 // #34/#36: a direct-established (relay==false) peer receiving a
                 // relayed FRESH new-ephemeral Init means the initiator escalated
                 // punch->relay (or restarted) with a fresh Init — adopt the relay
@@ -520,8 +733,7 @@ impl PeerManager {
                 // session.
                 if !self.peers[idx].relay
                     && self.peers[idx].last_accepted_init_ts.is_some()
-                    && self.peers[idx].cached_resp_init_eph != Some(init_eph)
-                    && self.accept_fresh_init(idx, &init_ts)
+                    && fresh
                 {
                     self.peers[idx].relay = true;
                 }
@@ -532,6 +744,8 @@ impl PeerManager {
                         resp_pkt,
                         init_eph,
                         init_ts,
+                        None,
+                        dg.len(),
                         self.server_addr(),
                         true,
                         now_ms,
@@ -541,8 +755,14 @@ impl PeerManager {
                 }
             }
             PeerSessionState::Handshaking(_) if self.local_pub < self.peers[idx].pubkey => {
+                self.note_ignored_init(idx, &init_ts, initiator_cert);
+                // The peer's Init loses the tie. Our own attempt stays on the
+                // path it is on (#568).
                 DispatchOut::None
             }
+            // #568: our relayed handshake was dropped for a direct attempt
+            // a moment ago; the peer may have answered it already.
+            PeerSessionState::Idle if self.nat_reopen_glare(idx, now_ms) => DispatchOut::None,
             PeerSessionState::Idle | PeerSessionState::Handshaking(_) => {
                 // #41: re-admission gate. A tabled mesh peer re-establishing
                 // (its session was dropped by the rekey re-verify or the
@@ -570,29 +790,14 @@ impl PeerManager {
                 // A relay peer's egress is always re-wrapped, so the DataPlane's
                 // stamped `dst` is unused: seed it with the server address.
                 let placeholder = self.server_addr();
-                let mut dp = Box::new(DataPlane::new(
-                    established,
-                    conn_tag,
-                    self.mode,
-                    placeholder,
-                    self.obf_key.is_some(),
-                    self.data_symbol_size,
-                ));
-                dp.set_clock_offset(self.fresh_clock_offset());
-                if self.data_symbol_pinned {
-                    dp.pin_symbol_size();
-                }
-                if self.num_shards > 1 {
-                    dp.set_shard(self.shard_id, self.num_shards);
-                }
-                if self.crypto_workers > 0 {
-                    dp.set_crypto_workers(self.crypto_workers);
-                }
+                let mut dp = self.new_dataplane(idx, established, conn_tag, placeholder, None);
 
                 self.peers[idx].session_obf_key = sess_obf;
                 self.peers[idx].cached_resp = Some(resp_pkt.clone());
                 self.peers[idx].cached_resp_init_eph = crate::handshake::init_ephemeral(dg);
-                self.peers[idx].last_accepted_init_ts = Some(init_ts);
+                self.record_accepted_init(idx, init_ts, super::handshake::InitTs::Fresh, now_ms);
+                self.peers[idx].cached_resp_at_ms = Some(now_ms);
+                self.peers[idx].cached_resp_src = None;
                 let decoded_init_cert = Cert::decode(initiator_cert);
                 self.peers[idx].admitted_cert_not_after =
                     decoded_init_cert.as_ref().map(|c| c.not_after);
@@ -610,6 +815,12 @@ impl PeerManager {
                 if let Some(d) = self.relay_wrap(idx, resp_pkt) {
                     self.egress.push(d);
                 }
+                // #568: a reopen dropped our relayed handshake toward this
+                // peer, which may have answered it and hold that session:
+                // send its Init again (a repeated Init gets the cached
+                // answer, and that answer then replaces this session).
+                let resend = self.nat_retired_resend(idx, now_ms);
+                self.egress.extend(resend);
                 let pending = std::mem::take(&mut self.peers[idx].pending_tun);
                 let mut owned: Vec<Vec<u8>> = Vec::new();
                 for inner in &pending {
@@ -639,6 +850,49 @@ impl PeerManager {
     /// Relay-path counterpart of [`handle_handshake_resp`]: complete a relayed
     /// `[HandshakeResp]` from peer `idx` and commit `PathKind::Relayed`.
     fn relayed_handshake_resp(&mut self, idx: usize, dg: &[u8], now_ms: u64) -> DispatchOut<'_> {
+        // #568: a relayed handshake a reopen dropped is tried first: a peer
+        // that answered it holds that session, which then replaces a
+        // relayed session this node answered meanwhile, or the relayed
+        // handshake in flight. Its certificate is checked before anything
+        // is dropped. With no session (a direct attempt going on, or
+        // waiting to dial) the reply is left alone, and the dropped
+        // handshake stays: the peer sends its answer again when this node
+        // repeats that Init. A direct session already up is left alone.
+        let relayed_now = match &self.peers[idx].state {
+            PeerSessionState::Established(_) => self.peers[idx].relay,
+            PeerSessionState::Handshaking(h) => h.via_relay,
+            PeerSessionState::Idle => false,
+        };
+        if self.nat_has_retired(idx, now_ms) {
+            if !relayed_now {
+                return DispatchOut::None;
+            }
+            if let Some((retired, responder_payload)) = self.nat_take_retired(idx, dg, now_ms) {
+                let rtt_us = self.relayed_init_rtt_us(&retired);
+                if let Ok(established) = retired.hs.establish() {
+                    if !self.relayed_responder_cert_ok(idx, &responder_payload) {
+                        eprintln!("peer_manager: relayed responder cert rejected");
+                        return DispatchOut::None;
+                    }
+                    eprintln!(
+                        "yipd: NAT: the peer answered an earlier relayed handshake: using \
+                         that session"
+                    );
+                    if matches!(self.peers[idx].state, PeerSessionState::Established(_)) {
+                        self.drop_session(idx, now_ms);
+                    }
+                    self.peers[idx].state = PeerSessionState::Idle;
+                    return self.finish_relayed_initiator(
+                        idx,
+                        rtt_us,
+                        established,
+                        responder_payload,
+                        true,
+                        now_ms,
+                    );
+                }
+            }
+        }
         // Established with a rekey in flight (#91 Task 2): this is the
         // relay-path completion of a mid-session rekey — route through the
         // shared core exactly like the direct path's `handle_rekey_resp`.
@@ -649,100 +903,145 @@ impl PeerManager {
         // `relayed_handshake_init` for the full black-hole rationale. A
         // direct peer with a relayed Resp falls through to the
         // non-`Handshaking` drop below (fail-closed; `current` untouched).
-        if matches!(&self.peers[idx].state, PeerSessionState::Established(epochs) if epochs.rekey.is_some())
-            && self.peers[idx].relay
+        if matches!(
+            &self.peers[idx].state,
+            PeerSessionState::Established(epochs)
+                if epochs.rekey.as_ref().is_some_and(|rk| rk.via_relay)
+        ) && self.peers[idx].relay
         {
             return self.rekey_resp_core(idx, dg, now_ms, true);
         }
-        if !matches!(self.peers[idx].state, PeerSessionState::Handshaking(_)) {
+        let PeerSessionState::Handshaking(dial) = &mut self.peers[idx].state else {
             return DispatchOut::None;
-        }
+        };
+        // Anyone can send a reply: only one that opens ends the dial.
+        let responder_payload = match dial.hs.read_reply(dg, now_ms) {
+            Ok(payload) => payload,
+            Err(e) => {
+                if dial.hs.first_refusal() {
+                    eprintln!(
+                        "peer_manager: ignored a relayed handshake reply that does not open: {e}"
+                    );
+                    self.metrics.record_handshake_failure();
+                }
+                return DispatchOut::None;
+            }
+        };
         let old_state = std::mem::replace(&mut self.peers[idx].state, PeerSessionState::Idle);
         let PeerSessionState::Handshaking(handshaking) = old_state else {
             unreachable!("just matched Handshaking above");
         };
-        match handshaking.hs.read_response(dg) {
-            Ok((established, responder_payload)) => {
-                // An address reported over the relay is ignored (#527): the
-                // responder saw the relay, not us.
-                let (responder_payload, _) =
-                    crate::handshake::parse_resp_payload(&responder_payload);
-                if !self.is_root(self.peers[idx].pubkey)
-                    && !self.responder_cert_ok(responder_payload, self.peers[idx].pubkey)
-                {
-                    eprintln!("peer_manager: relayed responder cert rejected");
-                    return DispatchOut::None;
-                }
-                let conn_tag = conn_tag_from_keys(&established.auth_key, &established.hp_key);
-                let sess_obf = self.session_obf_key_for(&established.hp_key);
-                let placeholder = self.server_addr();
-                let mut dp = Box::new(DataPlane::new(
-                    established,
-                    conn_tag,
-                    self.mode,
-                    placeholder,
-                    self.obf_key.is_some(),
-                    self.data_symbol_size,
-                ));
-                dp.set_clock_offset(self.fresh_clock_offset());
-                if self.data_symbol_pinned {
-                    dp.pin_symbol_size();
-                }
-                if self.num_shards > 1 {
-                    dp.set_shard(self.shard_id, self.num_shards);
-                }
-                if self.crypto_workers > 0 {
-                    dp.set_crypto_workers(self.crypto_workers);
-                }
-                self.by_tag.insert(dp.conn_tag(), idx);
-                self.peers[idx].session_obf_key = sess_obf;
-                let decoded_resp_cert = Cert::decode(responder_payload);
-                self.peers[idx].admitted_cert_not_after =
-                    decoded_resp_cert.as_ref().map(|c| c.not_after);
-                if let Some(ref cert) = decoded_resp_cert {
-                    self.install_cert_routes(self.peers[idx].pubkey, cert);
-                }
-                self.peers[idx].relay = true;
-                self.peers[idx].path.committed(PathKind::Relayed);
-                self.peers[idx].path_kind = Some(PathKind::Relayed);
-                self.peers[idx].path_transport = Some(crate::config::TransportMode::RawUdp);
-                self.note_relayed_ok(idx, now_ms);
-                self.peers[idx].rtt_ms =
-                    Some(now_ms.saturating_sub(handshaking.last_sent_ms) as u32);
-
-                self.egress.clear();
-                let pending = std::mem::take(&mut self.peers[idx].pending_tun);
-                let mut owned: Vec<Vec<u8>> = Vec::new();
-                for inner in &pending {
-                    self.peers[idx].tx_bytes += inner.len() as u64;
-                    self.peers[idx].tx_packets += 1;
-                    self.metrics.record_tx(inner.len() as u64, 1);
-                    let out = dp.on_tun_packet(inner, now_ms);
-                    self.metrics.record_fec_tx(out.len() as u64);
-                    owned.extend(out.iter().map(|d| d.bytes.clone()));
-                }
-                self.peers[idx].state = PeerSessionState::Established(Box::new(
-                    crate::epoch::EpochSet::new(dp, now_ms),
-                ));
-                self.record_new_epoch(idx);
-                self.metrics.record_handshake_success();
-                self.peer_stats_dirty = true;
-                for b in owned {
-                    if let Some(d) = self.relay_wrap(idx, b) {
-                        self.egress.push(d);
-                    }
-                }
-                if self.egress.is_empty() {
-                    DispatchOut::None
-                } else {
-                    DispatchOut::Udp(&self.egress)
-                }
-            }
+        let rtt_us = self.relayed_init_rtt_us(&handshaking);
+        match handshaking.hs.establish() {
+            Ok(established) => self.finish_relayed_initiator(
+                idx,
+                rtt_us,
+                established,
+                responder_payload,
+                false,
+                now_ms,
+            ),
             Err(e) => {
-                eprintln!("peer_manager: relayed read_response failed: {e}");
+                eprintln!("peer_manager: relayed handshake failed: {e}");
                 self.metrics.record_handshake_failure();
                 DispatchOut::None
             }
+        }
+    }
+
+    /// Whether the cert in a relayed `[HandshakeResp]`'s payload admits peer
+    /// `idx` (roots are exempt).
+    fn relayed_responder_cert_ok(&self, idx: usize, responder_payload: &[u8]) -> bool {
+        let (cert, _) = crate::handshake::parse_resp_payload(responder_payload);
+        self.is_root(self.peers[idx].pubkey) || self.responder_cert_ok(cert, self.peers[idx].pubkey)
+    }
+
+    /// The round trip a relayed handshake measured, in microseconds: only an
+    /// Init sent once times one (#558).
+    fn relayed_init_rtt_us(&self, h: &HandshakingState) -> Option<u64> {
+        (h.last_sent_ms == h.started_ms).then(|| (self.ping_clock)().saturating_sub(h.sent_us))
+    }
+
+    /// The rest of a relayed `[HandshakeResp]` that completed our handshake
+    /// (`rtt_us`: what it measured, [`Self::relayed_init_rtt_us`]): admit
+    /// the responder's cert, install the session as relayed, and send what
+    /// waited for it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the handshake results plus whether to confirm; all distinct"
+    )]
+    fn finish_relayed_initiator(
+        &mut self,
+        idx: usize,
+        rtt_us: Option<u64>,
+        established: crate::handshake::Established,
+        responder_payload: Vec<u8>,
+        confirm: bool,
+        now_ms: u64,
+    ) -> DispatchOut<'_> {
+        if !self.relayed_responder_cert_ok(idx, &responder_payload) {
+            eprintln!("peer_manager: relayed responder cert rejected");
+            return DispatchOut::None;
+        }
+        // An address reported over the relay is ignored (#527): the
+        // responder saw the relay, not us.
+        let (responder_payload, _) = crate::handshake::parse_resp_payload(&responder_payload);
+        // This node completed a handshake: a dropped one is done with.
+        let pk = self.peers[idx].pubkey;
+        self.nat_forget_retired(&pk);
+        let conn_tag = conn_tag_from_keys(&established.auth_key, &established.hp_key);
+        let sess_obf = self.session_obf_key_for(&established.hp_key);
+        let placeholder = self.server_addr();
+        let mut dp = self.new_dataplane(idx, established, conn_tag, placeholder, None);
+        self.by_tag.insert(dp.conn_tag(), idx);
+        self.peers[idx].session_obf_key = sess_obf;
+        let decoded_resp_cert = Cert::decode(responder_payload);
+        self.peers[idx].admitted_cert_not_after = decoded_resp_cert.as_ref().map(|c| c.not_after);
+        if let Some(ref cert) = decoded_resp_cert {
+            self.install_cert_routes(self.peers[idx].pubkey, cert);
+        }
+        self.peers[idx].relay = true;
+        self.peers[idx].path.committed(PathKind::Relayed);
+        self.peers[idx].path_kind = Some(PathKind::Relayed);
+        self.note_relayed_ok(idx, now_ms);
+        self.record_rtt(idx, rtt_us);
+
+        self.egress.clear();
+        let pending = std::mem::take(&mut self.peers[idx].pending_tun);
+        let mut owned: Vec<Vec<u8>> = Vec::new();
+        for inner in &pending {
+            self.peers[idx].tx_bytes += inner.len() as u64;
+            self.peers[idx].tx_packets += 1;
+            self.metrics.record_tx(inner.len() as u64, 1);
+            let out = dp.on_tun_packet(inner, now_ms);
+            self.metrics.record_fec_tx(out.len() as u64);
+            owned.extend(out.iter().map(|d| d.bytes.clone()));
+        }
+        if confirm && owned.is_empty() {
+            // #568: an answer to an earlier attempt may come from a peer
+            // that holds it as its next session (it answered that Init as
+            // a rekey): a frame on it confirms the switch there.
+            owned.extend(
+                dp.on_tun_packet(&[], now_ms)
+                    .iter()
+                    .map(|d| d.bytes.clone()),
+            );
+        }
+        self.peers[idx].state =
+            PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(dp, now_ms)));
+        self.forget_ignored_inits(idx);
+        self.record_new_epoch(idx);
+        self.metrics.record_handshake_success();
+        self.peer_stats_dirty = true;
+        for b in owned {
+            if let Some(d) = self.relay_wrap(idx, b) {
+                self.egress.push(d);
+            }
+        }
+        if self.egress.is_empty() {
+            DispatchOut::None
+        } else {
+            DispatchOut::Udp(&self.egress)
         }
     }
 
@@ -753,12 +1052,8 @@ impl PeerManager {
     /// `EpochInbound::Send`/`TunThenSend` payload bytes are needed here — the
     /// real `dst`/`fate` on each `EgressDatagram` are irrelevant for a
     /// relayed peer (the actual wire destination is the relay server).
-    fn relayed_data(&mut self, idx: usize, dg: &[u8], now_ms: u64) -> DispatchOut<'_> {
-        if !dg.is_empty() && dg[0] == PacketType::Data as u8 {
-            self.peers[idx].last_activity_ms = now_ms;
-            self.wake_peer(idx);
-        }
-        let ((tun, tun_batch, udp), promoted_epoch, desync, authentic) = {
+    pub(super) fn relayed_data(&mut self, idx: usize, dg: &[u8], now_ms: u64) -> DispatchOut<'_> {
+        let ((tun, tun_batch, udp), promoted_epoch, desync, authentic, data) = {
             let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
                 return DispatchOut::None;
             };
@@ -766,7 +1061,12 @@ impl PeerManager {
             let prev_burst = epochs.fec_unrecoverable_count();
             let prev_epoch = epochs.epoch();
             let opened = epochs.inbound_open(dg, now_ms);
-            let authentic = !matches!(opened, crate::epoch::EpochInbound::None);
+            let authentic =
+                !epochs.take_unproven() && !matches!(opened, crate::epoch::EpochInbound::None);
+            let data = epochs.take_data_heard();
+            // It came through the relay, so it says nothing about addresses:
+            // leave no answer behind for a packet that comes directly.
+            epochs.take_control_heard();
             // The relay delivers only this peer's packets, as the peer's own
             // address does on the direct path: count what fails to open.
             epochs.count_failed_open(now_ms);
@@ -843,18 +1143,30 @@ impl PeerManager {
                     }
                 }
             };
-            (res, promoted_epoch, desync, authentic)
+            (res, promoted_epoch, desync, authentic, data)
         };
+        if data {
+            self.peers[idx].last_activity_ms = now_ms;
+            self.wake_peer(idx);
+        }
         if authentic {
+            self.peers[idx].clear_cached_resp();
             self.note_relayed_ok(idx, now_ms);
+            // #568: the relayed session works both ways: a dropped
+            // handshake is done with.
+            let pk = self.peers[idx].pubkey;
+            self.nat_forget_retired(&pk);
         }
         if desync {
             self.rekey_desynced(idx);
         }
         if let Some((ep, obf)) = promoted_epoch {
+            self.peers[idx].clear_cached_resp();
             self.peers[idx].session_obf_key = obf;
             self.note_rekey();
             self.metrics.set_current_epoch(ep);
+            self.share_epoch_confirmed(idx, false);
+            self.follow_next_path(idx, false, now_ms);
         }
         self.egress.clear();
         for b in udp {
@@ -904,17 +1216,24 @@ impl PeerManager {
     /// back through the server sealed as encrypted control frames (#207).
     ///
     /// Fail-closed gate: strictly restricted to peers in `PeerSessionState::Established`.
-    fn relayed_gossip(&mut self, idx: usize, dg: &[u8], _now_ms: u64) -> DispatchOut<'_> {
+    pub(super) fn relayed_gossip(&mut self, idx: usize, dg: &[u8], now_ms: u64) -> DispatchOut<'_> {
         if !matches!(self.peers[idx].state, PeerSessionState::Established(_)) {
+            return DispatchOut::None;
+        }
+        if !self.peers[idx].allow_gossip(now_ms) {
             return DispatchOut::None;
         }
         let Some(msg) = GossipMsg::decode(&dg[1..]) else {
             return DispatchOut::None;
         };
-        let replies = match self.membership.as_mut() {
-            Some(m) => m.on_gossip(msg, now_secs()),
+        let (replies, changed) = match self.membership.as_mut() {
+            Some(m) => m.on_gossip_at(msg, now_secs(), now_ms),
             None => return DispatchOut::None,
         };
+        if changed {
+            self.reconcile_v4_owners();
+            self.refresh_names();
+        }
         if replies.is_empty() {
             return DispatchOut::None;
         }
@@ -980,6 +1299,23 @@ mod tests {
             .collect();
         let (pm, _) = pm_with_mock_rdv(&kp_r, &peers);
         (pm, initiators)
+    }
+
+    #[test]
+    fn a_direct_only_peer_never_replies_or_commits_via_the_relay() {
+        let (mut pm, initiators) = relay_responder();
+        let (kp, init) = &initiators[0];
+        pm.enable_test_carriers();
+        pm.set_endpoint(0, Some("127.0.0.1:41000".parse().unwrap()));
+        pm.init_peer_transport(0, crate::config::TransportMode::Quic)
+            .unwrap();
+        for f in relayed_fragments(kp, init, 7) {
+            assert!(matches!(pm.on_udp(mock_server(), &f, 0), DispatchOut::None));
+        }
+        assert!(established_tag(&pm, 0).is_none());
+        assert!(!pm.peers[0].relay);
+        assert!(pm.relay_wrap(0, vec![1]).is_none());
+        assert!(pm.relay_wrap(1, vec![1]).is_some());
     }
 
     /// A hello too large for one datagram (one carrying a membership
@@ -1470,8 +1806,10 @@ mod tests {
                 init_pkt: init_pkt.clone(),
                 started_ms: 100,
                 last_sent_ms: 100,
+                sent_us: 0,
                 retry_ms: 1000,
                 target: mock_server(), // unused: the relay path overrides addressing
+                via_relay: true,
             });
         }
 
@@ -1565,8 +1903,10 @@ mod tests {
                 init_pkt: init_pkt.clone(),
                 started_ms: 100,
                 last_sent_ms: 100,
+                sent_us: 0,
                 retry_ms: 1000,
                 target: mock_server(), // unused: this test never reaches addressing
+                via_relay: true,
             });
         }
 
@@ -1671,7 +2011,7 @@ mod tests {
 
         assert!(
             matches!(
-                pm.relayed_handshake_init(0, &init_pkt, 100),
+                pm.relayed_handshake_init(0, &init_pkt, None, 100),
                 DispatchOut::None
             ),
             "no rendezvous -> relay_wrap fails -> no egress"
@@ -1983,6 +2323,7 @@ mod tests {
             cert: expired_cert,
             endpoints: vec!["10.0.0.5:5000".parse().unwrap()],
             seq: 1,
+            tags: Vec::new(),
             sig: [0u8; 64],
         };
         let body = record_signing_body(&expired_rec);
@@ -2530,6 +2871,55 @@ mod tests {
         pm
     }
 
+    /// A relay failover voids the RTT measured through the first relay
+    /// (#558): the path key names the relay, not only "relayed".
+    #[test]
+    fn a_relay_failover_forgets_the_rtt() {
+        let mut pm = relayed_peer_two_relays();
+        let both = [mock_server(), mock_server2()];
+        let out = pm
+            .tick(0)
+            .map(<[EgressDatagram]>::to_vec)
+            .unwrap_or_default();
+        answer_self_lookups(&mut pm, &out, &both, 0);
+        pm.peers[0].relay_track.rx_slot = None;
+        pm.peers[0].relay_track.found = 0b01;
+        assert_eq!(pm.relay_slot(0), Some(0));
+        assert_eq!(pm.relay_addr(0), Some(mock_server()));
+        pm.record_rtt(0, Some(12_000));
+        assert_eq!(pm.peer_stats()[0].rtt_ms, Some(12.0));
+        assert_eq!(pm.routes()[0].metric, Some(100 + 12 * 2), "relayed metric");
+        // Fail over to the secondary.
+        pm.peers[0].relay_track.found = 0b10;
+        assert_eq!(pm.relay_addr(0), Some(mock_server2()));
+        assert_eq!(pm.peer_stats()[0].rtt_ms, None);
+        assert_eq!(pm.routes()[0].metric, None);
+        assert_eq!(pm.topology("yip0").links[0].rtt_ms, None);
+        // And back: the figure from the first relay does not return.
+        let _ = pm.tick(0);
+        pm.peers[0].relay_track.found = 0b01;
+        assert_eq!(pm.peer_stats()[0].rtt_ms, None, "forgotten");
+    }
+
+    /// Without relay clients (a worker shard), the relay is the one shard 0
+    /// announced for the peer if configured, else the first configured.
+    #[test]
+    fn relay_addr_without_relay_clients() {
+        let mut pm = relayed_peer_two_relays();
+        pm.relays = crate::relay_set::RelaySet::new(Vec::new());
+        pm.rdv_server_addrs = vec![mock_server(), mock_server2()];
+        pm.peers[0].relay_track.via = Some(mock_server2());
+        assert_eq!(pm.relay_addr(0), Some(mock_server2()));
+        pm.peers[0].relay_track.via = Some("192.0.2.200:9".parse().unwrap());
+        assert_eq!(pm.relay_addr(0), Some(mock_server()), "not configured");
+        pm.peers[0].relay_track.via = None;
+        assert_eq!(pm.relay_addr(0), Some(mock_server()));
+        assert!(pm.is_rendezvous_src(mock_server2()));
+        assert!(!pm.is_rendezvous_src("192.0.2.200:9".parse().unwrap()));
+        pm.rdv_server_addrs.clear();
+        assert_eq!(pm.relay_addr(0), None);
+    }
+
     #[test]
     fn a_relayed_peer_on_the_secondary_makes_it_carrying() {
         let mut pm = relayed_peer_two_relays();
@@ -2568,6 +2958,80 @@ mod tests {
         let _ = pm.tick(0);
         let _ = pm.tick(100);
         assert_eq!(pm.peers[0].relay_track.relookup_ms, None);
+    }
+
+    #[test]
+    fn finish_relayed_initiator_counts_pending_tun_tx_bytes_and_packets() {
+        let (mut pm, _local, _peer_kp, _tag) = established_relay_pm(100);
+        pm.num_shards = 2;
+        pm.shard_id = 1;
+        pm.crypto_workers = 1;
+        pm.peers[0].state = PeerSessionState::Idle;
+        pm.peers[0].tx_bytes = 0;
+        pm.peers[0].tx_packets = 0;
+        pm.peers[0].pending_tun = vec![vec![0x60u8; 40], vec![0x60u8; 40]];
+
+        let a = generate_keypair();
+        let b = generate_keypair();
+        let mut ini = yip_crypto::Handshake::initiator(&a.private, &b.public).unwrap();
+        let mut rsp = yip_crypto::Handshake::responder(&b.private).unwrap();
+        let m1 = ini.write_message(&[]).unwrap();
+        rsp.read_message(&m1).unwrap();
+        let m2 = rsp.write_message(&[]).unwrap();
+        ini.read_message(&m2).unwrap();
+        let cb = ini.channel_binding();
+        let (auth_key, hp_key) = crate::wire_glue::derive_wire_keys(&cb);
+        let (raw_send_key, raw_recv_key) = ini.raw_split_keys();
+        let (init_ctrl, resp_ctrl) = crate::control_codec::derive_control_keys(&auth_key);
+        let session = ini.into_session().unwrap();
+        let (send_auth, send_hp) =
+            crate::wire_glue::derive_direction_keys(&auth_key, &hp_key, session.send_key());
+        let est = crate::handshake::Established {
+            session,
+            auth_key,
+            hp_key,
+            raw_send_key,
+            raw_recv_key,
+            ctrl_codec: crate::control_codec::ControlCodec::new(init_ctrl, resp_ctrl),
+            ctrl_send_nonce: 0,
+            ctrl_replay: yip_crypto::ReplayWindow::new(),
+        };
+
+        let payloads: Vec<Vec<u8>> =
+            match pm.finish_relayed_initiator(0, None, est, Vec::new(), false, 1_000) {
+                DispatchOut::Udp(dgs) => dgs
+                    .iter()
+                    .map(|d| match yip_rendezvous::decode(&d.bytes).unwrap() {
+                        yip_rendezvous::Message::RelaySend { payload, .. } => payload,
+                        other => panic!("expected RelaySend, got {other:?}"),
+                    })
+                    .collect(),
+                _ => panic!("expected DispatchOut::Udp for flushed pending_tun"),
+            };
+        assert_eq!(pm.peers[0].tx_bytes, 80);
+        assert_eq!(pm.peers[0].tx_packets, 2);
+        let codec = yip_wire::Codec::new(send_auth, send_hp);
+        let mut obj_ids: Vec<u16> = payloads
+            .iter()
+            .map(|p| codec.deframe_borrowed(&p[1..]).unwrap().object_id)
+            .collect();
+        obj_ids.dedup();
+        assert!(
+            obj_ids.len() >= 2 && obj_ids[1].wrapping_sub(obj_ids[0]) == 2,
+            "finish_relayed_initiator must apply set_shard(shard_id=1, num_shards=2) stride=2 before flushing pending_tun, got {obj_ids:?}"
+        );
+    }
+
+    /// One punch token comes back every 125 ms, and never more than a burst.
+    #[test]
+    fn punch_tokens_come_back_one_at_a_time() {
+        let mut pm = test_peer_manager();
+        let mut taken = |now_ms: u64| (0..100).take_while(|_| pm.allow_punch_to(now_ms)).count();
+        assert_eq!(taken(5_000), 16);
+        assert_eq!(taken(5_124), 0);
+        assert_eq!(taken(5_125), 1);
+        assert_eq!(taken(6_125), 8);
+        assert_eq!(taken(60_000), 16);
     }
 }
 

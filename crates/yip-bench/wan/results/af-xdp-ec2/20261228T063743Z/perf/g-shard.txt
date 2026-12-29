@@ -1,0 +1,41 @@
+    24.52%  [.] ring_core_0_17_14__chacha20_poly1305_seal_avx2
+    11.63%  [.] <siphasher::sip::Hasher<siphasher::sip::Sip13Rounds> as core::hash::Hasher>::write
+             --10.89%--0xe802792f6b788c59
+     9.70%  [k] _raw_spin_lock
+             --9.23%--xsk_sendmsg
+     4.40%  [k] rep_movs_alternative
+             --4.36%--simple_copy_to_iter
+                       |--1.59%--0x4d0a1451da280000
+                       |--1.44%--0x4d0a1451da260000
+                        --1.08%--0x4d0a1451da160000
+     3.77%  [.] yip_io::tun_offload::split_gro
+     3.36%  [.] <yip_transport::retxbuf::RetxBuffer>::put_inner
+     3.13%  [.] yip_io::af_xdp::frame::build_udp_frame
+     2.49%  [.] <yipd::dataplane::SentLog>::insert
+     1.88%  [k] memset_orig
+             --1.74%--kmalloc_reserve
+                        --1.73%--xsk_build_skb
+     1.68%  [.] <yipd::peer_manager::PeerManager>::on_tun_dispatch_into
+     1.64%  [k] memcpy_orig
+             --1.36%--xsk_build_skb
+     1.37%  [.] <yipd::dataplane::DataPlane>::on_opened_control
+     1.15%  [k] ena_start_xmit
+             --1.11%--__dev_direct_xmit
+     1.09%  [k] skb_set_owner_w
+             --1.08%--sock_alloc_send_pskb
+                        --1.07%--xsk_build_skb
+     0.89%  [.] <yip_io::af_xdp::path::XdpPath>::send
+     0.83%  [k] __alloc_skb
+             --0.81%--alloc_skb_with_frags
+     0.76%  [.] <yip_wire::Codec>::frame_in_place
+     0.67%  [.] yipd::dataplane::frame_symbols_with_class_into
+     0.66%  [.] 0x0000000000000a09
+                --0.57%--<yip_io::af_xdp::path::XdpPath>::send
+     0.59%  [.] <hashbrown::map::HashMap<yip_transport::classify::FlowKey, yip_transport::flow::FlowStat, rustc_hash::FxBuildHasher>>::get_mut::<yip_transport::classify::FlowKey>
+     0.57%  [.] ring::aead::chacha20_poly1305::seal
+             --0.56%--ring::aead::algorithm::chacha20_poly1305_seal
+     0.55%  [k] ena_com_prepare_tx
+             --0.53%--ena_xmit_common
+     0.54%  [k] __kmalloc_node_track_caller_noprof
+             --0.51%--kmalloc_reserve
+     0.51%  [.] yip_wire::header_mask

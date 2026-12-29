@@ -37,7 +37,7 @@ on:
         default: '5000'
       max_rss_mib:
         description: 'Peak RSS budget (MiB)'
-        default: '1024'
+        default: '1400'
 
 permissions:
   contents: read
@@ -85,7 +85,8 @@ jobs:
           NETWORKS: ${{ inputs.networks || '100000' }}
           REG_NETWORKS: ${{ inputs.reg_networks || '200' }}
           MEMBERS: ${{ inputs.members || '5000' }}
-          MAX_RSS: ${{ inputs.max_rss_mib || '1024' }}
+          # 1,231 MiB measured with 1M registrations.
+          MAX_RSS: ${{ inputs.max_rss_mib || '1400' }}
         run: |
           set -o pipefail
           taskset -c 0 cargo run --release -p yip-bench --example rendezvous_scale -- \

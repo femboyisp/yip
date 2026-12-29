@@ -255,6 +255,8 @@ fn spec(v4: Option<i32>, v6: Option<i32>) -> XdpFilterSpec {
         local_v4_fd: v4,
         local_v6_fd: v6,
         max_frame: 3840,
+        frags: false,
+        linear_only: false,
     }
 }
 
@@ -275,8 +277,8 @@ fn filtered_program_looks_up_only_the_families_it_takes() {
     let v4_only = bpf_prog_assemble_xdp_filtered(&spec(Some(5), None));
     assert_eq!(
         map_refs(&v4_only),
-        vec![5, 4, 3],
-        "v4 map, MAC map, XSK map"
+        vec![5, 5, 4, 3],
+        "v4 map (destination, then own-source check), MAC map, XSK map"
     );
     assert!(
         !mentions(&v4_only, ipv6_ethertype),
@@ -284,11 +286,11 @@ fn filtered_program_looks_up_only_the_families_it_takes() {
     );
 
     let v6_only = bpf_prog_assemble_xdp_filtered(&spec(None, Some(6)));
-    assert_eq!(map_refs(&v6_only), vec![6, 4, 3]);
+    assert_eq!(map_refs(&v6_only), vec![6, 6, 4, 3]);
     assert!(!mentions(&v6_only, ipv4_ethertype));
 
     let dual = bpf_prog_assemble_xdp_filtered(&spec(Some(5), Some(6)));
-    assert_eq!(map_refs(&dual), vec![6, 5, 4, 3]);
+    assert_eq!(map_refs(&dual), vec![6, 6, 5, 5, 4, 3]);
 
     // Every jump lands inside the program.
     for p in [&v4_only, &v6_only, &dual] {
@@ -300,9 +302,11 @@ fn filtered_program_looks_up_only_the_families_it_takes() {
                 assert!(to >= 0 && (to as usize) < p.len(), "jump at {idx} to {to}");
             }
         }
-        // Ends in `r0 = XDP_PASS; exit`.
+        // Ends in `r0 = XDP_PASS; exit; r0 = XDP_DROP; exit`.
         assert_eq!(p[p.len() - 1], BpfInsn::exit());
-        assert_eq!(p[p.len() - 2], BpfInsn::mov64_imm(0, 2));
+        assert_eq!(p[p.len() - 2], BpfInsn::mov64_imm(0, 1));
+        assert_eq!(p[p.len() - 3], BpfInsn::exit());
+        assert_eq!(p[p.len() - 4], BpfInsn::mov64_imm(0, 2));
     }
 }
 
@@ -352,21 +356,28 @@ fn filtered_programs_pass_the_verifier() {
     bpf_map_update(v4, &[10, 0, 0, 1], &1u32.to_ne_bytes()).unwrap();
     bpf_map_delete(v4, &[10, 0, 0, 1]).unwrap();
     bpf_map_delete(v4, &[10, 0, 0, 1]).expect("deleting a missing key is fine");
-    for (name, a, b) in [
-        ("v4 only", Some(v4), None),
-        ("v6 only", None, Some(v6)),
-        ("dual stack", Some(v4), Some(v6)),
-    ] {
-        let fd = bpf_prog_load_xdp_filtered(&XdpFilterSpec {
-            xsk_map_fd: xsk,
-            mac_map_fd: mac,
-            local_v4_fd: a,
-            local_v6_fd: b,
-            ..spec(None, None)
-        })
-        .unwrap_or_else(|e| panic!("{name}: {e}"));
-        // SAFETY: closing the program fd just loaded.
-        unsafe { libc::close(fd) };
+    for (frags, linear_only) in [(false, false), (true, false), (true, true)] {
+        for (name, a, b) in [
+            ("v4 only", Some(v4), None),
+            ("v6 only", None, Some(v6)),
+            ("dual stack", Some(v4), Some(v6)),
+        ] {
+            let (fd, loaded_frags) = bpf_prog_load_xdp_filtered(&XdpFilterSpec {
+                xsk_map_fd: xsk,
+                mac_map_fd: mac,
+                local_v4_fd: a,
+                local_v6_fd: b,
+                frags,
+                linear_only,
+                ..spec(None, None)
+            })
+            .unwrap_or_else(|e| panic!("{name} (frags {frags}, linear_only {linear_only}): {e}"));
+            // This kernel (5.18+) takes the multi-buffer program as asked;
+            // the single-buffer one is never upgraded.
+            assert_eq!(loaded_frags, frags, "{name}");
+            // SAFETY: closing the program fd just loaded.
+            unsafe { libc::close(fd) };
+        }
     }
     for fd in [xsk, mac, v4, v6] {
         // SAFETY: closing the map fds created above.

@@ -264,11 +264,104 @@ fn an_unknown_peer_is_an_error() {
 fn a_node_without_carriers_refuses_and_says_why() {
     let mut pm = test_peer_manager();
     let pk = pm.peers[0].pubkey;
+    assert_eq!(Dispatch::aux_fd(&pm), None);
     let err = pm.set_peer_transport(&pk, TransportMode::Quic).unwrap_err();
     assert!(err.contains("can't switch a peer's transport"), "{err}");
+    pm.set_carriers_refusal(no_carriers::URING);
+    assert_eq!(
+        pm.set_peer_transport(&pk, TransportMode::Tls).unwrap_err(),
+        no_carriers::URING
+    );
     assert_eq!(pm.peer_transport_at(0), TransportMode::RawUdp);
     // Setting what it already is succeeds, carriers or not.
     assert!(pm.set_peer_transport(&pk, TransportMode::RawUdp).is_ok());
+}
+
+#[test]
+fn adding_a_peer_installs_only_its_carrier_before_the_first_handshake() {
+    let mut pm = test_peer_manager();
+    pm.enable_test_carriers();
+    assert!(!pm.any_costume_peer());
+    assert!(!pm.carriers_engaged());
+    for (cfg, mode) in [
+        (peer_cfg(2, "127.0.0.1:41002"), TransportMode::Quic),
+        (peer_cfg(3, "127.0.0.1:41003"), TransportMode::Tls),
+    ] {
+        let pk = cfg.public_key;
+        let ep = cfg.endpoint.unwrap();
+        pm.add_peer_with_transport(cfg, Some(mode)).unwrap();
+        let idx = pm.index_of_pubkey(&pk).unwrap();
+        assert_eq!(pm.peer_transport_at(idx), mode);
+        assert!(pm.peers[idx].path.is_direct_only());
+        assert!(matches!(pm.peers[idx].state, PeerSessionState::Idle));
+        assert!(pm.any_costume_peer());
+        assert!(pm.carriers_engaged());
+        let c = pm.carriers.as_ref().unwrap();
+        assert_eq!(c.kind_to(ep), Some(mode));
+        assert_eq!(c.tls_listening(), mode == TransportMode::Tls);
+        assert_eq!(pm.peer_transport_at(0), TransportMode::RawUdp);
+    }
+}
+
+#[test]
+fn a_busy_tls_port_preserves_the_session_and_rolls_back_a_peer_add() {
+    let (mut pm, _b, _ep_a, _ep_b, _kp_a, _kp_b) = established_pm_pair(u64::MAX);
+    let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen = busy.local_addr().unwrap();
+    pm.enable_carriers(
+        crate::carrier::Carriers::new(pm.local_pub, listen, crate::config::DEFAULT_TLS_SNI)
+            .unwrap(),
+    );
+    let pk = pm.peers[0].pubkey;
+    let tag = established_tag(&pm, 0).unwrap();
+    let err = pm.set_peer_transport(&pk, TransportMode::Tls).unwrap_err();
+    assert!(err.contains("cannot listen"), "{err}");
+    assert_eq!(established_tag(&pm, 0), Some(tag));
+    assert_eq!(pm.peer_transport_at(0), TransportMode::RawUdp);
+
+    let cfg = peer_cfg(2, "127.0.0.1:41002");
+    let pk = cfg.public_key;
+    let err = pm
+        .add_peer_with_transport(cfg, Some(TransportMode::Tls))
+        .unwrap_err();
+    assert!(err.contains("cannot listen"), "{err}");
+    assert!(pm.index_of_pubkey(&pk).is_none());
+    assert_eq!(pm.peer_count(), 1);
+    assert!(!pm.carriers_engaged());
+}
+
+#[test]
+fn aux_poll_dials_quic_and_arms_the_dispatch_timer() {
+    let mut nodes = mesh(2);
+    // Smaller key dials, larger key waits for an Initial.
+    nodes.sort_by_key(|n| n.public);
+    let server_ep = nodes[1].ep;
+    let pm = &mut nodes[0].pm;
+    let fd = pm.carriers.as_ref().unwrap().aux_fd();
+    assert_eq!(Dispatch::aux_fd(pm), Some(fd));
+    assert_eq!(Dispatch::next_timeout_ms(pm, 0), None);
+    pm.init_peer_transport(0, TransportMode::Quic).unwrap();
+    let mut out = Vec::new();
+    Dispatch::on_aux(pm, 10, &mut out);
+    assert!(!out.is_empty());
+    assert!(out
+        .iter()
+        .all(|d| d.dst == server_ep && d.bytes[0] & 0x80 != 0));
+    assert_eq!(Dispatch::next_timeout_ms(pm, 10), Some(10));
+}
+
+#[test]
+fn raw_datagrams_are_counted_only_from_carried_endpoints() {
+    let mut pm = test_peer_manager();
+    pm.enable_test_carriers();
+    pm.init_peer_transport(0, TransportMode::Quic).unwrap();
+    let ep = pm.peers[0].endpoint.unwrap();
+    let other = "127.0.0.1:41002".parse().unwrap();
+    let mut out = Vec::new();
+    for src in [ep, other, ep] {
+        Dispatch::on_udp(&mut pm, src, &[0; 8], 10, &mut out);
+    }
+    assert_eq!(pm.raw_from_costume, 2);
 }
 
 #[test]
@@ -339,13 +432,14 @@ fn a_costume_peer_is_pinned_to_its_endpoint() {
 fn a_switch_rehandshakes_and_never_sends_raw_to_the_peer() {
     let (mut pm, _b, _ep_a, ep_b, _kp_a, _kp_b) = established_pm_pair(u64::MAX);
     pm.enable_test_carriers();
-    assert!(established_tag(&pm, 0).is_some());
+    let old_tag = established_tag(&pm, 0).unwrap();
     let pk = pm.peers[0].pubkey;
     pm.set_peer_transport(&pk, TransportMode::Quic).unwrap();
     assert!(
         !matches!(pm.peers[0].state, PeerSessionState::Established(_)),
         "the old session is dropped"
     );
+    assert!(!pm.by_tag.contains_key(&old_tag));
     // The new Init waits for the next tick, which puts it on QUIC (no
     // connection yet: dropped); the dialer (smaller key) dials. Nothing raw
     // goes to the peer either way.
@@ -402,7 +496,15 @@ fn removing_a_costume_peer_drops_its_carrier() {
         pm.carriers.as_ref().unwrap().kind_to(ep),
         Some(TransportMode::Quic)
     );
+    // The switch's Init cannot escape over raw UDP after teardown.
+    pm.carrier_pending.push(EgressDatagram {
+        dst: ep,
+        bytes: vec![1],
+        fate: 0,
+        df_clear: false,
+    });
     pm.remove_peer(&pk).unwrap();
+    assert!(pm.carrier_pending.is_empty());
     assert_eq!(pm.carriers.as_ref().unwrap().kind_to(ep), None);
     assert!(!pm.carriers.as_ref().unwrap().quic_accepting());
 }
@@ -411,7 +513,7 @@ fn removing_a_costume_peer_drops_its_carrier() {
 fn status_on_a_node_wide_quic_node_is_quic_not_direct_udp() {
     let (mut a, _b, _ep_a, _ep_b, _kp_a, _kp_b) = established_pm_pair(u64::MAX);
     // `run_quic` says so; the session above completed "over" it.
-    a.set_node_transport(TransportMode::Quic);
+    a.set_transport_mode(TransportMode::Quic);
     a.peers[0].path_transport = Some(TransportMode::Quic);
     assert_eq!(a.peer_stats()[0].transport, "QUIC");
     // A node-wide QUIC peer with no session shows none, not "Direct UDP".

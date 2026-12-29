@@ -39,9 +39,14 @@ IP_A="10.9.7.1"; IP_B="10.9.7.2"; IP_C="10.9.7.3"
 PORT="443"
 TUN_DEV="yip0"
 PID_A=""; PID_B=""; PID_C=""
+CAP_PID=""
 
 cleanup() {
     echo "[cleanup] killing daemons and removing namespaces/bridge"
+    if [ -n "$CAP_PID" ]; then
+        kill "$CAP_PID" 2>/dev/null || true
+        wait "$CAP_PID" 2>/dev/null || true
+    fi
     for p in "$PID_A" "$PID_B" "$PID_C"; do [ -n "$p" ] && kill "$p" 2>/dev/null || true; done
     sleep 0.2
     for p in "$PID_A" "$PID_B" "$PID_C"; do [ -n "$p" ] && kill -9 "$p" 2>/dev/null || true; done
@@ -76,9 +81,9 @@ while true; do
         break
     fi
 done
-PRIV_A="$(field "$K_A" private)"; PQ_A="$(field "$K_A" pq_public)"
-PRIV_B="$(field "$K_B" private)"; PQ_B="$(field "$K_B" pq_public)"
-PRIV_C="$(field "$K_C" private)"; PQ_C="$(field "$K_C" pq_public)"
+PQ_A="$(field "$K_A" pq_public)"
+PQ_B="$(field "$K_B" pq_public)"
+PQ_C="$(field "$K_C" pq_public)"
 ADDR_A="$("$YIPD" --addr "$PUB_A")"
 ADDR_B="$("$YIPD" --addr "$PUB_B")"
 ADDR_C="$("$YIPD" --addr "$PUB_C")"
@@ -89,13 +94,16 @@ peer_block() { # pub pq ip [transport]
     [ -n "${4:-}" ] && printf 'transport=%s\n' "$4"
     return 0
 }
-node_head() { # priv pub ip name
+node_head() { # genkey-output pub ip name
+    # B starts on raw UDP only, but must also support live transport
+    # changes. All three nodes need the single-shard poll driver.
+    printf 'shards=1\npipeline=off\nlocal_pq_seed=%s\n' "$(field "$1" local_pq_seed)"
     printf 'local_private=%s\nlocal_public=%s\nlisten=%s:%s\ndevice=%s\ndevice_kind=tun\ncontrol_socket=%s/%s.sock\n' \
-        "$1" "$2" "$3" "$PORT" "$TUN_DEV" "$TMPDIR_TEST" "$4"
+        "$(field "$1" private)" "$2" "$3" "$PORT" "$TUN_DEV" "$TMPDIR_TEST" "$4"
 }
-{ node_head "$PRIV_A" "$PUB_A" "$IP_A" a; peer_block "$PUB_B" "$PQ_B" "$IP_B"; peer_block "$PUB_C" "$PQ_C" "$IP_C" quic; } >"$TMPDIR_TEST/a.conf"
-{ node_head "$PRIV_B" "$PUB_B" "$IP_B" b; peer_block "$PUB_A" "$PQ_A" "$IP_A"; peer_block "$PUB_C" "$PQ_C" "$IP_C"; } >"$TMPDIR_TEST/b.conf"
-{ node_head "$PRIV_C" "$PUB_C" "$IP_C" c; peer_block "$PUB_A" "$PQ_A" "$IP_A" quic; peer_block "$PUB_B" "$PQ_B" "$IP_B"; } >"$TMPDIR_TEST/c.conf"
+{ node_head "$K_A" "$PUB_A" "$IP_A" a; peer_block "$PUB_B" "$PQ_B" "$IP_B"; peer_block "$PUB_C" "$PQ_C" "$IP_C" quic; } >"$TMPDIR_TEST/a.conf"
+{ node_head "$K_B" "$PUB_B" "$IP_B" b; peer_block "$PUB_A" "$PQ_A" "$IP_A"; peer_block "$PUB_C" "$PQ_C" "$IP_C"; } >"$TMPDIR_TEST/b.conf"
+{ node_head "$K_C" "$PUB_C" "$IP_C" c; peer_block "$PUB_A" "$PQ_A" "$IP_A" quic; peer_block "$PUB_B" "$PQ_B" "$IP_B"; } >"$TMPDIR_TEST/c.conf"
 SOCK_A="$TMPDIR_TEST/a.sock"; SOCK_B="$TMPDIR_TEST/b.sock"; SOCK_C="$TMPDIR_TEST/c.sock"
 
 # ── 3. namespaces on one bridge ───────────────────────────────────────────────
@@ -134,7 +142,8 @@ for _ in $(seq 1 80); do
     done
     sleep 0.25
 done
-[ -S "$SOCK_A" ] || fail "no control socket"
+[ -S "$SOCK_A" ] && [ -S "$SOCK_B" ] && [ -S "$SOCK_C" ] && [ "$up" -eq 3 ] \
+    || fail "timed out waiting for all control sockets and TUN devices"
 
 assign_mesh() { # ns addr
     ip netns exec "$1" ip -6 addr add "$2/128" dev "$TUN_DEV" 2>/dev/null || true
@@ -193,16 +202,22 @@ tcp_conns() {
 }
 
 # start_capture <ns> <dev> <filter> <pcap> / stop_capture: tcpdump around
-# a few pings.
-CAP_PID=""
+# a few pings. Use stdio so confined capture tools need no access to the
+# private directory containing the node configs.
 start_capture() {
-    ip netns exec "$1" timeout 30 tcpdump -i "$2" -U -w "$4" "$3" >/dev/null 2>&1 &
+    : >"$TMPDIR_TEST/tcpdump.log"
+    ip netns exec "$1" tcpdump -i "$2" -U -w - "$3" >"$4" 2>>"$TMPDIR_TEST/tcpdump.log" &
     CAP_PID=$!
-    sleep 0.5
+    for _ in $(seq 1 50); do
+        kill -0 "$CAP_PID" 2>/dev/null || break
+        grep -q 'listening on' "$TMPDIR_TEST/tcpdump.log" && return 0
+        sleep 0.1
+    done
+    fail "tcpdump failed to start: $(cat "$TMPDIR_TEST/tcpdump.log")"
 }
 stop_capture() {
-    kill "$CAP_PID" 2>/dev/null || true
-    wait "$CAP_PID" 2>/dev/null || true
+    kill "$CAP_PID" && wait "$CAP_PID" || fail "tcpdump failed: $(cat "$TMPDIR_TEST/tcpdump.log")"
+    CAP_PID=""
 }
 
 # ── 5. mixed: A-B udp, A-C quic, at once ──────────────────────────────────────
@@ -215,9 +230,10 @@ expect_shown "$SOCK_A" "$NS_A" "$PUB_C" "QUIC" "mixed: A's C"
 expect_shown "$SOCK_C" "$NS_C" "$PUB_A" "QUIC" "mixed: C's A"
 
 # ── 6. live: A-B udp -> quic -> tls (A dials) ─────────────────────────────────
+# Include the QUIC handshake so tshark can identify short-header packets.
+start_capture "$NS_B" "$VETH_B_N" "udp and host $IP_A" "$TMPDIR_TEST/quic.pcap"
 set_transport "$SOCK_A" "$NS_A" "$PUB_B" quic
 set_transport "$SOCK_B" "$NS_B" "$PUB_A" quic
-start_capture "$NS_B" "$VETH_B_N" "host $IP_A" "$TMPDIR_TEST/quic.pcap"
 ping_ok "$NS_A" "$ADDR_B" "live: A->B over quic"
 ping_ok "$NS_B" "$ADDR_A" "live: B->A over quic"
 stop_capture
@@ -225,7 +241,8 @@ expect_shown "$SOCK_A" "$NS_A" "$PUB_B" "QUIC" "live: A's B"
 expect_shown "$SOCK_B" "$NS_B" "$PUB_A" "QUIC" "live: B's A"
 [ "$(tcp_conns "$NS_A" "$IP_B")" -eq 0 ] || fail "live quic: a TCP connection between A and B"
 if command -v tshark >/dev/null 2>&1; then
-    n_quic="$(tshark -r "$TMPDIR_TEST/quic.pcap" -Y quic 2>/dev/null | wc -l)"
+    n_quic="$(tshark -r - -Y quic -T fields -e frame.number <"$TMPDIR_TEST/quic.pcap" | wc -l)" \
+        || fail "tshark could not read the QUIC capture"
     [ "$n_quic" -gt 0 ] || fail "live quic: tshark sees no QUIC between A and B"
     echo "[PASS] live quic: tshark reads $n_quic QUIC packets between A and B"
 fi
@@ -234,14 +251,16 @@ ping_ok "$NS_A" "$ADDR_C" "live: A->C still over quic"
 set_transport "$SOCK_A" "$NS_A" "$PUB_B" tls
 set_transport "$SOCK_B" "$NS_B" "$PUB_A" tls
 ping_ok "$NS_A" "$ADDR_B" "live: A->B over tls"
-start_capture "$NS_B" "$VETH_B_N" "udp and host $IP_A" "$TMPDIR_TEST/tls.pcap"
+start_capture "$NS_B" "$VETH_B_N" "(udp or tcp) and host $IP_A" "$TMPDIR_TEST/tls.pcap"
 ping_ok "$NS_A" "$ADDR_B" "live: A->B over tls (captured)"
 ping_ok "$NS_B" "$ADDR_A" "live: B->A over tls"
 stop_capture
 expect_shown "$SOCK_A" "$NS_A" "$PUB_B" "TLS" "live: A's B"
 expect_shown "$SOCK_B" "$NS_B" "$PUB_A" "TLS" "live: B's A"
 [ "$(tcp_conns "$NS_A" "$IP_B")" -ge 1 ] || fail "live tls: no TCP connection between A and B"
-n_udp="$(tcpdump -r "$TMPDIR_TEST/tls.pcap" 2>/dev/null | wc -l)"
+n_tcp="$(tcpdump -nn -r - tcp <"$TMPDIR_TEST/tls.pcap" | wc -l)"
+[ "$n_tcp" -gt 0 ] || fail "live tls: no TCP packets captured between A and B"
+n_udp="$(tcpdump -nn -r - udp <"$TMPDIR_TEST/tls.pcap" | wc -l)"
 [ "$n_udp" -eq 0 ] || fail "live tls: $n_udp UDP packets between A and B while on TLS"
 echo "[PASS] live tls: TCP between A and B, no UDP"
 ping_ok "$NS_A" "$ADDR_C" "live: A->C still over quic"

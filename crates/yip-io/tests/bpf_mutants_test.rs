@@ -36,6 +36,7 @@ const MAP: u64 = 0x5_0000_0000; // map references (BPF_PSEUDO_MAP_FD)
 enum Verdict {
     Pass,
     Redirect,
+    Drop,
 }
 
 struct Maps {
@@ -58,6 +59,9 @@ impl Maps {
 
 struct Vm<'a> {
     pkt: &'a [u8],
+    /// What `bpf_xdp_get_buff_len` answers: the whole frame, of which `pkt`
+    /// is the first buffer.
+    buff_len: u64,
     maps: &'a Maps,
     stack: [u8; 512],
     values: Vec<Vec<u8>>,
@@ -194,6 +198,10 @@ impl Vm<'_> {
                 0x55 => next = jump(self.r(dst) != imm),
                 0x5d => next = jump(self.r(dst) != self.r(src)),
                 0x2d => next = jump(self.r(dst) > self.r(src)),
+                0x25 => {
+                    assert!(i.imm >= 0, "jgt_imm with a sign-extended immediate");
+                    next = jump(self.r(dst) > imm);
+                }
                 0x85 => {
                     let r0 = match i.imm {
                         1 => self.lookup(self.r(1), self.r(2)),
@@ -204,6 +212,10 @@ impl Vm<'_> {
                             redirected = true;
                             4 // XDP_REDIRECT
                         }
+                        188 => {
+                            assert_eq!(self.r(1), CTX, "bpf_xdp_get_buff_len(ctx)");
+                            self.buff_len
+                        }
                         f => panic!("helper {f}"),
                     };
                     // Helper calls clobber r1-r5.
@@ -213,6 +225,7 @@ impl Vm<'_> {
                 0x95 => {
                     return match self.r(0) {
                         2 => Verdict::Pass,
+                        1 if !redirected => Verdict::Drop,
                         4 if redirected => Verdict::Redirect,
                         r0 => panic!("exit with r0 = {r0:#x}"),
                     };
@@ -226,9 +239,16 @@ impl Vm<'_> {
 }
 
 fn run(prog: &[BpfInsn], frame: &[u8]) -> Verdict {
+    run_mb(prog, frame, frame.len())
+}
+
+/// Run over a multi-buffer frame of `total` bytes whose first buffer is
+/// `first`.
+fn run_mb(prog: &[BpfInsn], first: &[u8], total: usize) -> Verdict {
     let maps = Maps::ours();
     Vm {
-        pkt: frame,
+        pkt: first,
+        buff_len: total as u64,
         maps: &maps,
         stack: [0; 512],
         values: Vec::new(),
@@ -257,6 +277,7 @@ fn udp(dport: u16, payload: usize) -> Vec<u8> {
 
 struct V4 {
     mac: [u8; 6],
+    src: [u8; 4],
     dst: [u8; 4],
     proto: u8,
     frag: u16,
@@ -269,6 +290,7 @@ impl Default for V4 {
     fn default() -> Self {
         Self {
             mac: OUR_MAC,
+            src: [198, 51, 100, 7],
             dst: LOCAL_V4,
             proto: 17,
             frag: 0,
@@ -287,7 +309,7 @@ impl V4 {
         f.extend_from_slice(&[0, 0, 0, 0]); // total length, id
         f.extend_from_slice(&self.frag.to_be_bytes());
         f.extend_from_slice(&[64, self.proto, 0, 0]);
-        f.extend_from_slice(&[198, 51, 100, 7]);
+        f.extend_from_slice(&self.src);
         f.extend_from_slice(&self.dst);
         // Options: the bytes a fixed 20-byte header would take for the UDP
         // ports, set so that reading them there would see `PORT`.
@@ -302,6 +324,7 @@ impl V4 {
 
 struct V6 {
     mac: [u8; 6],
+    src: [u8; 16],
     dst: [u8; 16],
     next: u8,
     dport: u16,
@@ -311,6 +334,7 @@ impl Default for V6 {
     fn default() -> Self {
         Self {
             mac: OUR_MAC,
+            src: [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7],
             dst: LOCAL_V6,
             next: 17,
             dport: PORT,
@@ -322,7 +346,7 @@ impl V6 {
     fn frame(&self) -> Vec<u8> {
         let mut f = eth(self.mac, 0x86dd);
         f.extend_from_slice(&[0x60, 0, 0, 0, 0, 40, self.next, 64]);
-        f.extend_from_slice(&[0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7]);
+        f.extend_from_slice(&self.src);
         f.extend_from_slice(&self.dst);
         f.extend(udp(self.dport, 32));
         f
@@ -337,6 +361,8 @@ fn spec(v4: bool, v6: bool) -> XdpFilterSpec {
         local_v4_fd: v4.then_some(V4_MAP),
         local_v6_fd: v6.then_some(V6_MAP),
         max_frame: MAX_FRAME,
+        frags: false,
+        linear_only: false,
     }
 }
 
@@ -522,6 +548,196 @@ fn filtered_program_takes_only_our_frames() {
         // Still ours after another frame's lookups.
         assert_eq!(run(&prog, &V6::default().frame()), take(v6));
     }
+}
+
+#[test]
+fn filtered_program_passes_or_drops_martian_and_own_sources() {
+    use Verdict::{Drop, Pass, Redirect};
+    for frags in [false, true] {
+        let prog = bpf_prog_assemble_xdp_filtered(&XdpFilterSpec {
+            frags,
+            ..spec(true, true)
+        });
+        let v4 = |src: [u8; 4]| {
+            run(
+                &prog,
+                &V4 {
+                    src,
+                    ..V4::default()
+                }
+                .frame(),
+            )
+        };
+        // The kernel drops and counts these itself: passed to it.
+        for m in [
+            [0, 0, 0, 0],
+            [0, 9, 9, 9],
+            [127, 0, 0, 1],
+            [127, 255, 255, 254],
+            LOCAL_V4,
+        ] {
+            assert_eq!(v4(m), Pass, "v4 from {m:?}");
+        }
+        // The kernel would accept class E sources: dropped here, with
+        // multicast and the limited broadcast.
+        for m in [
+            [224, 0, 0, 1],
+            [239, 1, 2, 3],
+            [240, 0, 0, 1],
+            [255, 255, 255, 255],
+        ] {
+            assert_eq!(v4(m), Drop, "v4 from {m:?}");
+        }
+        for ok in [
+            [1, 0, 0, 0],
+            [126, 255, 255, 255],
+            [128, 0, 0, 1],
+            [223, 255, 255, 255],
+            OTHER_V4,
+        ] {
+            assert_eq!(v4(ok), Redirect, "v4 from {ok:?}");
+        }
+        let v6 = |src: [u8; 16]| {
+            run(
+                &prog,
+                &V6 {
+                    src,
+                    ..V6::default()
+                }
+                .frame(),
+            )
+        };
+        let mut loopback = [0u8; 16];
+        loopback[15] = 1;
+        let mut mapped = [0u8; 16];
+        mapped[10..].copy_from_slice(&[0xff, 0xff, 10, 0, 0, 1]);
+        let mut compat = [0u8; 16];
+        compat[12..].copy_from_slice(&[10, 0, 0, 1]);
+        let mut mcast = [0u8; 16];
+        mcast[0] = 0xff;
+        mcast[15] = 1;
+        for (what, m) in [
+            ("unspecified", [0u8; 16]),
+            ("loopback", loopback),
+            ("v4-mapped", mapped),
+            ("v4-compatible", compat),
+            ("multicast", mcast),
+            ("own", LOCAL_V6),
+        ] {
+            assert_eq!(v6(m), Drop, "v6 from {what}");
+        }
+        // Just outside ::/80 in each of the three words checked, and
+        // just below multicast.
+        let mut ok = Vec::new();
+        for at in [3usize, 7, 9] {
+            let mut a = [0u8; 16];
+            a[at] = 1;
+            ok.push(a);
+        }
+        let mut fe = [0u8; 16];
+        fe[0] = 0xfe;
+        ok.push(fe);
+        ok.push(OTHER_V6);
+        for a in ok {
+            assert_eq!(v6(a), Redirect, "v6 from {a:x?}");
+        }
+    }
+    let gt = BpfInsn::jgt_imm(4, 223, 5);
+    assert_eq!((gt.code, gt.regs, gt.off, gt.imm), (0x25, 0x04, 5, 223));
+}
+
+#[test]
+fn frags_program_takes_the_same_single_buffer_frames() {
+    for (v4, v6) in [(true, true), (true, false), (false, true)] {
+        let prog = bpf_prog_assemble_xdp_filtered(&XdpFilterSpec {
+            frags: true,
+            ..spec(v4, v6)
+        });
+        check_common(&prog, v4, v6, MAX_FRAME as usize);
+    }
+}
+
+#[test]
+fn frags_program_bounds_the_whole_frame_not_its_first_buffer() {
+    use Verdict::{Pass, Redirect};
+    let frags = bpf_prog_assemble_xdp_filtered(&XdpFilterSpec {
+        frags: true,
+        ..spec(true, true)
+    });
+    let single = bpf_prog_assemble_xdp_filtered(&spec(true, true));
+    // The headers in the first buffer, the rest in fragments.
+    let f4 = V4 {
+        payload: 100,
+        ..V4::default()
+    }
+    .frame();
+    let f6 = V6::default().frame();
+    let max = MAX_FRAME as usize;
+    for (what, f) in [("v4", &f4), ("v6", &f6)] {
+        assert_eq!(run_mb(&frags, f, max), Redirect, "{what} at max_frame");
+        assert_eq!(run_mb(&frags, f, max + 1), Pass, "{what} over max_frame");
+        assert_eq!(run_mb(&frags, f, f.len()), Redirect, "{what} single buffer");
+        // The single-buffer program sees only the first buffer: it never
+        // calls the helper (the interpreter would panic on a missing
+        // stub otherwise, and the bound would not hold).
+        assert_eq!(run_mb(&single, f, max + 1), Redirect, "{what} single");
+    }
+    // A first buffer shorter than the headers is passed, whatever the
+    // whole frame's length.
+    assert_eq!(run_mb(&frags, &f4[..30], 200), Pass, "v4 headers split");
+    assert_eq!(run_mb(&frags, &f6[..50], 200), Pass, "v6 headers split");
+    // The helper result is compared unsigned: a huge length passes.
+    assert_eq!(run_mb(&frags, &f4, usize::MAX), Pass, "huge");
+    // The frags program calls the helper first, on the context.
+    assert_eq!(frags[1], BpfInsn::call_helper(188));
+    assert!(!single.iter().any(|i| i.code == 0x85 && i.imm == 188));
+}
+
+#[test]
+fn a_frags_program_for_single_buffer_sockets_passes_fragmented_frames() {
+    use Verdict::{Pass, Redirect};
+    let linear = bpf_prog_assemble_xdp_filtered(&XdpFilterSpec {
+        frags: true,
+        linear_only: true,
+        ..spec(true, true)
+    });
+    let sg = bpf_prog_assemble_xdp_filtered(&XdpFilterSpec {
+        frags: true,
+        ..spec(true, true)
+    });
+    let f4 = V4 {
+        payload: 100,
+        ..V4::default()
+    }
+    .frame();
+    let f6 = V6::default().frame();
+    for (what, f) in [("v4", &f4), ("v6", &f6)] {
+        // All in one buffer: taken by both.
+        assert_eq!(run_mb(&linear, f, f.len()), Redirect, "{what} linear");
+        assert_eq!(run_mb(&sg, f, f.len()), Redirect, "{what} linear, sg");
+        // One byte in a fragment, well under max_frame: passed for single-
+        // buffer sockets, taken for multi-buffer ones.
+        assert_eq!(run_mb(&linear, f, f.len() + 1), Pass, "{what} fragmented");
+        assert_eq!(
+            run_mb(&sg, f, f.len() + 1),
+            Redirect,
+            "{what} fragmented, sg"
+        );
+        // Over max_frame: passed by both, as before.
+        assert_eq!(
+            run_mb(&linear, f, MAX_FRAME as usize + 1),
+            Pass,
+            "{what} long"
+        );
+    }
+    // The single-buffer program ignores the flag.
+    assert_eq!(
+        bpf_prog_assemble_xdp_filtered(&XdpFilterSpec {
+            linear_only: true,
+            ..spec(true, true)
+        }),
+        bpf_prog_assemble_xdp_filtered(&spec(true, true))
+    );
 }
 
 #[test]

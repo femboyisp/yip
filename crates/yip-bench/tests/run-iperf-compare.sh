@@ -57,8 +57,11 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 
-TMPDIR_TEST="$(mktemp -d /dev/shm/yip-iperf-compare.XXXXXX 2>/dev/null || mktemp -d /tmp/yip-iperf-compare.XXXXXX)"
-chmod 777 "$TMPDIR_TEST"
+# Keys, configs and logs of a script that runs as root: a 0700 folder, never a
+# world-writable one (see private_dir in netem-lib.sh).
+# shellcheck source=./netem-lib.sh
+source "$SCRIPT_DIR/netem-lib.sh"
+TMPDIR_TEST="$(private_dir /dev/shm 2>/dev/null || private_dir /tmp)"
 OUTPUT_JSON="${OUTPUT_JSON:-}"
 TELEMETRY_RECORDS_FILE="$TMPDIR_TEST/telemetry_records.jsonl"
 

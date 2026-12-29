@@ -3,10 +3,12 @@
 #![allow(unfulfilled_lint_expectations)]
 
 pub mod addr;
+pub mod bert;
 mod carrier;
 pub mod config;
 pub mod control;
 pub mod control_codec;
+mod copy_line;
 pub mod crypto_pool;
 pub mod ctrl_client;
 pub mod ctrl_conn;
@@ -15,13 +17,18 @@ pub mod ctrl_routes;
 pub mod ctrl_state;
 pub mod ctrl_verify;
 pub mod dataplane;
+pub mod dns;
 mod epoch;
 pub mod flow;
 pub mod handshake;
+pub mod known;
 pub mod mac_table;
+pub mod mdns;
 pub mod membership;
 pub mod metrics;
 pub mod mode;
+mod nat;
+mod net_group;
 mod path;
 pub mod peer_manager;
 pub mod pipeline_work;
@@ -36,3 +43,4 @@ pub mod ticket;
 mod tls;
 pub mod tunnel;
 pub mod wire_glue;
+pub mod xdp_switch;

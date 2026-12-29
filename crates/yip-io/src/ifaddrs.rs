@@ -3,7 +3,52 @@
 //! is bound to a wildcard address.
 
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+/// Metadata for a host network interface, enumerated via `getifaddrs(3)` so
+/// `#![forbid(unsafe_code)]` crates like `yipd` can bind mDNS sockets and
+/// validate link-local / subnet sources safely.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalInterfaceInfo {
+    /// OS interface name (e.g. `"eth0"`, `"wlan0"`).
+    pub name: String,
+    /// OS interface index (`if_nametoindex`), or `0` if unavailable.
+    pub index: u32,
+    /// `IFF_UP` flag is set.
+    pub is_up: bool,
+    /// `IFF_LOOPBACK` flag is set.
+    pub is_loopback: bool,
+    /// `IFF_POINTOPOINT` flag is set (e.g. TUN/VPN interfaces).
+    pub is_point_to_point: bool,
+    /// `IFF_MULTICAST` flag is set.
+    pub supports_multicast: bool,
+    /// Primary IPv4 address and netmask assigned to this interface, if any.
+    pub ipv4: Option<(Ipv4Addr, Ipv4Addr)>,
+    /// Link-local IPv6 address (`fe80::/10`) assigned to this interface, if any.
+    pub ipv6_link_local: Option<Ipv6Addr>,
+    /// All IPv4 and IPv6 addresses assigned to this interface.
+    pub all_addrs: Vec<IpAddr>,
+}
+
+/// Enumerate the host's network interfaces with their flags, indices, IPv4
+/// addresses/netmasks, and IPv6 link-local addresses.
+///
+/// # Errors
+///
+/// Returns the error from `getifaddrs`, or [`io::ErrorKind::Unsupported`] off Unix.
+pub fn local_interfaces() -> io::Result<Vec<LocalInterfaceInfo>> {
+    #[cfg(unix)]
+    {
+        getifaddrs_interfaces()
+    }
+    #[cfg(not(unix))]
+    {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "listing interfaces is only supported on Unix",
+        ))
+    }
+}
 
 /// Every IPv4 and IPv6 address on the host's interfaces (loopback included,
 /// down interfaces included, duplicates kept), in the order the system lists
@@ -24,6 +69,117 @@ pub fn local_interface_addrs() -> io::Result<Vec<IpAddr>> {
             "listing interface addresses is only supported on Unix",
         ))
     }
+}
+
+#[cfg(unix)]
+fn apply_ifaddr_entry(
+    out: &mut Vec<LocalInterfaceInfo>,
+    by_name: &mut std::collections::HashMap<String, usize>,
+    name: String,
+    if_index: u32,
+    flags: libc::c_uint,
+    addr: Option<IpAddr>,
+    netmask: Option<IpAddr>,
+) {
+    let idx = *by_name.entry(name.clone()).or_insert_with(|| {
+        let pos = out.len();
+        out.push(LocalInterfaceInfo {
+            name,
+            index: if_index,
+            is_up: (flags & (libc::IFF_UP as libc::c_uint)) != 0,
+            is_loopback: (flags & (libc::IFF_LOOPBACK as libc::c_uint)) != 0,
+            is_point_to_point: (flags & (libc::IFF_POINTOPOINT as libc::c_uint)) != 0,
+            supports_multicast: (flags & (libc::IFF_MULTICAST as libc::c_uint)) != 0,
+            ipv4: None,
+            ipv6_link_local: None,
+            all_addrs: Vec::new(),
+        });
+        pos
+    });
+
+    let entry = &mut out[idx];
+    if let Some(ip) = addr {
+        if !entry.all_addrs.contains(&ip) {
+            entry.all_addrs.push(ip);
+        }
+        match ip {
+            IpAddr::V4(v4) => {
+                if entry.ipv4.is_none() {
+                    let mask = match netmask {
+                        Some(IpAddr::V4(m)) => m,
+                        _ => Ipv4Addr::new(255, 255, 255, 255),
+                    };
+                    entry.ipv4 = Some((v4, mask));
+                }
+            }
+            IpAddr::V6(v6) => {
+                if entry.ipv6_link_local.is_none() && v6.is_unicast_link_local() {
+                    entry.ipv6_link_local = Some(v6);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn getifaddrs_interfaces() -> io::Result<Vec<LocalInterfaceInfo>> {
+    use std::collections::HashMap;
+    use std::ffi::CStr;
+
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `head` is a valid out-pointer; on success it holds a list
+    // that is freed below before returning.
+    if unsafe { libc::getifaddrs(&raw mut head) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if head.is_null() {
+        return Ok(Vec::new());
+    }
+
+    let mut out: Vec<LocalInterfaceInfo> = Vec::new();
+    let mut by_name: HashMap<String, usize> = HashMap::new();
+    let mut cur = head;
+
+    while !cur.is_null() {
+        // SAFETY: `cur` is a valid non-null node in the list returned by
+        // `getifaddrs`; the list is not freed until after this loop.
+        let ifa = unsafe { &*cur };
+        cur = ifa.ifa_next;
+
+        if ifa.ifa_name.is_null() {
+            continue;
+        }
+        // SAFETY: `ifa_name` is a non-null NUL-terminated interface name
+        // owned by the `getifaddrs` list, valid until `freeifaddrs`.
+        let name = unsafe { CStr::from_ptr(ifa.ifa_name) }
+            .to_string_lossy()
+            .into_owned();
+        if name.is_empty() {
+            continue;
+        }
+
+        let if_index = if by_name.contains_key(&name) {
+            0
+        } else {
+            // SAFETY: `ifa_name` is a valid NUL-terminated C string.
+            unsafe { libc::if_nametoindex(ifa.ifa_name) }
+        };
+
+        apply_ifaddr_entry(
+            &mut out,
+            &mut by_name,
+            name,
+            if_index,
+            ifa.ifa_flags,
+            sockaddr_ip(ifa.ifa_addr),
+            sockaddr_ip(ifa.ifa_netmask),
+        );
+    }
+
+    // SAFETY: `head` is the non-null list returned by `getifaddrs`, freed once
+    // here; nothing borrowed from it escapes.
+    unsafe { libc::freeifaddrs(head) };
+    Ok(out)
 }
 
 #[cfg(unix)]
@@ -134,5 +290,170 @@ mod tests {
             "no 127.0.0.1 in {addrs:?}"
         );
         assert_eq!(v6_of(&addrs), want);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_interfaces_lists_loopback_with_ipv4_and_flags() {
+        let ifaces = local_interfaces().expect("local_interfaces succeeds on Unix");
+        assert!(!ifaces.is_empty(), "expected at least one interface");
+        let lo = ifaces
+            .iter()
+            .find(|i| i.is_loopback)
+            .expect("expected loopback interface");
+        assert!(lo.is_up, "loopback should be up");
+        assert!(
+            !lo.is_point_to_point,
+            "loopback should not be point-to-point"
+        );
+        assert!(
+            lo.all_addrs.contains(&IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            "loopback should include 127.0.0.1: {lo:?}"
+        );
+        assert_eq!(
+            lo.ipv4,
+            Some((Ipv4Addr::LOCALHOST, Ipv4Addr::new(255, 0, 0, 0)))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_ifaddr_entry_parses_flags_dedups_addrs_and_tracks_v4_v6() {
+        use std::collections::HashMap;
+
+        let mut out = Vec::new();
+        let mut by_name = HashMap::new();
+
+        // 1. Each flag bit tested individually with all others cleared (kills &, |, ^, != mutations).
+        let up = libc::IFF_UP as libc::c_uint;
+        let lo = libc::IFF_LOOPBACK as libc::c_uint;
+        let p2p = libc::IFF_POINTOPOINT as libc::c_uint;
+        let mc = libc::IFF_MULTICAST as libc::c_uint;
+
+        apply_ifaddr_entry(&mut out, &mut by_name, "none".into(), 1, 0, None, None);
+        apply_ifaddr_entry(&mut out, &mut by_name, "up".into(), 2, up, None, None);
+        apply_ifaddr_entry(&mut out, &mut by_name, "lo".into(), 3, lo, None, None);
+        apply_ifaddr_entry(&mut out, &mut by_name, "p2p".into(), 4, p2p, None, None);
+        apply_ifaddr_entry(&mut out, &mut by_name, "mc".into(), 5, mc, None, None);
+
+        assert!(
+            !out[0].is_up
+                && !out[0].is_loopback
+                && !out[0].is_point_to_point
+                && !out[0].supports_multicast
+        );
+        assert!(
+            out[1].is_up
+                && !out[1].is_loopback
+                && !out[1].is_point_to_point
+                && !out[1].supports_multicast
+        );
+        assert!(
+            !out[2].is_up
+                && out[2].is_loopback
+                && !out[2].is_point_to_point
+                && !out[2].supports_multicast
+        );
+        assert!(
+            !out[3].is_up
+                && !out[3].is_loopback
+                && out[3].is_point_to_point
+                && !out[3].supports_multicast
+        );
+        assert!(
+            !out[4].is_up
+                && !out[4].is_loopback
+                && !out[4].is_point_to_point
+                && out[4].supports_multicast
+        );
+
+        // 2. IPv4 with explicit netmask, duplicate IP deduplication, and IPv6 link-local vs global.
+        let v4_a = Ipv4Addr::new(192, 168, 1, 10);
+        let mask_a = Ipv4Addr::new(255, 255, 255, 0);
+        let v6_global = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+        let v6_ll1 = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+        let v6_ll2 = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);
+
+        apply_ifaddr_entry(
+            &mut out,
+            &mut by_name,
+            "eth0".into(),
+            6,
+            up | mc,
+            Some(IpAddr::V4(v4_a)),
+            Some(IpAddr::V4(mask_a)),
+        );
+        // Duplicate IPv4 must not duplicate in all_addrs.
+        apply_ifaddr_entry(
+            &mut out,
+            &mut by_name,
+            "eth0".into(),
+            6,
+            up | mc,
+            Some(IpAddr::V4(v4_a)),
+            Some(IpAddr::V4(mask_a)),
+        );
+        // Global IPv6 must NOT populate ipv6_link_local.
+        apply_ifaddr_entry(
+            &mut out,
+            &mut by_name,
+            "eth0".into(),
+            6,
+            up | mc,
+            Some(IpAddr::V6(v6_global)),
+            None,
+        );
+        assert_eq!(out[5].ipv6_link_local, None);
+        // First link-local IPv6 populates ipv6_link_local.
+        apply_ifaddr_entry(
+            &mut out,
+            &mut by_name,
+            "eth0".into(),
+            6,
+            up | mc,
+            Some(IpAddr::V6(v6_ll1)),
+            None,
+        );
+        // Second link-local IPv6 must NOT overwrite the first.
+        apply_ifaddr_entry(
+            &mut out,
+            &mut by_name,
+            "eth0".into(),
+            6,
+            up | mc,
+            Some(IpAddr::V6(v6_ll2)),
+            None,
+        );
+
+        let eth0 = &out[5];
+        assert_eq!(eth0.ipv4, Some((v4_a, mask_a)));
+        assert_eq!(eth0.ipv6_link_local, Some(v6_ll1));
+        assert_eq!(
+            eth0.all_addrs,
+            vec![
+                IpAddr::V4(v4_a),
+                IpAddr::V6(v6_global),
+                IpAddr::V6(v6_ll1),
+                IpAddr::V6(v6_ll2),
+            ]
+        );
+
+        // 3. IPv4 with missing netmask defaults to /32 (255.255.255.255).
+        apply_ifaddr_entry(
+            &mut out,
+            &mut by_name,
+            "tun0".into(),
+            7,
+            up | p2p,
+            Some(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))),
+            None,
+        );
+        assert_eq!(
+            out[6].ipv4,
+            Some((
+                Ipv4Addr::new(100, 64, 0, 1),
+                Ipv4Addr::new(255, 255, 255, 255)
+            ))
+        );
     }
 }

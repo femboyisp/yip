@@ -432,6 +432,7 @@ mod tests {
             remove_peers: vec![],
             keepalive: false,
             relays: None,
+            dns: None,
         }
     }
 

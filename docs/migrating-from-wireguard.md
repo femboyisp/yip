@@ -8,11 +8,11 @@ This guide provides a practical, step-by-step walkthrough for migrating existing
 
 While WireGuard revolutionized VPN technology with its Noise IK handshake and minimal codebase, modern network reality imposes severe constraints on traditional tunnels:
 
-1. **In-Flight Loss Immunity**: WireGuard treats all packet drops as congestion signals, throttling TCP goodput by 98%+ under minor 1%–5% loss. `yip` computes Cauchy Reed-Solomon forward error correction in-flight, sustaining line-rate multi-gigabit throughput (>1.88 Gbps at 5% loss on 2G links).
-2. **Post-Quantum Forward Secrecy**: WireGuard's static Curve25519 keys are vulnerable to store-now-decrypt-later adversaries. `yip` implements NIST FIPS 203 ML-KEM-768/1024/512 hybrid handshakes out of the box.
+1. **In-Flight Loss Immunity**: WireGuard passes every lost packet on to the TCP connections inside it, and TCP takes loss for congestion: single-stream goodput fell by more than 99% at 1% loss in the runs below. `yip` computes Cauchy Reed-Solomon forward error correction in-flight. On an AWS `us-east-1` ↔ `us-west-2` path at 5% injected loss, TCP goodput was 586 Mbit/s for yip against 0.7 for WireGuard (0.3.0 WAN run). With no loss it was 2,250 against 1,513 with one stream; yip uses more CPU and bandwidth for that.
+2. **Post-Quantum Key Exchange**: WireGuard's Curve25519 key exchange is vulnerable to store-now-decrypt-later adversaries. `yip` implements NIST FIPS 203 ML-KEM-768/1024/512 hybrid handshakes out of the box.
 3. **Censorship & DPI Resistance**: WireGuard headers and fixed handshakes are trivially fingerprinted and filtered by state firewalls. `yip` provides 4 anti-DPI armor modes, including authentic Chrome TLS 1.3 mimicry (`yip-utls`).
-4. **Built-in NAT Traversal**: WireGuard requires static public IPs or manual port forwarding. `yip` features native STUN hole punching and blind relays.
-5. **No Kernel Module Requirement**: `yip` runs in userspace with standard Linux sockets (`epoll` + GSO/GRO) reaching **21.56 Gbps**, eliminating the need for out-of-tree kernel modules or root eBPF loaders.
+4. **Built-in NAT Traversal**: WireGuard requires static public IPs or manual port forwarding. `yip` learns its public address from peers' handshake reports (#527; there is no STUN client) and falls back to blind relays.
+5. **No Kernel Module Requirement**: `yip` runs in userspace with standard Linux sockets (`epoll` + GSO/GRO), with no out-of-tree kernel module or eBPF loader.
 
 ---
 
@@ -27,13 +27,15 @@ The following table maps standard WireGuard configuration directives directly to
 | *(Derived Public Key)* | `local_public = <64-character-hex>` | Node public key (extracted from `yipd --genkey`) |
 | `ListenPort = 51820` | `listen = 0.0.0.0:443` | `yip` defaults to port 443 to evade DPI port blocks |
 | `Address = 10.0.0.1/24` | `ipv4 = 10.0.0.1/24` (or `yip-ca --ipv4-pool`) | Optional local IPv4 address; IPv6 `fd00::/8` is derived cryptographically |
-| `MTU = 1420` | Automatic (1280–1420) | `yip` automatically negotiates optimal MTU |
+| `MTU = 1420` | `mtu = 1400` | 1400 is the default. It fits a 1500-byte path over IPv4 and IPv6 ([how to size it](06-troubleshooting.md)) |
+| *(None)* | `local_pq_seed = <128-character-hex>` | Seed of the node's ML-KEM key, from `yipd --genkey`. A converted WireGuard key needs one too |
 | `[Peer]` | `[peer]` | Peer definition block |
 | `PublicKey = <32-byte-base64>` | `public_key = <64-character-hex>` | Remote peer public identity (in hex) |
+| *(None)* | `pq_public_key = <hex>` | Remote peer's ML-KEM key: the `pq_public=` line of its `yipd --genkey` |
 | `Endpoint = 198.51.100.2:51820` | `endpoint = 198.51.100.2:443` | Remote peer UDP endpoint |
-| `AllowedIPs = 0.0.0.0/0, ::/0` | `route_mode = "ExitNode"` | Full-tunnel default gateway mode |
+| `AllowedIPs = 0.0.0.0/0, ::/0` | `allowed_ips = 0.0.0.0/0, ::/0` | A full tunnel by policy routing, as `wg-quick` does it. For a kill switch see `require_exit` ([details](02-configuration.md#exit-routes-full-tunnel)) |
 | `AllowedIPs = 10.0.0.2/32` | `allowed_ips = 10.0.0.2/32` (or cert `node_ipv4`) | Per-peer IPv4 routing + strict ingress RPF |
-| `AllowedIPs = 192.168.1.0/24` | `route_mode = "SplitTunnel"` | Subnet routing with explicit CIDRs |
+| `AllowedIPs = 192.168.1.0/24` | `allowed_ips = 192.168.1.0/24` in `[peer]` | Subnet routing. There is no `route_mode` key: `yipd` refuses it, like any unknown key |
 | `PersistentKeepalive = 25` | Handled automatically | `yip` sends adaptive heartbeats dynamically |
 | *(None / Classical only)* | `kem = mlkem768` | NIST FIPS 203 hybrid post-quantum KEM (`mlkem768`, `mlkem1024`, `mlkem512`) |
 
@@ -50,6 +52,8 @@ To convert an existing 32-byte WireGuard key to hex:
 # Convert base64 private or public key to hex
 echo "<base64-key>" | base64 -d | xxd -p -c 32
 ```
+
+A converted key covers `local_private` and `local_public` only. WireGuard has no post-quantum key, so also run `yipd --genkey` once on each host and take two lines from it: `local_pq_seed=` for the host's own config, and `pq_public=` for `pq_public_key` in its peers' configs.
 
 ### Generate Native yip Keypair
 Alternatively, generate a fresh native `yip` keypair:
@@ -87,47 +91,37 @@ PersistentKeepalive = 25
 ```ini
 local_private = 2f2b5880cc15f29f826e876f5396c6f418e2366b73b415c5441f152b23c0334d
 local_public  = 4cbc48cf095389d829abf3c7d78747ca35c96483375bd73860b2ebba94c99d50
+local_pq_seed = <128-hex-char local_pq_seed= from Host A yipd --genkey>
 kem           = mlkem768
 listen        = 0.0.0.0:443
 device        = yip0
+ipv4          = 10.10.0.1/24
 
 [peer]
 public_key    = 6ed3f82ba6450cd14ec52509deb42a87c6a8d2fa91a5a145f2ddcfdb0d675d12
 pq_public_key = <2368-hex-char pq_public= from Host B yipd --genkey>
 endpoint      = 203.0.113.2:443
+allowed_ips   = 10.10.0.2/32
 ```
 
 ---
 
 ### Example 2: Client to Internet Gateway (Exit Node)
 
-#### Before: WireGuard Full Tunnel (`wg-quick` on Client)
+`AllowedIPs = 0.0.0.0/0, ::/0` works as it does with `wg-quick`: all of the client's traffic goes through the gateway, and its own networks stay reachable.
+
 ```ini
-[Interface]
-PrivateKey = cGF...=
-Address = 10.200.0.2/24
-DNS = 1.1.1.1
-
-[Peer]
-PublicKey = XvN...=
-Endpoint = 198.51.100.1:51820
-AllowedIPs = 0.0.0.0/0, ::/0
-```
-
-#### After: yip Full Tunnel (`/etc/yip/yipd.conf` on Client)
-```ini
-local_private = dd152fc311a115549005da852d101a7d3a14594c728f71ff87aa0872da6c0fa9
-local_public  = bf923deeaddb66dde39e99987abdfd789c54eb882a570c340cd338071727ceeb
-kem           = mlkem768
-listen        = 0.0.0.0:443
-device        = yip0
-route_mode    = "ExitNode"
-
+# On the client, in the gateway's [peer] block
 [peer]
-public_key    = 1f5b6b76d9723a79221777a7450522c32faa7300efd59b0a5efa42665cac0a0a
-pq_public_key = <2368-hex-char pq_public= from Gateway yipd --genkey>
-endpoint      = 198.51.100.1:443
+public_key    = <gateway public key>
+pq_public_key = <gateway pq_public key>
+endpoint      = 203.0.113.2:443
+allowed_ips   = 0.0.0.0/0, ::/0
 ```
+
+- **On the gateway**, turn on forwarding and NAT for what comes out of `yip0`, as with WireGuard. yipd does not do that for you.
+- **For a kill switch**, set `require_exit = true` on the client. It replaces the `PostUp`/`PreDown` firewall rules, but only [while yipd runs](02-configuration.md#exit-routes-full-tunnel).
+- **Check it** with `yipctl status`: each `Exit` line should say `active`.
 
 ---
 
@@ -156,7 +150,7 @@ After starting `yipd`:
    Verify that the peer session state is `Established`, noting the negotiated RTT and active driver engine (`epoll` or `io_uring`).
 
 2. **Verify Loss Resilience**:
-   Test line-rate transfer using `iperf3`:
+   Test throughput using `iperf3`:
    ```bash
    # Server (Host B)
    iperf3 -s
@@ -170,4 +164,4 @@ After starting `yipd`:
    ```bash
    sudo tc qdisc add dev eth0 root netem loss 5%
    ```
-   Re-run `iperf3`. While WireGuard drops to single-digit megabits, `yip` sustains near line-rate throughput without connection stalling.
+   Re-run `iperf3`. WireGuard drops to a few Mbit/s or less; `yip` keeps far more throughput than WireGuard under loss, though less than on a clean link (0.3.0 WAN run at 5% loss: 586 against 0.7 Mbit/s).

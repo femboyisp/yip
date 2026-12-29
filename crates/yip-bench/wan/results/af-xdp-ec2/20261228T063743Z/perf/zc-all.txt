@@ -1,0 +1,40 @@
+    24.29%  [.] ring_core_0_17_14__chacha20_poly1305_seal_avx2
+    11.01%  [.] <siphasher::sip::Hasher<siphasher::sip::Sip13Rounds> as core::hash::Hasher>::write
+             --10.54%--0xd9393634fd336ea5
+     5.23%  [k] rep_movs_alternative
+            |--4.49%--simple_copy_to_iter
+            |          |--1.65%--0x4d0a1451ae9a0000
+            |          |--1.59%--0x4d0a1451ae8c0000
+            |          |--0.69%--0x4d0a1451aea20000
+            |           --0.55%--0x4d0a1451aeaa0000
+             --0.72%--skb_do_copy_data_nocache
+     4.86%  [.] yip_io::af_xdp::frame::build_udp_frame
+     4.05%  [k] intel_idle_xstate
+             --4.03%--cpuidle_enter_state
+                        --4.03%--start_secondary
+     3.77%  [k] __iowrite64_copy
+                --3.77%--__do_softirq
+     3.76%  [.] yip_io::tun_offload::split_gro
+     3.49%  [k] kernel_init_pages
+             --3.47%--post_alloc_hook
+     2.97%  [.] <yip_transport::retxbuf::RetxBuffer>::put_inner
+     2.70%  [k] intel_idle
+             --2.69%--cpuidle_enter_state
+     2.44%  [.] <yipd::dataplane::SentLog>::insert
+     1.29%  [.] <yipd::peer_manager::PeerManager>::on_tun_dispatch_into
+     1.11%  [k] ena_af_xdp_io_poll
+             --1.10%--__napi_poll
+                       |--0.56%--__irq_exit_rcu
+                        --0.54%--__do_softirq
+     0.81%  [.] <yip_io::af_xdp::path::XdpPath>::send
+     0.74%  [k] ena_xmit_common
+             --0.51%--__napi_poll
+                        --0.51%--__do_softirq
+     0.72%  [.] 0x0000000000000a09
+                --0.62%--<yip_io::af_xdp::path::XdpPath>::send
+     0.65%  [.] ring::aead::chacha20_poly1305::seal
+             --0.64%--ring::aead::algorithm::chacha20_poly1305_seal
+     0.62%  [.] <yip_wire::Codec>::frame_in_place
+     0.60%  [.] yipd::dataplane::frame_symbols_with_class_into
+     0.56%  [.] <hashbrown::map::HashMap<yip_transport::classify::FlowKey, yip_transport::flow::FlowStat, rustc_hash::FxBuildHasher>>::get_mut::<yip_transport::classify::FlowKey>
+     0.50%  [.] yip_wire::header_mask
