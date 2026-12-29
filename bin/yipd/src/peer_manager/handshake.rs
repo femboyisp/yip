@@ -410,9 +410,9 @@ impl PeerManager {
     /// limit: the watermark becomes the later of its current value and
     /// `ts`. An Init rebuilt for a cookie keeps its ephemeral but carries a
     /// newer `ts`, so this keeps that Init from being accepted later. When
-    /// it moves the watermark, or carried a valid cookie, every cookie
-    /// issued up to now (and the one it carried) is spent as well; an
-    /// unchanged repeat spends nothing.
+    /// it moves the watermark or carries a previously unspent cookie,
+    /// spend all cookies issued through receipt. A delayed duplicate
+    /// must leave a later round's outstanding challenge usable.
     pub(super) fn note_repeated_init(
         &mut self,
         idx: usize,
@@ -425,7 +425,7 @@ impl PeerManager {
         let last = peer.last_accepted_init_ts.unwrap_or(floor);
         let newer = ts > last;
         peer.last_accepted_init_ts = Some(last.max(ts));
-        if newer || cookie_issued.is_some() {
+        if newer || cookie_issued > peer.last_cookie_issued_ms {
             peer.last_cookie_issued_ms = Some(
                 peer.last_cookie_issued_ms
                     .unwrap_or(0)
