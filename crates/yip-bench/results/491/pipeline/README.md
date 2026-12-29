@@ -55,7 +55,60 @@ for trial in 1 2 3 4 5; do
 done
 ```
 
-The end-to-end UDP measurements below predate this notification.
+## Paired UDP trials with and without slot notifications
+
+### Reproducing the paired wakeup run
+
+Both release builds used the same snapshot of `734db3c`, including the
+four-batch bound, the peer scan change, the 500 µs parking timeout and
+the separate shutdown notification. Only the notification in
+`Ordered::take_written` changed. Run these commands from this checkout
+with the two Git revisions available. The harness uses private Linux
+network namespaces and requires access to `/dev/net/tun`.
+
+```bash
+set -euo pipefail
+work=$(mktemp -d)
+runner=$PWD/crates/yip-bench/results/491/pipeline/compare-wakeup.sh
+mkdir "$work"/{src,harness,probe} "$work/probe/src"
+git archive 734db3c | tar -x -C "$work/src"
+git archive a48627d crates/yip-bench/tests crates/yip-bench/results/491/rate \
+    crates/yip-bench/examples/udp_goodput.rs | tar -x -C "$work/harness"
+
+cd "$work/src"
+export CARGO_TARGET_DIR="$work/target"
+cargo build --release --locked -p yipd --bin yipd
+cp "$CARGO_TARGET_DIR/release/yipd" "$work/wake"
+sed -i 's/^            self.tun_reader.unpark();$/            let _ = \&self.tun_reader;/' \
+    crates/yip-io/src/pipeline/run.rs
+cargo build --release --locked -p yipd --bin yipd
+cp "$CARGO_TARGET_DIR/release/yipd" "$work/park"
+
+cd "$work/probe"
+cp "$work/harness/crates/yip-bench/examples/udp_goodput.rs" src/main.rs
+cat >Cargo.toml <<'TOML'
+[package]
+name = "udp-goodput"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+socket2 = "=0.5.10"
+libc = "=0.2.191"
+TOML
+cargo build --release
+cp "$CARGO_TARGET_DIR/release/udp-goodput" "$work/udp-goodput"
+cd "$work/harness"
+bash "$runner" "$work/park" "$work/wake" "$work/udp-goodput" > "$work/wake.tsv"
+```
+
+The [comparison script](compare-wakeup.sh) uses the same trial settings
+as the original UDP runs below, including alternating arm order across
+seeds, IP families and loss settings. Each row includes the sender's
+TUN transmit drops and receiver's TUN receive drops. A nonzero runner
+exit or missing TUN counter stops the comparison. The archived runner
+samples wire bytes across a longer interval than the goodput calculation.
+Use the receiver goodput and packet counts to compare these trials.
 
 ## Repeated empty drains
 
@@ -115,7 +168,7 @@ fn main() {
 }
 ```
 
-## UDP at a target of 2 Gbit/s
+## Earlier UDP comparison before the notification
 
 Each row combines three runs with 2,499,996 datagrams in total. The rates
 (Mbit/s), ping and CPU values are medians. Missing datagrams and TUN drops
@@ -150,7 +203,7 @@ the receiver also reported 1,686 UDP receive errors on clean main,
 build (seed 57013). These counters include tunnel traffic and cannot be
 subtracted directly from missing application datagrams.
 
-## UDP trial setup
+### Earlier UDP trial setup
 
 Each trial ran on a single Linux host with two endpoint namespaces and a
 netem wire. Both daemons used one shard, the threaded pipeline with one
