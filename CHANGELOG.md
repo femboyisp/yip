@@ -9,6 +9,7 @@ All notable changes to this project are documented here, following
 - **Fewer packet copies on Linux (`crates/yip-io`, #491).** When a TUN read with a VNET header contains a single packet, the poll and pipeline readers now complete any partial checksum in the read buffer before forwarding the packet.
 - **Faster `yipctl status` on large meshes (`bin/yipd`, #621).** The daemon counts peers directly without collecting statistics for each one.
 - **Faster sync in restricted meshes (`bin/yip-ctrl`, #622).** Full snapshots read only visible peers. A presence update checks visibility for the affected peer alone.
+- **Faster configuration loading (`bin/yipd`, #623).** Checking peer aliases for duplicates now takes one pass over the peers.
 
 ### Fixed
 - **Missing ML-KEM Key Retry Flood (`bin/yipd`, #608).** `yipd` no longer retries handshakes on every tick for a peer or root whose ML-KEM public key is unknown: it skips the attempt, logs once per peer with the key prefix and remediation hint, applies exponential backoff (`1s`–`60s`) after any failed handshake start, and only charges the per-second relay send budget when a handshake datagram is actually emitted.
