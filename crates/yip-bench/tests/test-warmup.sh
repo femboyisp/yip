@@ -19,7 +19,15 @@ fake ip <<'SH'
 #!/usr/bin/env bash
 if [ "${1:-} ${2:-}" = "netns exec" ]; then
     shift 3
-    case "${1##*/}" in ping|iperf3|yipd) exec "$@" ;; esac
+    case "${1##*/}" in
+        ping|iperf3|yipd) exec "$@" ;;
+        ss)
+            if [ -r "$FAKE_DIR/iperf-server" ]; then
+                read -r pid < "$FAKE_DIR/iperf-server"
+                echo "LISTEN 0 5 *:5201 *:* users:((iperf3,pid=${FOREIGN_PID:-$pid},fd=3))"
+            fi ;;
+        killall) echo "$*" >> "$FAKE_DIR/global-kills"; exit 1 ;;
+    esac
 fi
 exit 0
 SH
@@ -79,6 +87,25 @@ run() {
 pings() { wc -l < "$TEMP_DIR/pings"; }
 # A script under the options the benchmarks use, so errexit applies to it.
 strict() { bash -c "set -euo pipefail; source '$TESTS_DIR/warmup-lib.sh'; $1"; }
+
+echo "==> iperf3 TCP receiver reports"
+tcp_result() { python3 "$TESTS_DIR/iperf_tcp.py" cubic <<< "$1"; }
+# Older client reports may label both aggregates sender=true. The aggregate
+# name distinguishes the measurements, not the endpoint flag.
+export TCP_RESULT='{"start":{"test_start":{"protocol":"TCP","reverse":0}},
+"end":{"sender_tcp_congestion":"cubic","receiver_tcp_congestion":"bbr",
+"sum_received":{"bits_per_second":1400000000,"bytes":13990000,"sender":true},
+"sum_sent":{"bits_per_second":1600000000,"bytes":14000000,"retransmits":1}}}'
+read -r rate retx <<< "$(tcp_result "$TCP_RESULT")"
+[ "$rate" = 1400.0 ] && awk -v r="$retx" 'BEGIN {exit !(r > 0.00999 && r < 0.01)}' || fail "TCP receiver rate and small retransmit ratio"
+for edit in '.start.test_start.reverse=1' '.start.test_start.protocol="UDP"' '.start.test_start.bidir=1' \
+            'del(.end.sum_received)' '.end.sum_received.bits_per_second=0' '.end.sum_received.bytes=0' \
+            '.end.sum_received.bits_per_second="10"' '.end.sum_sent.bytes=false' 'del(.end.sum_sent.retransmits)' \
+            '.end.sum_sent.retransmits=-1' '.end.sum_sent.retransmits=null' '.error="partial"' \
+            '.end.sender_tcp_congestion="bbr"' 'del(.end.sender_tcp_congestion) | .end.receiver_tcp_congestion="cubic"'; do
+    run tcp_result "$(jq -c "$edit" <<< "$TCP_RESULT")"
+    [ "$RC" != 0 ] && [ ! -s "$OUT" ] || fail "accepted bad TCP result ($edit)"
+done
 
 echo "==> iperf3 UDP receiver reports"
 udp_result() { python3 "$TESTS_DIR/iperf_udp.py" <<< "$1"; }
@@ -187,14 +214,20 @@ fake id <<'SH'
 #!/usr/bin/env bash
 if [ "${DRIVER_TEST:-}" = yes ]; then echo 0; else echo "$UID"; fi
 SH
-cp "$TESTS_DIR"/{run-iperf-compare.sh,run-driver-matrix.sh,iperf_udp.py,netem-lib.sh,measure-lib.sh} "$TEMP_DIR/"
+cp "$TESTS_DIR"/{run-iperf-compare.sh,run-driver-matrix.sh,iperf_tcp.py,iperf_udp.py,netem-lib.sh,measure-lib.sh} "$TEMP_DIR/"
 cat > "$TEMP_DIR/contenders-lib.sh" <<'SH'
 source "$REAL_TESTS/contenders-lib.sh"
 stop_all_contenders() { :; }
 SH
 fake iperf3 <<'SH'
 #!/usr/bin/env bash
-[ "$1" = -s ] && exit 0
+if [ "$1" = -s ]; then
+    [[ " $* " == *" -1 "* ]] || exit 1
+    echo "$$" >> "$FAKE_DIR/servers"
+    echo "$$" > "$FAKE_DIR/iperf-server"
+    exec tail -f /dev/null
+fi
+echo "$*" >> "$FAKE_DIR/clients"
 case " $* " in
     *" -u "*)
         echo "$*" >> "$FAKE_DIR/udp-tries"
@@ -203,15 +236,16 @@ case " $* " in
         else
             echo '{"end":{"sum_received":{"bits_per_second":123400000,"packets":10000,"lost_packets":0}}}'
         fi ;;
-    *) echo '{"end":{"sum_received":{"bits_per_second":1400000000},"sum_sent":{"retransmits":0,"bytes":10000}}}' ;;
+    *) echo "$TCP_RESULT"; exit "${TCP_EXIT:-0}" ;;
 esac
 SH
-export CONTENDER_ISOLATION=true NETEM_WIRE=0 TMPDIR_TEST="$TEMP_DIR/matrix"
+export TCP_CC=cubic CONTENDER_ISOLATION=true NETEM_WIRE=0 TMPDIR_TEST="$TEMP_DIR/matrix"
 export REAL_TESTS="$TESTS_DIR" LOSS_RATES=0 OUTPUT_JSON="$TEMP_DIR/udp.json"
 export SMALL_LOSS="{\"end\":{\"sum_received\":$small}}"
-CONTENDERS=yip ASSERT_THRESHOLDS=true THRESH_YIP_UDP_MAX_LOSS_0=0 THRESH_YIP_UDP_MIN_MBPS_0=1 \
+CONTENDERS=yip ASSERT_THRESHOLDS=true THRESH_YIP_TCP_MAX_LOSS_0=0 THRESH_YIP_UDP_MAX_LOSS_0=0 THRESH_YIP_UDP_MIN_MBPS_0=1 \
     run bash "$TEMP_DIR/run-iperf-compare.sh" "$TEMP_DIR/bin/yipd"
 [ "$RC" = 1 ] && grep -q "udp_max_loss at loss=0% was 0.01" "$OUT" || fail "small loss passed a zero threshold"
+grep -q "tcp_max_loss at loss=0% was 0.009" "$OUT" || fail "small TCP retransmit ratio passed a zero threshold"
 grep -q "udp_max_loss at loss=0% was N/A" "$OUT" || fail "missing loss passed a zero threshold"
 [ "$(wc -l < "$TEMP_DIR/udp-tries")" = 4 ] || fail "expected one IPv4 measurement and three IPv6 attempts"
 jq -e '[.results[] | select(.contender | startswith("yip")) | [.tcp_mbps, .udp_mbps, .udp_loss_pct]] ==
@@ -219,5 +253,31 @@ jq -e '[.results[] | select(.contender | startswith("yip")) | [.tcp_mbps, .udp_m
 DRIVER_TEST=yes DRIVERS=epoll SHARD_COUNTS=1 run bash "$TEMP_DIR/run-driver-matrix.sh" "$TEMP_DIR/bin/yipd"
 [ "$RC" = 1 ] && jq -e '.results[0] | .udp_loss_percent == null and .udp_mbps == null and .tcp_mbps == 1400' \
     "$OUTPUT_JSON" >/dev/null || fail "driver matrix accepted missing loss"
+
+echo "==> TCP retries and listener isolation"
+: > "$TEMP_DIR/clients"
+# A failed client with a valid-looking JSON body must still be rejected.
+TCP_EXIT=1 CONTENDERS=yip ASSERT_THRESHOLDS=true run bash "$TEMP_DIR/run-iperf-compare.sh" "$TEMP_DIR/bin/yipd"
+[ "$RC" = 1 ] && grep -q "tcp_min_mbps at loss=0% was N/A" "$OUT" || fail "missing TCP passed threshold"
+[ "$(grep -c ' -C cubic ' "$TEMP_DIR/clients")" = 6 ] || fail "TCP retry count"
+jq -e '[.results[] | select(.contender | startswith("yip")) | [.tcp_mbps, .tcp_loss_pct, .udp_mbps]] ==
+    [["N/A","N/A","200.0"],["N/A","N/A","N/A"]]' "$OUTPUT_JSON" >/dev/null || fail "failed client contributed TCP data"
+TCP_CC=bbr DRIVER_TEST=yes DRIVERS=epoll SHARD_COUNTS=1 run bash "$TEMP_DIR/run-driver-matrix.sh" "$TEMP_DIR/bin/yipd"
+[ "$RC" = 1 ] && jq -e '.requested_tcp_cc == "bbr" and .results[0].tcp_mbps == null and .results[0].tcp_loss_percent == null' \
+    "$OUTPUT_JSON" >/dev/null || fail "driver matrix accepted CUBIC as BBR"
+[ "$(grep -c ' -C bbr ' "$TEMP_DIR/clients")" = 3 ] || fail "TCP did not request BBR"
+
+: > "$TEMP_DIR/clients"
+FOREIGN_PID="$$" run bash -c '
+    set -euo pipefail
+    SCRIPT_DIR=$REAL_TESTS
+    source "$SCRIPT_DIR/measure-lib.sh"
+    measure_iperf nsA 127.0.0.1 nsB 1
+'
+[ "$RC" = 0 ] && [ "$(cat "$OUT")" = "N/A N/A" ] && [ ! -s "$TEMP_DIR/clients" ] || fail "used a foreign listener"
+[ ! -e "$TEMP_DIR/global-kills" ] || fail "unscoped iperf3 cleanup"
+while read -r pid; do
+    if kill -0 "$pid" 2>/dev/null; then fail "leaked iperf3 server $pid"; fi
+done < "$TEMP_DIR/servers"
 
 echo "ALL TESTS PASSED!"

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # measure-lib.sh — Shared measurement helpers for the netns benchmark scripts
-# (run-iperf-compare.sh, run-scp-compare.sh, run-chaos-compare.sh).
+# (iperf comparison, driver matrix, SCP and chaos sweeps).
 #
 # Source it AFTER contenders-lib.sh. It defines functions only, plus the
 # PING_COUNT / PING_INTERVAL defaults measure_ping reads; callers own
@@ -47,69 +47,74 @@ measure_ping() {
 }
 measure_ping_v6() { measure_ping "$@"; }
 
-# ── helper: iperf3 TCP Mbit/s; server in <ns_srv> bound to <srv_ip>, client in
-#    <ns_cli> -> <srv_ip>.  echo "<mbps> <loss>" ───────────────────────────────
-measure_iperf() {
-    local ns_srv="$1" srv_ip="$2" ns_cli="$3" streams="${4:-$IPERF_STREAMS}" v6_flag="" srv_pid out mbps loss retransmits bytes
-    local TCP_CC="${TCP_CC:-cubic}"
-    if [ -z "$srv_ip" ]; then
-        echo "N/A N/A"
-        return
-    fi
-    if [[ "$srv_ip" == *:* ]]; then
-        v6_flag="-6"
+# Give each attempt its own listener. A network namespace does not isolate
+# process IDs. Check the actual listener owner and reap only our child, even
+# on failed readiness checks, timeouts and interrupts.
+iperf_attempt() (
+    local ns_srv="$1" srv_ip="$2" ns_cli="$3" protocol="$4" streams="$5"
+    local family=-4 srv_pid attempt report parsed cpu_pct mbps loss ready=false
+    local -a options
+    [[ -n "$srv_ip" ]] || return 1
+    [[ "$srv_ip" == *:* ]] && family=-6
+    if [[ "$protocol" == tcp ]]; then
+        options=(-C "${TCP_CC:-cubic}" -P "$streams")
+    else
+        options=(-u -b "$UDP_RATE" -l "$UDP_LEN")
     fi
 
-    for attempt in 1 2 3; do
-        ip netns exec "$ns_srv" killall -9 iperf3 2>/dev/null || true
-        ip netns exec "$ns_cli" killall -9 iperf3 2>/dev/null || true
-        for _ in $(seq 1 20); do
-            if ! ip netns exec "$ns_srv" ss -tlpn 2>/dev/null | grep -q ":5201 "; then
-                break
-            fi
-            sleep 0.05
-        done
-        ip netns exec "$ns_srv" iperf3 -s -B "$srv_ip" $v6_flag >/dev/null 2>&1 &
-        srv_pid=$!
-        for _ in $(seq 1 40); do
-            if ip netns exec "$ns_srv" ss -tlpn 2>/dev/null | grep -q ":5201 " && kill -0 "$srv_pid" 2>/dev/null; then
-                break
-            fi
-            sleep 0.05
-        done
-        out="$(timeout 45 ip netns exec "$ns_cli" iperf3 -c "$srv_ip" $v6_flag -C "$TCP_CC" -P "$streams" --connect-timeout 20000 -t "${IPERF_DURATION:-8}" -J 2>/dev/null || true)"
-        kill -9 "$srv_pid" 2>/dev/null || true
-        wait "$srv_pid" 2>/dev/null || true
-        ip netns exec "$ns_srv" killall -9 iperf3 2>/dev/null || true
-        ip netns exec "$ns_cli" killall -9 iperf3 2>/dev/null || true
-
-        if [ -n "$out" ]; then
-            if command -v jq >/dev/null 2>&1; then
-                mbps="$(echo "$out" | jq -r '.end.sum_received.bits_per_second // .end.sum_sent.bits_per_second // empty' 2>/dev/null || true)"
-                retransmits="$(echo "$out" | jq -r '.end.sum_sent.retransmits // 0' 2>/dev/null || true)"
-                bytes="$(echo "$out" | jq -r '.end.sum_sent.bytes // 0' 2>/dev/null || true)"
-            else
-                mbps="$(echo "$out" | grep -oP '"bits_per_second":\s*[0-9.]+' | tail -1 | grep -oP '[0-9.]+' || true)"
-                retransmits="$(echo "$out" | grep -oP '"retransmits":\s*[0-9]+' | head -1 | grep -oP '[0-9]+' || true)"
-                bytes="$(echo "$out" | grep -oP '"bytes":\s*[0-9]+' | head -1 | grep -oP '[0-9]+' || true)"
-            fi
-            if [ -n "$mbps" ] && [ "$mbps" != "null" ] && [ "$(awk "BEGIN {print ($mbps > 0)}")" = "1" ]; then
-                mbps="$(awk "BEGIN {printf \"%.1f\", $mbps / 1000000}")"
-                if [ -n "$retransmits" ] && [ "$retransmits" != "null" ] && [ -n "$bytes" ] && [ "$bytes" != "null" ]; then
-                    loss="$(awk -v r="${retransmits:-0}" -v b="${bytes:-0}" 'BEGIN { segs = b / 1400.0; if (segs + r > 0) printf "%.1f", (r / (segs + r)) * 100.0; else printf "0.0" }')"
-                else
-                    loss="0.0"
-                fi
-                echo "$mbps $loss"
-                return
-            fi
+    ip netns exec "$ns_srv" iperf3 -s -1 -B "$srv_ip" "$family" >/dev/null 2>&1 &
+    srv_pid=$!
+    trap '
+        # A successful one-shot server may already have exited.
+        if jobs -pr | grep -Fxq "$srv_pid"; then
+            kill -KILL "$srv_pid" 2>/dev/null || true
         fi
+        wait "$srv_pid" 2>/dev/null || true
+    ' EXIT
+    trap 'exit 1' HUP INT TERM
+    for attempt in {1..40}; do
+        kill -0 "$srv_pid" 2>/dev/null || break
+        if ip netns exec "$ns_srv" ss -Hltnp 'sport = :5201' 2>/dev/null | grep -Fq "pid=$srv_pid,"; then
+            ready=true
+            break
+        fi
+        sleep 0.05
+    done
+    if [[ "$ready" != true ]]; then
+        echo "[error] no owned iperf3 listener in $ns_srv" >&2
+        return 1
+    fi
+
+    if [[ "$protocol" == udp ]]; then sample_cpu_start; fi
+    report="$(timeout -k 2 "${IPERF_TIMEOUT:-45}" ip netns exec "$ns_cli" \
+        iperf3 -c "$srv_ip" "$family" "${options[@]}" --connect-timeout "${IPERF_CONNECT_MS:-20000}" \
+        -t "${IPERF_DURATION:-8}" -J)" || return 1
+    if [[ "$protocol" == tcp ]]; then
+        python3 "$SCRIPT_DIR/iperf_tcp.py" "${TCP_CC:-cubic}" <<< "$report"
+    else
+        read -r cpu_pct _ <<< "$(sample_cpu_end)"
+        parsed="$(python3 "$SCRIPT_DIR/iperf_udp.py" <<< "$report")" || return 1
+        read -r mbps loss <<< "$parsed"
+        echo "$mbps $loss $cpu_pct $(calc_cpu_efficiency "$cpu_pct" "$mbps")"
+    fi
+)
+
+measure_iperf_protocol() {
+    local attempt
+    for attempt in 1 2 3; do
+        if iperf_attempt "$@"; then return 0; fi
         sleep 0.5
     done
-
-    echo "0.0 100.0"
+    return 1
 }
-measure_iperf_v6() { measure_iperf "$@"; }
+
+measure_iperf() {
+    measure_iperf_protocol "$1" "$2" "$3" tcp "${4:-$IPERF_STREAMS}" || echo "N/A N/A"
+}
+
+measure_iperf_udp() {
+    measure_iperf_protocol "$1" "$2" "$3" udp 1 || echo "N/A N/A N/A N/A"
+}
 
 # ── Helper: sshd lifecycle ────────────────────────────────────────────────────
 gen_ssh_keys() {

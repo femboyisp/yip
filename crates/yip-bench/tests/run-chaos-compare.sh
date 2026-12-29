@@ -397,10 +397,8 @@ underlay_check() {
                     ip netns exec "$ns" tc qdisc replace dev "$dev" root netem $qd limit "$NETEM_LIMIT"
                 fi
                 sleep 0.5
-                ip netns exec "$UL_NS_A" iperf3 -s -1 -D -B 10.251.0.1 >/dev/null 2>&1 || true
-                sleep 0.5
-                mbps="$(ip netns exec "$UL_NS_B" timeout $((UL_SECONDS + 20)) iperf3 -c 10.251.0.1 -P 4 -t "$UL_SECONDS" -J 2>/dev/null \
-                    | jq -r '.end.sum_received.bits_per_second / 1e6 | . * 10 | round / 10' 2>/dev/null || echo N/A)"
+                read -r mbps _ <<< "$(IPERF_DURATION="$UL_SECONDS" IPERF_TIMEOUT=$((UL_SECONDS + 20)) \
+                    measure_iperf "$UL_NS_A" 10.251.0.1 "$UL_NS_B" 4)"
                 rtt="$(ip netns exec "$UL_NS_B" ping -c 20 -i 0.05 -q 10.251.0.1 2>/dev/null | awk -F/ '/^rtt|^round-trip/ {print $5}')"
                 UL_ROWS+=("$round"$'\t'"$mode"$'\t'"$qd"$'\t'"${mbps:-N/A}"$'\t'"${rtt:-N/A}")
                 echo "[underlay] round $round $mode, qdisc '$qd': ${mbps:-N/A} Mbit/s, ping ${rtt:-N/A} ms"
@@ -521,7 +519,7 @@ run_begin() {
 # median of the numbers given (N/A if none)
 median() {
     printf '%s\n' "$@" | { grep -E '^[0-9.]+$' || true; } | sort -n | awk '{v[NR] = $1} END {
-        if (NR == 0) print "N/A"; else if (NR % 2) print v[(NR + 1) / 2]; else printf "%.1f\n", (v[NR / 2] + v[NR / 2 + 1]) / 2 }'
+        if (NR == 0) print "N/A"; else if (NR % 2) print v[(NR + 1) / 2]; else printf "%.12g\n", (v[NR / 2] + v[NR / 2 + 1]) / 2 }'
 }
 
 # prepare_profile: clear TCP metrics and run a short warm-up transfer.
@@ -720,11 +718,10 @@ for CONTENDER in $CONTENDERS; do
             for _ in $(seq 1 "$REPEATS"); do
                 read -r m r <<< "$(measure_iperf "$SRV_NS" "$SRV_IP" "$CLI_NS" "$N")"
                 # measure_iperf's "no result after three attempts".
-                if [ "$CONTENDER_CANONICAL" = "yip" ] && [ "$m $r" = "0.0 100.0" ]; then
+                if [ "$CONTENDER_CANONICAL" = "yip" ] && [ "$m" = "N/A" ]; then
                     echo "[error] [yip] [$PROFILE] iperf3 -P $N gave no result" >&2
                     cat "$LOG_A" "$LOG_B" >&2 || true
                     BENCH_FAILED=true; FAIL_REASONS+=("yip/$PROFILE: iperf3 -P $N gave no result")
-                    m="N/A"; r="N/A"
                 fi
                 samples+=("$m"); retxs+=("$r")
             done

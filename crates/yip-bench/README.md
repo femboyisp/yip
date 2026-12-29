@@ -318,6 +318,21 @@ When running `crates/yip-bench/tests/run-iperf-compare.sh`, any contender whose 
 
 ### Dual TCP and UDP-Under-Loss Evaluation
 
+The iperf comparison, driver matrix and chaos sweep start a fresh one-shot
+iperf3 listener for each attempt. They check that the listening socket belongs
+to the process they started and stop only that process.
+
+The TCP sweeps use Python 3 to read receiver throughput from
+`end.sum_received` and check `end.sender_tcp_congestion` against the requested
+algorithm (`TCP_CC`, default `cubic`). Reports without that field, including
+from older iperf3 versions, cannot confirm the algorithm. Missing receiver
+rates or sender counters also invalidate an attempt. After three failed
+attempts the scripts mark the measurement unavailable and fail the run
+for YIP. The comparison and driver JSON keep the existing `tcp_loss_pct`
+and `tcp_loss_percent` fields. These estimate retransmissions as a percentage
+of TCP segments, assuming 1,400 data bytes per segment. They cannot establish
+lossless application delivery.
+
 The iperf comparison and driver matrix use Python 3 to read iperf3 UDP reports.
 They require positive throughput, packet counts and a loss percentage in the
 receiver summary (or the aggregate summary on older iperf3). An invalid report

@@ -192,137 +192,17 @@ calc_ram_efficiency() {
     }'
 }
 
-# ── Ping measurement helper ───────────────────────────────────────────────────
-measure_ping() {
-    local ns="$1" dst="$2" ping_cmd out loss rttline rtt
-    if [ -z "$dst" ]; then
-        echo "N/A N/A"
-        return
-    fi
-    if [[ "$dst" == *:* ]]; then
-        ping_cmd="ping -6"
-    else
-        ping_cmd="ping"
-    fi
-    out="$(ip netns exec "$ns" $ping_cmd -c 20 -i 0.05 -W 1 "$dst" 2>&1 || true)"
-    loss="$(echo "$out" | sed -nE 's/.* ([0-9.]+)% packet loss.*/\1/p' | head -1 || true)"
-    [ -z "$loss" ] && loss="100"
-    rttline="$(echo "$out" | grep -oP '(rtt|round-trip) min/avg/max/(mdev|stddev) = [0-9./]+ ms' || true)"
-    if [ -n "$rttline" ]; then
-        rtt="$(echo "$rttline" | cut -d= -f2 | tr '/' ' ' | awk '{print $2}' || true)"
-    else
-        rtt="N/A"
-    fi
-    echo "$loss $rtt"
-}
-
-# ── iperf3 TCP measurement helper (returns 1, printing nothing, if every attempt fails)
-measure_iperf_tcp() {
-    local ns_srv="$1" srv_ip="$2" ns_cli="$3" streams="${4:-$IPERF_STREAMS}" v6_flag="" srv_pid out mbps loss retransmits bytes
-    if [ -z "$srv_ip" ]; then
-        echo "N/A N/A"
-        return
-    fi
-    if [[ "$srv_ip" == *:* ]]; then
-        v6_flag="-6"
-    fi
-
-    for attempt in 1 2 3; do
-        ip netns exec "$ns_srv" killall -9 iperf3 2>/dev/null || true
-        ip netns exec "$ns_cli" killall -9 iperf3 2>/dev/null || true
-        for _ in $(seq 1 20); do
-            if ! ip netns exec "$ns_srv" ss -tlpn 2>/dev/null | grep -q ":5201 "; then
-                break
-            fi
-            sleep 0.05
-        done
-        ip netns exec "$ns_srv" iperf3 -s -B "$srv_ip" $v6_flag >/dev/null 2>&1 &
-        srv_pid=$!
-        for _ in $(seq 1 40); do
-            if ip netns exec "$ns_srv" ss -tlpn 2>/dev/null | grep -q ":5201 " && kill -0 "$srv_pid" 2>/dev/null; then
-                break
-            fi
-            sleep 0.05
-        done
-        out="$(timeout 30 ip netns exec "$ns_cli" iperf3 -c "$srv_ip" $v6_flag -P "$streams" --connect-timeout 10000 -t "$IPERF_DURATION" -J 2>/dev/null || true)"
-        kill -9 "$srv_pid" 2>/dev/null || true
-        wait "$srv_pid" 2>/dev/null || true
-        ip netns exec "$ns_srv" killall -9 iperf3 2>/dev/null || true
-        ip netns exec "$ns_cli" killall -9 iperf3 2>/dev/null || true
-
-        if [ -n "$out" ]; then
-            if command -v jq >/dev/null 2>&1; then
-                mbps="$(echo "$out" | jq -r '.end.sum_received.bits_per_second // .end.sum_sent.bits_per_second // empty' 2>/dev/null || true)"
-                retransmits="$(echo "$out" | jq -r '.end.sum_sent.retransmits // 0' 2>/dev/null || true)"
-                bytes="$(echo "$out" | jq -r '.end.sum_sent.bytes // 0' 2>/dev/null || true)"
-            else
-                mbps="$(echo "$out" | grep -oP '"bits_per_second":\s*[0-9.]+' | tail -1 | grep -oP '[0-9.]+' || true)"
-                retransmits="$(echo "$out" | grep -oP '"retransmits":\s*[0-9]+' | head -1 | grep -oP '[0-9]+' || true)"
-                bytes="$(echo "$out" | grep -oP '"bytes":\s*[0-9]+' | head -1 | grep -oP '[0-9]+' || true)"
-            fi
-            if [ -n "$mbps" ] && [ "$mbps" != "null" ] && [ "$(awk "BEGIN {print ($mbps > 0)}")" = "1" ]; then
-                mbps="$(awk "BEGIN {printf \"%.1f\", $mbps / 1000000}")"
-                if [ -n "$retransmits" ] && [ "$retransmits" != "null" ] && [ -n "$bytes" ] && [ "$bytes" != "null" ]; then
-                    loss="$(awk -v r="${retransmits:-0}" -v b="${bytes:-0}" 'BEGIN { segs = b / 1400.0; if (segs + r > 0) printf "%.1f", (r / (segs + r)) * 100.0; else printf "0.0" }')"
-                else
-                    loss="0.0"
-                fi
-                echo "$mbps $loss"
-                return
-            fi
-        fi
-        sleep 0.3
-    done
-    return 1
-}
-
-# ── iperf3 UDP measurement helper (returns 1, printing nothing, if every attempt fails)
-measure_iperf_udp() {
-    local ns_srv="$1" srv_ip="$2" ns_cli="$3" v6_flag="" srv_pid out measured mbps loss cpu_pct cpu_eff
-    if [ -z "$srv_ip" ]; then
-        echo "N/A N/A N/A N/A"
-        return
-    fi
-    if [[ "$srv_ip" == *:* ]]; then
-        v6_flag="-6"
-    fi
-
-    for attempt in 1 2 3; do
-        ip netns exec "$ns_srv" killall -9 iperf3 2>/dev/null || true
-        ip netns exec "$ns_cli" killall -9 iperf3 2>/dev/null || true
-        for _ in $(seq 1 20); do
-            if ! ip netns exec "$ns_srv" ss -tlpn 2>/dev/null | grep -q ":5201 "; then
-                break
-            fi
-            sleep 0.05
-        done
-        ip netns exec "$ns_srv" iperf3 -s -B "$srv_ip" $v6_flag >/dev/null 2>&1 &
-        srv_pid=$!
-        for _ in $(seq 1 40); do
-            if ip netns exec "$ns_srv" ss -tlpn 2>/dev/null | grep -q ":5201 " && kill -0 "$srv_pid" 2>/dev/null; then
-                break
-            fi
-            sleep 0.05
-        done
-        sample_cpu_start
-        out="$(timeout 30 ip netns exec "$ns_cli" iperf3 -c "$srv_ip" $v6_flag -u \
-            -b 2000M -l 1184 --connect-timeout 10000 -t "$IPERF_DURATION" -J 2>/dev/null)" || out=""
-        read -r cpu_pct _ <<< "$(sample_cpu_end)"
-        kill -9 "$srv_pid" 2>/dev/null || true
-        wait "$srv_pid" 2>/dev/null || true
-        ip netns exec "$ns_srv" killall -9 iperf3 2>/dev/null || true
-        ip netns exec "$ns_cli" killall -9 iperf3 2>/dev/null || true
-
-        if [ -n "$out" ] && measured="$(python3 "$SCRIPT_DIR/iperf_udp.py" <<< "$out")"; then
-            read -r mbps loss <<< "$measured"
-            cpu_eff="$(calc_cpu_efficiency "$cpu_pct" "$mbps")"
-            echo "$mbps $loss $cpu_pct $cpu_eff"
-            return
-        fi
-        sleep 0.3
-    done
-    return 1
-}
+# Use the same receiver checks as the contender sweep, keeping the driver
+# matrix's timing, packet size and rate.
+PING_COUNT=20
+PING_INTERVAL=0.05
+IPERF_TIMEOUT=30
+IPERF_CONNECT_MS=10000
+UDP_RATE=2000M
+UDP_LEN=1184
+TCP_CC="${TCP_CC:-cubic}"
+# shellcheck source=./measure-lib.sh
+source "$SCRIPT_DIR/measure-lib.sh"
 
 # ── Launch yipd with driver & shard parameters ────────────────────────────────
 start_yip_driver() {
@@ -507,14 +387,14 @@ for DRIVER in $DRIVERS; do
             read -r p_loss p_rtt <<< "$(measure_ping "$NS_DB" "$TUN_DA_IP")"
 
             # TCP throughput and retransmit loss
-            if ! measured="$(measure_iperf_tcp "$NS_DA" "$TUN_DA_IP" "$NS_DB" "$IPERF_STREAMS")"; then
+            if ! measured="$(measure_iperf_protocol "$NS_DA" "$TUN_DA_IP" "$NS_DB" tcp "$IPERF_STREAMS")"; then
                 measurement_failed "iperf3 TCP"
                 measured="N/A N/A"
             fi
             read -r tcp_mbps tcp_loss <<< "$measured"
 
             # UDP throughput, loss, and CPU utilization
-            if ! measured="$(measure_iperf_udp "$NS_DA" "$TUN_DA_IP" "$NS_DB")"; then
+            if ! measured="$(measure_iperf_protocol "$NS_DA" "$TUN_DA_IP" "$NS_DB" udp 1)"; then
                 measurement_failed "iperf3 UDP"
                 measured="N/A N/A N/A N/A"
             fi
@@ -535,7 +415,7 @@ for DRIVER in $DRIVERS; do
             RESULT_RAM["$KEY"]="$ram_mb"
             RESULT_RAM_EFF["$KEY"]="$ram_eff"
 
-            echo "[result] rtt=${p_rtt}ms tcp=${tcp_mbps}Mbit/s (loss ${tcp_loss}%) udp=${udp_mbps}Mbit/s (loss ${udp_loss}%) cpu=${cpu_pct}% (${cpu_eff}/Gbps) ram=${ram_mb}MB"
+            echo "[result] rtt=${p_rtt}ms tcp=${tcp_mbps}Mbit/s (retx ${tcp_loss}%) udp=${udp_mbps}Mbit/s (loss ${udp_loss}%) cpu=${cpu_pct}% (${cpu_eff}/Gbps) ram=${ram_mb}MB"
 
             if [ "$ASSERT_THRESHOLDS" = true ]; then
                 if [ "$tcp_mbps" = "0.0" ] || [ "$udp_mbps" = "0.0" ]; then
@@ -561,7 +441,7 @@ echo "=========================================================="
 echo "  Data Plane Driver Matrix Summary"
 echo "=========================================================="
 echo ""
-echo "| driver | shards | loss% | rtt_ms | tcp_Mbit/s | tcp_loss% | udp_Mbit/s | udp_loss% | cpu% | cpu_eff(%/Gbps) | ram_MB | ram_eff(MB/Gbps) |"
+echo "| driver | shards | loss% | rtt_ms | tcp_Mbit/s | tcp_retx% | udp_Mbit/s | udp_loss% | cpu% | cpu_eff(%/Gbps) | ram_MB | ram_eff(MB/Gbps) |"
 echo "|:-------|:------:|:-----:|:------:|:----------:|:---------:|:----------:|:---------:|:----:|:---------------:|:------:|:----------------:|"
 
 for DRIVER in $DRIVERS; do
@@ -591,6 +471,7 @@ if [ -n "$OUTPUT_JSON" ]; then
     cat > "$OUTPUT_JSON" <<EOF
 {
   "benchmark": "driver-matrix",
+  "requested_tcp_cc": "$TCP_CC",
   "timestamp": "$(date -u +"%Y-%m-%dT%H:%M:%SZ")",
   "drivers": [$(echo "$DRIVERS" | sed 's/  */", "/g; s/^/"/; s/$/"/')],
   "shard_counts": [$(echo "$SHARD_COUNTS" | sed 's/  */", "/g; s/^/"/; s/$/"/')],
