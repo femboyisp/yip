@@ -1,0 +1,11 @@
+== 5. IPv6 link MTU 1492
+Before growth: 0 large probes
+PING 10.238.0.2 (10.238.0.2) 1364(1392) bytes of data.
+
+--- 10.238.0.2 ping statistics ---
+72 packets transmitted, 72 received, 0% packet loss, time 17954ms
+rtt min/avg/max/mdev = 0.636/1.185/5.773/0.834 ms
+After growth: 1 large probes
+[PASS] a: 0 too_big drops
+[PASS] b: 0 too_big drops
+ALL PASSED

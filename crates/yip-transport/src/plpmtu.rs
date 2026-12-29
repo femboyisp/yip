@@ -30,7 +30,7 @@ const CAP_SHARDS_SHIFT: u32 = 4;
 /// Discrete search ladder of candidate symbol sizes corresponding to common MTU standards:
 /// - Tier 0: 1120 (safe minimum wire budget / IPv6 1280 / cellular relays)
 /// - Tier 1: 1320 (PPPoE / tunnel-in-tunnel)
-/// - Tier 2: 1436 (standard Ethernet WAN fits 1500B physical WAN without IP fragmentation: 1436 + 64B encapsulation = 1500B wire MTU)
+/// - Tier 2: 1436 (1500-byte Ethernet over IPv4)
 /// - Tier 3: 1530 (jumbo / LAN / loopback)
 pub const PLPMTU_LADDER: [u16; 4] = [1120, 1320, 1436, 1530];
 
@@ -200,7 +200,7 @@ impl ControlFrame {
 /// Probing state of the search ladder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ControllerState {
-    Probing { tier_idx: usize, attempts: u8 },
+    Probing { target: u16, attempts: u8 },
     Converged,
 }
 
@@ -208,6 +208,7 @@ enum ControllerState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlpmtuController {
     confirmed_symbol_size: u16,
+    probe_ceiling: u16,
     state: ControllerState,
     next_probe_id: u16,
     active_probe_id: u16,
@@ -227,8 +228,9 @@ impl PlpmtuController {
     pub fn new() -> Self {
         Self {
             confirmed_symbol_size: PLPMTU_LADDER[0],
+            probe_ceiling: u16::MAX,
             state: ControllerState::Probing {
-                tier_idx: 1,
+                target: PLPMTU_LADDER[1],
                 attempts: 0,
             },
             next_probe_id: 2,
@@ -249,6 +251,13 @@ impl PlpmtuController {
         matches!(self.state, ControllerState::Converged)
     }
 
+    /// A larger local MTU could reopen the search without an address change.
+    pub fn at_local_ceiling(&self) -> bool {
+        self.is_converged()
+            && self.probe_ceiling <= self.confirmed_symbol_size
+            && self.probe_ceiling < PLPMTU_LADDER[PLPMTU_LADDER.len() - 1]
+    }
+
     /// Finish a round already started, or give data since the last probe
     /// one chance to start a pending tier. On a coarse tick, feedback can
     /// take every send opportunity before the data goes idle.
@@ -264,7 +273,7 @@ impl PlpmtuController {
     /// Return the active candidate symbol size if probing.
     pub fn candidate_symbol_size(&self) -> Option<u16> {
         match self.state {
-            ControllerState::Probing { tier_idx, .. } => Some(PLPMTU_LADDER[tier_idx]),
+            ControllerState::Probing { target, .. } => Some(target),
             ControllerState::Converged => None,
         }
     }
@@ -282,109 +291,92 @@ impl PlpmtuController {
         PROBE_INTERVAL_MS.saturating_mul(1 << self.backoff_exp.min(5))
     }
 
+    /// Limit probes to the symbol budget of the local interface, after
+    /// subtracting all headers. The last step can fall between ladder tiers
+    /// (e.g. 1416 on 1500-byte IPv6). Use `u16::MAX` if the MTU is unknown.
+    pub fn set_probe_ceiling(&mut self, ceiling: u16) {
+        let previous = self.next_target();
+        self.probe_ceiling = ceiling;
+        self.confirmed_symbol_size = self
+            .confirmed_symbol_size
+            .min(ceiling.max(PLPMTU_LADDER[0]));
+        if self.next_target() != previous {
+            // An ack still on its way is for the old size.
+            self.advance();
+        }
+    }
+
+    fn next_target(&self) -> Option<u16> {
+        PLPMTU_LADDER
+            .into_iter()
+            .map(|tier| tier.min(self.probe_ceiling))
+            .find(|&size| size > self.confirmed_symbol_size)
+    }
+
+    fn advance(&mut self) {
+        self.last_converged_ms = None;
+        self.state = if let Some(target) = self.next_target() {
+            self.active_probe_id = self.next_probe_id;
+            self.next_probe_id = self.next_probe_id.wrapping_add(1);
+            ControllerState::Probing {
+                target,
+                attempts: 0,
+            }
+        } else {
+            ControllerState::Converged
+        };
+    }
+
     /// Periodic tick to advance probe transmission or detect timeout.
     ///
     /// If probing and `now_ms >= last_probe_ms + interval`:
     /// Increments `attempts`. If `attempts > MAX_PROBE_ATTEMPTS`, this candidate tier
     /// failed; the controller converges at the current confirmed tier and records convergence time.
     ///
-    /// If converged and `confirmed_symbol_size < PLPMTU_LADDER.last()`, after `REPROBE_INTERVAL_MS` (15s)
-    /// unfreezes converged state to re-probe the next tier up (RFC 8899 §5.2).
+    /// A failed tier is probed again after `REPROBE_INTERVAL_MS` (15s)
+    /// (RFC 8899 §5.2). At the local ceiling no larger probe can leave.
     ///
     /// Otherwise, records `last_probe_ms = now_ms`, returns `Some((probe_id, target_symbol_size, pad_len))`
     /// where `pad_len` pads the probe wire size to `target_symbol_size`.
     pub fn on_tick(&mut self, now_ms: u64) -> Option<(u16, u16, usize)> {
-        match self.state {
-            ControllerState::Probing { tier_idx, attempts } => {
-                let interval = self.probe_interval_ms();
-                let due = now_ms.saturating_sub(self.last_probe_ms.unwrap_or(0)) >= interval;
-                if !due {
-                    return None;
-                }
-
-                let next_attempts = attempts.saturating_add(1);
-                if next_attempts > MAX_PROBE_ATTEMPTS {
-                    self.state = ControllerState::Converged;
-                    self.last_converged_ms = Some(now_ms);
-                    return None;
-                }
-
-                self.last_probe_ms = Some(now_ms);
-                self.state = ControllerState::Probing {
-                    tier_idx,
-                    attempts: next_attempts,
-                };
-
-                let target_symbol_size = PLPMTU_LADDER[tier_idx];
-                let pad_len = probe_padding_len(target_symbol_size);
-                Some((self.active_probe_id, target_symbol_size, pad_len))
+        if self.is_converged() {
+            if now_ms.saturating_sub(self.last_converged_ms?) < REPROBE_INTERVAL_MS {
+                return None;
             }
-            ControllerState::Converged => {
-                let current_tier_idx = PLPMTU_LADDER
-                    .iter()
-                    .position(|&s| s == self.confirmed_symbol_size)
-                    .unwrap_or(0);
-                let next_tier_idx = current_tier_idx + 1;
-                if next_tier_idx < PLPMTU_LADDER.len() {
-                    let converged_at = self.last_converged_ms.get_or_insert(now_ms);
-                    if now_ms.saturating_sub(*converged_at) >= REPROBE_INTERVAL_MS {
-                        // Unfreeze converged state and re-probe next tier
-                        self.active_probe_id = self.next_probe_id;
-                        self.next_probe_id = self.next_probe_id.wrapping_add(1);
-                        self.last_probe_ms = Some(now_ms);
-                        self.last_converged_ms = None;
-                        self.state = ControllerState::Probing {
-                            tier_idx: next_tier_idx,
-                            attempts: 1,
-                        };
-                        let target_symbol_size = PLPMTU_LADDER[next_tier_idx];
-                        let pad_len = probe_padding_len(target_symbol_size);
-                        return Some((self.active_probe_id, target_symbol_size, pad_len));
-                    }
-                }
-                None
-            }
+            self.advance();
         }
+        let ControllerState::Probing { target, attempts } = self.state else {
+            return None;
+        };
+        if now_ms.saturating_sub(self.last_probe_ms.unwrap_or(0)) < self.probe_interval_ms() {
+            return None;
+        }
+        if attempts >= MAX_PROBE_ATTEMPTS {
+            self.state = ControllerState::Converged;
+            self.last_converged_ms = Some(now_ms);
+            return None;
+        }
+
+        self.last_probe_ms = Some(now_ms);
+        self.state = ControllerState::Probing {
+            target,
+            attempts: attempts + 1,
+        };
+        Some((self.active_probe_id, target, probe_padding_len(target)))
     }
 
-    /// Handle an incoming probe acknowledgment.
-    ///
-    /// If `probe_id` matches the active probe and `accepted_symbol_size == target_symbol_size`:
-    /// Confirms tier, updates `confirmed_symbol_size = accepted_symbol_size`, and promotes
-    /// to the next ladder tier (or transitions to `Converged` if at the highest tier).
-    /// Returns `Some(new_symbol_size)` on promotion, or `None` if probe_id/size does not match.
+    /// Confirm the active probe and advance to the next size if there is one.
     pub fn on_ack(&mut self, probe_id: u16, accepted_symbol_size: u16) -> Option<u16> {
-        match self.state {
-            ControllerState::Probing { tier_idx, .. } => {
-                let target_symbol_size = PLPMTU_LADDER[tier_idx];
-                // The peer echoes the probe's length: `probe_len` of the tier
-                // (any peer version echoes what it got), or the tier itself.
-                let echoed = accepted_symbol_size == probe_len(target_symbol_size)
-                    || accepted_symbol_size == target_symbol_size;
-                if probe_id == self.active_probe_id && echoed {
-                    self.confirmed_symbol_size = target_symbol_size;
-                    self.backoff_exp = 0;
-                    self.last_converged_ms = None;
-
-                    let next_tier = tier_idx + 1;
-                    if next_tier < PLPMTU_LADDER.len() {
-                        self.active_probe_id = self.next_probe_id;
-                        self.next_probe_id = self.next_probe_id.wrapping_add(1);
-                        self.state = ControllerState::Probing {
-                            tier_idx: next_tier,
-                            attempts: 0,
-                        };
-                    } else {
-                        self.state = ControllerState::Converged;
-                    }
-
-                    Some(target_symbol_size)
-                } else {
-                    None
-                }
-            }
-            ControllerState::Converged => None,
+        let target = self.candidate_symbol_size()?;
+        // The peer echoes the probe's length, or the symbol size itself.
+        let echoed = accepted_symbol_size == probe_len(target) || accepted_symbol_size == target;
+        if probe_id != self.active_probe_id || !echoed {
+            return None;
         }
+        self.confirmed_symbol_size = target;
+        self.backoff_exp = 0;
+        self.advance();
+        Some(target)
     }
 
     /// Fast fallback on blackhole loss detection.
@@ -395,13 +387,7 @@ impl PlpmtuController {
     pub fn on_blackhole(&mut self) -> Option<u16> {
         if self.confirmed_symbol_size > PLPMTU_LADDER[0] {
             self.confirmed_symbol_size = PLPMTU_LADDER[0];
-            self.last_converged_ms = None;
-            self.state = ControllerState::Probing {
-                tier_idx: 1,
-                attempts: 0,
-            };
-            self.active_probe_id = self.next_probe_id;
-            self.next_probe_id = self.next_probe_id.wrapping_add(1);
+            self.advance();
             self.backoff_exp = self.backoff_exp.saturating_add(1);
             Some(PLPMTU_LADDER[0])
         } else {
@@ -415,13 +401,7 @@ impl PlpmtuController {
     /// restarts probing from Tier 1, and returns `1120`.
     pub fn reset_to_floor(&mut self) -> u16 {
         self.confirmed_symbol_size = PLPMTU_LADDER[0];
-        self.last_converged_ms = None;
-        self.state = ControllerState::Probing {
-            tier_idx: 1,
-            attempts: 0,
-        };
-        self.active_probe_id = self.next_probe_id;
-        self.next_probe_id = self.next_probe_id.wrapping_add(1);
+        self.advance();
         self.backoff_exp = 0;
         PLPMTU_LADDER[0]
     }
@@ -661,6 +641,53 @@ mod tests {
         // Once converged, further ticks and acks do nothing
         assert_eq!(ctrl.on_tick(4000), None);
         assert_eq!(ctrl.on_ack(id3, 1530), None);
+    }
+
+    #[test]
+    fn local_ceiling_limits_retries_and_can_rise_to_jumbo() {
+        let mut ctrl = PlpmtuController::new();
+        ctrl.set_probe_ceiling(1408);
+        let (first, size, _) = ctrl.on_tick(1000).unwrap();
+        assert_eq!(size, 1320);
+        assert_eq!(ctrl.on_ack(first, probe_len(size)), Some(size));
+        let (old, size, _) = ctrl.on_tick(2000).unwrap();
+        assert_eq!(size, 1408);
+
+        // Shrink while the old probe is outstanding. Its symbol size now
+        // matches the new probe's encoded length, but the id must differ.
+        ctrl.set_probe_ceiling(1397);
+        assert_eq!(ctrl.on_ack(old, size), None);
+        for now in [3000, 4000, 5000] {
+            let (id, target, _) = ctrl.on_tick(now).unwrap();
+            assert_ne!(id, old);
+            assert_eq!(target, 1397);
+        }
+        assert_eq!(ctrl.on_tick(6000), None);
+        assert!(ctrl.is_converged());
+        let (id, target, _) = ctrl.on_tick(6000 + REPROBE_INTERVAL_MS).unwrap();
+        assert_eq!(target, 1397);
+        assert_eq!(ctrl.on_ack(id, probe_len(target)), Some(target));
+        assert!(ctrl.is_converged());
+        assert_eq!(ctrl.on_tick(60_000), None);
+
+        ctrl.set_probe_ceiling(9000);
+        for (now, expected) in [(61_000, 1436), (62_000, 1530)] {
+            let (id, size, _) = ctrl.on_tick(now).unwrap();
+            assert_eq!(size, expected);
+            assert_eq!(ctrl.on_ack(id, probe_len(size)), Some(size));
+        }
+        assert!(ctrl.is_converged());
+    }
+
+    #[test]
+    fn no_probe_is_possible_below_the_floor() {
+        let mut ctrl = PlpmtuController::new();
+        ctrl.set_probe_ceiling(1036);
+        assert!(ctrl.is_converged());
+        assert_eq!(ctrl.on_tick(1000), None);
+        assert_eq!(ctrl.on_tick(30_000), None);
+        ctrl.set_probe_ceiling(u16::MAX);
+        assert_eq!(ctrl.candidate_symbol_size(), Some(1320));
     }
 
     #[test]

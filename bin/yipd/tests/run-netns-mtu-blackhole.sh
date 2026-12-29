@@ -45,6 +45,8 @@
 #      - 50 pings of 1350 bytes A->B lose none.
 #        (R's side is 1450 too: B's large replies need B's own fallback,
 #        which the script waits for, up to 15 s, before pinging).
+# 5. IPv6 underlay with MTU 1492 (#522). Full-size inner packets fit,
+#    and neither daemon attempts an oversized MTU probe.
 set -euo pipefail
 
 YIPD="${1:?Usage: $0 <yipd-binary>}"
@@ -135,6 +137,10 @@ table inet mb {
     }
 }
 EOF
+    start_tunnel
+}
+
+start_tunnel() {
     ip netns exec "$NS_A" "$YIPD" "$TMP/a.conf" >"$TMP/yipA.log" 2>&1 & PIDS+=($!)
     ip netns exec "$NS_B" "$YIPD" "$TMP/b.conf" >"$TMP/yipB.log" 2>&1 & PIDS+=($!)
     for _ in $(seq 1 120); do
@@ -300,17 +306,7 @@ table inet mb {
 EOF
         done
     fi
-    ip netns exec "$NS_A" "$YIPD" "$TMP/a.conf" >"$TMP/yipA.log" 2>&1 & PIDS+=($!)
-    ip netns exec "$NS_B" "$YIPD" "$TMP/b.conf" >"$TMP/yipB.log" 2>&1 & PIDS+=($!)
-    for _ in $(seq 1 120); do
-        ip -n "$NS_A" link show yip0 >/dev/null 2>&1 && ip -n "$NS_B" link show yip0 >/dev/null 2>&1 && break
-        sleep 0.25
-    done
-    ip -n "$NS_A" addr add "$TA/24" dev yip0; ip -n "$NS_B" addr add "$TB/24" dev yip0
-    ip -n "$NS_A" link set yip0 up; ip -n "$NS_B" link set yip0 up
-    ip netns exec "$NS_A" iperf3 -s >/dev/null 2>&1 & PIDS+=($!)
-    ip netns exec "$NS_B" iperf3 -s >/dev/null 2>&1 & PIDS+=($!)
-    ip netns exec "$NS_A" ping -c 5 -W 2 "$TB" >/dev/null || { echo "[FAIL] tunnel did not come up"; exit 1; }
+    start_tunnel
 }
 for icmp in allow drop; do
     echo "== 4$([ $icmp = allow ] && echo a || echo b). R-S hop MTU 1100, ICMP $([ $icmp = allow ] && echo allowed || echo dropped)"
@@ -335,6 +331,35 @@ for icmp in allow drop; do
     done
     LOSS="$(ip netns exec "$NS_A" ping -q -s 1350 -c 50 -i 0.1 -W 1 "$TB" 2>/dev/null | grep -o '[0-9.]*% packet loss' || echo '100% packet loss')"
     if [ "$LOSS" = "0% packet loss" ]; then pass "ping -s 1350 A->B: $LOSS"; else fail "ping -s 1350 A->B: $LOSS"; fi
+done
+
+# ── 5. locally oversized PLPMTUD probes over IPv6 ──────────────────────────
+echo "== 5. IPv6 link MTU 1492"
+cleanup
+for n in "$NS_A" "$NS_B"; do ip netns add "$n"; ip -n "$n" link set lo up; done
+ip link add yip6a netns "$NS_A" type veth peer name yip6b netns "$NS_B"
+ip -n "$NS_A" link set yip6a mtu 1492 up
+ip -n "$NS_B" link set yip6b mtu 1492 up
+ip -n "$NS_A" -6 addr add fd00:522::1/64 dev yip6a nodad
+ip -n "$NS_B" -6 addr add fd00:522::2/64 dev yip6b nodad
+conf "$KA" "$KB" '[fd00:522::1]' '[fd00:522::2]' > "$TMP/a.conf"
+conf "$KB" "$KA" '[fd00:522::2]' '[fd00:522::1]' > "$TMP/b.conf"
+for side in a b; do
+    printf 'mtu=1392\nshards=1\ncontrol_socket=%s/%s.sock\n' "$TMP" "$side" >> "$TMP/$side.conf"
+done
+start_tunnel
+# 1364 + IPv4/ICMP = 1392 inner bytes. Keep data flowing past the 15 s
+# reprobe interval. A 1472-byte probe would fail locally even with no
+# lost pings, leaving holes in the counter sequence.
+LOSS="$(ip netns exec "$NS_A" ping -q -M do -s 1364 -c 80 -i 0.25 -W 1 "$TB" | grep -o '[0-9.]*% packet loss' || echo '100% packet loss')"
+if [ "$LOSS" = "0% packet loss" ]; then pass "IPv6 underlay: $LOSS"; else fail "IPv6 underlay: $LOSS"; fi
+for side in a b; do
+    drops="$("$YIPD" metrics --control "$TMP/$side.sock" | awk '$1 == "yip_udp_send_dropped_total{reason=\"too_big\"}" {print $2}')"
+    if [ "$drops" = 0 ]; then
+        pass "$side: $drops too_big drops"
+    else
+        fail "$side: expected zero too_big drops, got ${drops:-no counter}"
+    fi
 done
 
 if [ "$FAILED" -ne 0 ]; then echo "FAILED"; exit 1; fi

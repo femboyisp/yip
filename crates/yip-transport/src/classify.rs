@@ -56,9 +56,8 @@ pub struct PolicyRule {
 pub struct Classifier {
     rules: Vec<PolicyRule>,
     flows: FlowTable,
-    /// The latest classified packet belongs to a TCP connection that has seen
-    /// no more than [`YOUNG_TCP_PACKETS`] packets.
-    young_tcp: bool,
+    /// Packet count for the latest heuristically classified TCP flow.
+    tcp_packets: u32,
 }
 
 /// Packets, both directions, for which a TCP connection counts as young: its
@@ -66,6 +65,10 @@ pub struct Classifier {
 /// nothing after it reveals costs the inner TCP a retransmission timeout and
 /// most of its window.
 const YOUNG_TCP_PACKETS: u32 = 16;
+
+/// The first few flights of slow start. Waiting an extra round trip for
+/// one repair here can stop the sender's congestion window growing (#522).
+const TCP_STARTUP_PACKETS: u32 = 256;
 
 struct Parsed {
     dscp: u8,
@@ -78,7 +81,7 @@ impl Classifier {
         Self {
             rules,
             flows: FlowTable::new(1024, 10_000),
-            young_tcp: false,
+            tcp_packets: 0,
         }
     }
 
@@ -87,7 +90,7 @@ impl Classifier {
     /// `now_ms` is the current wall-clock time in milliseconds, used by the flow
     /// heuristic.
     pub fn classify(&mut self, inner: &[u8], l2: bool, now_ms: u64) -> FlowClass {
-        self.young_tcp = false;
+        self.tcp_packets = 0;
         // 0. stateless pure TCP ACK detection
         if is_pure_tcp_ack(inner, l2) {
             return FlowClass::Ack;
@@ -114,10 +117,17 @@ impl Classifier {
         if p.key.proto == 6 || p.key.proto == 17 {
             let canonical = p.key.canonical();
             self.flows.observe(&canonical, inner.len(), now_ms);
-            self.young_tcp =
-                p.key.proto == 6 && self.flows.packets(&canonical) <= YOUNG_TCP_PACKETS;
+            if p.key.proto == 6 {
+                self.tcp_packets = self.flows.packets(&canonical);
+            }
             if let Some(class) = self.flows.classify(&canonical) {
                 return class;
+            }
+            // A short request can be the only payload in the first flight.
+            // Keep it for ARQ even before the size heuristic recognizes a
+            // bulk transfer. Otherwise a loss costs TCP a timeout (#522).
+            if self.young_tcp() && tcp_segment(inner, l2).is_some_and(has_tcp_payload) {
+                return FlowClass::Bulk;
             }
         }
         // ICMP (IPv4 proto 1) and ICMPv6 (IPv6 proto 58) are latency-critical network diagnostics
@@ -131,7 +141,11 @@ impl Classifier {
     /// Whether the latest classified packet belongs to a young TCP connection
     /// (see [`YOUNG_TCP_PACKETS`]).
     pub fn young_tcp(&self) -> bool {
-        self.young_tcp
+        (1..=YOUNG_TCP_PACKETS).contains(&self.tcp_packets)
+    }
+
+    pub(crate) fn tcp_startup(&self) -> bool {
+        (1..=TCP_STARTUP_PACKETS).contains(&self.tcp_packets)
     }
 
     /// Observe an ingress packet arriving from a peer to update the bidirectional
@@ -183,6 +197,15 @@ fn tcp_segment(inner: &[u8], l2: bool) -> Option<&[u8]> {
         }
         _ => None,
     }
+}
+
+fn has_tcp_payload(tcp: &[u8]) -> bool {
+    let Some(header) = tcp.get(..20) else {
+        return false;
+    };
+    let offset = usize::from(header[12] >> 4) * 4;
+    // SYN and RST keep their own handling.
+    header[13] & 0x06 == 0 && (20..tcp.len()).contains(&offset)
 }
 
 /// Whether `inner` opens a TCP connection: a SYN or SYN-ACK.
@@ -295,6 +318,50 @@ mod tests {
         p.extend_from_slice(&[0xe2, 0x84, 0x14, 0x51, 0, 0, 0, 1, 0, 0, 0, 0, 0x50, 0x02]);
         p.extend_from_slice(&[0xff, 0xff, 0, 0, 0, 0]);
         p
+    }
+
+    #[test]
+    fn short_tcp_requests_use_arq_only_while_young_and_unclassified() {
+        let mut request = ipv4_syn();
+        request.resize(500, 0);
+        request[2..4].copy_from_slice(&500u16.to_be_bytes());
+        request[33] = 0x18; // PSH, ACK
+        let mut c = Classifier::new(vec![]);
+        for i in 0..YOUNG_TCP_PACKETS {
+            assert_eq!(c.classify(&request, false, u64::from(i)), FlowClass::Bulk);
+        }
+        assert_eq!(c.classify(&request, false, 20), FlowClass::Default);
+
+        let mut pinned = Classifier::new(vec![PolicyRule {
+            proto: Some(6),
+            dst_port: None,
+            class: FlowClass::Default,
+        }]);
+        assert_eq!(pinned.classify(&request, false, 0), FlowClass::Default);
+        request[1] = 46 << 2;
+        assert_eq!(
+            Classifier::new(vec![]).classify(&request, false, 0),
+            FlowClass::Realtime
+        );
+    }
+
+    #[test]
+    fn only_valid_data_counts_as_an_opening_tcp_request() {
+        let mut tcp = [0u8; 32];
+        tcp[12] = 0x50;
+        tcp[13] = 0x10;
+        assert!(!has_tcp_payload(&tcp[..19]));
+        assert!(!has_tcp_payload(&tcp[..20]));
+        assert!(has_tcp_payload(&tcp[..21]));
+        for offset in [0x40, 0x80, 0x90] {
+            tcp[12] = offset;
+            assert!(!has_tcp_payload(&tcp));
+        }
+        tcp[12] = 0x50;
+        for flags in [0x02, 0x14] {
+            tcp[13] = flags;
+            assert!(!has_tcp_payload(&tcp));
+        }
     }
 
     #[test]

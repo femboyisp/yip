@@ -139,6 +139,15 @@ fn class_index(c: FlowClass) -> usize {
     }
 }
 
+/// Per-packet TCP hints for the repair planner. Outbound workers carry
+/// these alongside the flow class while other packets are classified.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PacketProtection {
+    handshake: bool,
+    young: bool,
+    startup: bool,
+}
+
 /// The FEC transport: classifies, encodes sealed frames into symbols, and
 /// reassembles received symbols back into frames.
 pub struct Transport {
@@ -153,12 +162,7 @@ pub struct Transport {
     symbol_size: u16,
     /// Timestamp of the latest classified packet, pacing duplicate emission.
     now_ms: u64,
-    /// The latest classified packet was a TCP SYN or SYN-ACK; its object gets
-    /// [`HANDSHAKE_REPAIRS`] repair symbols at least.
-    handshake: bool,
-    /// The latest classified packet belongs to a young TCP connection: it gets
-    /// [`HANDSHAKE_REPAIRS`] too while the link shows loss.
-    young_tcp: bool,
+    protection: PacketProtection,
     /// Source symbols planned for sending, all classes (#522).
     source_symbols_planned: u64,
     /// Repair symbols planned for sending, all classes: the wire cost of FEC
@@ -201,8 +205,7 @@ impl Transport {
             reassemblers: [None, None, None, None],
             symbol_size,
             now_ms: 0,
-            handshake: false,
-            young_tcp: false,
+            protection: PacketProtection::default(),
             source_symbols_planned: 0,
             repair_symbols_planned: 0,
             retransmit_symbols: 0,
@@ -295,10 +298,24 @@ impl Transport {
     /// ```
     pub fn classify(&mut self, inner: &[u8], l2: bool, now_ms: u64) -> FlowClass {
         self.now_ms = now_ms;
-        self.handshake = is_tcp_handshake(inner, l2);
         let class = self.classifier.classify(inner, l2, now_ms);
-        self.young_tcp = self.classifier.young_tcp();
+        self.protection = PacketProtection {
+            handshake: is_tcp_handshake(inner, l2),
+            young: self.classifier.young_tcp(),
+            startup: self.classifier.tcp_startup(),
+        };
         class
+    }
+
+    /// Save the latest classification's hints when sealing asynchronously.
+    pub fn take_packet_protection(&mut self) -> PacketProtection {
+        std::mem::take(&mut self.protection)
+    }
+
+    /// Restore a completed packet's hints immediately before framing it.
+    pub fn restore_packet_protection(&mut self, protection: PacketProtection, now_ms: u64) {
+        self.protection = protection;
+        self.now_ms = now_ms;
     }
 
     /// Whether any class has measured loss on the link (see [`YOUNG_TCP_MIN_LOSS`]).
@@ -316,13 +333,16 @@ impl Transport {
     /// [`Self::take_deferred_copies`]. A TCP handshake segment keeps its
     /// copies inline.
     fn next_repairs(&mut self, class: FlowClass, source: u32) -> u32 {
+        let PacketProtection {
+            handshake,
+            young,
+            startup,
+        } = self.take_packet_protection();
+        let young = young && self.link_shows_loss();
         let controller = &mut self.controllers[class_index(class)];
-        let repair = controller.next_repair_count(source, self.now_ms);
-        // FEC off (#560) is off for handshakes too: no raise, but both flags
-        // are still cleared so they never carry over to a later object.
+        let repair = controller.next_repair_count_for(source, self.now_ms, startup);
+        // FEC off (#560) is off for handshakes too.
         let off = controller.max_ratio() <= f32::EPSILON;
-        let young = std::mem::take(&mut self.young_tcp) && self.link_shows_loss();
-        let handshake = std::mem::take(&mut self.handshake);
         let repair = if (handshake || young) && !off {
             repair.max(HANDSHAKE_REPAIRS)
         } else {
@@ -1214,6 +1234,43 @@ mod tests {
         }
         assert_eq!(t.controllers[default_idx].ratio(), 0.0);
         assert_eq!(t.controllers[default_idx].repair_count(1), 0);
+    }
+
+    #[test]
+    fn startup_protection_follows_the_packet_through_async_sealing() {
+        let mut t = Transport::new(vec![], 1448);
+        t.set_proactive(true);
+        let data = tcp_with_flags(0x18, 1200);
+        let class = t.classify(&data, false, 1);
+        assert_eq!(class, FlowClass::Bulk);
+        let first = t.take_packet_protection();
+        let mut tagged = data.clone();
+        tagged[1] = 8 << 2; // DSCP selects Bulk without the TCP heuristic
+        assert_eq!(t.classify(&tagged, false, 2), class);
+        let second = t.take_packet_protection();
+        assert_ne!(first, second);
+        for (hints, copies) in [(first, 2), (second, 1)] {
+            t.restore_packet_protection(hints, 3);
+            assert_eq!(t.plan_encode_with_class(1256, class).1, copies);
+        }
+        assert_eq!(t.take_packet_protection(), PacketProtection::default());
+    }
+
+    #[test]
+    fn startup_copies_end_and_leave_the_regular_probes_intact() {
+        let mut t = Transport::new(vec![], 1448);
+        t.set_proactive(true);
+        let data = tcp_with_flags(0x18, 1200);
+        for i in 1..=257 {
+            let class = t.classify(&data, false, i);
+            let count = t.plan_encode_with_class(1256, class).1;
+            let expected = match i {
+                128 | 256 => 0,
+                257 => 1,
+                _ => 2,
+            };
+            assert_eq!(count, expected, "packet {i}");
+        }
     }
 
     #[test]
