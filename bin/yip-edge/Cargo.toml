@@ -33,5 +33,8 @@ yip-proto = { workspace = true }
 yipd = { path = "../yipd" }
 zeroize = "1.8"
 
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
 [lints]
 workspace = true

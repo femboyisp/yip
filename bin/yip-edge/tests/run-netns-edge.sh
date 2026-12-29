@@ -74,6 +74,8 @@ declare -A daemon
 port=44900
 for node in edge first second; do
     (( ++port ))
+    # Exercise NAT source-port remapping with identical daemon listen ports.
+    if [[ ${TEST_SAME_PORT:-0} == 1 ]]; then port=44901; fi
     extra=()
     if [[ $node == edge ]]; then extra=(--endpoint 192.0.2.2:44901); fi
     ip netns exec "$node" "$bin/yipd" --control http://127.0.0.1:9080 --ticket "$ticket" \

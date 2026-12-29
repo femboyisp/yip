@@ -59,8 +59,8 @@ impl Certificate {
         })
     }
 
-    fn current(&self) -> Option<Arc<ServerConfig>> {
-        (ASN1Time::now().timestamp() < self.expires).then(|| Arc::clone(&self.config))
+    fn current(&self, now: i64) -> Option<Arc<ServerConfig>> {
+        (now < self.expires).then(|| Arc::clone(&self.config))
     }
 }
 
@@ -165,7 +165,7 @@ pub(crate) async fn serve(mut stream: TcpStream, edge: Arc<Edge>) -> Result<()> 
                 .read()
                 .await
                 .as_ref()
-                .and_then(Certificate::current)
+                .and_then(|cert| cert.current(ASN1Time::now().timestamp()))
         }
         .context("certificate unavailable")?;
         let tls = StartHandshake::from_parts(accepted, stream).into_stream(config);
@@ -180,5 +180,58 @@ pub(crate) async fn serve(mut stream: TcpStream, edge: Arc<Edge>) -> Result<()> 
     tokio::select! {
         result=connection=>result,
         ()=edge.revoked(&site)=>Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renew_after_two_thirds_and_stop_serving_at_expiry() {
+        let pair = rcgen::generate_simple_self_signed(vec!["app.test".into()]).unwrap();
+        let chain = pair.cert.pem();
+        let key = pair.signing_key.serialize_pem();
+        let cert = Certificate::parse("app.test", chain.as_bytes(), key.as_bytes()).unwrap();
+        let (_, leaf) = X509Certificate::from_der(pair.cert.der()).unwrap();
+        let start = leaf.validity.not_before.timestamp();
+        let end = leaf.validity.not_after.timestamp();
+        assert_eq!(cert.renew, end - (end - start) / 3);
+        assert!(cert.current(end - 1).is_some());
+        assert!(cert.current(end).is_none());
+        assert!(cert.current(end + 1).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_fresh_cached_certificate_needs_no_new_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let pair = rcgen::generate_simple_self_signed(vec!["app.test".into()]).unwrap();
+        std::fs::write(
+            dir.path().join("app.test"),
+            format!("{}{}", pair.cert.pem(), pair.signing_key.serialize_pem()),
+        )
+        .unwrap();
+        let mut cfg = crate::tests::config();
+        cfg.acme = Some(
+            serde_json::from_value(serde_json::json!({
+                "directory": "https://127.0.0.1:0/directory",
+                "terms_of_service_agreed": true, "cache": dir.path(),
+                "challenge": {"type": "tls-alpn-01"}
+            }))
+            .unwrap(),
+        );
+        let edge = Edge::new(cfg);
+        let site = Site {
+            route: crate::tests::route(),
+            slots: tokio::sync::Semaphore::new(1),
+            certificate: tokio::sync::RwLock::new(None),
+            challenge: tokio::sync::RwLock::new(None),
+        };
+        assert_eq!(
+            refresh(&edge, &site).await.unwrap(),
+            Duration::from_secs(3600)
+        );
+        assert!(site.certificate.read().await.is_some());
+        assert!(edge.account.get().is_none());
     }
 }

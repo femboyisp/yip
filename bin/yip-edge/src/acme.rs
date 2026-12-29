@@ -118,6 +118,19 @@ async fn dns(hook: &Path, action: &str, host: &str, value: &str) -> Result<()> {
 }
 
 impl Config {
+    // A CA may reuse a still-valid authorization on renewal.
+    fn challenge_type(&self, status: AuthorizationStatus) -> Result<Option<ChallengeType>> {
+        match status {
+            AuthorizationStatus::Valid => Ok(None),
+            AuthorizationStatus::Pending => Ok(Some(match self.challenge {
+                Solver::Http { .. } => ChallengeType::Http01,
+                Solver::Alpn => ChallengeType::TlsAlpn01,
+                Solver::Dns { .. } => ChallengeType::Dns01,
+            })),
+            _ => anyhow::bail!("unexpected authorization status"),
+        }
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         ensure!(
             self.terms_of_service_agreed,
@@ -224,17 +237,8 @@ impl Config {
                 auth.identifier().to_string() == *host,
                 "unexpected authorization name"
             );
-            if auth.status == AuthorizationStatus::Valid {
+            let Some(ty) = self.challenge_type(auth.status)? else {
                 continue;
-            }
-            ensure!(
-                auth.status == AuthorizationStatus::Pending,
-                "unexpected authorization status"
-            );
-            let ty = match self.challenge {
-                Solver::Http { .. } => ChallengeType::Http01,
-                Solver::Alpn => ChallengeType::TlsAlpn01,
-                Solver::Dns { .. } => ChallengeType::Dns01,
             };
             let mut challenge = auth.challenge(ty).context("challenge unavailable")?;
             let key = challenge.key_authorization();
@@ -270,6 +274,21 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_pending_authorizations_need_a_challenge() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = settings(dir.path(), serde_json::json!({"type":"tls-alpn-01"}));
+        assert_eq!(
+            cfg.challenge_type(AuthorizationStatus::Pending).unwrap(),
+            Some(ChallengeType::TlsAlpn01)
+        );
+        assert_eq!(
+            cfg.challenge_type(AuthorizationStatus::Valid).unwrap(),
+            None
+        );
+        assert!(cfg.challenge_type(AuthorizationStatus::Invalid).is_err());
+    }
 
     fn settings(dir: &Path, challenge: serde_json::Value) -> Config {
         serde_json::from_value(serde_json::json!({

@@ -28,7 +28,7 @@ origin is required.
 ## Reserve the domain
 
 An administrator sends an authenticated request to the controller. Use
-the enrolled node IDs from their state files, not display names. For
+the enrolled node IDs from their state files. For
 example, to reserve `app.example.org` for a plaintext HTTP service on the
 origin's TCP port 8080, use this request body.
 
@@ -144,8 +144,10 @@ The proxy handles browser sign-in and verifies the session. The edge
 forwards the start and callback requests to that proxy. It allows the
 application request only when the proxy's `/oauth2/auth` endpoint
 returns HTTP 202. A 401 starts login at the site root. Application
-cookies stay separate from proxy cookies. Missing or unreachable
-authentication blocks protected requests.
+cookies stay separate from proxy cookies. Keep the proxy mapping in
+place if dropping the sign-in requirement. This keeps existing proxy
+cookies and pending callbacks away from the application. A missing
+or unreachable proxy blocks protected requests.
 
 ## Activate from the origin
 
@@ -193,6 +195,8 @@ The test measures idle RSS before activating a route and checks the
 time to a verified HTTPS response with a fresh certificate. It also
 checks the second origin's static certificate, passthrough, isolation
 after an outage and withdrawal of one route.
+Set `TEST_SAME_PORT=1` to make both origins bind the same UDP port
+behind their shared NAT.
 
 With the policy controller and daemon from #374, set `TEST_POLICY=1`
 to install node grants and require OIDC midway through the run. The

@@ -183,25 +183,31 @@ async fn forward(mut req: Request<Incoming>, edge: &Edge, site: &Site) -> Result
     strip_identity(req.headers_mut());
     req.headers_mut()
         .insert(HOST, HeaderValue::from_str(&route.domain)?);
-    if route.oidc {
-        let Some(proxy) = edge.config.oidc.get(&route.domain) else {
-            return Ok(response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Sign-in unavailable",
-            ));
-        };
-        if let Some(reply) = authorize(&req, *proxy, &route.domain).await? {
-            return Ok(reply);
+    let proxy = edge.config.oidc.get(&route.domain);
+    if let Some(proxy) = proxy {
+        if route.oidc {
+            if let Some(reply) = authorize(&req, *proxy, &route.domain).await? {
+                return Ok(reply);
+            }
+        } else if matches!(req.uri().path(), "/oauth2/start" | "/oauth2/callback") {
+            return Ok(response(StatusCode::NOT_FOUND, "Sign-in disabled"));
         }
+        // Browsers can still have a session or a pending callback when
+        // the controller relaxes policy. Keep both local to the proxy.
         let origin_cookies = cookies(req.headers(), false)?;
         req.headers_mut().remove(COOKIE);
         if let Some(value) = origin_cookies {
             req.headers_mut().insert(COOKIE, value);
         }
+    } else if route.oidc {
+        return Ok(response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Sign-in unavailable",
+        ));
     }
     let upstream = origin(&edge.config.device, route.upstream).await?;
     let mut reply = send(upstream, req).await?;
-    if route.oidc {
+    if proxy.is_some() {
         let keep: Vec<_> = reply
             .headers()
             .get_all(SET_COOKIE)
@@ -278,6 +284,8 @@ mod tests {
             ("GET", "/abc?x=y", "App.test:443", Some("app.test")),
             ("GET", "/", "app.test:bad", None),
             ("GET", "https://other.test/", "app.test", None),
+            ("GET", "other.test:443", "app.test", None),
+            ("CONNECT", "/", "app.test", None),
             ("GET", "/", "app.test@other.test", None),
             ("GET", "/", "127.0.0.1", None),
             ("CONNECT", "other.test:443", "app.test", None),
@@ -346,7 +354,11 @@ mod tests {
             .body(())
             .unwrap();
         let reply = authorize(&req, addr, "app.test").await.unwrap();
-        (reply, task.await.unwrap())
+        let request = timeout(HANDSHAKE, task)
+            .await
+            .expect("expected an OIDC proxy request")
+            .unwrap();
+        (reply, request)
     }
 
     #[tokio::test]

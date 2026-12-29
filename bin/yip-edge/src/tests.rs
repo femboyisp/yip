@@ -1,11 +1,11 @@
 use super::*;
 
-fn config() -> Config {
+pub(crate) fn config() -> Config {
     serde_json::from_str(r#"{"listen":"127.0.0.1:443","state":"test.ctrl","device":"yip0"}"#)
         .unwrap()
 }
 
-fn route() -> Route {
+pub(crate) fn route() -> Route {
     Route {
         domain: "app.test".into(),
         upstream: "10.2.0.3:8080".parse().unwrap(),
@@ -56,6 +56,14 @@ async fn only_changed_routes_lose_connections_and_policy_fails_closed() {
     let tls = edge.site("tls.test").unwrap();
     edge.replace(vec![active, passthrough.clone()]);
     assert!(Arc::ptr_eq(&web, &edge.site("app.test").unwrap()));
+    let mut replacement = route();
+    replacement.upstream.set_port(8081);
+    edge.replace(vec![replacement, passthrough.clone()]);
+    assert_eq!(edge.site("app.test").unwrap().route.upstream.port(), 8081);
+    timeout(Duration::from_millis(100), edge.revoked(&web))
+        .await
+        .unwrap();
+    let web = edge.site("app.test").unwrap();
     edge.replace(vec![oidc.clone(), passthrough]);
     assert!(edge.site("app.test").is_none());
     timeout(Duration::from_millis(100), edge.revoked(&web))
@@ -83,6 +91,53 @@ async fn only_changed_routes_lose_connections_and_policy_fails_closed() {
         ..route()
     }]);
     assert!(protected.sites.borrow().is_empty());
+    let mut invalid = route();
+    invalid.upstream.set_port(0);
+    protected.replace(vec![invalid]);
+    assert!(protected.sites.borrow().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_policy_never_opens_an_expired_route() {
+    use tokio::sync::{mpsc, oneshot};
+    use tokio::time::advance;
+    let edge = Arc::new(Edge::new(config()));
+    let (tx, mut polls) = mpsc::unbounded_channel();
+    let task = tokio::spawn(Arc::clone(&edge).poll(move || {
+        let (send, reply) = oneshot::channel();
+        tx.send(send).unwrap();
+        async move { reply.await.unwrap() }
+    }));
+    let start = Instant::now();
+    let initial = polls.recv().await.unwrap();
+    initial.send(Ok(vec![route()])).unwrap();
+    let second = polls.recv().await.unwrap();
+    assert_eq!(start.elapsed(), Duration::from_secs(1));
+    let current = edge.site("app.test").unwrap();
+    second.send(Err(anyhow::anyhow!("offline"))).unwrap();
+    let slow = polls.recv().await.unwrap();
+    assert!(Arc::ptr_eq(&current, &edge.site("app.test").unwrap()));
+    let sent = Instant::now();
+    advance(Duration::from_secs(7)).await;
+    tokio::task::yield_now().await;
+    assert!(edge.site("app.test").is_some());
+    advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert!(edge.site("app.test").is_none());
+    advance(Duration::from_secs(2)).await;
+    assert_eq!(sent.elapsed(), LEASE);
+    let changes = edge.sites.subscribe();
+    slow.send(Ok(vec![route()])).unwrap();
+    let fresh = polls.recv().await.unwrap();
+    assert!(
+        !changes.has_changed().unwrap(),
+        "published a stale snapshot"
+    );
+    assert!(edge.site("app.test").is_none());
+    fresh.send(Ok(vec![route()])).unwrap();
+    let _next = polls.recv().await.unwrap();
+    assert!(edge.site("app.test").is_some());
+    task.abort();
 }
 
 #[tokio::test]
@@ -93,6 +148,37 @@ async fn missing_tunnel_cannot_fall_back_to_loopback() {
     assert!(timeout(Duration::from_millis(50), server.accept())
         .await
         .is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_provisioning_backs_off_and_recovers_when_files_appear() {
+    use tokio::time::advance;
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("key");
+    let chain = dir.path().join("chain");
+    let mut cfg = config();
+    cfg.certificates.insert(
+        "app.test".into(),
+        serde_json::from_value(serde_json::json!({
+            "key": key, "chain": chain
+        }))
+        .unwrap(),
+    );
+    let edge = Arc::new(Edge::new(cfg));
+    edge.replace(vec![route()]);
+    let site = edge.site("app.test").unwrap();
+    tokio::task::yield_now().await;
+    advance(Duration::from_secs(30)).await;
+    tokio::task::yield_now().await;
+    let pair = rcgen::generate_simple_self_signed(vec!["app.test".into()]).unwrap();
+    std::fs::write(&key, pair.signing_key.serialize_pem()).unwrap();
+    std::fs::write(&chain, pair.cert.pem()).unwrap();
+    advance(Duration::from_secs(59)).await;
+    tokio::task::yield_now().await;
+    assert!(site.certificate.read().await.is_none());
+    advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert!(site.certificate.read().await.is_some());
 }
 
 #[tokio::test]
@@ -203,20 +289,23 @@ async fn tls_and_oidc_reach_only_the_granted_host() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let serve = tokio::spawn(Arc::clone(&edge).serve(listener, false));
-    let request = async |host: &'static str| {
+    let request = async |host: &'static str, path: &'static str| {
         let stream = TcpStream::connect(addr).await.unwrap();
-        let tls = connector
-            .connect("app.test".try_into().unwrap(), stream)
-            .await
-            .unwrap();
-        let req = hyper::Request::get("/private?x=1")
+        let tls = timeout(
+            HANDSHAKE,
+            connector.connect("app.test".try_into().unwrap(), stream),
+        )
+        .await
+        .expect("edge did not terminate the TLS connection")
+        .unwrap();
+        let req = hyper::Request::get(path)
             .header("host", host)
             .header("cookie", "_oauth2_proxy=secret; app=public")
             .body(http_body_util::Empty::new())
             .unwrap();
         exchange(tls, req).await
     };
-    assert_eq!(request("attacker.test").await.0, 421);
+    assert_eq!(request("attacker.test", "/").await.0, 421);
     let respond = |listener: TcpListener, response: &'static [u8]| {
         tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
@@ -229,19 +318,53 @@ async fn tls_and_oidc_reach_only_the_granted_host() {
         })
     };
     let auth = respond(auth, b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n");
-    let origin=respond(app,b"HTTP/1.1 200 OK\r\nSet-Cookie: _oauth2_proxy=overwritten\r\nSet-Cookie: app=changed\r\nContent-Length: 4\r\n\r\ndone");
-    let (status, headers, body) = request("app.test").await;
+    let response = b"HTTP/1.1 200 OK\r\nSet-Cookie: _oauth2_proxy=overwritten\r\nSet-Cookie: app=changed\r\nContent-Length: 4\r\n\r\ndone";
+    let origin = respond(app, response);
+    let (status, headers, body) = request("app.test", "/private?x=1").await;
     assert_eq!(status, 200);
     assert_eq!(body, "done");
     assert_eq!(headers.get_all("set-cookie").iter().count(), 1);
     assert_eq!(headers["set-cookie"], "app=changed");
-    let auth_request = auth.await.unwrap();
+    let auth_request = timeout(HANDSHAKE, auth)
+        .await
+        .expect("expected an OIDC proxy request")
+        .unwrap();
     assert!(auth_request.contains("_oauth2_proxy=secret"));
     assert!(!auth_request.contains("app=public"));
-    let app_request = origin.await.unwrap();
+    let app_request = timeout(HANDSHAKE, origin)
+        .await
+        .expect("expected the authorized origin request")
+        .unwrap();
     assert!(app_request.starts_with("GET /private?x=1 HTTP/1.1"));
     assert!(app_request.contains("app=public"));
     assert!(!app_request.contains("secret"));
-    assert_eq!(request("app.test").await.0, 502);
+    assert_eq!(request("app.test", "/").await.0, 502);
+
+    // Relaxing policy must not expose a previous session to the origin.
+    let app = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    edge.replace(vec![Route {
+        upstream: app.local_addr().unwrap(),
+        ..route()
+    }]);
+    let site = edge.site("app.test").unwrap();
+    timeout(HANDSHAKE, async {
+        while site.certificate.read().await.is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        request("app.test", "/oauth2/callback?code=example").await.0,
+        404
+    );
+    let origin = respond(app, response);
+    let (status, headers, _) = request("app.test", "/").await;
+    assert_eq!(status, 200);
+    assert_eq!(headers.get_all("set-cookie").iter().count(), 1);
+    assert_eq!(headers["set-cookie"], "app=changed");
+    let forwarded = timeout(HANDSHAKE, origin).await.unwrap().unwrap();
+    assert!(!forwarded.contains("secret"));
+    assert!(forwarded.contains("app=public"));
     serve.abort();
 }

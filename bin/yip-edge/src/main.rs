@@ -146,33 +146,40 @@ impl Edge {
             .await;
     }
 
-    async fn poll(self: Arc<Self>, client: EdgeClient) {
-        let client = Arc::new(client);
-        let mut deadline = Instant::now() + LEASE;
+    async fn poll<F>(self: Arc<Self>, mut list: impl FnMut() -> F)
+    where
+        F: std::future::Future<Output = Result<Vec<Route>>>,
+    {
+        let mut next = Instant::now();
+        let mut deadline = None;
         loop {
-            let c = Arc::clone(&client);
-            let started = Instant::now();
-            let mut pending = tokio::task::spawn_blocking(move || c.list());
-            let response = match tokio::time::timeout_at(deadline, &mut pending).await {
-                Ok(result) => result,
-                Err(_) => {
-                    self.replace(vec![]);
-                    pending.await
+            // A lease covers the wait between requests and the request itself.
+            // Avoid stacking another blocking controller call on a stalled one.
+            let scheduled = next;
+            let mut pending = std::pin::pin!(async {
+                tokio::time::sleep_until(scheduled).await;
+                (Instant::now(), list().await)
+            });
+            let (started, response) = if let Some(until) = deadline {
+                match tokio::time::timeout_at(until, &mut pending).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        self.replace(vec![]);
+                        deadline = None;
+                        pending.await
+                    }
                 }
+            } else {
+                pending.await
             };
             match response {
-                Ok(Ok(routes)) if started.elapsed() < LEASE => {
+                Ok(routes) if started.elapsed() < LEASE => {
                     self.replace(routes);
-                    deadline = started + LEASE;
+                    deadline = Some(started + LEASE);
                 }
                 _ => eprintln!("edge route refresh failed"),
             }
-            sleep(Duration::from_secs(1).min(deadline.saturating_duration_since(Instant::now())))
-                .await;
-            if Instant::now() >= deadline {
-                self.replace(vec![]);
-                deadline = Instant::now() + LEASE;
-            }
+            next = Instant::now() + Duration::from_secs(1);
         }
     }
 
@@ -203,12 +210,6 @@ impl Edge {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-async fn origin(_device: &str, _addr: SocketAddr) -> Result<TcpStream> {
-    anyhow::bail!("binding the overlay requires Linux")
-}
-
-#[cfg(target_os = "linux")]
 async fn origin(device: &str, addr: SocketAddr) -> Result<TcpStream> {
     use tokio::net::TcpSocket;
     let socket = if addr.is_ipv4() {
@@ -217,8 +218,16 @@ async fn origin(device: &str, addr: SocketAddr) -> Result<TcpStream> {
         TcpSocket::new_v6()?
     };
     // A removed tunnel must never fall back to the host's default route.
-    socket2::SockRef::from(&socket).bind_device(Some(device.as_bytes()))?;
-    Ok(timeout(Duration::from_secs(3), socket.connect(addr)).await??)
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (socket, device);
+        anyhow::bail!("binding the overlay requires Linux")
+    }
+    #[cfg(target_os = "linux")]
+    {
+        socket2::SockRef::from(&socket).bind_device(Some(device.as_bytes()))?;
+        Ok(timeout(Duration::from_secs(3), socket.connect(addr)).await??)
+    }
 }
 
 #[tokio::main(worker_threads = 2)]
@@ -250,6 +259,14 @@ async fn main() -> Result<()> {
             .context("bind HTTP-01 listener")?;
         tokio::spawn(Arc::clone(&edge).serve(http, true));
     }
-    tokio::spawn(Arc::clone(&edge).poll(client));
+    let client = Arc::new(client);
+    tokio::spawn(Arc::clone(&edge).poll(move || {
+        let client = Arc::clone(&client);
+        async move {
+            tokio::task::spawn_blocking(move || client.list())
+                .await?
+                .map_err(anyhow::Error::msg)
+        }
+    }));
     edge.serve(listener, false).await
 }
