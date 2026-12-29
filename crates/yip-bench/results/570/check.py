@@ -26,9 +26,9 @@ def read_run(directory, name):
     return shape, {r["profile"]: r for r in rows}
 
 
-def check(directory, prefix):
+def check(directory, prefix, mode="rlnc"):
     shape, rs = read_run(directory, f"{prefix}-rs")
-    rlnc_shape, rlnc = read_run(directory, f"{prefix}-rlnc")
+    candidate_shape, candidate = read_run(directory, f"{prefix}-{mode}")
     base = {}
     if prefix in ("matched", "final") and (not shape["netem_seed"] or (shape["repeats"] or 0) < 3):
         raise ValueError("the matched runs require a seed and at least three repeats")
@@ -36,23 +36,24 @@ def check(directory, prefix):
         base_shape, base = read_run(directory, "capped-base")
         if base_shape != shape:
             raise ValueError("the baseline used different conditions")
-    if shape != rlnc_shape:
+    if shape != candidate_shape:
         raise ValueError("the two codecs used different conditions")
 
     main = " Main |" if base else ""
     sep = "---:|" if base else ""
-    print(f"| Profile |{main} RS | RLNC enabled | Change vs RS | Repairs sent | Recovered |")
+    name = "RLNC enabled" if mode == "rlnc" else "Hybrid"
+    print(f"| Profile |{main} RS | {name} | Change vs RS | Repairs sent | Recovered |")
     print(f"|---|{sep}---:|---:|---:|---:|---:|")
     slower = []
     inactive = []
     for p in PROFILES:
         if rs[p]["rlnc_repairs_sent"] != 0 or rs[p]["rlnc_recovered"] != 0:
             raise ValueError(f"{p} lacks an RS control")
-        sent, recovered = rlnc[p]["rlnc_repairs_sent"], rlnc[p]["rlnc_recovered"]
+        sent, recovered = candidate[p]["rlnc_repairs_sent"], candidate[p]["rlnc_recovered"]
         if sent is None or recovered is None or sent < 0 or recovered < 0:
             raise ValueError(f"{p} lacks RLNC counters")
         main = f" {base[p]['throughput_mbps']:.1f} |" if base else ""
-        before, after = rs[p]["throughput_mbps"], rlnc[p]["throughput_mbps"]
+        before, after = rs[p]["throughput_mbps"], candidate[p]["throughput_mbps"]
         print(f"| {p} |{main} {before:.1f} | {after:.1f} | "
               f"{after / before - 1:+.1%} | {sent:,} | {recovered:,} |")
         if after < before:
@@ -70,8 +71,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", nargs="?", type=Path, default=Path(__file__).parent)
     parser.add_argument("--series", choices=("capped", "floor", "matched", "final"), default="capped")
+    parser.add_argument("--mode", choices=("rlnc", "hybrid"), default="rlnc")
     args = parser.parse_args()
     try:
-        sys.exit(check(args.directory, args.series))
+        sys.exit(check(args.directory, args.series, args.mode))
     except (KeyError, OSError, TypeError, ValueError) as exc:
         sys.exit(f"Invalid benchmark data. {exc}")
