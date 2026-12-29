@@ -1629,12 +1629,12 @@ fn op_list_nodes(
     // None is the admin list. For a restricted snapshot, keep the viewer's
     // edges on the outside of the join so SQLite probes nodes by primary key.
     let sql = if viewer.is_some() && !mesh_allows_all(conn, mesh_id)? {
-        "SELECT node_id, name, pubkey_hex, sign_pubkey_hex, pq_pubkey_hex, cert_hex,
-                ipv4, ipv6, routes_v4_json, routes_v6_json, endpoint
+        "SELECT n.node_id, n.name, n.pubkey_hex, n.sign_pubkey_hex, n.pq_pubkey_hex, n.cert_hex,
+                n.ipv4, n.ipv6, n.routes_v4_json, n.routes_v6_json, n.endpoint
          FROM peer_visibility v CROSS JOIN nodes n
            ON n.mesh_id = v.mesh_id AND n.node_id = v.target_node_id
          WHERE v.mesh_id = ?1 AND v.viewer_node_id = ?2 AND v.target_node_id <> ?2
-         ORDER BY created_at, node_id"
+         ORDER BY n.created_at, n.node_id"
     } else {
         "SELECT node_id, name, pubkey_hex, sign_pubkey_hex, pq_pubkey_hex, cert_hex,
                 ipv4, ipv6, routes_v4_json, routes_v6_json, endpoint
@@ -1642,7 +1642,7 @@ fn op_list_nodes(
          ORDER BY created_at, node_id"
     };
     let mut stmt = conn
-        .prepare(sql)
+        .prepare_cached(sql)
         .map_err(|e| StoreError::Internal(e.to_string()))?;
     let rows = stmt
         .query_map(params![mesh_id, viewer], |r| {
@@ -1810,11 +1810,13 @@ pub(crate) fn op_compute_sync_deltas(
         }]);
     }
 
-    // A current viewer still needs to see a visibility read error.
-    let (allow_all, allowed_set) = load_visibility(conn, mesh_id, viewer_node_id)?;
+    // A current viewer still needs to see a visibility read error without
+    // scanning peer_visibility when there are no incremental revisions to send.
+    let _ = mesh_allows_all(conn, mesh_id)?;
     if since_rev >= current_rev {
         return Ok(Vec::new());
     }
+    let (allow_all, allowed_set) = load_visibility(conn, mesh_id, viewer_node_id)?;
 
     // Incremental delta projection for revisions in (since_rev, current_rev].
     let is_visible = |target_id: &str| -> bool {

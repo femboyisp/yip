@@ -5,6 +5,9 @@ All notable changes to this project are documented here, following
 
 ## [Unreleased]
 
+### Changed
+- **Faster sync in restricted meshes (`bin/yip-ctrl`, #622).** Full snapshots read only visible peers. A presence update checks visibility for the affected peer alone.
+
 ### Fixed
 - **Container Images of 0.3.0 (`packaging`, `.github/workflows`).** The release run built and tested the images but could not push them: the skopeo image it pins had been deleted from quay.io. The pin is now one that stays, pull requests read every image archive with it, and the new `publish-images.yml` pushes the archives of a finished release run. The signature of the 0.3.0 images names that workflow; `docs/01-getting-started.md` has the command to verify them, and the one for later releases.
 
@@ -465,7 +468,6 @@ All notable changes to this project are documented here, following
 
     A start fails with the line number. A reload that fails keeps the running config. `daita_padding=true`, and `defense_buckets=` without a preset, now pad where they did nothing before. A `SIGHUP` reloads instead of stopping yipd: a supervisor that sent it to stop yipd must send `SIGTERM`.
 - **WAN Benchmark Results Arrive As A Pull Request (`.github/workflows/wan-benchmark.yml`, #425).** The `wan-benchmark` workflow no longer pushes results and redrawn charts to `main` with `[skip ci]`. It always opens an `automated/wan-bench-*` pull request for review, and fails if it can't.
-- **Faster sync in restricted meshes (`yip-ctrl`).** Full snapshots read only visible peers. A presence update checks visibility for the affected peer alone.
 - **Node Certificates Must Carry the Roots' Network Id Once a Mesh Has Roots (`yip-ctrl`, #386).** After `PUT /v1/admin/meshes/{id}/roots`, `yip-ctrl` refuses a certificate upload whose `network_id` is not the one the roots were uploaded for, instead of leaving it as registrations the relays silently drop. **Upgrading:** certificates issued under the old network id (the mesh id) must be reissued with the roots' network id (`yip-ca network-id` for a new one, `--network <id>` on `sign-cert` / `enroll`) before the mesh's roots are uploaded. Meshes that never upload roots are unchanged.
 - **A `--roots-dir` Network Pinned by a Pull Loads Only Its Pinned Root Set (`yip-rendezvous`, #386).** A relay in pull mode pins every network it accepts (`<roots-dir>/.pins/<network-id>`); the directory rescan then loads that network only from exactly the pinned set, so a stale or hand-edited file cannot roll it back. Relays that never pull are unchanged.
 - **Required `netem-comparison` Check Compares All 12 Contenders (CI, #354).**
