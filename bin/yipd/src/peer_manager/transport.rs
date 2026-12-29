@@ -182,7 +182,12 @@ impl PeerManager {
 
     fn start_carrier_handshake(&mut self, idx: usize, now_ms: u64) {
         if let Some(ep) = self.peers[idx].endpoint {
-            if let Some(dgs) = self.begin_handshake(idx, ep, false, now_ms) {
+            if let Some(mut dgs) = self.begin_handshake(idx, ep, false, now_ms) {
+                // A raw peer's endpoint can change under obf_psk. This
+                // queue drains after tick's normal obfuscation pass.
+                if self.obf_key.is_some() {
+                    self.obf_egress_by(&mut dgs, |_| Some(idx));
+                }
                 self.carrier_pending.extend(dgs);
             }
         }
@@ -216,8 +221,8 @@ impl PeerManager {
         Ok(())
     }
 
-    /// Re-point a costume peer's carrier at its endpoint after a reload
-    /// changed it.
+    /// Follow an endpoint change on the carrier-capable poll driver.
+    /// Even a raw peer may have given its old address to a carrier.
     pub(crate) fn refresh_peer_route(&mut self, idx: usize) {
         let t = self.peer_transport_at(idx);
         let pubkey = self.peers[idx].pubkey;
@@ -225,11 +230,13 @@ impl PeerManager {
         let Some(c) = self.carriers.as_mut() else {
             return;
         };
-        c.set_route(pubkey, endpoint, t, Instant::now());
+        if t.is_costume() {
+            c.set_route(pubkey, endpoint, t, Instant::now());
+        }
         // Established sessions already follow the configured endpoint.
         // A cold Init has its own retry target and can carry a cookie for
         // the old address. Start fresh without clearing pending_tun.
-        if matches!(self.peers[idx].state, PeerSessionState::Handshaking(_)) {
+        if matches!(&self.peers[idx].state, PeerSessionState::Handshaking(h) if !h.via_relay) {
             let now_ms = self.last_tick_ms;
             self.peers[idx].state = PeerSessionState::Idle;
             self.start_carrier_handshake(idx, now_ms);

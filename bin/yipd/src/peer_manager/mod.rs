@@ -6552,8 +6552,7 @@ impl PeerManager {
                     .unwrap_or(self.transport_mode);
                 // A successful transport switch installs its own route
                 // and starts a handshake with the updated settings.
-                let mut refresh_route =
-                    endpoint_changed && self.peer_transport_at(idx).is_costume();
+                let mut refresh_route = endpoint_changed;
                 if want != self.peer_transport_at(idx) {
                     let now_ms = self.last_tick_ms;
                     match self.apply_peer_transport(idx, want, now_ms) {

@@ -699,37 +699,43 @@ fn reload_restarts_a_carried_handshake_without_losing_its_queued_packet() {
 
 #[test]
 fn reload_swaps_two_endpoints_in_either_config_order() {
-    for reverse in [false, true] {
-        let mut nodes = mesh(3);
-        let quic = nodes[1].public;
-        let tls = nodes[2].public;
-        let first = nodes[1].ep;
-        let second = nodes[2].ep;
-        let pm = &mut nodes[0].pm;
-        pm.set_peer_transport(&quic, TransportMode::Quic).unwrap();
-        pm.set_peer_transport(&tls, TransportMode::Tls).unwrap();
-        let mut peers = [
-            (quic, second, TransportMode::Quic),
-            (tls, first, TransportMode::Tls),
-        ];
-        if reverse {
-            peers.reverse();
+    for mode in [TransportMode::Tls, TransportMode::RawUdp] {
+        for reverse in [false, true] {
+            let mut nodes = mesh(3);
+            let quic = nodes[1].public;
+            let other = nodes[2].public;
+            let first = nodes[1].ep;
+            let second = nodes[2].ep;
+            let pm = &mut nodes[0].pm;
+            pm.set_peer_transport(&quic, TransportMode::Quic).unwrap();
+            if mode == TransportMode::RawUdp {
+                pm.begin_handshake(1, second, false, 0).unwrap();
+            } else {
+                pm.set_peer_transport(&other, mode).unwrap();
+            }
+            let mut peers = [(quic, second, TransportMode::Quic), (other, first, mode)];
+            if reverse {
+                peers.reverse();
+            }
+            reload_carriers(pm, &peers);
+            let carriers = pm.carriers.as_ref().unwrap();
+            for (pk, endpoint, mode) in peers {
+                assert_eq!(
+                    carriers.kind_to(endpoint),
+                    mode.is_costume().then_some(mode)
+                );
+                let peer = &pm.peers[pm.index_of_pubkey(&pk).unwrap()];
+                let PeerSessionState::Handshaking(h) = &peer.state else {
+                    panic!("expected an in-flight handshake");
+                };
+                assert_eq!(h.target, endpoint);
+                assert!(pm.carrier_pending.iter().any(|d| d.dst == endpoint));
+            }
+            pm.remove_peer(&other).unwrap();
+            let carriers = pm.carriers.as_ref().unwrap();
+            assert_eq!(carriers.kind_to(first), None);
+            assert_eq!(carriers.kind_to(second), Some(TransportMode::Quic));
         }
-        reload_carriers(pm, &peers);
-        let carriers = pm.carriers.as_ref().unwrap();
-        for (pk, endpoint, mode) in peers {
-            assert_eq!(carriers.kind_to(endpoint), Some(mode));
-            let peer = &pm.peers[pm.index_of_pubkey(&pk).unwrap()];
-            let PeerSessionState::Handshaking(h) = &peer.state else {
-                panic!("expected an in-flight handshake");
-            };
-            assert_eq!(h.target, endpoint);
-            assert!(pm.carrier_pending.iter().any(|d| d.dst == endpoint));
-        }
-        pm.remove_peer(&tls).unwrap();
-        let carriers = pm.carriers.as_ref().unwrap();
-        assert_eq!(carriers.kind_to(first), None);
-        assert_eq!(carriers.kind_to(second), Some(TransportMode::Quic));
     }
 }
 
@@ -833,6 +839,53 @@ fn mixed_quic_routes_a_translated_client_and_its_cookie_on_quic() {
     let client = nodes[0].public;
     nodes[1].pm.remove_peer(&client).unwrap();
     assert!(!nodes[1].pm.carriers.as_ref().unwrap().is_up(&client));
+}
+
+#[test]
+fn reload_wraps_a_raw_peers_restarted_handshake_once() {
+    let mut nodes = mesh(2);
+    let pk = nodes[1].public;
+    let old = nodes[1].ep;
+    let new = "192.0.2.99:1234".parse().unwrap();
+    let pm = &mut nodes[0].pm;
+    let psk = [0xab; 32];
+    pm.set_obf_psk(Some(psk));
+    pm.begin_handshake(0, old, false, 0).unwrap();
+    reload_carriers(pm, &[(pk, new, TransportMode::RawUdp)]);
+    let mut out = Vec::new();
+    Dispatch::on_aux(pm, 1, &mut out);
+    let key = yip_obf::derive_key(&psk);
+    let PeerSessionState::Handshaking(h) = &pm.peers[0].state else {
+        panic!("expected a new direct handshake");
+    };
+    assert_eq!(h.target, new);
+    let mut init = Vec::new();
+    for dg in out {
+        assert_eq!(dg.dst, new);
+        let (kind, body) = yip_obf::deobfuscate(&key, &dg.bytes).unwrap();
+        if kind != yip_obf::JUNK_TYPE {
+            init.push(kind);
+            init.extend_from_slice(&body);
+        }
+    }
+    assert_eq!(init, h.init_pkt);
+}
+
+#[test]
+fn reloading_a_direct_address_leaves_a_relay_handshake_alone() {
+    let peer = peer_cfg(9, "192.0.2.1:1234");
+    let pk = peer.public_key;
+    let (mut pm, _) = pm_with_mock_rdv(&yip_crypto::generate_keypair(), &[peer]);
+    pm.enable_test_carriers();
+    pm.begin_handshake(0, mock_server(), true, 0).unwrap();
+    let new = "192.0.2.2:1234".parse().unwrap();
+    reload_carriers(&mut pm, &[(pk, new, TransportMode::RawUdp)]);
+    let PeerSessionState::Handshaking(h) = &pm.peers[0].state else {
+        panic!("expected the relay handshake");
+    };
+    assert!(h.via_relay);
+    assert_eq!(h.target, mock_server());
+    assert!(pm.carrier_pending.is_empty());
 }
 
 #[test]
