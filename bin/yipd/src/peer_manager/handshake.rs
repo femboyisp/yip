@@ -236,7 +236,6 @@ impl PeerManager {
             started_ms: now_ms,
             last_sent_ms: now_ms,
             sent_us: (self.ping_clock)(),
-            version_ms: now_ms,
             retry_ms,
             retries: 0,
             init_pkt,
@@ -407,7 +406,7 @@ impl PeerManager {
     }
 
     /// A repeated Init (one whose ephemeral was already answered) from peer
-    /// `idx`, answered again from the cache, also moves the freshness
+    /// `idx`, even if silently dropped, also moves the freshness
     /// limit: the watermark becomes the later of its current value and
     /// `ts`. An Init rebuilt for a cookie keeps its ephemeral but carries a
     /// newer `ts`, so this keeps that Init from being accepted later. When
@@ -567,6 +566,37 @@ impl PeerManager {
         )
     }
 
+    /// An unanswered first handshake or rekey needs a newer timestamp
+    /// if the peer restarted after the Init was built (#568, #605).
+    /// Count each gap from the actual rebuild, even after a cookie or a
+    /// delayed tick. The attempt deadline still runs from `started_ms`.
+    pub(super) fn refresh_init_if_due(
+        &self,
+        hs: &mut HandshakeState,
+        init_pkt: &mut Vec<u8>,
+        started_ms: u64,
+        now_ms: u64,
+    ) {
+        let n = hs.init_refreshes();
+        if n == crate::handshake::MAX_INIT_REFRESHES
+            || now_ms.saturating_sub(started_ms.max(hs.rebuilt_ms)) < INIT_REFRESH_FIRST_GAP_MS << n
+        {
+            return;
+        }
+        let cert = self
+            .membership
+            .as_ref()
+            .map(Membership::own_cert_bytes)
+            .unwrap_or_default();
+        match hs.refresh_init(&cert) {
+            Ok(pkt) => {
+                *init_pkt = pkt;
+                hs.rebuilt_ms = now_ms;
+            }
+            Err(e) => eprintln!("peer_manager: Init not refreshed: {e}"),
+        }
+    }
+
     /// The initiator side of #566: a cookie reply from `src`. It counts only
     /// for a direct handshake attempt or rekey in flight toward `src`, and
     /// only if its tag matches the Init in flight (so nobody who has not
@@ -621,9 +651,7 @@ impl PeerManager {
         };
         init_pkt.clone_from(&pkt);
         *last_sent_ms = now_ms;
-        if let PeerSessionState::Handshaking(h) = &mut self.peers[idx].state {
-            h.version_ms = now_ms;
-        }
+        hs.rebuilt_ms = now_ms;
         let frag_len = handshake_frag_len_for(self.max_egress_len);
         self.egress.clear();
         for p in handshake_packets(&pkt, frag_len, &mut self.junk_rng) {
@@ -722,6 +750,26 @@ impl PeerManager {
         )
         .ok()?;
         Some(remote_static)
+    }
+
+    /// An authenticated Init for a rekey that already completed needs
+    /// no reply. Consume its label and any cookie before it can change
+    /// the peer's path or install another epoch (#605).
+    pub(super) fn confirmed_rekey_repeat(
+        &mut self,
+        idx: usize,
+        init_eph: [u8; 32],
+        init_ts: [u8; 12],
+        cookie_issued: Option<u64>,
+        now_ms: u64,
+    ) -> bool {
+        if matches!(&self.peers[idx].state, PeerSessionState::Established(e)
+            if e.confirmed_init_eph.contains(&Some(init_eph)))
+        {
+            self.note_repeated_init(idx, init_ts, cookie_issued, now_ms);
+            return true;
+        }
+        false
     }
 
     /// Remember the label of an Init from peer `idx`, whatever becomes of it,
@@ -1050,6 +1098,9 @@ impl PeerManager {
         };
 
         let newest = self.note_init_seen(idx, init_ts);
+        if self.confirmed_rekey_repeat(idx, init_eph, init_ts, cookie_issued, now_ms) {
+            return DispatchOut::None;
+        }
 
         // #568: a peer on a relayed session that now reaches this node
         // directly, with a new handshake (not a retransmit of the one that
@@ -1067,9 +1118,6 @@ impl PeerManager {
             && matches!(self.peers[idx].state, PeerSessionState::Established(_))
             && (fresh || last == Some(init_ts))
         {
-            let Some(init_eph) = crate::handshake::init_ephemeral(dg) else {
-                return DispatchOut::None;
-            };
             if self.peers[idx].cached_resp_init_eph == Some(init_eph)
                 || (!self.is_root(remote_static) && self.cert_undecodable(initiator_cert))
                 || !(self.is_root(remote_static)
@@ -1143,9 +1191,6 @@ impl PeerManager {
             // Fail-closed drop instead, mirroring the guard in
             // `relayed_handshake_init`; `current` stays untouched.
             PeerSessionState::Established(_) if !self.peers[idx].relay => {
-                let init_eph = crate::handshake::init_ephemeral(dg).expect(
-                    "start_responder already parsed dg's msg1; its leading 32 bytes are `e`",
-                );
                 // #41: a mid-session rekey Init must carry a currently-valid cert
                 // (mesh mode). A revoked/expired member presenting a stale cert
                 // loses its session within a rekey interval instead of at process
@@ -1298,7 +1343,7 @@ impl PeerManager {
                     self.install_cert_routes(remote_static, cert);
                 }
                 self.peers[idx].cached_resp = Some(resp_pkt.clone());
-                self.peers[idx].cached_resp_init_eph = crate::handshake::init_ephemeral(dg);
+                self.peers[idx].cached_resp_init_eph = Some(init_eph);
                 self.peers[idx].cached_resp_at_ms = Some(now_ms);
                 self.peers[idx].cached_resp_src =
                     Some(SocketAddr::new(src.ip().to_canonical(), src.port()));

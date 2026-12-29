@@ -51,30 +51,18 @@
 # replay (marker) without disrupting the live session (ping).
 #
 # ── forcing the replay through the freshness gate, not the retransmit dedup ──
-# `rekey_init_core`'s cases 1/2 (`cached_resp_init_eph` / `next_cached_resp_for`
-# match) deliberately bypass the freshness gate for a genuine retransmit —
-# that is by design (see peer_manager.rs's `accept_fresh_init` doc comment).
-# A byte-for-byte replay of the captured Init would therefore only prove
-# something if it is no longer reachable via EITHER dedup cache by the time
-# it's replayed. Two different things must therefore NOT be the round this
-# test replays:
-#   - round 0 (the cold-start Init): `self.peers[idx].cached_resp_init_eph`
-#     is a STICKY field, set ONLY on the Idle->Established cold-start
-#     transition (`handle_handshake_init`'s establish arm) and never touched
-#     again by any later rekey round (`rekey_init_core`'s case 4 install only
-#     calls `epochs.install_next(..)`, a DIFFERENT, per-`EpochSet` field). A
-#     replay of round 0 would ALWAYS hit case 1's dedup, no matter how many
-#     rekey rounds have since completed.
-#   - the CURRENT (most recently installed, not-yet-superseded) rekey round:
-#     `install_next` unconditionally REPLACES `epochs.next` on every call, so
-#     `next_cached_resp_for` only ever matches the latest round.
+# A repeat can be recognized before the freshness gate. The cold-start
+# Init keeps a separate identity in `cached_resp_init_eph`. An unconfirmed
+# rekey keeps its reply and identity in `epochs.next`. After promotion, the
+# responder remembers the two most recently confirmed rekeys in
+# `confirmed_init_eph` and silently drops repeats of either (#605).
 # So this script captures round 1 (the SECOND Init frame — A's first rekey
-# round, after cold-start) and replays it only once at least one FURTHER
-# round has completed (superseding round 1's `next` slot). Both peers are
+# round, after cold-start) and replays it only once at least two further
+# rounds have completed (superseding round 1's identity). Both peers are
 # held to a fast YIP_REKEY_INTERVAL_MS=2000 cadence (same constant
 # run-netns-rekey.sh uses) and a burn-in ping stream runs long enough for
-# several rounds to complete, so round 1 is safely stale-on-both-counts by
-# replay time: neither cached slot matches its ephemeral, so it falls
+# several rounds to complete. At replay time no remembered round matches
+# the ephemeral key of round 1, so it falls
 # through to `accept_fresh_init`, whose `ts` is now stale relative to what B
 # has since accepted from A — landing on the actual freshness-gate refusal
 # (`peer_manager: stale/replayed Init refused (freshness gate)`, added by
@@ -407,7 +395,7 @@ assign_mesh "$NS_B" "$ADDR_B"
 # ── 8. establish + burn in several rekey rounds ───────────────────────────────
 # Long enough (>= ~7 rounds at 2000ms) that by the time the capture below is
 # extracted, round 1 (the round this test replays) has long since been
-# superseded in `epochs.next`, and B's `last_accepted_init_ts` has moved well
+# superseded in `epochs.confirmed_init_eph`, and B's `last_accepted_init_ts` has moved well
 # past round 1's ts.
 BURNIN_LOG="$TMPDIR_TEST/burnin_ping.log"
 echo "[test] establishing + burning in rekey rounds: ping ${ADDR_B} from yipReplA (~14s)"
@@ -448,9 +436,9 @@ fi
 # first (round 0: the cold-start Init) -- see the header comment's "forcing
 # the replay through the freshness gate" section for why round 0 would
 # always hit the sticky `cached_resp_init_eph` dedup instead, no matter how
-# stale it is. Non-vacuity: need >=3 captured Inits (round 0 + round 1 +
-# something that supersedes round 1's `next` slot), else round 1 could
-# still be the CURRENT round at replay time.
+# stale it is. At least four captured Inits are necessary for round 1 to
+# have left both confirmed slots. The gate marker below verifies that
+# the subsequent rounds really did complete.
 INIT_FRAMES="$TMPDIR_TEST/init_frames.txt"
 # Read from a pipe: a confined tshark (Ubuntu's AppArmor profile) may be refused
 # the capture file itself. Extraction errors must be visible and fatal.
@@ -491,8 +479,8 @@ for r in rounds:
 }
 INIT_FRAME_COUNT="$(wc -l < "$INIT_FRAMES" | tr -d ' ')"
 echo "[check] captured $INIT_FRAME_COUNT HandshakeInit frame(s) from A during burn-in"
-if [ "$INIT_FRAME_COUNT" -lt 3 ]; then
-    echo "[FAIL] only $INIT_FRAME_COUNT Init frame(s) captured (need >=3: cold-start + a round to replay + a round that supersedes it) — burn-in did not produce enough rekey rounds"
+if [ "$INIT_FRAME_COUNT" -lt 4 ]; then
+    echo "[FAIL] only $INIT_FRAME_COUNT Init frame(s) captured (need >=4 for the initial handshake and three rekeys) — burn-in did not produce enough rekey rounds"
     dump_logs
     exit 1
 fi

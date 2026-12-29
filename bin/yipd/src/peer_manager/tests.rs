@@ -14489,15 +14489,150 @@ fn an_unanswered_rekey_init_is_refreshed() {
         panic!("established");
     };
     epochs.trigger_rekey();
-    let mut versions: Vec<(u64, Vec<u8>)> = Vec::new();
-    for now in (1_000..40_000).step_by(100) {
-        for d in a.tick(now).map(<[_]>::to_vec).unwrap_or_default() {
-            let init = d.bytes[0] == PacketType::HandshakeInit as u8;
-            if init && versions.last().is_none_or(|(_, v)| *v != d.bytes) {
-                versions.push((now - 1_000, d.bytes));
-            }
+    let mut last = rekey_version(&mut a, 1_000);
+    let first_eph = crate::handshake::init_ephemeral(&last).unwrap();
+    let mut at = Vec::new();
+    for age in (1_000..HANDSHAKE_TOTAL_MS).step_by(1_000) {
+        let packet = rekey_version(&mut a, 1_000 + age);
+        if packet != last {
+            assert_eq!(crate::handshake::init_ephemeral(&packet), Some(first_eph));
+            at.push(age);
+            last = packet;
         }
     }
-    let at: Vec<u64> = versions.iter().map(|(t, _)| t / 1_000).collect();
-    assert_eq!(at, [0, 4, 12, 28]);
+    assert_eq!(at, [4_000, 12_000, 28_000, 60_000]);
+}
+
+/// Collect the Init sent on this tick, including any fragments.
+fn rekey_version(pm: &mut PeerManager, now_ms: u64) -> Vec<u8> {
+    let mut fragments = yip_wire::fragment::HandshakeReassembler::new();
+    pm.tick(now_ms)
+        .expect("scheduled send")
+        .iter()
+        .filter_map(|d| fragments.process_datagram(&d.bytes).unwrap())
+        .find(|pkt| super::handshake::in_flight_ephemeral(pkt).is_some())
+        .expect("rekey Init")
+}
+
+/// #605: the growing refresh gaps run from the latest version, including
+/// one made for a cookie. The attempt still expires at its original deadline.
+#[test]
+fn rekey_rebuild_waits_after_a_cookie_and_keeps_the_round() {
+    let (mut a, mut b, ep_a, ep_b, ..) = established_pm_pair(1_000_000);
+    let PeerSessionState::Established(epochs) = &mut a.peers[0].state else {
+        panic!("established");
+    };
+    epochs.trigger_rekey();
+    let first = rekey_version(&mut a, 1_000);
+    b.set_handshake_cookie_threshold(0);
+    let challenge = udp_of(b.on_udp(ep_a, &first, 4_500));
+    assert_eq!(challenge.len(), 1);
+    let rebuilt = udp_of(a.on_udp(ep_b, &challenge[0].bytes, 4_500));
+    let mut fragments = yip_wire::fragment::HandshakeReassembler::new();
+    let cookie = rebuilt
+        .iter()
+        .find_map(|d| fragments.process_datagram(&d.bytes).unwrap())
+        .expect("cookie-bearing Init");
+    assert_eq!(
+        cookie[0],
+        yip_wire::cookie::PACKET_TYPE_HANDSHAKE_INIT_COOKIE
+    );
+    assert!(
+        rekey_version(&mut a, 5_500) == cookie,
+        "too early to rebuild"
+    );
+    let refreshed = rekey_version(&mut a, 8_500);
+    assert_ne!(refreshed, cookie);
+    assert_eq!(
+        refreshed[0],
+        yip_wire::cookie::PACKET_TYPE_HANDSHAKE_INIT_COOKIE
+    );
+    assert_eq!(
+        super::handshake::in_flight_ephemeral(&refreshed),
+        crate::handshake::init_ephemeral(&first)
+    );
+    assert_eq!(rekey_version(&mut a, 15_500), refreshed);
+    assert_ne!(rekey_version(&mut a, 16_500), refreshed);
+    let _ = a.tick(1_000 + HANDSHAKE_TOTAL_MS);
+    assert!(matches!(&a.peers[0].state, PeerSessionState::Established(e) if !e.rekey_in_flight()));
+}
+
+/// #605: the reply to version one wins, and a newer version of that
+/// same round arrives after confirmation and after the rekey cooldown.
+#[test]
+fn rekey_rebuild_after_confirmation_cannot_start_another_round() {
+    for via_relay in [false, true] {
+        let (mut a, mut b, ep_a, ep_b, kp_a, _) = established_pm_pair(1_000_000);
+        let PeerSessionState::Established(epochs) = &mut a.peers[0].state else {
+            panic!("established");
+        };
+        epochs.trigger_rekey();
+        let first = rekey_version(&mut a, 1_000);
+        let resp = resp_bytes(&b.on_udp(ep_a, &first, 1_001));
+        assert_eq!(resp.len(), 1);
+        let accepted = b.peers[0].last_accepted_init_ts;
+        let tag = next_conn_tag(&b);
+        let late = rekey_version(&mut a, 5_000);
+        assert_ne!(late, first);
+        assert_eq!(
+            crate::handshake::init_ephemeral(&late),
+            crate::handshake::init_ephemeral(&first)
+        );
+        for d in udp_of(a.on_udp(ep_b, &resp[0], 5_001)) {
+            let _ = b.on_udp(ep_a, &d.bytes, 5_002);
+        }
+        assert_eq!(established_tag(&a, 0), Some(tag));
+        assert_eq!(established_tag(&b, 0), Some(tag));
+
+        let out = if via_relay {
+            b.add_relay(
+                mock_server().to_string(),
+                Box::new(MockRdv {
+                    server: mock_server(),
+                    sent: SentLog::default(),
+                }),
+            );
+            b.on_udp(mock_server(), &relay_deliver(&kp_a, late.clone()), 10_000)
+        } else {
+            b.on_udp(ep_a, &late, 10_000)
+        };
+        assert!(
+            matches!(out, DispatchOut::None),
+            "confirmed round, relay={via_relay}"
+        );
+        assert!(!b.peers[0].relay);
+        assert_eq!(b.peers[0].last_rekey_init_ms, Some(1_001));
+        assert!(b.peers[0].last_accepted_init_ts > accepted);
+        assert!(
+            matches!(&b.peers[0].state, PeerSessionState::Established(e) if e.next_epoch().is_none())
+        );
+
+        // A genuinely new round can still start. While its reply is in
+        // flight, the confirmed round still needs no reply or cookie.
+        let PeerSessionState::Established(epochs) = &mut a.peers[0].state else {
+            panic!("established");
+        };
+        epochs.trigger_rekey();
+        let fresh = rekey_version(&mut a, 11_000);
+        let pending = resp_bytes(&b.on_udp(ep_a, &fresh, 11_001));
+        assert_eq!(pending.len(), 1);
+        let next = next_conn_tag(&b);
+        assert_ne!(next, tag);
+        let watermark = b.peers[0].last_accepted_init_ts;
+        assert!(matches!(b.on_udp(ep_a, &late, 17_000), DispatchOut::None));
+        assert_eq!(b.peers[0].last_accepted_init_ts, watermark);
+        assert_eq!(next_conn_tag(&b), next);
+        assert_eq!(resp_bytes(&b.on_udp(ep_a, &fresh, 17_001)), pending);
+
+        // The first rekey is now the receive-only previous epoch.
+        // A stale Init would ordinarily elicit a cookie on this path.
+        for d in udp_of(a.on_udp(ep_b, &pending[0], 17_002)) {
+            let _ = b.on_udp(ep_a, &d.bytes, 17_003);
+        }
+        assert_eq!(established_tag(&b, 0), Some(next));
+        b.set_handshake_cookie_on_stale(Some(true));
+        assert!(matches!(b.on_udp(ep_a, &late, 17_004), DispatchOut::None));
+        assert!(matches!(b.on_udp(ep_a, &fresh, 17_005), DispatchOut::None));
+        assert_eq!(b.peers[0].last_accepted_init_ts, watermark);
+    }
 }

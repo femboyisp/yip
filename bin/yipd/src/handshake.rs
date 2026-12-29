@@ -624,6 +624,9 @@ pub struct HandshakeState {
     priors: Vec<Handshake>,
     /// How many of `priors` are timed refreshes, not cookie rebuilds.
     refreshes: usize,
+    /// When the current Init was last rebuilt, for a cookie or on the
+    /// retransmit timer. Zero until the first rebuild.
+    pub(crate) rebuilt_ms: u64,
     /// The last cookie a responder sent for this attempt: a refreshed Init
     /// carries it too, inside and outside, as the cookie rebuild did.
     cookie: Option<yip_crypto::cookie::Cookie>,
@@ -687,6 +690,7 @@ impl HandshakeState {
                 peer_pub: *peer_pub,
                 priors: Vec::new(),
                 refreshes: 0,
+                rebuilt_ms: 0,
                 cookie: None,
                 refused: 0,
                 refusals: (0, 0),

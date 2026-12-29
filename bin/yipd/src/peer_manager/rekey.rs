@@ -210,29 +210,12 @@ impl PeerManager {
             return;
         }
         let rekey = epochs.rekey.as_mut().expect("checked is_some above");
-        // As for a cold start (#568): a peer that started after the Init was
-        // made refuses it, so one that goes unanswered gets a new timestamp,
-        // after 4, 12, 28... s.
-        let n = rekey.hs.init_refreshes();
-        if n < crate::handshake::MAX_INIT_REFRESHES
-            && now_ms.saturating_sub(started_ms) >= INIT_REFRESH_FIRST_GAP_MS * ((2 << n) - 1)
-        {
-            let cert = self
-                .membership
-                .as_ref()
-                .map(Membership::own_cert_bytes)
-                .unwrap_or_default();
-            match rekey.hs.refresh_init(&cert) {
-                Ok(pkt) => rekey.init_pkt = pkt,
-                Err(e) => eprintln!("peer_manager: rekey Init not refreshed: {e}"),
-            }
-        }
-        let pkt = rekey.init_pkt.clone();
+        self.refresh_init_if_due(&mut rekey.hs, &mut rekey.init_pkt, started_ms, now_ms);
         // Resend `init_pkt` verbatim, relay-wrapped when `rk_via_relay`
         // (a `relay_wrap` `None` skips this send only — the round stays in
         // flight and retries again next tick), else direct to `target`.
         let frag_len = handshake_frag_len_for(self.max_egress_len);
-        let pkts = handshake_packets(&pkt, frag_len, &mut self.junk_rng);
+        let pkts = handshake_packets(&rekey.init_pkt, frag_len, &mut self.junk_rng);
         for p in pkts {
             if rk_via_relay {
                 if let Some(d) = self.relay_wrap(idx, p) {
