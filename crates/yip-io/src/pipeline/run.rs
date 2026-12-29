@@ -138,6 +138,8 @@ struct TunOut {
     spill_lens: Vec<usize>,
     spill_next: usize,
     spill_off: usize,
+    /// The last drain could not run. Resume it before accepting more input.
+    drain_pending: bool,
 }
 
 impl TunOut {
@@ -152,6 +154,7 @@ impl TunOut {
             spill_lens: Vec::new(),
             spill_next: 0,
             spill_off: 0,
+            drain_pending: false,
         }
     }
 
@@ -459,6 +462,15 @@ impl Ordered {
                     None => return Ok(any),
                 },
             };
+            // A previous tick may have released a packet while the writer
+            // was blocked. New input must not overtake it when a slot returns.
+            if self.tun.drain_pending {
+                self.drain_tun(d)?;
+                if self.tun.drain_pending {
+                    self.in_cur = Some((b, i));
+                    return Ok(any);
+                }
+            }
             let now_ms = now();
             while i < b.count {
                 if !self.tun.has_room()? || (self.fb.len() >= FB_CAP && self.out_stash.is_empty()) {
@@ -489,7 +501,8 @@ impl Ordered {
 
     /// `Dispatch::drain_tun` output to the TUN writer, in order.
     fn drain_tun<D: Dispatch>(&mut self, d: &mut D) -> io::Result<()> {
-        if !self.tun.has_room()? {
+        self.tun.drain_pending = !self.tun.has_room()?;
+        if self.tun.drain_pending {
             return Ok(()); // left in `d` until the TUN writer catches up
         }
         d.drain_tun(&mut self.tun_drained);
@@ -900,6 +913,7 @@ mod tests {
         peer: SocketAddr,
         buf: Vec<u8>,
         fate: u16,
+        pending: Vec<Vec<u8>>,
         /// Every datagram `on_udp` was given, in order.
         seen: Arc<Mutex<Vec<Vec<u8>>>>,
         udp_calls: Arc<AtomicUsize>,
@@ -916,6 +930,7 @@ mod tests {
                 peer,
                 buf: Vec::new(),
                 fate: 0,
+                pending: Vec::new(),
                 seen: Arc::default(),
                 udp_calls: Arc::default(),
                 ticks: Arc::default(),
@@ -947,6 +962,10 @@ mod tests {
                 bytes: inner.to_vec(),
                 df_clear: false,
             });
+        }
+
+        fn drain_tun(&mut self, out: &mut Vec<Vec<u8>>) {
+            out.append(&mut self.pending);
         }
 
         fn tick(&mut self, _now_ms: u64, out: &mut Vec<EgressDatagram>) {
@@ -2112,6 +2131,7 @@ mod tests {
             spill_lens: Vec::new(),
             spill_next: 0,
             spill_off: 0,
+            drain_pending: false,
             to_writer: free_tx,
             back: back_rx,
             writer_wake: Waker::new().unwrap(),
@@ -2199,6 +2219,7 @@ mod tests {
                 spill_lens: Vec::new(),
                 spill_next: 0,
                 spill_off: 0,
+                drain_pending: false,
                 to_writer: tun_out_tx,
                 back: tun_back_rx,
                 writer_wake: wake,
@@ -2254,6 +2275,38 @@ mod tests {
         ord.fb.clear();
         assert!(ord.deliver_inbound(&mut d, &|| 0).unwrap());
         ord.tun.flush().unwrap();
-        assert!(tun_out_rx.pop().is_some());
+        let slot = tun_out_rx.pop().unwrap();
+
+        // The writer holds the sole slot while a timeout releases a
+        // batch larger than one slot. Drain it before resuming input.
+        d.pending
+            .extend((0..BATCH_PACKETS).map(|i| i.to_be_bytes().to_vec()));
+        d.pending.push(b"expired".to_vec());
+        ord.drain_tun(&mut d).unwrap();
+        assert_eq!(d.pending.len(), BATCH_PACKETS + 1);
+        let mut next = Batch::new();
+        next.seq = 1;
+        next.push(b"fresh", UNSPECIFIED);
+        ord.in_order.push(next).unwrap();
+        assert!(!ord.deliver_inbound(&mut d, &|| 1).unwrap());
+        assert_eq!(d.pending.len(), BATCH_PACKETS + 1);
+        tun_back_tx.push(slot).unwrap();
+        assert!(!ord.deliver_inbound(&mut d, &|| 2).unwrap());
+        let full = tun_out_rx.pop().unwrap();
+        assert_eq!(full.count, BATCH_PACKETS);
+        for i in 0..BATCH_PACKETS {
+            assert_eq!(full.packet(i), i.to_be_bytes());
+        }
+        assert!(ord.tun.spilled());
+        assert!(d.pending.is_empty());
+        tun_back_tx.push(full).unwrap();
+        assert!(ord.deliver_inbound(&mut d, &|| 3).unwrap());
+        ord.drain_tun(&mut d).unwrap();
+        ord.tun.flush().unwrap();
+        let written = tun_out_rx.pop().unwrap();
+        assert_eq!(written.count, 2);
+        assert_eq!(written.packet(0), b"expired");
+        assert_eq!(written.packet(1), b"fresh");
+        assert!(!ord.tun.spilled());
     }
 }
