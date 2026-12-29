@@ -25,7 +25,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -135,8 +134,17 @@ impl DomainRules {
 #[derive(Debug, Default)]
 pub struct LearnedSet {
     addrs: RwLock<Arc<HashSet<IpAddr>>>,
-    generation: AtomicU64,
 }
+
+// Shard updates must refer to the same live matcher. Equal snapshots can
+// diverge on the next DNS answer, so compare identity rather than contents.
+impl PartialEq for LearnedSet {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl Eq for LearnedSet {}
 
 impl LearnedSet {
     pub fn contains(&self, ip: IpAddr) -> bool {
@@ -152,11 +160,6 @@ impl LearnedSet {
         self.addrs.read().map(|s| s.len()).unwrap_or(0)
     }
 
-    /// Bumped on every publish.
-    pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
-    }
-
     /// Empties the set (the rules that filled it are gone).
     pub fn clear(&self) {
         self.publish(HashSet::new());
@@ -166,7 +169,6 @@ impl LearnedSet {
         if let Ok(mut g) = self.addrs.write() {
             *g = Arc::new(set);
         }
-        self.generation.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -174,18 +176,7 @@ impl LearnedSet {
 /// backend (#562). `add` must either install every address or none.
 pub trait DomainRoutes: Send {
     fn add(&mut self, ips: &[IpAddr]) -> Result<(), String>;
-    fn remove(&mut self, ips: &[IpAddr]);
-}
-
-/// No kernel routes: the matcher alone decides (the TUN-side check).
-#[derive(Debug, Default)]
-pub struct MatcherOnly;
-
-impl DomainRoutes for MatcherOnly {
-    fn add(&mut self, _ips: &[IpAddr]) -> Result<(), String> {
-        Ok(())
-    }
-    fn remove(&mut self, _ips: &[IpAddr]) {}
+    fn remove(&mut self, ips: &[IpAddr]) -> Result<(), String>;
 }
 
 /// What to do with a reply.
@@ -270,7 +261,12 @@ impl Table {
         if gone.is_empty() {
             return;
         }
-        self.routes.remove(&gone);
+        if let Err(error) = self.routes.remove(&gone) {
+            // Keep the matching entries until the kernel agrees. A later
+            // sweep retries the same removal.
+            self.last_refusal = Some(error);
+            return;
+        }
         for ip in &gone {
             self.entries.remove(ip);
         }
@@ -371,6 +367,9 @@ impl DomainSplit {
             return Verdict::Release;
         }
         let q = &ans.qname;
+        if ans.rcode != 0 {
+            return Verdict::ServFail(format!("{q}: address in a DNS error reply"));
+        }
         if ans.addrs.len() > t.limits.max_per_answer {
             return Verdict::ServFail(format!(
                 "{q}: {} addresses, more than the {} one answer may add",
@@ -399,60 +398,27 @@ impl DomainSplit {
         let secs = u64::from(ans.ttl.unwrap_or(0));
         let ttl = Duration::from_secs(secs).clamp(t.limits.min_ttl, t.limits.max_ttl);
         let expires = now + ttl;
-        // Matcher first, then the route: a packet that beats the route to
-        // the TUN is already handled as the rule says.
-        for &ip in &addrs {
-            let e = t.entries.entry(ip).or_insert(Entry { expires });
-            e.expires = e.expires.max(expires);
-        }
-        if !new.is_empty() {
-            set.publish(t.snapshot());
-            if let Err(e) = t.routes.add(&new) {
-                for ip in &new {
-                    t.entries.remove(ip);
-                }
-                set.publish(t.snapshot());
-                return Verdict::ServFail(format!("{q}: route not installed: {e}"));
-            }
-        }
         let cap = u32::try_from(ttl.as_secs()).unwrap_or(u32::MAX);
         if let Err(e) = dns_answer::clamp_ttls(reply, cap) {
             return Verdict::ServFail(format!("{q}: {e}"));
         }
+        // Publish the matcher before the route. Only commit the TTLs
+        // after a successful transaction, even for refreshed addresses.
+        if !new.is_empty() {
+            let mut pending = t.snapshot();
+            pending.extend(&new);
+            set.publish(pending);
+            if let Err(e) = t.routes.add(&new) {
+                set.publish(t.snapshot());
+                return Verdict::ServFail(format!("{q}: route not installed: {e}"));
+            }
+        }
+        for ip in addrs {
+            let e = t.entries.entry(ip).or_insert(Entry { expires });
+            e.expires = e.expires.max(expires);
+        }
         Verdict::Release
     }
-}
-
-/// A SERVFAIL for `query_or_reply`: the same id and question, RCODE 2, no
-/// records. `None` if it is too short to carry a question.
-pub fn servfail_for(query_or_reply: &[u8]) -> Option<Vec<u8>> {
-    if query_or_reply.len() < 12 {
-        return None;
-    }
-    // Header + the question (name, type, class), uncompressed in a query
-    // and at offset 12 in a reply.
-    let mut at = 12;
-    loop {
-        let len = *query_or_reply.get(at)? as usize;
-        if len == 0 {
-            at += 1;
-            break;
-        }
-        if len & 0xC0 != 0 {
-            return None;
-        }
-        at += 1 + len;
-    }
-    let end = at + 4;
-    let q = query_or_reply.get(12..end)?;
-    let mut out = Vec::with_capacity(end);
-    out.extend_from_slice(&query_or_reply[0..2]);
-    // QR, the opcode and RD from the query; RA; RCODE 2.
-    out.push(0x80 | (query_or_reply[2] & 0x79));
-    out.push(0x80 | 2);
-    out.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]);
-    out.extend_from_slice(q);
-    Some(out)
 }
 
 #[cfg(test)]
@@ -497,11 +463,12 @@ mod tests {
             g.0.extend(ips.iter().copied());
             Ok(())
         }
-        fn remove(&mut self, ips: &[IpAddr]) {
+        fn remove(&mut self, ips: &[IpAddr]) -> Result<(), String> {
             let mut g = self.0.lock().unwrap();
             for ip in ips {
                 g.0.remove(ip);
             }
+            Ok(())
         }
     }
 
@@ -547,7 +514,26 @@ mod tests {
         let many: Vec<String> = (0..=MAX_DOMAIN_RULES)
             .map(|i| format!("d{i}.test"))
             .collect();
+        assert_eq!(
+            DomainRules::parse(&many[..MAX_DOMAIN_RULES])
+                .unwrap()
+                .0
+                .len(),
+            MAX_DOMAIN_RULES
+        );
         assert!(DomainRules::parse(&many).is_err());
+        let label = "a".repeat(63);
+        let long = format!("{label}.{label}.{label}.{}", "b".repeat(61));
+        assert_eq!(parse_domain_rule(&long).unwrap(), long);
+        assert!(parse_domain_rule(&format!("{long}b")).is_err());
+        assert!(parse_domain_rule(&format!("{label}a.test")).is_err());
+        assert_eq!(
+            DomainRules::parse(&["a.test".into(), "A.TEST.".into()])
+                .unwrap()
+                .0
+                .len(),
+            1
+        );
     }
 
     /// The fake-resolver test asked for in #563: an answer becomes entries
@@ -599,6 +585,36 @@ mod tests {
         // Past it: gone from routes and matcher.
         s.sweep(t0 + Duration::from_secs(160) + limits.grace);
         assert!(s.learned().is_empty());
+        assert!(routes.0.lock().unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn failed_update_never_extends_existing_leases() {
+        let (s, routes) = split(&["x.test"], Limits::default());
+        let start = Instant::now();
+        let mut first = build_reply("x.test", &[("x.test", 30, a("192.0.2.1"))]);
+        assert_eq!(s.on_answer(&mut first, start), Verdict::Release);
+        let mut other = build_reply(
+            "x.test",
+            &[
+                ("x.test", 3600, a("192.0.2.1")),
+                ("x.test", 3600, a("192.0.2.2")),
+            ],
+        );
+        routes.0.lock().unwrap().1 = true;
+        assert!(matches!(
+            s.on_answer(&mut other, start),
+            Verdict::ServFail(_)
+        ));
+        assert_eq!(s.learned().len(), 1);
+        routes.0.lock().unwrap().1 = false;
+        s.sweep(start + Duration::from_secs(150));
+        assert!(s.learned().is_empty());
+        other[3] |= 3;
+        assert!(matches!(
+            s.on_answer(&mut other, start),
+            Verdict::ServFail(_)
+        ));
         assert!(routes.0.lock().unwrap().0.is_empty());
     }
 
@@ -752,18 +768,5 @@ mod tests {
             none.on_answer(&mut [1, 2, 3], Instant::now()),
             Verdict::Release
         );
-    }
-
-    #[test]
-    fn servfail_keeps_the_id_and_question() {
-        let r = build_reply("example.com", &[("example.com", 60, a("192.0.2.1"))]);
-        let sf = servfail_for(&r).unwrap();
-        assert_eq!(&sf[0..2], &r[0..2]);
-        assert_eq!(sf[3] & 0x0F, 2);
-        let ans = dns_answer::parse(&sf).unwrap();
-        assert_eq!(ans.qname, "example.com");
-        assert_eq!(ans.rcode, 2);
-        assert!(ans.addrs.is_empty());
-        assert!(servfail_for(&[0; 5]).is_none());
     }
 }

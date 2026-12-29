@@ -550,7 +550,7 @@ fn write_frame(tun_fd: RawFd, mut frame: &[u8], stop: &Stop) -> io::Result<bool>
     }
 }
 
-/// TUN writer: writes each packet through [`write_to_tun_with`] and a
+/// TUN writer: writes each packet through `write_to_tun_with` and a
 /// [`Coalescer`] (UDP segments coalesce when `has_uso`, as in `run_poll`),
 /// retrying on `EAGAIN`, then returns the cleared slot and wakes `back`. It
 /// parks on `wake`, which the producer wakes after each push.
@@ -1010,6 +1010,37 @@ mod tests {
         }
         assert!(!free.is_empty(), "no slot came back");
         t0.elapsed()
+    }
+
+    /// A writer whose socket is unusable ends with that error, for a slot sent
+    /// in one go and for one sent in chunks.
+    #[test]
+    fn udp_writer_returns_the_error_of_an_unusable_socket() {
+        let null = std::fs::File::open("/dev/null").unwrap();
+        for n in [1, BATCH_PACKETS + 1] {
+            let (in_tx, in_rx) = ring();
+            let (free_tx, _free_rx) = ring();
+            let wake = Waker::new().unwrap();
+            let stop = Stop::new();
+            let mut b = Batch::new();
+            b.egress.extend((0..n).map(|_| EgressDatagram {
+                fate: 0,
+                dst: "127.0.0.1:9".parse().unwrap(),
+                bytes: vec![0; 8],
+                df_clear: false,
+            }));
+            in_tx.push(b).unwrap();
+            let h = spawn_udp_writer(
+                null.as_raw_fd(),
+                in_rx,
+                free_tx,
+                wake,
+                Waker::new().unwrap(),
+                stop,
+            );
+            let e = join_within(h, Duration::from_secs(2)).unwrap_err();
+            assert_eq!(e.raw_os_error(), Some(libc::ENOTSOCK), "{n}: {e}");
+        }
     }
 
     #[test]

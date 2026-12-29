@@ -9,7 +9,8 @@
 //!
 //! Also the IPv4 destinations sent to with DF clear: those behind a path
 //! narrower than yip's smallest datagram, which only router fragmentation
-//! carries (#538). Every other datagram keeps DF set.
+//! carries (#538). Their sessions stamp their datagrams DF-clear; every other
+//! datagram keeps DF set.
 
 use std::io;
 use std::net::SocketAddr;
@@ -60,12 +61,21 @@ pub fn too_big_seq_toward(dst: SocketAddr) -> u64 {
 static DF_CLEAR: Mutex<Vec<(SocketAddr, u32)>> = Mutex::new(Vec::new());
 /// How many destinations [`DF_CLEAR`] holds, for a lock-free fast path.
 static DF_CLEAR_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Bumped, under the [`DF_CLEAR`] lock, whenever a destination joins or
+/// leaves it: what lets [`DfClearCache`] skip the lock (#538 follow-up).
+static DF_CLEAR_GENERATION: AtomicU64 = AtomicU64::new(0);
+/// Times [`is_df_clear`] took the lock, for tests that it is not per datagram.
+#[cfg(test)]
+pub(crate) static DF_CLEAR_LOOKUPS: AtomicU64 = AtomicU64::new(0);
 
-/// Send to `dst` with DF clear until a matching [`release_df_clear`]. Holds
-/// are counted: a session and the one a rekey hands over to may both hold.
-/// Only IPv4 destinations (IPv4-mapped included) make sense here: IPv6
-/// routers never fragment. A single datagram is sent this way with
-/// [`crate::poll::EgressDatagram::df_clear`] instead.
+/// Have the sessions toward `dst` stamp their datagrams DF-clear
+/// ([`crate::poll::EgressDatagram::df_clear`]) until a matching
+/// [`release_df_clear`]; each finds out through a [`DfClearCache`]. Holds
+/// are counted: a session and the one a rekey hands over to may both hold,
+/// and the shards' sessions to one peer all see one shard's hold. Only IPv4
+/// destinations (IPv4-mapped included) make sense here: IPv6 routers never
+/// fragment. The send paths look only at the datagram's flag, never at this
+/// set.
 pub fn hold_df_clear(dst: SocketAddr) {
     let Ok(mut held) = DF_CLEAR.lock() else {
         return;
@@ -76,6 +86,7 @@ pub fn hold_df_clear(dst: SocketAddr) {
     }
     held.push((dst, 1));
     DF_CLEAR_COUNT.store(held.len(), Ordering::Release);
+    DF_CLEAR_GENERATION.fetch_add(1, Ordering::Release);
 }
 
 /// Drop one hold taken with [`hold_df_clear`].
@@ -86,8 +97,12 @@ pub fn release_df_clear(dst: SocketAddr) {
     if let Some(entry) = held.iter_mut().find(|e| e.0 == dst) {
         entry.1 = entry.1.saturating_sub(1);
     }
+    let before = held.len();
     held.retain(|e| e.1 > 0);
-    DF_CLEAR_COUNT.store(held.len(), Ordering::Release);
+    if held.len() != before {
+        DF_CLEAR_COUNT.store(held.len(), Ordering::Release);
+        DF_CLEAR_GENERATION.fetch_add(1, Ordering::Release);
+    }
 }
 
 /// Held by tests that hold DF-clear destinations, which are process-wide.
@@ -99,24 +114,96 @@ pub fn any_df_clear() -> bool {
     DF_CLEAR_COUNT.load(Ordering::Acquire) != 0
 }
 
-/// Whether `dst` is held DF-clear.
+/// Whether `dst` is held DF-clear. Takes a process-wide lock once any
+/// destination is held: not for each datagram; see [`DfClearCache`].
 pub fn is_df_clear(dst: SocketAddr) -> bool {
-    any_df_clear()
-        && DF_CLEAR
-            .lock()
-            .is_ok_and(|held| held.iter().any(|e| e.0 == dst))
+    if !any_df_clear() {
+        return false;
+    }
+    #[cfg(test)]
+    DF_CLEAR_LOOKUPS.fetch_add(1, Ordering::Relaxed);
+    DF_CLEAR
+        .lock()
+        .is_ok_and(|held| held.iter().any(|e| e.0 == dst))
+}
+
+/// Whether one destination is held DF-clear, as last looked up: asking again
+/// costs one atomic load until the held set changes or the destination does,
+/// so a session may ask for every batch it builds. Each session (each shard's,
+/// each epoch's) keeps its own.
+#[derive(Debug, Clone, Copy)]
+pub struct DfClearCache {
+    /// The [`DF_CLEAR_GENERATION`] and destination `held` was looked up for.
+    generation: u64,
+    dst: Option<SocketAddr>,
+    held: bool,
+}
+
+impl Default for DfClearCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DfClearCache {
+    /// A cache that has looked nothing up yet.
+    pub const fn new() -> Self {
+        Self {
+            generation: 0,
+            dst: None,
+            held: false,
+        }
+    }
+
+    /// Whether `dst` is held DF-clear ([`hold_df_clear`]).
+    pub fn is_held(&mut self, dst: SocketAddr) -> bool {
+        // Read before the set: a change after this read bumps the
+        // generation again, so the next call looks once more.
+        let generation = DF_CLEAR_GENERATION.load(Ordering::Acquire);
+        if self.dst != Some(dst) || self.generation != generation {
+            self.held = is_df_clear(dst);
+            self.generation = generation;
+            self.dst = Some(dst);
+        }
+        self.held
+    }
 }
 
 /// Send `bytes` to `dst` on `fd` with DF clear, so the kernel and routers
 /// may fragment it: the socket's path-MTU mode is set to `PMTUDISC_DONT`
-/// for this one send and back to `PMTUDISC_PROBE` after (the send paths'
-/// threads own their sockets). The IPv6 option for an IPv6 destination, the
-/// IPv4 one otherwise (IPv4-mapped included). Errors are those of `sendto`;
-/// a full send buffer drops the datagram, as elsewhere.
+/// for this one send and back to `PMTUDISC_PROBE` after. The IPv6 option for
+/// an IPv6 destination, the IPv4 one otherwise (IPv4-mapped included).
+/// Errors are those of `sendto`; a full send buffer drops the datagram, as
+/// elsewhere.
+///
+/// The mode is the socket's, not the datagram's: any other send on `fd` that
+/// runs between the two `setsockopt`s goes with DF clear too, so a datagram
+/// meant to be refused or dropped at its size is fragmented instead, and a
+/// PLPMTUD or black-hole probe can pass where it should fail. The caller must
+/// therefore have no other send on `fd` in progress: the poll and AF_XDP
+/// paths send synchronously from the one thread that owns the socket, and
+/// the io_uring driver calls this only while none of its UDP sends is queued
+/// or in flight (a send that met a full buffer is retried from task work,
+/// which can run on return from these very syscalls, and under
+/// `YIP_URING_SQPOLL` a kernel thread submits on its own). That driver waits
+/// 10 ms for its ring at most: under sustained sends to other peers, or a
+/// send buffer kept full, the ring may never drain, so past that the window
+/// remains, and a ring send can still go out with DF clear.
+///
+/// Why not something narrower: Linux has no per-message DF for IPv4 (no
+/// `IP_MTU_DISCOVER` control message), and `IPV6_DONTFRAG` as one does not
+/// lift what a `PMTUDISC_PROBE` socket refuses. A second
+/// socket for DF-clear sends would need the same source port, so it would
+/// join the data sockets' `SO_REUSEPORT` group and receive its share of
+/// inbound datagrams, which nothing reads (the group's steering program
+/// leaves all but data to the kernel's hash); connecting it would pin its
+/// source address. A raw socket needs `CAP_NET_RAW` and sees every UDP
+/// datagram.
 ///
 /// # Errors
 ///
-/// A failed `sendto` other than a full buffer, or `Unsupported` off Linux.
+/// A failed `sendto`, or `Unsupported` off Linux. The caller drops the datagram
+/// ([`crate::send_error::note_dropped`]).
 pub fn send_df_clear(fd: std::os::fd::RawFd, bytes: &[u8], dst: SocketAddr) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
@@ -151,11 +238,7 @@ pub fn send_df_clear(fd: std::os::fd::RawFd, bytes: &[u8], dst: SocketAddr) -> i
         };
         let err = (rc == -1).then(io::Error::last_os_error);
         set(probe);
-        match err {
-            Some(e) if is_dropped_send(&e) => Ok(()),
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        err.map_or(Ok(()), Err)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -184,16 +267,6 @@ fn df_option(dst: SocketAddr) -> (libc::c_int, libc::c_int, libc::c_int, libc::c
             libc::IP_PMTUDISC_PROBE,
         ),
     }
-}
-
-/// A failed send dropped like a lost datagram: a full send buffer, or one
-/// still too large for the local interface.
-#[cfg(target_os = "linux")]
-fn is_dropped_send(e: &io::Error) -> bool {
-    matches!(
-        e.raw_os_error(),
-        Some(libc::EAGAIN | libc::ENOBUFS | libc::EMSGSIZE)
-    )
 }
 
 /// The MTU of the local interface that traffic to `dst` leaves by: the
@@ -236,6 +309,8 @@ mod linux {
             Ipv6Addr::UNSPECIFIED.into()
         };
         let sock = UdpSocket::bind(SocketAddr::new(any, 0))?;
+        // The path yipd's own datagrams take, not the one into the tunnel.
+        crate::mark_underlay(&sock);
         sock.connect(dst)?;
         let src = sock.local_addr()?.ip();
         let name = interface_with(src)?;
@@ -257,7 +332,7 @@ mod linux {
         let rc = unsafe {
             libc::ioctl(
                 sock.as_raw_fd(),
-                libc::SIOCGIFMTU,
+                libc::SIOCGIFMTU as crate::IoctlReq,
                 std::ptr::from_mut(&mut req),
             )
         };
@@ -350,6 +425,50 @@ mod tests {
         assert!(!any_df_clear());
     }
 
+    /// A cache takes the lock only when the held set or the destination
+    /// changes, not for each ask, and sees holds and releases made elsewhere
+    /// (another shard's session).
+    #[test]
+    fn df_clear_cache_looks_up_only_on_a_change() {
+        let _serial = DF_CLEAR_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let d: SocketAddr = "192.0.2.80:4000".parse().unwrap();
+        let other: SocketAddr = "192.0.2.81:4000".parse().unwrap();
+        let mut cache = DfClearCache::new();
+        let lookups = || DF_CLEAR_LOOKUPS.load(Ordering::Relaxed);
+        assert!(!cache.is_held(d));
+        // Nothing held: no lock at all.
+        let before = lookups();
+        for _ in 0..1000 {
+            assert!(!cache.is_held(d));
+        }
+        assert_eq!(lookups(), before);
+        hold_df_clear(other);
+        assert!(!cache.is_held(d), "another destination");
+        hold_df_clear(d);
+        let before = lookups();
+        assert!(cache.is_held(d), "a hold is seen");
+        assert_eq!(lookups(), before + 1, "looked up once");
+        for _ in 0..1000 {
+            assert!(cache.is_held(d));
+        }
+        assert_eq!(lookups(), before + 1, "and not again");
+        // A second hold changes no membership; its release leaves one.
+        hold_df_clear(d);
+        release_df_clear(d);
+        assert!(cache.is_held(d));
+        assert_eq!(lookups(), before + 1);
+        // A new destination is looked up.
+        assert!(cache.is_held(other));
+        assert!(cache.is_held(d));
+        release_df_clear(d);
+        assert!(!cache.is_held(d), "a release is seen");
+        release_df_clear(other);
+        assert!(!cache.is_held(other));
+        assert!(!any_df_clear());
+    }
+
     /// A DF-clear send leaves the socket not fragmenting afterwards.
     #[cfg(target_os = "linux")]
     #[test]
@@ -430,25 +549,6 @@ mod tests {
         );
     }
 
-    /// A full buffer, or a datagram still too large, is dropped like a lost
-    /// one; anything else is an error.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn dropped_sends_are_the_transient_ones() {
-        for errno in [libc::EAGAIN, libc::ENOBUFS, libc::EMSGSIZE] {
-            assert!(
-                is_dropped_send(&io::Error::from_raw_os_error(errno)),
-                "{errno}"
-            );
-        }
-        for errno in [libc::EBADF, libc::ENETUNREACH, libc::EINVAL] {
-            assert!(
-                !is_dropped_send(&io::Error::from_raw_os_error(errno)),
-                "{errno}"
-            );
-        }
-    }
-
     /// A DF-clear send to an IPv6 destination leaves the socket's IPv6 side
     /// not fragmenting afterwards.
     #[cfg(target_os = "linux")]
@@ -471,9 +571,10 @@ mod tests {
         // A send that fails outright is an error.
         let err = send_df_clear(-1, b"x", rx.local_addr().unwrap()).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EBADF));
-        // One too large for any datagram (EMSGSIZE) is dropped, not an error.
-        send_df_clear(tx.as_raw_fd(), &vec![0u8; 70_000], rx.local_addr().unwrap())
-            .expect("dropped");
+        // So is one too large for any datagram.
+        let big = vec![0u8; 70_000];
+        let err = send_df_clear(tx.as_raw_fd(), &big, rx.local_addr().unwrap()).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EMSGSIZE));
         assert!(crate::is_no_fragment(&tx).unwrap());
     }
 }

@@ -22,14 +22,21 @@ pub const PREVIOUS_EPOCH_GRACE_MS: u64 = 15_000;
 /// so the session never pauses. Mirrors `HandshakingState`'s retransmit fields.
 pub struct RekeyInFlight {
     /// Read by rekey *completion* (`PeerManager::handle_rekey_resp`'s
-    /// `rk.hs.read_response(dg)`, Task 4). Task 3 only schedules/
+    /// `rk.hs.read_reply(dg)`, Task 4). Task 3 only schedules/
     /// retransmits/abandons.
     pub hs: HandshakeState,
     pub init_pkt: Vec<u8>,
     pub started_ms: u64,
     pub last_sent_ms: u64,
+    /// When the Init first went out on the microsecond ping clock
+    /// (`PeerManager::ping_clock`): the rekey's round trip, if it is never
+    /// resent, is timed from it (#558).
+    pub sent_us: u64,
     pub retry_ms: u64,
     pub target: SocketAddr,
+    /// Whether this rekey Init travels over the relay (false for direct rekeys
+    /// and for a relayed peer's direct-path upgrade attempt).
+    pub via_relay: bool,
 }
 
 /// Owned inbound result (the `PeerManager` demux already copies the borrowed
@@ -73,6 +80,12 @@ pub struct NextEpoch {
     /// epoch when that answer arrives, so its key steps count from here,
     /// however late the responder switches.
     pub(crate) created_ms: u64,
+    /// Immutable wall-clock timestamp when `next` was first installed; bounds
+    /// how long `cached_resp` may be re-emitted (`HANDSHAKE_TOTAL_MS`).
+    pub(crate) first_created_ms: u64,
+    /// Direct source address of the Init that installed `next` (`None` for
+    /// relayed Inits). Direct repeats are only answered to this address.
+    pub(crate) src: Option<SocketAddr>,
 }
 
 pub struct EpochSet {
@@ -86,6 +99,8 @@ pub struct EpochSet {
     /// The current epoch's step clock looks out of line with the peer's (see
     /// [`DataPlane::count_failed_open`]): it wants a new handshake.
     desync_rekey: bool,
+    /// See [`Self::take_unproven`].
+    unproven: bool,
     /// When a desync last forced a rekey. Kept across epochs.
     desync_rekey_ms: Option<u64>,
     /// A worker shard's desync request that the gap refused (see
@@ -121,6 +136,7 @@ impl EpochSet {
             rekey: None,
             force_rekey: false,
             desync_rekey: false,
+            unproven: false,
             desync_rekey_ms: None,
             desync_rekey_pending: false,
             epoch: 1,
@@ -183,6 +199,19 @@ impl EpochSet {
         self.previous.as_deref_mut()
     }
 
+    /// The earliest copy owed by `current` or, during its grace, `previous`:
+    /// a NACK the old epoch answers schedules its copies on its own line.
+    pub fn next_copy_due_ms(&self) -> Option<u64> {
+        let prev = self
+            .previous
+            .as_deref()
+            .and_then(DataPlane::next_copy_due_ms);
+        match (self.current.next_copy_due_ms(), prev) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
     pub fn bulk_repair_ratio(&self) -> f32 {
         self.current.bulk_repair_ratio()
     }
@@ -191,6 +220,10 @@ impl EpochSet {
         self.current.apply_fec_config(config);
         if let Some(ref mut n) = self.next {
             n.dp.apply_fec_config(config);
+        }
+        // During its grace the old epoch still answers NACKs.
+        if let Some(ref mut p) = self.previous {
+            p.apply_fec_config(config);
         }
     }
 
@@ -250,7 +283,7 @@ impl EpochSet {
     /// `rekey_resp_core`/`rekey_init_core` stamp the promoted epoch's `peer_addr`
     /// from that `target`. Without this the roam would be undone on the next
     /// rekey completion (a fresh black hole until the following rekey), and it
-    /// would not self-heal because `relearn_endpoint` only fires when the
+    /// would not self-heal because a roam is only followed when the
     /// observed `src` differs from the already-updated `endpoint`.
     pub fn set_peer_addr(&mut self, addr: std::net::SocketAddr) {
         self.current.set_peer_addr(addr);
@@ -401,6 +434,7 @@ impl EpochSet {
         tun_buf: &mut Vec<u8>,
     ) -> EpochInboundInto {
         let out = Self::own_into(self.current.on_udp_datagram(dg, now_ms), tun_buf);
+        self.unproven = !self.current.last_opened();
         if !matches!(out, EpochInboundInto::None) {
             return out;
         }
@@ -412,13 +446,20 @@ impl EpochSet {
                     .dp
                     .on_udp_datagram(dg, now_ms),
             );
+            let opened = self.next.as_ref().is_some_and(|n| n.dp.last_opened());
+            self.unproven &= !opened;
             if !matches!(out, EpochInbound::None) {
+                if !opened {
+                    return Self::from_owned_into(out, tun_buf);
+                }
                 self.promote_next(now_ms);
                 return Self::from_owned_into(self.reorder_through_current(out, now_ms), tun_buf);
             }
         }
         if let Some(prev) = self.previous.as_mut() {
             let out = Self::own(prev.on_udp_datagram(dg, now_ms));
+            // One epoch opening it is enough.
+            self.unproven &= !prev.last_opened();
             let waiting = prev.has_outstanding_repairs();
             self.current.set_held_for_previous(waiting);
             return Self::from_owned_into(self.reorder_through_current(out, now_ms), tun_buf);
@@ -429,6 +470,7 @@ impl EpochSet {
     pub fn inbound_open(&mut self, dg: &[u8], now_ms: u64) -> EpochInbound {
         // current
         let out = Self::own(self.current.on_udp_datagram(dg, now_ms));
+        self.unproven = !self.current.last_opened();
         if !matches!(out, EpochInbound::None) {
             return out;
         }
@@ -441,7 +483,12 @@ impl EpochSet {
                     .dp
                     .on_udp_datagram(dg, now_ms),
             );
+            let opened = self.next.as_ref().is_some_and(|n| n.dp.last_opened());
+            self.unproven &= !opened;
             if !matches!(out, EpochInbound::None) {
+                if !opened {
+                    return out;
+                }
                 // Confirmed: promote next -> current, old current -> previous.
                 // `next` opens one packet before it is promoted, and its own empty
                 // buffer passes that straight on: place it behind what the old
@@ -454,6 +501,8 @@ impl EpochSet {
         // buffer, which holds what the old epoch left behind a gap.
         if let Some(prev) = self.previous.as_mut() {
             let out = Self::own(prev.on_udp_datagram(dg, now_ms));
+            // One epoch opening it is enough.
+            self.unproven &= !prev.last_opened();
             let waiting = prev.has_outstanding_repairs();
             self.current.set_held_for_previous(waiting);
             return self.reorder_through_current(out, now_ms);
@@ -461,12 +510,20 @@ impl EpochSet {
         EpochInbound::None
     }
 
-    /// After [`Self::inbound_open`] took a datagram from the peer's own
-    /// address: if `current` failed to open it and neither other epoch opened
+    /// Whether the last datagram given to [`Self::inbound_open`] got an answer
+    /// without having opened: a part of an object that is not complete, say,
+    /// that made loss feedback due. It proves nothing about who sent it, so
+    /// it must not move the peer's endpoint.
+    pub fn take_unproven(&mut self) -> bool {
+        std::mem::take(&mut self.unproven)
+    }
+
+    /// After [`Self::inbound_open`] took a datagram that is this peer's (data
+    /// that got past the header's MAC, or a control packet from its address
+    /// that is no other peer's): if `current` failed to open it and neither other epoch opened
     /// it, count it against `current`'s step clock (see
     /// [`Self::take_desync_rekey`]). A packet another epoch opens (the peer's
-    /// old epoch during its grace, or its new one) is no sign of trouble. Not
-    /// for a packet only tried here to find who sent it.
+    /// old epoch during its grace, or its new one) is no sign of trouble.
     pub fn count_failed_open(&mut self, now_ms: u64) {
         let elsewhere = self.next.as_ref().is_some_and(|n| n.dp.last_opened())
             || self.previous.as_ref().is_some_and(|p| p.last_opened());
@@ -481,7 +538,8 @@ impl EpochSet {
 
     /// Shard 0, for a worker shard's desync request: force a rekey now if the
     /// gap allows, otherwise hold the request until it does (see
-    /// [`Self::poll_desync_rekey`]). The worker asks only once per epoch.
+    /// [`Self::poll_desync_rekey`]). The worker asks once per epoch, or every
+    /// 15 s while its data goes unanswered (#618).
     pub fn request_desync_rekey(&mut self, now_ms: u64) -> bool {
         if self.desync_rekey_allowed(now_ms) {
             self.force_rekey = true;
@@ -544,6 +602,29 @@ impl EpochSet {
         std::iter::once(&mut *self.current)
             .chain(self.next.as_mut().map(|n| &mut *n.dp))
             .chain(self.previous.as_deref_mut())
+    }
+
+    /// The authenticated control packet the last inbound call took, whichever
+    /// epoch it was under (see [`DataPlane::take_control_heard`]).
+    pub(crate) fn take_control_heard(&mut self) -> Option<crate::dataplane::ControlHeard> {
+        self.epochs_mut()
+            .filter_map(DataPlane::take_control_heard)
+            .last()
+    }
+
+    /// Whether the last inbound call took authentic data, under any epoch.
+    pub(crate) fn take_data_heard(&mut self) -> bool {
+        self.epochs_mut()
+            .fold(false, |heard, dp| dp.take_data_heard().max(heard))
+    }
+
+    /// Whether `dg` can be this peer's (see [`DataPlane::may_open`]).
+    pub(crate) fn may_open(&self, dg: &[u8]) -> bool {
+        let next = self.next.as_ref().map(|n| &*n.dp);
+        [Some(&*self.current), next, self.previous.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|dp| dp.may_open(dg))
     }
 
     /// A control packet just opened here that the other shards need, as
@@ -682,6 +763,7 @@ impl EpochSet {
         new_dp: Box<DataPlane>,
         init_eph: [u8; 32],
         cached_resp: Vec<u8>,
+        src: Option<SocketAddr>,
         now_ms: u64,
     ) {
         let created_ms = new_dp.ratchet_clock(now_ms);
@@ -690,6 +772,8 @@ impl EpochSet {
             init_eph,
             cached_resp,
             created_ms,
+            first_created_ms: now_ms,
+            src: src.map(|a| SocketAddr::new(a.ip().to_canonical(), a.port())),
         });
     }
 
@@ -710,8 +794,25 @@ impl EpochSet {
     /// is one, with its cached `[HandshakeResp]` (see
     /// [`Self::next_cached_resp_for`]). The initiator may switch on this
     /// answer rather than the first, so `next`'s key steps count from now.
-    pub fn answer_init_again(&mut self, init_eph: &[u8; 32], now_ms: u64) -> Option<Vec<u8>> {
+    ///
+    /// `direct_src` is where the repeat came from, `None` over the relay. An
+    /// address other than the first Init's gets no answer unless `trusted`
+    /// (see `PeerManager::repeat_is_trusted`).
+    pub fn answer_init_again(
+        &mut self,
+        init_eph: &[u8; 32],
+        direct_src: Option<SocketAddr>,
+        trusted: bool,
+        now_ms: u64,
+    ) -> Option<Vec<u8>> {
         let next = self.next.as_mut().filter(|n| &n.init_eph == init_eph)?;
+        if now_ms.saturating_sub(next.first_created_ms) > crate::peer_manager::HANDSHAKE_TOTAL_MS {
+            return None;
+        }
+        let direct_src = direct_src.map(|a| SocketAddr::new(a.ip().to_canonical(), a.port()));
+        if !trusted && direct_src.is_some() && next.src != direct_src {
+            return None;
+        }
         next.created_ms = next.dp.ratchet_clock(now_ms);
         Some(next.cached_resp.clone())
     }
@@ -764,12 +865,21 @@ impl EpochSet {
     /// Initiator schedule: rekey when `current` is old enough, none in flight,
     /// and this side is the glare-winner — OR the loser-fallback fires
     /// (`current` aged past 2× the interval and the winner never rekeyed),
-    /// OR a forced rekey was requested (e.g. control nonce saturation).
+    /// OR a forced rekey was requested (e.g. control nonce saturation),
+    /// OR the peer seems to have lost the session (#618).
     pub fn needs_rekey(&self, now_ms: u64, is_glare_winner: bool, interval_ms: u64) -> bool {
         if self.rekey.is_some() {
             return false;
         }
-        if self.force_rekey {
+        // This side gives way when both rekey at once (`rekey_init_core`):
+        // it does not start again while the peer's new epoch may still be
+        // confirmed (#618).
+        let fresh = |n: &NextEpoch| now_ms.saturating_sub(n.first_created_ms) < GIVE_WAY_MS;
+        if !is_glare_winner && self.next.as_ref().is_some_and(fresh) {
+            return false;
+        }
+        // Either side: the one that restarted may have nothing to send.
+        if self.force_rekey || self.current.unanswered(now_ms) {
             return true;
         }
         let age = now_ms.saturating_sub(self.current_created_ms);
@@ -799,6 +909,10 @@ impl EpochSet {
         }
     }
 }
+
+/// How long the side with the larger key leaves an epoch the peer just started
+/// to be confirmed. Not for good: the peer may be gone after its Init.
+const GIVE_WAY_MS: u64 = 5_000;
 
 /// The rekey interval of an epoch that carried no data: 10 minutes, or the
 /// configured interval if longer. Spread like the interval itself.
@@ -947,8 +1061,10 @@ mod tests {
             init_pkt,
             started_ms: 0,
             last_sent_ms: 0,
+            sent_us: 0,
             retry_ms: 0,
             target,
+            via_relay: false,
         }
     }
 
@@ -1013,6 +1129,24 @@ mod tests {
         rekey_interval_for(crate::dataplane::RATCHET_MS, set.current().conn_tag())
     }
 
+    /// #560: FEC off survives a rekey, both ways a new epoch becomes
+    /// current (a relayed session's rekeys go through the same switch).
+    #[test]
+    fn fec_off_is_kept_across_a_rekey() {
+        let off = yip_proto::control::FecPreset::Off.default_config();
+        let (_, us) = epoch_pair();
+        let mut set = EpochSet::new(us, 0);
+        set.apply_fec_config(&off);
+        let (_, us_new) = epoch_pair();
+        set.promote_from_rekey(us_new, 5_000);
+        assert!(set.current().fec_off(), "initiator's switch");
+        let (_, us_next) = epoch_pair();
+        let tag = us_next.conn_tag();
+        set.install_next(us_next, [0; 32], Vec::new(), None, 6_000);
+        assert!(set.confirm_next(tag, 7_000));
+        assert!(set.current().fec_off(), "responder's switch");
+    }
+
     #[test]
     fn every_way_an_epoch_becomes_current_starts_its_clock() {
         let (_, set, interval) = ratcheting_set(1_000);
@@ -1036,7 +1170,7 @@ mod tests {
             0,
             "an epoch not yet current does not step"
         );
-        set.install_next(us_next, [0; 32], Vec::new(), 6_000);
+        set.install_next(us_next, [0; 32], Vec::new(), None, 6_000);
         assert!(set.confirm_next(tag, 7_000));
         assert_eq!(set.current_created_ms(), 7_000, "the rekey schedule");
         // The key steps count from the install, when the responder answered.
@@ -1056,16 +1190,30 @@ mod tests {
         us_next.settle_capabilities();
         let tag = us_next.conn_tag();
         let eph = [0x42; 32];
-        set.install_next(us_next, eph, b"resp".to_vec(), 6_000);
-        assert_eq!(set.answer_init_again(&[0x43; 32], 30_000), None);
+        set.install_next(us_next, eph, b"resp".to_vec(), None, 6_000);
         assert_eq!(
-            set.answer_init_again(&eph, 9_000).as_deref(),
+            set.answer_init_again(&[0x43; 32], None, false, 30_000),
+            None
+        );
+        assert_eq!(
+            set.answer_init_again(&eph, None, false, 9_000).as_deref(),
             Some(&b"resp"[..])
         );
         assert!(set.confirm_next(tag, 10_000));
         let interval = interval_of(&set);
         assert_eq!(set.current().ratchet_step(9_000 + interval - 1), 0);
         assert_eq!(set.current().ratchet_step(9_000 + interval), 1);
+    }
+
+    /// It is answered for as long as a handshake may take, and not after.
+    #[test]
+    fn an_init_is_answered_again_until_its_handshake_is_over() {
+        let (_, mut set, _) = ratcheting_set(0);
+        let eph = [0x42; 32];
+        set.install_next(epoch_pair().1, eph, b"resp".to_vec(), None, 6_000);
+        let end = 6_000 + crate::peer_manager::HANDSHAKE_TOTAL_MS;
+        assert!(set.answer_init_again(&eph, None, false, end).is_some());
+        assert_eq!(set.answer_init_again(&eph, None, false, end + 1), None);
     }
 
     /// The superseded epoch keeps stepping on its own clock during its grace,
@@ -1340,7 +1488,7 @@ mod tests {
         );
 
         let (mut peer_new, us_new) = epoch_pair();
-        set.install_next(us_new, [0x31u8; 32], vec![], 0);
+        set.install_next(us_new, [0x31u8; 32], vec![], None, 0);
         assert!(
             deliver(&mut set, &seal(&mut peer_new, 1300, 3), 3).is_empty(),
             "the new epoch's 1300 must wait behind the old epoch's gap"
@@ -1454,7 +1602,7 @@ mod tests {
         let (mut peer_new, us_new) = epoch_pair();
         let new_conn_tag = us_new.conn_tag();
 
-        set.install_next(us_new, [0x11u8; 32], vec![0xEEu8; 4], 0);
+        set.install_next(us_new, [0x11u8; 32], vec![0xEEu8; 4], None, 0);
         assert_eq!(set.current().conn_tag(), old_conn_tag, "current unchanged");
         assert!(set.next.is_some());
 
@@ -1499,7 +1647,7 @@ mod tests {
         let (_peer_new, us_new) = epoch_pair();
         let eph = [0x77u8; 32];
         let cached = vec![0xAAu8; 12];
-        set.install_next(us_new, eph, cached.clone(), 0);
+        set.install_next(us_new, eph, cached.clone(), None, 0);
 
         assert_eq!(
             set.next_cached_resp_for(&eph),
@@ -1525,7 +1673,7 @@ mod tests {
         let mut set = EpochSet::new(us_old, 0);
 
         let (_peer_new, us_new) = epoch_pair();
-        set.install_next(us_new, [0x22u8; 32], vec![0xFFu8; 4], 0);
+        set.install_next(us_new, [0x22u8; 32], vec![0xFFu8; 4], None, 0);
         assert!(set.next.is_some());
 
         // Never feed a `next` frame (models a lost msg2). Old-epoch frames
@@ -1588,6 +1736,55 @@ mod tests {
             assert!(!set.needs_rekey(1_000 + DESYNC_REKEY_GAP_MS - 1, winner, interval));
             assert!(set.needs_rekey(1_000 + DESYNC_REKEY_GAP_MS, winner, interval));
         }
+    }
+
+    /// #618: the side that gives way waits for the peer's new epoch, 5 s long.
+    #[test]
+    fn a_fresh_next_epoch_holds_back_only_the_side_that_gives_way() {
+        let (_, mut set, _) = ratcheting_set(0);
+        set.trigger_rekey();
+        assert!(set.needs_rekey(1_000, false, 1_000_000));
+        set.install_next(epoch_pair().1, [7; 32], Vec::new(), None, 1_000);
+        assert!(set.needs_rekey(1_000, true, 1_000_000));
+        assert!(!set.needs_rekey(1_000 + GIVE_WAY_MS - 1, false, 1_000_000));
+        assert!(set.needs_rekey(1_000 + GIVE_WAY_MS, false, 1_000_000));
+    }
+
+    /// #618: only data that still goes out, with nothing back for 15 s, asks for
+    /// a new handshake; whichever side the glare rule favours.
+    #[test]
+    fn unanswered_data_asks_for_a_rekey() {
+        use crate::dataplane::UNANSWERED_REKEY_MS as WAIT;
+        let (mut peer, mut set, _) = ratcheting_set(0);
+        let interval = 1_000_000;
+        let due = |set: &EpochSet, now| {
+            let either = [true, false].map(|winner| set.needs_rekey(now, winner, interval));
+            assert_eq!(either[0], either[1]);
+            either[0]
+        };
+        assert!(!due(&set, WAIT), "nothing was sent");
+        seal(set.current_mut(), 1, 1_000);
+        assert!(!due(&set, 1_000 + WAIT), "one packet, and no more since");
+        seal(set.current_mut(), 2, 1_000 + WAIT / 2);
+        assert!(!due(&set, 999 + WAIT));
+        assert!(due(&set, 1_000 + WAIT));
+        assert!(!due(&set, 1_000 + WAIT / 2 + WAIT), "sending stopped");
+        seal(set.current_mut(), 9, 1_000 + WAIT / 2 + WAIT);
+        assert!(
+            !due(&set, 1_000 + WAIT / 2 + WAIT),
+            "one more after a pause"
+        );
+        // Any data of the peer's is an answer, and so is feedback.
+        for dg in seal(&mut peer, 1, 1_000 + WAIT) {
+            set.inbound_open(&dg, 1_000 + WAIT);
+        }
+        assert!(!due(&set, 1_000 + WAIT));
+        seal(set.current_mut(), 3, 20_000);
+        let feedback = peer.tick(20_500).expect("feedback")[0].bytes.clone();
+        set.inbound_open(&feedback, 20_500);
+        seal(set.current_mut(), 4, 34_900);
+        assert!(!due(&set, 20_000 + WAIT));
+        assert!(!due(&set, 34_899 + WAIT));
     }
 
     /// #390: an epoch that carried no data waits for IDLE_REKEY_MS instead of
@@ -1715,7 +1912,7 @@ mod tests {
         // Staging next epoch adds its key
         let (_peer3, dp3) = epoch_pair_obf(true);
         let k3 = dp3.obf_key().unwrap();
-        epochs.install_next(dp3, [1u8; 32], vec![], 0);
+        epochs.install_next(dp3, [1u8; 32], vec![], None, 0);
         assert_eq!(epochs.candidate_obf_keys().len(), 2);
         assert!(epochs.candidate_obf_keys().contains(&k1));
         assert!(epochs.candidate_obf_keys().contains(&k3));
@@ -1746,7 +1943,7 @@ mod tests {
 
         // Install next
         let (_peer2, us2) = epoch_pair();
-        set.install_next(us2, [2u8; 32], vec![], 0);
+        set.install_next(us2, [2u8; 32], vec![], None, 0);
         assert_eq!(set.next_epoch(), Some(2));
         assert_eq!(set.previous_epoch(), None);
 
@@ -1850,5 +2047,36 @@ mod tests {
             &mut tun_buf,
         );
         assert!(matches!(res_stale, EpochInboundInto::None));
+    }
+
+    /// A datagram that the next or the previous epoch opened is proof of who
+    /// sent it, and a part of an object is none, whichever epoch it is of.
+    #[test]
+    fn a_datagram_any_epoch_opens_is_proven() {
+        for into in [false, true] {
+            let unproven = |set: &mut EpochSet, dg: &[u8], now_ms: u64| {
+                if into {
+                    set.inbound_open_into(dg, now_ms, &mut Vec::new());
+                } else {
+                    set.inbound_open(dg, now_ms);
+                }
+                set.take_unproven()
+            };
+            let (mut old, us) = epoch_pair();
+            let (mut new, us_next) = epoch_pair();
+            let mut set = EpochSet::new(us, 0);
+            assert!(!unproven(&mut set, &seal(&mut old, 1, 10)[0], 10));
+            set.install_next(us_next, [0; 32], Vec::new(), None, 20);
+            let tag = set.current().conn_tag();
+            assert!(!unproven(&mut set, &seal(&mut new, 1, 30)[0], 30));
+            assert_ne!(set.current().conn_tag(), tag, "the next epoch took over");
+            assert!(!unproven(&mut set, &seal(&mut old, 2, 40)[0], 40));
+            for sender in [&mut old, &mut new] {
+                let parts = sender.on_tun_packet(&tcp_packet(3, &[7; 1_900]), 50);
+                assert!(parts.len() >= 2);
+                let part = parts[0].bytes.clone();
+                assert!(unproven(&mut set, &part, 50));
+            }
+        }
     }
 }

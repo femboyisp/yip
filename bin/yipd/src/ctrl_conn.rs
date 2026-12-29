@@ -91,8 +91,6 @@ pub struct CtrlEndpoint {
     listen: Option<SocketAddr>,
     /// Set once the family-mismatch warning has been printed.
     warned_family: Arc<std::sync::atomic::AtomicBool>,
-    /// The controller's addresses as last resolved, shared by clones.
-    resolved: Arc<std::sync::Mutex<Vec<SocketAddr>>>,
 }
 
 impl std::fmt::Debug for CtrlEndpoint {
@@ -112,14 +110,6 @@ impl CtrlEndpoint {
         self.tls.is_some()
     }
 
-    /// Opens a connection with `timeout` on connect, read and write.
-    /// A handle to the controller's addresses as last resolved by this
-    /// endpoint or a clone, before connecting: an exit route pins them
-    /// outside the tunnel, so they must be known even if the attempt fails.
-    pub fn resolved_handle(&self) -> Arc<std::sync::Mutex<Vec<SocketAddr>>> {
-        Arc::clone(&self.resolved)
-    }
-
     /// [`family_mismatch_warning`] for `used`, the first time only.
     fn family_warning_once(&self, used: SocketAddr) -> Option<String> {
         let w = family_mismatch_warning(self.listen, used)?;
@@ -129,26 +119,27 @@ impl CtrlEndpoint {
         first.then_some(w)
     }
 
+    /// The controller's name or address.
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// Opens a connection with `timeout` on connect, read and write. If the
+    /// host does not resolve, its last known addresses are tried.
     pub fn connect(&self, timeout: Duration) -> Result<CtrlConn, String> {
-        let mut addrs: Vec<SocketAddr> = (self.host.as_str(), self.port)
+        let found = (self.host.as_str(), self.port)
             .to_socket_addrs()
-            .map_err(|e| format!("resolve {}: {e}", self.host))?
-            .collect();
-        if addrs.is_empty() {
-            return Err(format!("resolve {}: no addresses", self.host));
-        }
+            .map(Iterator::collect);
+        let mut addrs = crate::known::or_last_known(&self.host, self.port, found)
+            .map_err(|e| format!("resolve {}: {e}", self.host))?;
         if self.tls.is_none() && !self.insecure {
             check_plaintext_allowed(&self.host, &addrs)?;
         }
         order_for_listen(&mut addrs, self.listen);
-        self.resolved
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone_from(&addrs);
         let mut last_err = None;
         let mut tcp = None;
         for a in &addrs {
-            match TcpStream::connect_timeout(a, timeout) {
+            match crate::port::dial(*a, Some(timeout)) {
                 Ok(s) => {
                     if let Some(w) = self.family_warning_once(*a) {
                         eprintln!("{w}");
@@ -202,6 +193,16 @@ pub enum CtrlConn {
 }
 
 impl CtrlConn {
+    /// An answer has come. If its TLS certificate proved the far end to be the
+    /// controller, its address is kept for the next start.
+    pub fn confirm(&self) {
+        if let CtrlConn::Tls(s) = self {
+            if let Ok(a) = s.get_ref().peer_addr() {
+                crate::known::confirm(a.ip());
+            }
+        }
+    }
+
     /// Changes the read timeout.
     pub fn set_read_timeout(&self, timeout: Duration) {
         let tcp = match self {
@@ -279,7 +280,6 @@ pub fn parse_ctrl_url(raw: &str, opts: &CtrlOptions) -> Result<CtrlEndpoint, Str
         insecure: opts.insecure,
         listen: opts.listen,
         warned_family: Default::default(),
-        resolved: Default::default(),
     })
 }
 
@@ -476,7 +476,7 @@ mod tests {
         assert!(!ep.is_tls());
 
         let ep = parse_ctrl_url("http://ctrl.example.com/api/", &plain()).unwrap();
-        assert_eq!((ep.host.as_str(), ep.port), ("ctrl.example.com", 80));
+        assert_eq!((ep.host(), ep.port), ("ctrl.example.com", 80));
         assert_eq!(ep.host_header, "ctrl.example.com");
         assert_eq!(ep.base_path, "/api");
 
@@ -665,14 +665,8 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let ep = parse_ctrl_url(&url, &plain()).unwrap();
-        assert!(ep.resolved_handle().lock().unwrap().is_empty());
         let mut conn = ep.connect(Duration::from_secs(20)).unwrap();
         let _held = listener.accept().unwrap();
-        assert_eq!(
-            *ep.clone().resolved_handle().lock().unwrap(),
-            vec![listener.local_addr().unwrap()],
-            "the resolved addresses are recorded and shared with clones"
-        );
         conn.set_read_timeout(Duration::from_millis(100));
         let t = std::time::Instant::now();
         let mut b = [0u8; 1];

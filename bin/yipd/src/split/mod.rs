@@ -17,7 +17,8 @@ pub mod apps;
 pub mod dns_answer;
 pub mod domains;
 
-use std::sync::Arc;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
 use crate::control::SplitTunnelState;
@@ -32,16 +33,56 @@ pub struct SplitRuntime {
     /// The tunnel device the app policy routes to; `None` in a manager
     /// built by a test, which never touches the host.
     pub device: Option<String>,
+    /// Mesh ranges to keep on their normal routes for excluded apps.
+    pub(crate) mesh: Vec<(IpAddr, u8)>,
     /// Whether yipd's DNS stub is in the resolution path, so domain answers
     /// reach [`domains::DomainSplit::on_answer`] (#510). Without it, domain
     /// rules are refused.
     pub dns_stub: bool,
     /// Tests: the app ops to use instead of the system's.
     pub app_ops: Option<Box<dyn apps::AppOps>>,
-    apps: Option<apps::AppSync>,
-    applied: Option<apps::AppPolicy>,
+    apps: Option<Arc<apps::AppSync>>,
+    applied: Option<Arc<Mutex<apps::AppPolicy>>>,
     domains: Option<Arc<domains::DomainSplit>>,
     last_sweep_ms: u64,
+}
+
+/// The DNS workers hold weak references so an obsolete hook cannot
+/// resurrect rules after a replacement or keep the kernel policy alive.
+struct HostRoutes {
+    sync: Weak<apps::AppSync>,
+    policy: Weak<Mutex<apps::AppPolicy>>,
+}
+
+impl HostRoutes {
+    fn change(&self, ips: &[IpAddr], add: bool) -> Result<(), String> {
+        let policy = self.policy.upgrade().ok_or("split policy replaced")?;
+        let mut current = policy.lock().map_err(|_| "split policy lock poisoned")?;
+        let mut next = current.clone();
+        for ip in ips {
+            if add {
+                next.hosts.insert(*ip);
+            } else {
+                next.hosts.remove(ip);
+            }
+        }
+        self.sync
+            .upgrade()
+            .ok_or("split routing stopped")?
+            .apply(Some(next.clone()))?;
+        *current = next;
+        Ok(())
+    }
+}
+
+impl domains::DomainRoutes for HostRoutes {
+    fn add(&mut self, ips: &[IpAddr]) -> Result<(), String> {
+        self.change(ips, true)
+    }
+
+    fn remove(&mut self, ips: &[IpAddr]) -> Result<(), String> {
+        self.change(ips, false)
+    }
 }
 
 impl std::fmt::Debug for SplitRuntime {
@@ -84,32 +125,65 @@ impl SplitRuntime {
         if !app_ids.is_empty() {
             apps::platform_supported()?;
         }
-        let desired = (next.enabled && !app_ids.is_empty()).then_some(apps::AppPolicy {
+        let active_domains = next.enabled && !rules.is_empty();
+        let active = next.enabled && (!app_ids.is_empty() || active_domains);
+        if active && self.apps.is_none() {
+            self.apps = Some(Arc::new(self.spawn_apps()?));
+        }
+        let same_domains = active_domains && self.domains.is_some() && next.domains == cur.domains;
+        let previous = self.applied.clone();
+        let mut current = previous
+            .as_ref()
+            .map(|p| p.lock().map_err(|_| "split policy lock poisoned"))
+            .transpose()?;
+        let hosts = if same_domains {
+            current
+                .as_deref()
+                .map(|p| p.hosts.clone())
+                .unwrap_or_default()
+        } else {
+            Default::default()
+        };
+        let desired = active.then_some(apps::AppPolicy {
             mode: next.mode,
             apps: app_ids,
+            mesh: self.mesh.clone(),
+            hosts,
         });
-        if desired != self.applied {
-            if desired.is_some() && self.apps.is_none() {
-                self.apps = Some(self.spawn_apps()?);
-            }
+        if desired.as_ref() != current.as_deref() {
             if let Some(a) = &self.apps {
                 a.apply(desired.clone())?;
             }
-            self.applied = desired;
         }
-        if next.domains != cur.domains || self.domains.is_none() != rules.is_empty() {
-            self.domains = (!rules.is_empty()).then(|| {
-                Arc::new(domains::DomainSplit::new(
-                    rules,
-                    domains::Limits::default(),
-                    Arc::clone(&next.learned),
-                    Box::new(domains::MatcherOnly),
-                ))
-            });
-            if self.domains.is_none() {
-                // No rules: nothing learned stays matched.
-                next.learned.clear();
+        if let Some(policy) = desired {
+            if same_domains {
+                if let Some(old) = current.as_deref_mut() {
+                    *old = policy;
+                }
+            } else {
+                let applied = Arc::new(Mutex::new(policy));
+                if active_domains {
+                    let sync = self
+                        .apps
+                        .as_ref()
+                        .expect("active split policy has a worker");
+                    self.domains = Some(Arc::new(domains::DomainSplit::new(
+                        rules,
+                        domains::Limits::default(),
+                        Arc::clone(&next.learned),
+                        Box::new(HostRoutes {
+                            sync: Arc::downgrade(sync),
+                            policy: Arc::downgrade(&applied),
+                        }),
+                    )));
+                }
+                self.applied = Some(applied);
             }
+        } else {
+            self.applied = None;
+        }
+        if !active_domains && self.domains.take().is_some() {
+            next.learned.clear();
         }
         Ok(())
     }

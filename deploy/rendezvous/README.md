@@ -40,18 +40,32 @@ Measured with `cargo run --release -p yip-bench --example rendezvous_scale`, on 
 | A network in `--roots-dir` | about 0.5 KB of memory; about 60 µs of CPU to read and verify once |
 | Rescan of an unchanged directory | one `stat`, a few µs |
 | Rescan after files changed | only the changed files are read: 1,000 of 100,000 took about 0.3 s |
-| A registration | about 0.75 KB of memory |
-| First registration of a node | about 10,000 per second per core (two signature checks) |
-| Refresh with the same certificate | about 24,000 per second per core (one signature check) |
+| A registration | about 0.9 KB of memory |
+| First registration of a node | 6,500 to 10,000 per second per core (three signature checks) |
+| Refresh with the same certificate, over UDP | 9,600 to 15,000 per second per core (two signature checks; over TLS always three) |
 | Lookup | over 1,000,000 per second per core |
 
-yipd refreshes every 20 s, so one core keeps about 480,000 nodes registered in steady state, and about 200,000 when they all register at once, for example after a restart. A 1 vCPU, 512 MiB relay therefore holds 100,000 networks and a few hundred thousand nodes; set `--max-registrations` to match the memory, at about 0.75 KB per node. Beyond one relay, see #386.
+yipd refreshes every 20 s, so one core keeps about 190,000 to 300,000 nodes registered in steady state, and 130,000 to 200,000 when they all register at once, for example after a restart. The ranges are the slowest and fastest of three runs on GitHub's shared machines. A 1 vCPU, 512 MiB relay therefore holds 100,000 networks and up to about 200,000 nodes; set `--max-registrations` to match the memory, at about 1.3 KB per node at the peak (1,231 MiB with 1,000,000 nodes). Beyond one relay, see #386.
 
 ```bash
 sudo YIP_RENDEZVOUS_ARGS="--roots-dir /etc/yip-rendezvous/networks" bash deploy/rendezvous/setup-rendezvous.sh
 # or, while clients that cannot sign yet are still in use:
 sudo YIP_RENDEZVOUS_ARGS="--roots-dir /etc/yip-rendezvous/networks --allow-unsigned" bash deploy/rendezvous/setup-rendezvous.sh
 ```
+
+### NAT classification (second port and address)
+
+Nodes classify their NAT against this relay (#568, see `docs/02-configuration.md`, "NAT classification and port prediction"). To tell every RFC 4787 type apart, give the relay a second UDP port and, on Linux with a wildcard listen address, a second public address on the same host:
+
+```bash
+sudo YIP_RENDEZVOUS_ARGS="--roots-dir /etc/yip-rendezvous/networks --nat-alt-port 3478 --nat-alt-ip 203.0.113.8" bash deploy/rendezvous/setup-rendezvous.sh
+```
+
+- The other port answers NAT probes only: nothing registers or relays there. Open it in the firewall too (`ufw allow 3478/udp`).
+- `--nat-alt-ip` must be an address of this host: the relay refuses to start otherwise. Answers from it go out through the main socket, sourced from it. With only `--nat-alt-port`, nodes still learn their public address and whether their NAT filters by port, but neither their mapping nor whether their NAT filters by address (`unknown` with a reason).
+- **Clouds with 1:1 NAT** (an elastic or floating public IP that is not on the host's interface): the public address cannot be given as `--nat-alt-ip`, because answers from it must leave from a local address that the cloud then translates, and the relay would tell nodes the private one. Give only `--nat-alt-port` there, or run the relay on a host that holds two public addresses itself.
+- The relay passes members' signed NAT observations (`NatObs`) between members of one network that look each other up. It checks that they come from the member's registered address, under its registered cert, newer than the last, and signed; it keeps one per registration, at most 8 addresses, and drops it when the member registers from another address or with another certificate. A member that is looked up receives the looker's message, which carries the looker's certificate as well as the address the relay sees it at.
+- A probe is 64 bytes and its answer at most 50, so neither address can amplify traffic, and both share the per-source rate limit.
 
 The setting is kept in `/etc/default/yip-rendezvous`. An installation from 0.2.0 or earlier needs it before it is upgraded.
 

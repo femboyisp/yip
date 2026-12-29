@@ -98,7 +98,7 @@ fn read_name(b: &[u8], mut at: usize) -> Result<(String, usize), AnswerError> {
     let mut end = None;
     let mut jumps = 0;
     loop {
-        let len = *b.get(at).ok_or(AnswerError::Truncated)? as usize;
+        let len = usize::from(*b.get(at).ok_or(AnswerError::Truncated)?);
         match len & 0xC0 {
             0x00 if len == 0 => {
                 return Ok((name, end.unwrap_or(at + 1)));
@@ -114,7 +114,7 @@ fn read_name(b: &[u8], mut at: usize) -> Result<(String, usize), AnswerError> {
                     if c == b'.' || !c.is_ascii_graphic() {
                         return Err(AnswerError::BadName);
                     }
-                    name.push(c.to_ascii_lowercase() as char);
+                    name.push(char::from(c.to_ascii_lowercase()));
                 }
                 if name.len() > 253 {
                     return Err(AnswerError::BadName);
@@ -122,7 +122,7 @@ fn read_name(b: &[u8], mut at: usize) -> Result<(String, usize), AnswerError> {
                 at += 1 + len;
             }
             0xC0 => {
-                let ptr = (u16_at(b, at)? & 0x3FFF) as usize;
+                let ptr = usize::from(u16_at(b, at)? & 0x3FFF);
                 jumps += 1;
                 if jumps > MAX_POINTER_JUMPS || ptr >= b.len() {
                     return Err(AnswerError::BadName);
@@ -140,7 +140,7 @@ fn read_rr(b: &[u8], at: usize) -> Result<(Rr, usize), AnswerError> {
     let rtype = u16_at(b, p)?;
     let class = u16_at(b, p + 2)?;
     let ttl = u32_at(b, p + 4)?;
-    let rdlen = u16_at(b, p + 8)? as usize;
+    let rdlen = usize::from(u16_at(b, p + 8)?);
     let rdata_at = p + 10;
     if b.len() < rdata_at + rdlen {
         return Err(AnswerError::Truncated);
@@ -166,14 +166,14 @@ fn answers(b: &[u8]) -> Result<(String, u8, Vec<Rr>), AnswerError> {
     }
     let flags = u16_at(b, 2)?;
     let qd = u16_at(b, 4)?;
-    let an = u16_at(b, 6)? as usize;
+    let an = usize::from(u16_at(b, 6)?);
     if flags & 0x8000 == 0 || qd != 1 {
         return Err(AnswerError::NotAReply);
     }
     if an > MAX_ANSWERS {
         return Err(AnswerError::TooManyAnswers);
     }
-    let rcode = (flags & 0x000F) as u8;
+    let rcode = flags.to_be_bytes()[1] & 0x0f;
     let (qname, p) = read_name(b, 12)?;
     let mut p = p + 4; // qtype, qclass
     if b.len() < p {
@@ -203,7 +203,17 @@ pub fn parse(reply: &[u8]) -> Result<Answer, AnswerError> {
         if seen.len() > MAX_CNAME_HOPS {
             return Err(AnswerError::CnameChain);
         }
-        let (target, _) = read_name(reply, c.rdata_at)?;
+        let (target, end) = read_name(reply, c.rdata_at)?;
+        if end != c.rdata_at + c.rdlen
+            || rrs.iter().any(|r| {
+                r.class == CLASS_IN
+                    && r.name == owner
+                    && r.rtype == TYPE_CNAME
+                    && r.rdata_at != c.rdata_at
+            })
+        {
+            return Err(AnswerError::BadRecord);
+        }
         if seen.contains(&target) {
             return Err(AnswerError::CnameChain);
         }
@@ -255,6 +265,7 @@ pub fn clamp_ttls(reply: &mut [u8], max: u32) -> Result<(), AnswerError> {
 /// section holds `records` (owner, TTL, data) in order. Names are written
 /// uncompressed, except that an owner equal to `qname` points at the
 /// question.
+#[cfg(test)]
 pub fn build_reply(qname: &str, records: &[(&str, u32, Rdata)]) -> Vec<u8> {
     fn put_name(out: &mut Vec<u8>, name: &str) {
         for l in name
@@ -262,13 +273,13 @@ pub fn build_reply(qname: &str, records: &[(&str, u32, Rdata)]) -> Vec<u8> {
             .split('.')
             .filter(|l| !l.is_empty())
         {
-            out.push(l.len() as u8);
+            out.push(u8::try_from(l.len()).unwrap());
             out.extend_from_slice(l.as_bytes());
         }
         out.push(0);
     }
     let mut out = vec![0x12, 0x34, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0];
-    out[6..8].copy_from_slice(&(records.len() as u16).to_be_bytes());
+    out[6..8].copy_from_slice(&u16::try_from(records.len()).unwrap().to_be_bytes());
     put_name(&mut out, qname);
     out.extend_from_slice(&[0, 1, 0, 1]);
     for (owner, ttl, data) in records {
@@ -289,13 +300,14 @@ pub fn build_reply(qname: &str, records: &[(&str, u32, Rdata)]) -> Vec<u8> {
         out.extend_from_slice(&t.to_be_bytes());
         out.extend_from_slice(&CLASS_IN.to_be_bytes());
         out.extend_from_slice(&ttl.to_be_bytes());
-        out.extend_from_slice(&(rd.len() as u16).to_be_bytes());
+        out.extend_from_slice(&u16::try_from(rd.len()).unwrap().to_be_bytes());
         out.extend_from_slice(&rd);
     }
     out
 }
 
 /// Record data for [`build_reply`].
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub enum Rdata {
     A(Ipv4Addr),
@@ -354,6 +366,24 @@ mod tests {
         let ans = parse(&r).unwrap();
         assert_eq!(ans.addrs, vec!["198.51.100.4".parse::<IpAddr>().unwrap()]);
         assert_eq!(ans.ttl, Some(20));
+    }
+
+    #[test]
+    fn a_cname_requires_a_single_target_and_exact_record_length() {
+        let cname = ("a.test", 30, Rdata::Cname("b.test".into()));
+        let mut r = build_reply("a.test", std::slice::from_ref(&cname));
+        let (_, _, records) = answers(&r).unwrap();
+        let len = records[0].rdata_at - 1;
+        r[len] -= 1;
+        assert_eq!(parse(&r), Err(AnswerError::BadRecord));
+        r[len] += 2;
+        r.push(0);
+        assert_eq!(parse(&r), Err(AnswerError::BadRecord));
+        let r = build_reply(
+            "a.test",
+            &[cname, ("a.test", 30, Rdata::Cname("c.test".into()))],
+        );
+        assert_eq!(parse(&r), Err(AnswerError::BadRecord));
     }
 
     #[test]
@@ -418,6 +448,60 @@ mod tests {
     }
 
     #[test]
+    fn names_have_bounded_lengths_pointer_hops_and_printable_labels() {
+        let label = "x".repeat(63);
+        let longest = format!("{label}.{label}.{label}.{}", "z".repeat(61));
+        let reply = build_reply(&longest, &[]);
+        assert_eq!(parse(&reply).unwrap().qname, longest);
+        assert_eq!(
+            parse(&build_reply(&(longest + "x"), &[])),
+            Err(AnswerError::BadName)
+        );
+        for byte in [b'.', b' ', 0, 0x7f, 0x80] {
+            let mut invalid = build_reply("x.test", &[]);
+            invalid[13] = byte;
+            assert_eq!(parse(&invalid), Err(AnswerError::BadName));
+        }
+        // A chain of backward pointers starting at the previous name.
+        let mut chain = vec![1, b'X', 0];
+        let mut pos = 0;
+        for _ in 0..MAX_POINTER_JUMPS {
+            let next = chain.len();
+            chain.extend_from_slice(&(0xc000 | u16::try_from(pos).unwrap()).to_be_bytes());
+            pos = next;
+        }
+        assert_eq!(read_name(&chain, pos).unwrap(), ("x".into(), chain.len()));
+        let start = chain.len();
+        chain.extend_from_slice(&(0xc000 | u16::try_from(pos).unwrap()).to_be_bytes());
+        assert_eq!(read_name(&chain, start), Err(AnswerError::BadName));
+        assert_eq!(read_name(&[0xc0, 0x02], 0), Err(AnswerError::BadName));
+    }
+
+    #[test]
+    fn answer_count_question_and_record_class_are_enforced() {
+        let records = vec![("x.test", 60, a("192.0.2.1")); MAX_ANSWERS + 1];
+        assert_eq!(
+            parse(&build_reply("x.test", &records)),
+            Err(AnswerError::TooManyAnswers)
+        );
+        let exact = build_reply("x.test", &records[..MAX_ANSWERS]);
+        assert_eq!(parse(&exact).unwrap().addrs.len(), 1);
+        let mut reply = build_reply("x.test", &records[..1]);
+        let (_, _, rrs) = answers(&reply).unwrap();
+        reply[rrs[0].ttl_at - 1] = 3;
+        assert!(parse(&reply).unwrap().addrs.is_empty());
+        reply[5] = 2;
+        assert_eq!(parse(&reply), Err(AnswerError::NotAReply));
+        let mut header = [0u8; 12];
+        header[2] = 0x80;
+        assert_eq!(parse(&header), Err(AnswerError::NotAReply));
+        assert_eq!(
+            AnswerError::BadRecord.to_string(),
+            "malformed address record"
+        );
+    }
+
+    #[test]
     fn ttls_are_clamped_in_place() {
         let mut r = build_reply(
             "x.test",
@@ -445,8 +529,8 @@ mod tests {
             x
         };
         for _ in 0..20_000 {
-            let len = (next() % 300) as usize;
-            let mut b: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            let len = usize::try_from(next() % 300).unwrap();
+            let mut b: Vec<u8> = (0..len).map(|_| next().to_le_bytes()[0]).collect();
             if b.len() > 5 {
                 b[2] |= 0x80;
                 b[4] = 0;
@@ -465,8 +549,8 @@ mod tests {
         for _ in 0..20_000 {
             let mut r = base.clone();
             for _ in 0..1 + next() % 3 {
-                let i = (next() as usize) % r.len();
-                r[i] = next() as u8;
+                let i = usize::try_from(next() % u64::try_from(r.len()).unwrap()).unwrap();
+                r[i] = next().to_le_bytes()[0];
             }
             let _ = parse(&r);
             let _ = clamp_ttls(&mut r, 60);

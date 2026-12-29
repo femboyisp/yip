@@ -25,19 +25,23 @@ fn setup_established_daita_pair(
     let ep_a: SocketAddr = "10.10.1.1:10001".parse().unwrap();
     let ep_b: SocketAddr = "10.10.1.2:10002".parse().unwrap();
 
+    let kem = yip_crypto::PqKemAlgorithm::MlKem768;
+    let (ek_a, _) = yip_crypto::derive_pq_keypair(&kp_a.private, kem);
+    let (ek_b, _) = yip_crypto::derive_pq_keypair(&kp_b.private, kem);
+
     let cfg_b = PeerConfig {
         public_key: kp_b.public,
         endpoint: Some(ep_b),
         alias: None,
         kem: None,
-        pq_public_key: None,
+        pq_public_key: Some(ek_b.as_bytes().to_vec()),
     };
     let cfg_a = PeerConfig {
         public_key: kp_a.public,
         endpoint: Some(ep_a),
         alias: None,
         kem: None,
-        pq_public_key: None,
+        pq_public_key: Some(ek_a.as_bytes().to_vec()),
     };
 
     let mut pm_a = PeerManager::new(
@@ -188,7 +192,7 @@ fn test_daita_receiver_drops_injected_junk_datagram() {
     let (mut pm_a, mut pm_b, ep_a, ep_b) = setup_established_daita_pair(DaitaProfile::Balanced);
 
     let key = pm_a
-        .obf_key_for_egress(ep_b, JUNK_TYPE)
+        .obf_key_for_egress(None, ep_b, JUNK_TYPE)
         .expect("must have established session key");
 
     // Manually forge an obfuscated JUNK_TYPE datagram

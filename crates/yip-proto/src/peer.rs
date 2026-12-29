@@ -52,11 +52,16 @@ impl FromStr for PeerState {
 }
 
 /// Summary telemetry and status for an individual peer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PeerStats {
     pub public_key: [u8; 32],
+    /// The local operator's alias for the peer (`[peer] alias=`,
+    /// `yipctl peer add --alias`), never a name anybody else chose.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
+    /// The controller's name for the peer: a label to show, not to trust.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_name: Option<String>,
     pub endpoint: Option<SocketAddr>,
     pub node_addr: Ipv6Addr,
     pub state: String,
@@ -67,12 +72,32 @@ pub struct PeerStats {
     pub rx_packets: u64,
     pub fec_recovered: u64,
     pub transport: String,
-    pub rtt_ms: Option<u32>,
+    /// The last round trip measured to the peer on its current path, in
+    /// milliseconds (sub-millisecond precision); `None` until measured.
+    pub rtt_ms: Option<f64>,
     pub fec_ratio_pct: u8,
     #[serde(default = "default_cert_status")]
     pub cert_status: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_ips: Vec<String>,
+    /// How traffic reaches the peer (#568): `direct` (a configured or
+    /// published endpoint), `punched` (a hole punched through NAT), `relay`
+    /// (through the rendezvous server's relay) or `pending` (no session).
+    /// `direct` and `punched` follow how far this node's own dialling had
+    /// got when the session came up, so for a peer that dialled in either
+    /// can be shown: a punched path and a peer that reached this node on
+    /// its own look the same. Absent from daemons before #568.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Resolved DNS device name from `NameTable` (#383).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Provenance of the resolved device name (`local_alias`, `ca_pinned`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_source: Option<String>,
+    /// Whether this peer's base name collided with another node.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub name_collision: bool,
 }
 
 fn default_cert_status() -> String {

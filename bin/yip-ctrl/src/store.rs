@@ -14,11 +14,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension};
 use tokio::sync::{mpsc, oneshot};
+use yip_dns::split::{
+    parse_and_validate_upstream, validate_domain, MAX_SPLIT_DNS_RULES, MAX_SPLIT_DNS_UPSTREAMS,
+};
 use yip_membership::cert::{verify_cert, Cert};
+use yip_membership::names::validate_label;
 use yip_proto::ctrl::{
     CreateMeshRequest, CreateMeshResponse, CreateTicketRequest, CreateTicketResponse,
-    CtrlEnrollRequest, CtrlEnrollResponse, CtrlPeer, NetmapDelta, UpdateRoutesRequest,
-    UpdateVisibilityRequest,
+    CtrlDnsConfig, CtrlEnrollRequest, CtrlEnrollResponse, CtrlPeer, CtrlSplitDnsRule, NetmapDelta,
+    UpdateRoutesRequest, UpdateVisibilityRequest,
 };
 
 use crate::ipam::{allocate_ipv6, Ipv4Pool, Ipv6Pool};
@@ -147,6 +151,15 @@ enum StoreCmd {
         mesh_id: String,
         req: UpdateVisibilityRequest,
         reply: oneshot::Sender<Result<u64, StoreError>>,
+    },
+    UpdateMeshDns {
+        mesh_id: String,
+        dns: CtrlDnsConfig,
+        reply: oneshot::Sender<Result<u64, StoreError>>,
+    },
+    GetMeshDns {
+        mesh_id: String,
+        reply: oneshot::Sender<Result<Option<CtrlDnsConfig>, StoreError>>,
     },
     /// Relays, root set chains and relay manifests (#386).
     Relay(RelayCmd),
@@ -521,6 +534,37 @@ impl StoreHandle {
         self.presence.notify_revision(&mesh_id, rev);
         Ok(rev)
     }
+
+    pub async fn update_mesh_dns(
+        &self,
+        mesh_id: String,
+        dns: CtrlDnsConfig,
+    ) -> Result<u64, StoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::UpdateMeshDns {
+                mesh_id: mesh_id.clone(),
+                dns,
+                reply,
+            })
+            .await
+            .map_err(|_| StoreError::Internal("store writer closed".into()))?;
+        let rev = rx
+            .await
+            .map_err(|_| StoreError::Internal("store writer dropped".into()))??;
+        self.presence.notify_revision(&mesh_id, rev);
+        Ok(rev)
+    }
+
+    pub async fn get_mesh_dns(&self, mesh_id: String) -> Result<Option<CtrlDnsConfig>, StoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::GetMeshDns { mesh_id, reply })
+            .await
+            .map_err(|_| StoreError::Internal("store writer closed".into()))?;
+        rx.await
+            .map_err(|_| StoreError::Internal("store writer dropped".into()))?
+    }
 }
 
 /// The network map public key recorded in the database (#464), and how
@@ -771,6 +815,11 @@ fn create_tables(conn: &Connection) -> Result<(), StoreError> {
             move_json TEXT,
             note TEXT
         );
+
+        CREATE TABLE IF NOT EXISTS mesh_dns (
+            mesh_id TEXT PRIMARY KEY REFERENCES meshes(id) ON DELETE CASCADE,
+            dns_json TEXT NOT NULL
+        );
         -- The reconciler counts moves in progress every chunk: only the
         -- few meshes that are moving.
         CREATE INDEX IF NOT EXISTS mesh_relays_moving ON mesh_relays(mesh_id)
@@ -910,7 +959,7 @@ fn dispatch_cmd(conn: &Connection, presence: &PresenceHub, relay_hub: &RelayHub,
             ));
         }
         StoreCmd::ListNodes { mesh_id, reply } => {
-            let _ = reply.send(op_list_nodes(conn, presence, &mesh_id));
+            let _ = reply.send(op_list_nodes(conn, presence, &mesh_id, None));
         }
         StoreCmd::EnrolledNodes { reply } => {
             let _ = reply.send(op_enrolled_nodes(conn));
@@ -942,6 +991,16 @@ fn dispatch_cmd(conn: &Connection, presence: &PresenceHub, relay_hub: &RelayHub,
             reply,
         } => {
             let _ = reply.send(op_update_visibility(conn, &mesh_id, req));
+        }
+        StoreCmd::UpdateMeshDns {
+            mesh_id,
+            dns,
+            reply,
+        } => {
+            let _ = reply.send(op_update_mesh_dns(conn, &mesh_id, dns));
+        }
+        StoreCmd::GetMeshDns { mesh_id, reply } => {
+            let _ = reply.send(op_get_mesh_dns(conn, &mesh_id));
         }
     }
 }
@@ -1452,11 +1511,7 @@ fn op_get_node_auth(
     })
 }
 
-fn load_visibility(
-    conn: &Connection,
-    mesh_id: &str,
-    viewer_node_id: &str,
-) -> Result<(bool, HashSet<String>), StoreError> {
+fn mesh_allows_all(conn: &Connection, mesh_id: &str) -> Result<bool, StoreError> {
     let allow_all_i: i64 = conn
         .query_row(
             "SELECT allow_all FROM meshes WHERE id = ?1",
@@ -1466,7 +1521,15 @@ fn load_visibility(
         .optional()
         .map_err(|e| StoreError::Internal(e.to_string()))?
         .ok_or_else(|| StoreError::NotFound("mesh not found".into()))?;
-    if allow_all_i != 0 {
+    Ok(allow_all_i != 0)
+}
+
+fn load_visibility(
+    conn: &Connection,
+    mesh_id: &str,
+    viewer_node_id: &str,
+) -> Result<(bool, HashSet<String>), StoreError> {
+    if mesh_allows_all(conn, mesh_id)? {
         return Ok((true, HashSet::new()));
     }
     let mut allowed = HashSet::new();
@@ -1560,17 +1623,29 @@ fn op_list_nodes(
     conn: &Connection,
     presence: &PresenceHub,
     mesh_id: &str,
+    viewer: Option<&str>,
 ) -> Result<Vec<CtrlPeer>, StoreError> {
     let now = now_unix();
+    // None is the admin list. For a restricted snapshot, keep the viewer's
+    // edges on the outside of the join so SQLite probes nodes by primary key.
+    let sql = if viewer.is_some() && !mesh_allows_all(conn, mesh_id)? {
+        "SELECT n.node_id, n.name, n.pubkey_hex, n.sign_pubkey_hex, n.pq_pubkey_hex, n.cert_hex,
+                n.ipv4, n.ipv6, n.routes_v4_json, n.routes_v6_json, n.endpoint
+         FROM peer_visibility v CROSS JOIN nodes n
+           ON n.mesh_id = v.mesh_id AND n.node_id = v.target_node_id
+         WHERE v.mesh_id = ?1 AND v.viewer_node_id = ?2 AND v.target_node_id <> ?2
+         ORDER BY n.created_at, n.node_id"
+    } else {
+        "SELECT node_id, name, pubkey_hex, sign_pubkey_hex, pq_pubkey_hex, cert_hex,
+                ipv4, ipv6, routes_v4_json, routes_v6_json, endpoint
+         FROM nodes WHERE mesh_id = ?1 AND (?2 IS NULL OR node_id <> ?2)
+         ORDER BY created_at, node_id"
+    };
     let mut stmt = conn
-        .prepare(
-            "SELECT node_id, name, pubkey_hex, sign_pubkey_hex, pq_pubkey_hex, cert_hex,
-                    ipv4, ipv6, routes_v4_json, routes_v6_json, endpoint
-             FROM nodes WHERE mesh_id = ?1 ORDER BY created_at, node_id",
-        )
+        .prepare_cached(sql)
         .map_err(|e| StoreError::Internal(e.to_string()))?;
     let rows = stmt
-        .query_map(params![mesh_id], |r| {
+        .query_map(params![mesh_id, viewer], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, Option<String>>(1)?,
@@ -1638,8 +1713,24 @@ fn op_build_presence_delta(
     if viewer_node_id == target_node_id {
         return Ok(None);
     }
-    let (allow_all, allowed_set) = load_visibility(conn, mesh_id, viewer_node_id)?;
-    if !allow_all && !allowed_set.contains(target_node_id) {
+    // A presence event concerns just one peer. Probe the visibility primary key
+    // instead of collecting every target this viewer can see.
+    let visible = conn
+        .prepare_cached(
+            "SELECT allow_all, EXISTS (
+                 SELECT 1 FROM peer_visibility
+                 WHERE mesh_id = ?1 AND viewer_node_id = ?2 AND target_node_id = ?3
+             ) FROM meshes WHERE id = ?1",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_row(params![mesh_id, viewer_node_id, target_node_id], |r| {
+                Ok(r.get::<_, bool>(0)? || r.get::<_, bool>(1)?)
+            })
+        })
+        .optional()
+        .map_err(|e| StoreError::Internal(e.to_string()))?
+        .ok_or_else(|| StoreError::NotFound("mesh not found".into()))?;
+    if !visible {
         return Ok(None);
     }
     let Some(peer) = load_node_peer(conn, presence, mesh_id, target_node_id, now_unix())? else {
@@ -1654,6 +1745,7 @@ fn op_build_presence_delta(
         remove_peers: Vec::new(),
         keepalive: false,
         relays: None,
+        dns: None,
     }))
 }
 
@@ -1686,11 +1778,6 @@ pub(crate) fn op_compute_sync_deltas(
     let (self_ipv4, self_ipv6) =
         self_addrs.ok_or_else(|| StoreError::Unauthorized("node removed from mesh".into()))?;
 
-    let (allow_all, allowed_set) = load_visibility(conn, mesh_id, viewer_node_id)?;
-    let is_visible = |target_id: &str| -> bool {
-        target_id != viewer_node_id && (allow_all || allowed_set.contains(target_id))
-    };
-
     // Determine whether we must send a full snapshot:
     // - Initial sync (`since_rev == 0`), OR
     // - A visibility change occurred after `since_rev`.
@@ -1709,8 +1796,7 @@ pub(crate) fn op_compute_sync_deltas(
 
     let pruned = since_rev > 0 && since_rev < current_rev && log_gap(conn, mesh_id, since_rev)?;
     if since_rev == 0 || since_rev > current_rev || visibility_changed || pruned {
-        let all = op_list_nodes(conn, presence, mesh_id)?;
-        let visible: Vec<CtrlPeer> = all.into_iter().filter(|p| is_visible(&p.node_id)).collect();
+        let visible = op_list_nodes(conn, presence, mesh_id, Some(viewer_node_id))?;
         return Ok(vec![NetmapDelta {
             rev: current_rev,
             full_snapshot: true,
@@ -1720,14 +1806,22 @@ pub(crate) fn op_compute_sync_deltas(
             remove_peers: Vec::new(),
             keepalive: false,
             relays: relay_reconcile::published_relays(conn, mesh_id)?,
+            dns: load_mesh_dns(conn, mesh_id)?,
         }]);
     }
 
+    // A current viewer still needs to see a visibility read error without
+    // scanning peer_visibility when there are no incremental revisions to send.
+    let _ = mesh_allows_all(conn, mesh_id)?;
     if since_rev >= current_rev {
         return Ok(Vec::new());
     }
+    let (allow_all, allowed_set) = load_visibility(conn, mesh_id, viewer_node_id)?;
 
     // Incremental delta projection for revisions in (since_rev, current_rev].
+    let is_visible = |target_id: &str| -> bool {
+        target_id != viewer_node_id && (allow_all || allowed_set.contains(target_id))
+    };
     let mut stmt = conn
         .prepare(
             "SELECT rev, kind, node_id, pubkey_hex FROM revision_log
@@ -1751,6 +1845,7 @@ pub(crate) fn op_compute_sync_deltas(
     let mut upserted_ids: HashMap<String, ()> = HashMap::new();
     let mut removed_pks: HashSet<String> = HashSet::new();
     let relays_changed = rows.iter().any(|(_, kind, _, _)| kind == "relays");
+    let dns_changed = rows.iter().any(|(_, kind, _, _)| kind == "dns");
     for (_rev, kind, target_id, pk_hex) in rows {
         if target_id == viewer_node_id {
             continue;
@@ -1792,6 +1887,11 @@ pub(crate) fn op_compute_sync_deltas(
         // range changed it.
         relays: if relays_changed {
             relay_reconcile::published_relays(conn, mesh_id)?
+        } else {
+            None
+        },
+        dns: if dns_changed {
+            load_mesh_dns(conn, mesh_id)?
         } else {
             None
         },
@@ -1917,6 +2017,134 @@ fn op_update_visibility(
     Ok(rev)
 }
 
+/// Validates and normalizes controller-managed mesh DNS / split-DNS config (#375).
+///
+/// Enforces:
+/// - Optional `mesh_name` is a valid DNS label (via [`validate_label`]).
+/// - At most [`MAX_SPLIT_DNS_RULES`] (64) split-DNS rules.
+/// - Each rule has a valid multi-label domain (≤ 253 bytes, normalized lowercase, unique).
+/// - Each rule has 1..=[`MAX_SPLIT_DNS_UPSTREAMS`] (4) valid upstream `IpAddr` / `SocketAddr`
+///   entries, rejecting port 0, unspecified (`0.0.0.0`, `::`), multicast, and IPv4-mapped
+///   unspecified/multicast addresses.
+pub fn validate_ctrl_dns_config(cfg: &CtrlDnsConfig) -> Result<CtrlDnsConfig, String> {
+    let mesh_name = match cfg.mesh_name.as_deref() {
+        Some(raw) => {
+            Some(validate_label(raw).map_err(|e| format!("invalid mesh_name {raw:?}: {e}"))?)
+        }
+        None => None,
+    };
+    if cfg.split_dns.len() > MAX_SPLIT_DNS_RULES {
+        return Err(format!(
+            "split_dns exceeds maximum of {MAX_SPLIT_DNS_RULES} rules (got {})",
+            cfg.split_dns.len()
+        ));
+    }
+    let mut seen_domains = HashSet::with_capacity(cfg.split_dns.len());
+    let mut normalized_rules = Vec::with_capacity(cfg.split_dns.len());
+    for rule in &cfg.split_dns {
+        let domain = validate_domain(&rule.domain)?;
+        if !seen_domains.insert(domain.clone()) {
+            return Err(format!("duplicate split-DNS domain {domain:?}"));
+        }
+        if rule.upstreams.is_empty() {
+            return Err(format!(
+                "split-DNS rule for {domain:?} must have at least one upstream"
+            ));
+        }
+        if rule.upstreams.len() > MAX_SPLIT_DNS_UPSTREAMS {
+            return Err(format!(
+                "split-DNS rule for {domain:?} exceeds maximum of {MAX_SPLIT_DNS_UPSTREAMS} upstreams (got {})",
+                rule.upstreams.len()
+            ));
+        }
+        let mut upstreams = Vec::with_capacity(rule.upstreams.len());
+        let mut seen_upstreams = HashSet::with_capacity(rule.upstreams.len());
+        const FORBIDDEN_CTRL_UPSTREAMS: [std::net::IpAddr; 4] = [
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 53)),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 54)),
+        ];
+        for raw in &rule.upstreams {
+            let addr = parse_and_validate_upstream(raw, &FORBIDDEN_CTRL_UPSTREAMS)?;
+            if seen_upstreams.insert(addr) {
+                upstreams.push(addr.to_string());
+            }
+        }
+        normalized_rules.push(CtrlSplitDnsRule { domain, upstreams });
+    }
+    Ok(CtrlDnsConfig {
+        mesh_name,
+        split_dns: normalized_rules,
+    })
+}
+
+fn load_mesh_dns(conn: &Connection, mesh_id: &str) -> Result<Option<CtrlDnsConfig>, StoreError> {
+    let json: Option<String> = conn
+        .query_row(
+            "SELECT dns_json FROM mesh_dns WHERE mesh_id = ?1",
+            params![mesh_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+    match json {
+        Some(raw) => serde_json::from_str(&raw)
+            .map(Some)
+            .map_err(|e| StoreError::Internal(format!("decode mesh_dns: {e}"))),
+        None => Ok(None),
+    }
+}
+
+fn op_get_mesh_dns(conn: &Connection, mesh_id: &str) -> Result<Option<CtrlDnsConfig>, StoreError> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM meshes WHERE id = ?1",
+            params![mesh_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+    if exists.is_none() {
+        return Err(StoreError::NotFound("mesh not found".into()));
+    }
+    load_mesh_dns(conn, mesh_id)
+}
+
+fn op_update_mesh_dns(
+    conn: &Connection,
+    mesh_id: &str,
+    dns: CtrlDnsConfig,
+) -> Result<u64, StoreError> {
+    let validated = validate_ctrl_dns_config(&dns).map_err(StoreError::BadRequest)?;
+    let dns_json =
+        serde_json::to_string(&validated).map_err(|e| StoreError::Internal(e.to_string()))?;
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+    let exists: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM meshes WHERE id = ?1",
+            params![mesh_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+    if exists.is_none() {
+        return Err(StoreError::NotFound("mesh not found".into()));
+    }
+    tx.execute(
+        "INSERT INTO mesh_dns (mesh_id, dns_json) VALUES (?1, ?2)
+         ON CONFLICT(mesh_id) DO UPDATE SET dns_json = excluded.dns_json",
+        params![mesh_id, dns_json],
+    )
+    .map_err(|e| StoreError::Internal(e.to_string()))?;
+    let rev = bump_revision(&tx, mesh_id, "dns", "", "")?;
+    tx.commit()
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+    Ok(rev)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1952,6 +2180,64 @@ mod tests {
             .unwrap();
         let err = init_schema(&c).unwrap_err();
         assert!(format!("{err:?}").contains("newer"), "{err:?}");
+    }
+
+    #[test]
+    fn presence_checks_the_exact_mesh_viewer_and_target() {
+        let c = mem();
+        c.execute_batch(
+            "UPDATE meshes SET allow_all = 0 WHERE id = 'm';
+             INSERT INTO meshes (id, name, created_at) VALUES ('other', 'other', 0);
+             INSERT INTO nodes (mesh_id, node_id, pubkey_hex, sign_pubkey_hex, ipv6, created_at)
+             VALUES ('m', 'a', '11', '22', 'fd00::1/128', 0),
+                    ('m', 'b', '33', '44', 'fd00::2/128', 0),
+                    ('m', 'c', '55', '66', 'fd00::3/128', 0);
+             INSERT INTO peer_visibility (mesh_id, viewer_node_id, target_node_id)
+             VALUES ('m', 'a', 'b'), ('m', 'c', 'a'), ('other', 'a', 'c');",
+        )
+        .expect("seed visibility rules");
+        let presence = PresenceHub::new();
+        presence.record_heartbeat("m", "b", Some("127.0.0.1:1234".into()), now_unix());
+        let delta = |viewer, target| {
+            op_build_presence_delta(&c, &presence, "m", viewer, target, 7).expect("presence delta")
+        };
+
+        let update = delta("a", "b").expect("explicitly visible peer");
+        assert_eq!(update.rev, 7);
+        assert_eq!(update.upsert_peers.len(), 1);
+        let peer = &update.upsert_peers[0];
+        assert_eq!(peer.node_id, "b");
+        assert_eq!(peer.endpoint.as_deref(), Some("127.0.0.1:1234"));
+        assert!(delta("a", "c").is_none(), "edge belongs to another mesh");
+        assert!(delta("c", "b").is_none(), "edge belongs to another viewer");
+        assert!(delta("b", "a").is_none(), "visibility is directional");
+
+        c.execute("UPDATE meshes SET allow_all = 1 WHERE id = 'm'", [])
+            .expect("allow all peers");
+        assert!(delta("a", "c").is_some(), "allow all needs no edge");
+        assert!(delta("a", "b").is_some(), "an existing edge stays visible");
+        assert!(delta("a", "a").is_none(), "never send self");
+        assert!(delta("a", "gone").is_none(), "removed peer");
+        assert!(matches!(
+            op_build_presence_delta(&c, &presence, "missing", "a", "b", 7),
+            Err(StoreError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn invalid_visibility_is_reported_for_presence_and_current_sync() {
+        let c = restricted_mesh();
+        c.execute("UPDATE meshes SET allow_all = 'invalid' WHERE id = 'm'", [])
+            .expect("simulate a corrupt visibility setting");
+        let presence = PresenceHub::new();
+        assert!(matches!(
+            op_build_presence_delta(&c, &presence, "m", "viewer", "a", 2),
+            Err(StoreError::Internal(_))
+        ));
+        assert!(matches!(
+            op_compute_sync_deltas(&c, &presence, "m", "viewer", 2),
+            Err(StoreError::Internal(_))
+        ));
     }
 
     #[test]
@@ -2137,5 +2423,293 @@ mod tests {
         std::os::unix::fs::symlink(&wal, &wal).unwrap();
         assert!(make_private(&db).is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn validate_ctrl_dns_config_enforces_domains_upstreams_and_bounds() {
+        let ok = validate_ctrl_dns_config(&CtrlDnsConfig {
+            mesh_name: Some("Corp".into()),
+            split_dns: vec![CtrlSplitDnsRule {
+                domain: "Corp.Example.".into(),
+                upstreams: vec!["10.0.0.53".into(), "[2001:db8::53]:5353".into()],
+            }],
+        })
+        .expect("valid config");
+        assert_eq!(ok.mesh_name.as_deref(), Some("corp"));
+        assert_eq!(ok.split_dns.len(), 1);
+        assert_eq!(ok.split_dns[0].domain, "corp.example");
+        assert_eq!(
+            ok.split_dns[0].upstreams,
+            vec![
+                "10.0.0.53:53".to_string(),
+                "[2001:db8::53]:5353".to_string()
+            ]
+        );
+
+        // Invalid mesh_name rejected.
+        assert!(validate_ctrl_dns_config(&CtrlDnsConfig {
+            mesh_name: Some("localhost".into()),
+            split_dns: vec![],
+        })
+        .is_err());
+
+        // Single-label and malformed domains rejected.
+        for bad_domain in ["", "single", "bad..example", "-bad.example"] {
+            assert!(
+                validate_ctrl_dns_config(&CtrlDnsConfig {
+                    mesh_name: None,
+                    split_dns: vec![CtrlSplitDnsRule {
+                        domain: bad_domain.into(),
+                        upstreams: vec!["10.0.0.53".into()],
+                    }],
+                })
+                .is_err(),
+                "domain {bad_domain:?}"
+            );
+        }
+
+        // Duplicate domains rejected.
+        assert!(validate_ctrl_dns_config(&CtrlDnsConfig {
+            mesh_name: None,
+            split_dns: vec![
+                CtrlSplitDnsRule {
+                    domain: "corp.example".into(),
+                    upstreams: vec!["10.0.0.53".into()],
+                },
+                CtrlSplitDnsRule {
+                    domain: "CORP.EXAMPLE.".into(),
+                    upstreams: vec!["10.0.0.54".into()],
+                },
+            ],
+        })
+        .is_err());
+
+        // Invalid upstreams rejected: port 0, unspecified, multicast, IPv4-mapped unspecified/multicast,
+        // loopback, and systemd-resolved stub addresses.
+        for bad_up in [
+            "10.0.0.53:0",
+            "0.0.0.0",
+            "::",
+            "::ffff:0.0.0.0",
+            "224.0.0.251",
+            "ff02::fb",
+            "::ffff:224.0.0.251",
+            "127.0.0.1",
+            "::1",
+            "::ffff:127.0.0.1",
+            "127.0.0.53",
+            "127.0.0.54",
+            "::ffff:127.0.0.53",
+            "not-an-ip",
+        ] {
+            assert!(
+                validate_ctrl_dns_config(&CtrlDnsConfig {
+                    mesh_name: None,
+                    split_dns: vec![CtrlSplitDnsRule {
+                        domain: "corp.example".into(),
+                        upstreams: vec![bad_up.into()],
+                    }],
+                })
+                .is_err(),
+                "upstream {bad_up:?}"
+            );
+        }
+
+        // Exact MAX_SPLIT_DNS_UPSTREAMS (4) upstreams accepted (kills `>` -> `>=`).
+        assert!(validate_ctrl_dns_config(&CtrlDnsConfig {
+            mesh_name: None,
+            split_dns: vec![CtrlSplitDnsRule {
+                domain: "corp.example".into(),
+                upstreams: (1..=MAX_SPLIT_DNS_UPSTREAMS)
+                    .map(|i| format!("10.0.0.{i}"))
+                    .collect(),
+            }],
+        })
+        .is_ok());
+
+        // Exact MAX_SPLIT_DNS_RULES (64) rules accepted (kills `>` -> `>=`).
+        assert!(validate_ctrl_dns_config(&CtrlDnsConfig {
+            mesh_name: None,
+            split_dns: (0..MAX_SPLIT_DNS_RULES)
+                .map(|i| CtrlSplitDnsRule {
+                    domain: format!("d{i}.example"),
+                    upstreams: vec!["10.0.0.53".into()],
+                })
+                .collect(),
+        })
+        .is_ok());
+
+        // Empty upstreams rejected.
+        assert!(validate_ctrl_dns_config(&CtrlDnsConfig {
+            mesh_name: None,
+            split_dns: vec![CtrlSplitDnsRule {
+                domain: "corp.example".into(),
+                upstreams: vec![],
+            }],
+        })
+        .is_err());
+
+        // >4 upstreams rejected.
+        assert!(validate_ctrl_dns_config(&CtrlDnsConfig {
+            mesh_name: None,
+            split_dns: vec![CtrlSplitDnsRule {
+                domain: "corp.example".into(),
+                upstreams: (1..=5).map(|i| format!("10.0.0.{i}")).collect(),
+            }],
+        })
+        .is_err());
+
+        // >64 rules rejected.
+        assert!(validate_ctrl_dns_config(&CtrlDnsConfig {
+            mesh_name: None,
+            split_dns: (0..=MAX_SPLIT_DNS_RULES)
+                .map(|i| CtrlSplitDnsRule {
+                    domain: format!("d{i}.example"),
+                    upstreams: vec!["10.0.0.53".into()],
+                })
+                .collect(),
+        })
+        .is_err());
+    }
+
+    fn restricted_mesh() -> Connection {
+        let c = mem();
+        c.execute_batch(
+            "UPDATE meshes SET allow_all = 0, revision = 2 WHERE id = 'm';
+             INSERT INTO meshes (id, name, created_at) VALUES ('other', 'other', 0);
+             INSERT INTO nodes (mesh_id, node_id, pubkey_hex, sign_pubkey_hex, ipv6, created_at)
+             VALUES ('m', 'viewer', '11', '21', 'fd00::1/128', 0),
+                    ('m', 'a', '12', '22', 'fd00::2/128', 2),
+                    ('m', 'b', '13', '23', 'fd00::3/128', 1),
+                    ('m', 'c', '14', '24', 'fd00::4/128', 1),
+                    ('m', 'hidden', '15', '25', 'fd00::5/128', 3),
+                    ('other', 'a', '16', '26', 'fd01::1/128', 0);
+             INSERT INTO peer_visibility (mesh_id, viewer_node_id, target_node_id)
+             VALUES ('m', 'viewer', 'viewer'), ('m', 'viewer', 'gone'),
+                    ('m', 'viewer', 'c'), ('m', 'viewer', 'a'), ('m', 'viewer', 'b'),
+                    ('m', 'a', 'hidden'), ('other', 'viewer', 'hidden');
+             INSERT INTO revision_log (mesh_id, rev, kind, node_id)
+             VALUES ('m', 2, 'visibility', '');",
+        )
+        .expect("seed restricted meshes");
+        c
+    }
+
+    #[test]
+    fn incremental_sync_filters_changed_peers_and_recovers_from_a_log_gap() {
+        let c = restricted_mesh();
+        c.execute_batch(
+            "UPDATE meshes SET revision = 5 WHERE id = 'm';
+             INSERT INTO revision_log (mesh_id, rev, kind, node_id)
+             VALUES ('m', 3, 'upsert', 'viewer'), ('m', 4, 'upsert', 'a'),
+                    ('m', 5, 'upsert', 'hidden');",
+        )
+        .expect("record changes since the visibility update");
+        let presence = PresenceHub::new();
+        let sync = |since| op_compute_sync_deltas(&c, &presence, "m", "viewer", since).unwrap();
+        assert!(sync(5).is_empty(), "already at the current revision");
+
+        let check = |since, full, expected: &[&str]| {
+            let deltas = sync(since);
+            assert_eq!(deltas.len(), 1);
+            let delta = &deltas[0];
+            assert_eq!(delta.rev, 5);
+            assert_eq!(delta.full_snapshot, full);
+            let mut ids: Vec<_> = delta
+                .upsert_peers
+                .iter()
+                .map(|p| p.node_id.as_str())
+                .collect();
+            ids.sort_unstable();
+            assert_eq!(ids, expected);
+        };
+        check(2, false, &["a"]);
+        c.execute("UPDATE meshes SET allow_all = 1 WHERE id = 'm'", [])
+            .unwrap();
+        check(2, false, &["a", "hidden"]);
+
+        c.execute(
+            "DELETE FROM revision_log WHERE mesh_id = 'm' AND rev <= 3",
+            [],
+        )
+        .unwrap();
+        check(3, false, &["a", "hidden"]);
+        check(2, true, &["a", "b", "c", "hidden"]);
+    }
+
+    #[test]
+    fn restricted_snapshots_keep_mesh_order_and_live_presence() {
+        let c = restricted_mesh();
+        let presence = PresenceHub::new();
+        let endpoint = "192.0.2.1:1234";
+        presence.record_heartbeat("m", "b", Some(endpoint.into()), now_unix());
+        for since in [0, 1, 3] {
+            let deltas = op_compute_sync_deltas(&c, &presence, "m", "viewer", since)
+                .expect("load full snapshot");
+            assert!(deltas[0].full_snapshot, "expected a snapshot since {since}");
+            let peers = &deltas[0].upsert_peers;
+            let ids: Vec<_> = peers.iter().map(|p| p.node_id.as_str()).collect();
+            assert_eq!(ids, ["b", "c", "a"]);
+            assert!(peers[0].online, "heartbeat should mark b online");
+            assert_eq!(peers[0].endpoint.as_deref(), Some(endpoint));
+        }
+        let empty = op_compute_sync_deltas(&c, &presence, "m", "b", 0)
+            .expect("viewer with no outgoing edges");
+        assert!(empty[0].upsert_peers.is_empty(), "no peers are visible");
+        let (reply, mut rx) = oneshot::channel();
+        dispatch_cmd(
+            &c,
+            &presence,
+            &RelayHub::new(),
+            StoreCmd::ListNodes {
+                mesh_id: "m".into(),
+                reply,
+            },
+        );
+        let admin = rx.try_recv().expect("admin reply").expect("admin list");
+        assert_eq!(admin.len(), 5);
+    }
+
+    #[test]
+    fn update_mesh_dns_persists_and_emits_in_sync_deltas() {
+        let c = mem();
+        c.execute(
+            "INSERT INTO meshes (id, name, revision, created_at) VALUES ('m1', 'm1', 1, 0)",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO nodes (mesh_id, node_id, pubkey_hex, sign_pubkey_hex, ipv6, created_at)
+             VALUES ('m1', 'n1', '11', '22', 'fd00::1/128', 0)",
+            [],
+        )
+        .unwrap();
+        let presence = PresenceHub::new();
+
+        // Initially no DNS config -> full snapshot has `dns: None`.
+        let snap0 = op_compute_sync_deltas(&c, &presence, "m1", "n1", 0).unwrap();
+        assert_eq!(snap0.len(), 1);
+        assert_eq!(snap0[0].dns, None);
+
+        // Update mesh DNS config -> rev bumps and incremental + full snapshots carry it.
+        let cfg = CtrlDnsConfig {
+            mesh_name: Some("acme".into()),
+            split_dns: vec![CtrlSplitDnsRule {
+                domain: "corp.example".into(),
+                upstreams: vec!["10.0.0.53".into()],
+            }],
+        };
+        let rev = op_update_mesh_dns(&c, "m1", cfg).unwrap();
+        assert_eq!(rev, 2);
+
+        let incr = op_compute_sync_deltas(&c, &presence, "m1", "n1", 1).unwrap();
+        assert_eq!(incr.len(), 1);
+        assert!(!incr[0].full_snapshot);
+        let dns = incr[0].dns.as_ref().expect("incremental delta carries dns");
+        assert_eq!(dns.mesh_name.as_deref(), Some("acme"));
+        assert_eq!(dns.split_dns[0].upstreams, vec!["10.0.0.53:53"]);
+
+        let snap1 = op_compute_sync_deltas(&c, &presence, "m1", "n1", 0).unwrap();
+        assert_eq!(snap1[0].dns, incr[0].dns);
     }
 }

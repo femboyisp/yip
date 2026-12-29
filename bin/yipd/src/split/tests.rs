@@ -6,7 +6,7 @@
 //! mode, only listed routes into it in include mode, as #562 installs
 //! them), the domain route sink, and the app policy's fake nft/ip state.
 //! The decisions are the real ones: [`domains::DomainSplit::on_answer`],
-//! [`apps::AppKernel`] and [`SplitTunnelState::should_bypass`].
+//! [`apps::AppKernel`] and [`SplitTunnelState::should_block`].
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
@@ -34,11 +34,12 @@ impl DomainRoutes for Sink {
         g.0.extend(ips.iter().copied());
         Ok(())
     }
-    fn remove(&mut self, ips: &[IpAddr]) {
+    fn remove(&mut self, ips: &[IpAddr]) -> Result<(), String> {
         let mut g = self.0.lock().unwrap();
         for ip in ips {
             g.0.remove(ip);
         }
+        Ok(())
     }
 }
 
@@ -126,6 +127,8 @@ impl World {
         AppPolicy {
             mode,
             apps: apps::parse_apps(apps).unwrap(),
+            mesh: Vec::new(),
+            hosts: Default::default(),
         }
     }
 
@@ -147,7 +150,7 @@ impl World {
         let g = self.ops.0.lock().unwrap();
         match g.route(id, dst.is_ipv6(), self.main_path(dst)) {
             // It reached the TUN: the TUN-side check has the last word.
-            Path::Tunnel if self.st.should_bypass(dst) => Path::Blocked,
+            Path::Tunnel if self.st.should_block(dst) => Path::Blocked,
             p => p,
         }
     }
@@ -243,7 +246,7 @@ fn listed_traffic_never_takes_the_wrong_path_whatever_the_steps() {
     for mode in [SplitMode::Exclude, SplitMode::Include] {
         let mut w = World::new(mode);
         w.check("start");
-        let mut x: u64 = 0x2545_F491_4F6C_DD1D ^ (mode as u64);
+        let mut x: u64 = 0x2545_F491_4F6C_DD1D ^ u64::from(mode == SplitMode::Include);
         let mut next = move || {
             x ^= x << 13;
             x ^= x >> 7;
@@ -255,21 +258,22 @@ fn listed_traffic_never_takes_the_wrong_path_whatever_the_steps() {
             let step = next() % 9;
             let label = match step {
                 0..=2 => {
-                    let n = 1 + (next() % 3) as usize;
-                    let ips: Vec<IpAddr> =
-                        (0..n).map(|_| ip(POOL[(next() % 8) as usize])).collect();
+                    let n = 1 + usize::try_from(next() % 3).unwrap();
+                    let ips: Vec<IpAddr> = (0..n)
+                        .map(|_| ip(POOL[usize::try_from(next() % 8).unwrap()]))
+                        .collect();
                     let name = [
                         "www.example.com",
                         "cdn.example.com",
                         "example.com",
                         "other.net",
-                    ][(next() % 4) as usize];
-                    let ttl = [0, 5, 60, 900, 7200][(next() % 5) as usize];
+                    ][usize::try_from(next() % 4).unwrap()];
+                    let ttl = [0, 5, 60, 900, 7200][usize::try_from(next() % 5).unwrap()];
                     w.answer(name, &ips, ttl);
                     "answer"
                 }
                 3 => {
-                    w.advance([1, 30, 90, 400][(next() % 4) as usize]);
+                    w.advance([1, 30, 90, 400][usize::try_from(next() % 4).unwrap()]);
                     "advance"
                 }
                 4 => {
@@ -280,8 +284,10 @@ fn listed_traffic_never_takes_the_wrong_path_whatever_the_steps() {
                 5 => {
                     let fail = w.ops.0.lock().unwrap().fail.take();
                     if fail.is_none() {
-                        w.ops.0.lock().unwrap().fail =
-                            Some(["nft", "table4", "rules6", "underlay"][(next() % 4) as usize]);
+                        w.ops.0.lock().unwrap().fail = Some(
+                            ["nft", "table4", "rules6", "underlay"]
+                                [usize::try_from(next() % 4).unwrap()],
+                        );
                     }
                     let apps = if w.st.apps.len() == 1 {
                         vec!["a.service".into(), "cgroup:user.slice/b.scope".into()]
@@ -311,7 +317,7 @@ fn listed_traffic_never_takes_the_wrong_path_whatever_the_steps() {
                 }
                 7 => {
                     // The device or the underlay default went away.
-                    let f = (next() % 2) as usize;
+                    let f = usize::try_from(next() % 2).unwrap();
                     w.ops.0.lock().unwrap().table[f].clear();
                     "app table emptied"
                 }
@@ -332,6 +338,7 @@ fn listed_traffic_never_takes_the_wrong_path_whatever_the_steps() {
 fn turning_domain_rules_off_empties_the_learned_set() {
     let mut rt = super::SplitRuntime {
         dns_stub: true,
+        app_ops: Some(Box::new(apps::fake::FakeOps::default())),
         ..Default::default()
     };
     let cur = SplitTunnelState::default();
@@ -352,6 +359,73 @@ fn turning_domain_rules_off_empties_the_learned_set() {
     assert!(rt.dns_hook().is_none());
     assert!(!off.is_listed(ip("192.0.2.9")));
     assert!(off.learned.is_empty());
+}
+
+#[test]
+fn changing_mode_preserves_hosts_and_switches_both_families_together() {
+    let ops = FakeOps::default();
+    let mut runtime = super::SplitRuntime {
+        dns_stub: true,
+        app_ops: Some(Box::new(ops.clone())),
+        ..Default::default()
+    };
+    let base = SplitTunnelState::default();
+    let old = base
+        .with_changes(
+            Some(true),
+            Some(SplitMode::Exclude),
+            None,
+            Some(vec!["example.test".into()]),
+            None,
+        )
+        .unwrap();
+    runtime.apply(&base, &old).unwrap();
+    let hook = runtime.dns_hook().unwrap();
+    let now = Instant::now();
+    let mut reply = build_reply(
+        "example.test",
+        &[
+            ("example.test", 30, Rdata::A("192.0.2.4".parse().unwrap())),
+            (
+                "example.test",
+                30,
+                Rdata::Aaaa("2001:db8::5".parse().unwrap()),
+            ),
+        ],
+    );
+    assert_eq!(hook.on_answer(&mut reply, now), Verdict::Release);
+    assert_eq!(hook.status(), (2, 0, None));
+    assert!(runtime.tick(999).is_none());
+    assert!(Arc::ptr_eq(&runtime.tick(1000).unwrap(), &hook));
+    assert!(runtime.tick(1999).is_none());
+    assert!(runtime.tick(2000).is_some());
+    assert!(old.bypasses_exit());
+    let updated = old
+        .with_changes(None, Some(SplitMode::Include), None, None, None)
+        .unwrap();
+    assert!(!updated.bypasses_exit());
+    assert_eq!(*old.learned, *updated.learned);
+    assert_ne!(*old.learned, *base.learned);
+    ops.0.lock().unwrap().fail = Some("nft");
+    assert!(runtime.apply(&old, &updated).is_err());
+    assert!(Arc::ptr_eq(&runtime.dns_hook().unwrap(), &hook));
+    assert_eq!(ops.0.lock().unwrap().nft_mode, Some(SplitMode::Exclude));
+    ops.0.lock().unwrap().fail = None;
+    runtime.apply(&old, &updated).unwrap();
+    assert!(Arc::ptr_eq(&runtime.dns_hook().unwrap(), &hook));
+    assert!(!updated.should_block(ip("192.0.2.4")));
+    assert!(updated.should_block(ip("192.0.2.7")));
+    {
+        let kernel = ops.0.lock().unwrap();
+        assert_eq!(kernel.nft_mode, Some(SplitMode::Include));
+        assert!(kernel.nft_text.contains("192.0.2.4"));
+        assert!(kernel.nft_text.contains("2001:db8::5"));
+    }
+    hook.sweep(now + Duration::from_secs(150));
+    assert!(updated.should_block(ip("192.0.2.4")));
+    let kernel = ops.0.lock().unwrap();
+    assert_eq!(kernel.nft_mode, Some(SplitMode::Include));
+    assert!(!kernel.nft_text.contains("daddr {"));
 }
 
 #[test]

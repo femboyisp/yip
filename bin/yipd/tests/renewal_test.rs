@@ -78,6 +78,7 @@ fn test_cert_status_and_renewal_flow() {
         node_id: member_pubkey,
         node_sign_pubkey: member_sign_pubkey,
         node_ipv4: None,
+        issued_at_unix: 0,
         not_after_unix: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()

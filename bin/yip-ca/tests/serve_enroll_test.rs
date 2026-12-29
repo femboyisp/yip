@@ -8,9 +8,11 @@ use yip_ca::enroll::{enroll_node, CertRequest, EnrollAuth};
 use yip_ca::policy::{now_unix, BootstrapToken};
 use yip_ca::rpc::{
     CaWireMessage, CertTbs, ClientRpcRequest, ClientRpcResponse, EnrollmentCredential,
-    SubmitEnrollmentPayload, ENROLL_POP_CONTEXT,
+    QuorumRpcMessage, SubmitEnrollmentPayload, ENROLL_POP_CONTEXT,
 };
-use yip_ca::serve::{read_framed, run_coordinator, run_signer, write_framed};
+use yip_ca::serve::{
+    read_framed, run_coordinator, run_signer, write_framed, MAX_UNTRUSTED_CONNS_PER_IP,
+};
 use yip_ca::signer_daemon::SignerPolicy;
 use yip_ca::threshold::dealer_generate;
 use yip_membership::cert::{verify_cert, TAG_NODE_IPV4, TAG_PQ_ENCAPS_KEY};
@@ -72,12 +74,23 @@ fn token_for(
     node_sign: &SigningKey,
     node_ipv4: Option<([u8; 4], u8)>,
 ) -> BootstrapToken {
+    token_issued_at(ca, node_id, node_sign, node_ipv4, now_unix() - 3_600)
+}
+
+fn token_issued_at(
+    ca: &Ca,
+    node_id: [u8; 32],
+    node_sign: &SigningKey,
+    node_ipv4: Option<([u8; 4], u8)>,
+    issued_at_unix: u64,
+) -> BootstrapToken {
     let mut token = BootstrapToken {
         token_id: [0x11; 16],
         network_id: NET,
         node_id,
         node_sign_pubkey: node_sign.verifying_key().to_bytes(),
         node_ipv4,
+        issued_at_unix,
         not_after_unix: now_unix() + 600,
         admin_signature: [0; 64],
     };
@@ -102,6 +115,7 @@ async fn a_token_enrols_a_node_and_its_cert_renews() {
         ttl_secs: 3_600,
     };
     let token = token_for(&ca, node_id, &node_sign, Some(([10, 0, 0, 5], 24)));
+    let issued = token.issued_at_unix;
     let cert = enroll_node(ca.addr, &node_sign, request, EnrollAuth::Token(token))
         .await
         .expect("a token enrolment must succeed");
@@ -110,9 +124,11 @@ async fn a_token_enrols_a_node_and_its_cert_renews() {
         cert.member_sign_pubkey,
         node_sign.verifying_key().to_bytes()
     );
-    // The address's lease time is added at enrolment: the cert's start.
+    // The address's lease time is added at enrolment: the token's issue time.
     assert_eq!(cert.tags[..2], tags[..]);
-    assert_eq!(cert.v4_leased_at(), Some(cert.not_before));
+    assert_eq!(cert.v4_leased_at(), Some(issued));
+    // So is its first issue time, which ranks it for a contested name.
+    assert_eq!(cert.first_issued(), Some(issued));
     let now = now_unix();
     verify_cert(&cert, &[ca.root_pk], &NET, &node_id, now, 10).unwrap();
 
@@ -127,15 +143,103 @@ async fn a_token_enrols_a_node_and_its_cert_renews() {
     assert_eq!(renewed.tags, cert.tags, "a renewal keeps the tags");
     assert_eq!(
         renewed.v4_leased_at(),
-        Some(cert.not_before),
+        Some(issued),
         "and the original lease time"
     );
+    assert_eq!(renewed.name_seniority(), issued, "and its seniority");
     assert_eq!(
         renewed.not_after - renewed.not_before,
         cert.not_after - cert.not_before,
         "a renewal keeps the lifetime"
     );
     verify_cert(&renewed, &[ca.root_pk], &NET, &node_id, now, 10).unwrap();
+}
+
+/// The admin reassigns 10.0.0.5 from O to N with a newer token. O still holds
+/// its old token (tokens live a day, and the CA keeps no spent ones) and
+/// enrols again with it: the new cert's lease is still the old token's issue
+/// time, so N's claim keeps outranking O's at every mesh peer.
+#[tokio::test]
+async fn reusing_an_old_token_does_not_win_back_a_reassigned_address() {
+    let ca = start_ca().await;
+    let ip = Some(([10, 0, 0, 5], 24));
+    let request = |node_id| CertRequest {
+        member_pubkey: node_id,
+        network_id: NET,
+        tags: vec![(TAG_NODE_IPV4, vec![10, 0, 0, 5, 24])],
+        ttl_secs: 3_600,
+    };
+    let (o_sign, o_id) = (SigningKey::from_bytes(&[0x31; 32]), [0x44; 32]);
+    let (n_sign, n_id) = (SigningKey::from_bytes(&[0x32; 32]), [0x45; 32]);
+    let t_o = token_issued_at(&ca, o_id, &o_sign, ip, now_unix() - 7_200);
+    let t_n = token_issued_at(&ca, n_id, &n_sign, ip, now_unix() - 3_600);
+
+    let o_first = enroll_node(
+        ca.addr,
+        &o_sign,
+        request(o_id),
+        EnrollAuth::Token(t_o.clone()),
+    )
+    .await
+    .expect("O enrols");
+    let n = enroll_node(ca.addr, &n_sign, request(n_id), EnrollAuth::Token(t_n))
+        .await
+        .expect("N enrols with the newer token");
+    assert!(n.v4_claim_rank() > o_first.v4_claim_rank());
+
+    let o_again = enroll_node(
+        ca.addr,
+        &o_sign,
+        request(o_id),
+        EnrollAuth::Token(t_o.clone()),
+    )
+    .await
+    .expect("the CA keeps no spent tokens, so O enrols again");
+    assert!(o_again.not_before >= n.not_before, "a later cert");
+    assert_eq!(
+        o_again.v4_leased_at(),
+        Some(t_o.issued_at_unix),
+        "the same lease"
+    );
+    assert!(
+        n.v4_claim_rank() > o_again.v4_claim_rank(),
+        "N still owns the address"
+    );
+}
+
+/// A token issued a moment ago: the cert starts at its issue time, not a
+/// minute back, and a renewal straight after keeps a start no earlier than
+/// the lease, so both rank as leased at mesh peers.
+#[tokio::test]
+async fn a_fresh_tokens_cert_and_its_quick_renewal_keep_their_lease_rank() {
+    let ca = start_ca().await;
+    let node_sign = SigningKey::from_bytes(&[0x31; 32]);
+    let node_id = [0x44; 32];
+    let issued = now_unix();
+    let token = token_issued_at(&ca, node_id, &node_sign, Some(([10, 0, 0, 5], 24)), issued);
+    let request = CertRequest {
+        member_pubkey: node_id,
+        network_id: NET,
+        tags: vec![(TAG_NODE_IPV4, vec![10, 0, 0, 5, 24])],
+        ttl_secs: 3_600,
+    };
+    let cert = enroll_node(ca.addr, &node_sign, request, EnrollAuth::Token(token))
+        .await
+        .expect("a fresh token enrols");
+    assert!(cert.not_before >= issued);
+    assert_eq!(cert.v4_claim_rank(), (true, issued));
+    let renewed = enroll_node(
+        ca.addr,
+        &node_sign,
+        CertRequest::renewal_of(&cert),
+        EnrollAuth::Renewal(cert.clone()),
+    )
+    .await
+    .expect("an immediate renewal succeeds");
+    // A node installs only a newer, longer-lived certificate than its own.
+    assert!(renewed.not_before > cert.not_before);
+    assert!(renewed.not_after > cert.not_after);
+    assert_eq!(renewed.v4_claim_rank(), (true, issued));
 }
 
 /// A token without an address: the cert carries no lease time either (the
@@ -153,10 +257,13 @@ async fn a_token_without_an_address_gets_no_lease_time() {
         ttl_secs: 3_600,
     };
     let token = token_for(&ca, node_id, &node_sign, None);
+    let issued = token.issued_at_unix;
     let cert = enroll_node(ca.addr, &node_sign, request, EnrollAuth::Token(token))
         .await
         .expect("a token enrolment without an address must succeed");
-    assert_eq!(cert.tags, tags);
+    assert_eq!(cert.tags[..1], tags[..]);
+    assert_eq!(cert.tags.len(), 2, "its own tag and the first issue time");
+    assert_eq!(cert.first_issued(), Some(issued));
     assert_eq!(cert.v4_leased_at(), None);
 }
 
@@ -419,4 +526,351 @@ async fn challenge_carries_cached_signed_policy_and_defeats_ttl_mitm() {
         3_600,
         "client must request its full 3600 s TTL when signed_policy is stripped"
     );
+}
+
+/// #566: a signer told to stop (SIGTERM/SIGINT in `run_signer`) returns
+/// instead of being killed, so its nonce vault is dropped and wiped.
+#[tokio::test]
+async fn signer_returns_when_told_to_stop_so_its_vault_is_wiped() {
+    let (pubkey_package, key_packages) = dealer_generate(2, 3).unwrap();
+    let kp = key_packages.values().next().cloned().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let signer = tokio::spawn(yip_ca::serve::run_signer_until(
+        addr,
+        kp,
+        pubkey_package,
+        SignerPolicy::default(),
+        async {
+            let _ = stop_rx.await;
+        },
+    ));
+    // The coordinator side: take the signer's commitments, then stay quiet.
+    let (mut conn, _) = listener.accept().await.unwrap();
+    let _: CaWireMessage = read_framed(&mut conn).await.unwrap();
+    stop_tx.send(()).unwrap();
+    let done = tokio::time::timeout(Duration::from_secs(5), signer)
+        .await
+        .expect("the signer must stop when told to, with the connection still open");
+    done.unwrap().unwrap();
+    drop(conn);
+
+    // A stop before the coordinator ever reads anything (connect and the
+    // first publish race it too).
+    let (pubkey_package, key_packages) = dealer_generate(2, 3).unwrap();
+    let kp = key_packages.values().next().cloned().unwrap();
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let done = tokio::time::timeout(
+        Duration::from_secs(5),
+        yip_ca::serve::run_signer_until(
+            silent.local_addr().unwrap(),
+            kp,
+            pubkey_package,
+            SignerPolicy::default(),
+            std::future::ready(()),
+        ),
+    )
+    .await
+    .expect("a stop before the first publish returns at once");
+    done.unwrap();
+}
+
+fn enrol_request(ca: &Ca, node_sign: &SigningKey) -> (CertRequest, EnrollAuth) {
+    let node_id = [0x44; 32];
+    let request = CertRequest {
+        member_pubkey: node_id,
+        network_id: NET,
+        tags: vec![],
+        ttl_secs: 3_600,
+    };
+    let token = token_for(ca, node_id, node_sign, None);
+    (request, EnrollAuth::Token(token))
+}
+
+/// Signer ids are 1, 2, 3...: anyone can name one. A connection that cannot
+/// prove it holds that signer's share must not take its place: it would be
+/// sent the signing requests, and a bad answer would banish the real signer
+/// until the coordinator restarts.
+#[tokio::test]
+async fn a_stranger_cannot_take_a_signers_place() {
+    let ca = start_ca().await;
+    // Real signer code with the same ids, but another CA's shares.
+    let (other_group, strangers) = dealer_generate(2, 3).unwrap();
+    for kp in strangers.into_values() {
+        let run = run_signer(ca.addr, kp, other_group.clone(), SignerPolicy::default());
+        let err = tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("a stranger is turned away, not kept")
+            .expect_err("a stranger is refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+    }
+    let node_sign = SigningKey::from_bytes(&[0x31; 32]);
+    let (request, auth) = enrol_request(&ca, &node_sign);
+    enroll_node(ca.addr, &node_sign, request, auth)
+        .await
+        .expect("the real signers still serve");
+}
+
+/// Commitments sent without asking for a challenge are not registered, even
+/// for a signer that is not connected.
+#[tokio::test]
+async fn commitments_without_a_challenge_are_ignored() {
+    let ca = start_ca().await;
+    let mut s = tokio::net::TcpStream::connect(ca.addr).await.unwrap();
+    let unasked = CaWireMessage::Quorum(QuorumRpcMessage::PublishCommitments {
+        signer_id: 1u16.try_into().unwrap(),
+        boot_epoch_id: 1,
+        commitments: vec![],
+        proof: [0; 64],
+    });
+    write_framed(&mut s, &unasked).await.unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(5), read_framed::<CaWireMessage>(&mut s));
+    assert!(reply.await.expect("closed at once").is_err());
+}
+
+/// A stranger may not make the coordinator set aside a large buffer.
+#[tokio::test]
+async fn a_large_frame_from_a_stranger_is_refused() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let ca = start_ca().await;
+    let mut s = tokio::net::TcpStream::connect(ca.addr).await.unwrap();
+    s.write_all(&(1024u32 * 1024).to_be_bytes()).await.unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(5), s.read(&mut [0u8; 1])).await;
+    assert!(matches!(closed, Ok(Ok(0) | Err(_))), "{closed:?}");
+}
+
+/// One IP may hold at most `MAX_UNTRUSTED_CONNS_PER_IP` unproven connections;
+/// the next one from that IP is closed immediately, and dropping a held
+/// connection frees a slot.
+#[tokio::test]
+async fn per_ip_untrusted_connection_cap_enforced_and_recovers() {
+    use tokio::io::AsyncReadExt;
+
+    let ca = start_ca().await;
+    let mut held = Vec::with_capacity(MAX_UNTRUSTED_CONNS_PER_IP);
+    for _ in 0..MAX_UNTRUSTED_CONNS_PER_IP {
+        held.push(tokio::net::TcpStream::connect(ca.addr).await.unwrap());
+    }
+    // Let the coordinator accept all held connections and acquire their permits.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let mut extra = tokio::net::TcpStream::connect(ca.addr).await.unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(2), extra.read(&mut [0u8; 1])).await;
+    assert!(
+        matches!(closed, Ok(Ok(0) | Err(_))),
+        "connection over per-IP cap must be closed immediately: {closed:?}"
+    );
+
+    // Dropping one held connection frees a slot for this IP.
+    drop(held.pop());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let node_sign = SigningKey::from_bytes(&[0x39; 32]);
+    let (request, auth) = enrol_request(&ca, &node_sign);
+    enroll_node(ca.addr, &node_sign, request, auth)
+        .await
+        .expect("dropping a held connection must free a per-IP slot");
+    drop(held);
+}
+
+/// The places past the cap are for signers: a client there gets no answer,
+/// although the CA answers others.
+#[tokio::test]
+async fn a_client_in_a_place_kept_for_signers_gets_no_challenge() {
+    let ca = start_ca().await;
+    let ask = || async {
+        let mut client = tokio::net::TcpStream::connect(ca.addr).await.unwrap();
+        let req = CaWireMessage::ClientReq(ClientRpcRequest::GetChallenge);
+        // It may close before it has read this.
+        write_framed(&mut client, &req).await?;
+        let answer = read_framed::<CaWireMessage>(&mut client);
+        tokio::time::timeout(Duration::from_secs(20), answer)
+            .await
+            .expect("answered or closed")
+    };
+    assert!(ask().await.is_ok(), "the CA answers");
+    let mut held = Vec::with_capacity(MAX_UNTRUSTED_CONNS_PER_IP);
+    for _ in 0..MAX_UNTRUSTED_CONNS_PER_IP {
+        held.push(tokio::net::TcpStream::connect(ca.addr).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let refused = ask().await;
+    assert!(refused.is_err(), "{refused:?}");
+    drop(held);
+}
+
+/// A signer that disconnects and reconnects re-authenticates cleanly and the
+/// quorum keeps enrolling nodes.
+#[tokio::test]
+async fn signer_disconnect_and_reconnect_keeps_enrolling() {
+    let (pubkey_package, key_packages) = dealer_generate(2, 3).unwrap();
+    let root_pk: [u8; 32] = pubkey_package
+        .verifying_key()
+        .serialize()
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let admin = SigningKey::from_bytes(&[0x21; 32]);
+    let policy = SignerPolicy {
+        admin_provisioning_pubkey: Some(admin.verifying_key()),
+        ..SignerPolicy::default()
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let coord_pk = pubkey_package.clone();
+    let coord_policy = policy.clone();
+    tokio::spawn(async move {
+        run_coordinator(listener, 2, coord_pk, coord_policy)
+            .await
+            .unwrap();
+    });
+
+    let mut kps: Vec<_> = key_packages.values().take(2).cloned().collect();
+    let kp1 = kps.remove(0);
+    let kp2 = kps.remove(0);
+
+    let s1_handle = {
+        let kp = kp1.clone();
+        let pk = pubkey_package.clone();
+        let p = policy.clone();
+        tokio::spawn(async move {
+            let _ = run_signer(addr, kp, pk, p).await;
+        })
+    };
+    {
+        let pk = pubkey_package.clone();
+        let p = policy.clone();
+        tokio::spawn(async move {
+            let _ = run_signer(addr, kp2, pk, p).await;
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let ca = Ca {
+        addr,
+        root_pk,
+        admin,
+    };
+    let node_sign = SigningKey::from_bytes(&[0x31; 32]);
+    let (req1, auth1) = enrol_request(&ca, &node_sign);
+    let cert1 = enroll_node(ca.addr, &node_sign, req1, auth1)
+        .await
+        .expect("initial enrollment must succeed");
+    verify_cert(&cert1, &[ca.root_pk], &NET, &[0x44; 32], now_unix(), 10).unwrap();
+
+    // Disconnect signer 1, let coordinator clean up, then reconnect signer 1.
+    s1_handle.abort();
+    let _ = s1_handle.await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    tokio::spawn(async move {
+        let _ = run_signer(addr, kp1, pubkey_package, policy).await;
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let (req2, auth2) = enrol_request(&ca, &node_sign);
+    let cert2 = enroll_node(ca.addr, &node_sign, req2, auth2)
+        .await
+        .expect("enrollment after signer reconnect must succeed");
+    verify_cert(&cert2, &[ca.root_pk], &NET, &[0x44; 32], now_unix(), 10).unwrap();
+}
+
+/// 16 silent client connections on 127.0.0.1 must NOT starve a real signer
+/// reconnecting from 127.0.0.1.
+#[tokio::test]
+async fn client_flood_on_same_ip_does_not_starve_reconnecting_signer() {
+    let (pubkey_package, key_packages) = dealer_generate(2, 3).unwrap();
+    let root_pk: [u8; 32] = pubkey_package
+        .verifying_key()
+        .serialize()
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let admin = SigningKey::from_bytes(&[0x21; 32]);
+    let policy = SignerPolicy {
+        admin_provisioning_pubkey: Some(admin.verifying_key()),
+        ..SignerPolicy::default()
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let coord_pk = pubkey_package.clone();
+    let coord_policy = policy.clone();
+    tokio::spawn(async move {
+        run_coordinator(listener, 2, coord_pk, coord_policy)
+            .await
+            .unwrap();
+    });
+
+    let mut kps: Vec<_> = key_packages.values().take(2).cloned().collect();
+    let kp1 = kps.remove(0);
+    let kp2 = kps.remove(0);
+
+    // Start only signer 2 initially; signer 1 will connect during the flood.
+    {
+        let pk = pubkey_package.clone();
+        let p = policy.clone();
+        tokio::spawn(async move {
+            let _ = run_signer(addr, kp2, pk, p).await;
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Saturate the per-IP client connection cap on 127.0.0.1 with silent sockets,
+    // and confirm saturation by verifying a 17th client GetChallenge is rejected.
+    let mut held = Vec::with_capacity(MAX_UNTRUSTED_CONNS_PER_IP);
+    for _ in 0..MAX_UNTRUSTED_CONNS_PER_IP {
+        held.push(tokio::net::TcpStream::connect(addr).await.unwrap());
+    }
+    let mut saturated = false;
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut probe = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = CaWireMessage::ClientReq(ClientRpcRequest::GetChallenge);
+        if write_framed(&mut probe, &req).await.is_err()
+            || tokio::time::timeout(
+                Duration::from_millis(500),
+                read_framed::<CaWireMessage>(&mut probe),
+            )
+            .await
+            .map_or(true, |r| r.is_err())
+        {
+            saturated = true;
+            break;
+        }
+    }
+    assert!(
+        saturated,
+        "16 held sockets must saturate the per-IP client cap"
+    );
+
+    // Now signer 1 reconnects from the same IP (127.0.0.1) while the flood is held.
+    let s1 = tokio::spawn(async move { run_signer(addr, kp1, pubkey_package, policy).await });
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        !s1.is_finished(),
+        "reconnecting signer must not be starved by client flood on the same IP"
+    );
+
+    // Free two client slots so `enroll_node` itself can connect from 127.0.0.1
+    // even if signer 1 is still finishing debug-mode commitment preprocessing,
+    // and verify the quorum (including the newly reconnected signer 1) enrolls.
+    drop(held.pop());
+    drop(held.pop());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let ca = Ca {
+        addr,
+        root_pk,
+        admin,
+    };
+    let node_sign = SigningKey::from_bytes(&[0x35; 32]);
+    let (req, auth) = enrol_request(&ca, &node_sign);
+    let cert = enroll_node(ca.addr, &node_sign, req, auth)
+        .await
+        .expect("enrollment must succeed with signer that reconnected during client flood");
+    verify_cert(&cert, &[ca.root_pk], &NET, &[0x44; 32], now_unix(), 10).unwrap();
+    drop(held);
 }

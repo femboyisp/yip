@@ -34,6 +34,8 @@
 //! missing cgroup appears. Until then (at most one poll) the new cgroup's
 //! sockets are not marked: documented as the one gap.
 
+use std::collections::BTreeSet;
+use std::net::IpAddr;
 use std::time::Duration;
 
 use yip_proto::control::SplitMode;
@@ -158,6 +160,10 @@ pub fn platform_supported() -> Result<(), String> {
 pub struct AppPolicy {
     pub mode: SplitMode,
     pub apps: Vec<AppId>,
+    /// App exclusions must leave addresses owned by the mesh on the tunnel.
+    pub mesh: Vec<(IpAddr, u8)>,
+    /// Exact host addresses from answers released by the DNS stub.
+    pub hosts: BTreeSet<IpAddr>,
 }
 
 /// What the kernel policy works with. The real one runs `nft`, `ip` and
@@ -166,6 +172,8 @@ pub trait AppOps: Send + Sync {
     /// `Err` with the reason when this host cannot run app rules (no
     /// cgroup2, no `nft`).
     fn preflight(&mut self) -> Result<(), String>;
+    /// Release the namespace reservation once all owned objects are gone.
+    fn release(&mut self) {}
     /// The cgroup an app runs in, relative to the cgroup2 root; `None`
     /// while it does not exist (a unit not running).
     fn cgroup_of(&mut self, app: &AppId) -> Result<Option<String>, String>;
@@ -190,29 +198,53 @@ pub trait AppOps: Send + Sync {
 
 /// The nft ruleset for `mode` marking `cgroups` (paths), replacing any
 /// earlier yip_split table in the same transaction.
-pub fn nft_ruleset(mode: SplitMode, device: &str, cgroups: &[String]) -> String {
+fn nft_ruleset(policy: &AppPolicy, device: &str, cgroups: &[String]) -> String {
     use std::fmt::Write;
+    let mode = policy.mode;
     let keep = !MASK;
     let mut s = String::new();
-    let _ = writeln!(s, "table inet {NFT_TABLE}");
+    let _ = writeln!(s, "add table inet {NFT_TABLE}");
     let _ = writeln!(s, "delete table inet {NFT_TABLE}");
     let _ = writeln!(s, "table inet {NFT_TABLE} {{");
-    let _ = writeln!(s, "\tchain mark {{");
+    let _ = writeln!(s, "\tchain split_mark {{");
     let _ = writeln!(
         s,
         "\t\ttype route hook output priority mangle; policy accept;"
     );
+    // yipd marks its own underlay sockets before routing. Never route
+    // its carriers back through the tunnel, even in a listed parent slice.
+    let _ = writeln!(s, "\t\tmeta mark {} return", yip_io::UNDERLAY_MARK);
+    // Leave local resolvers reachable. An excluded app must never divert
+    // traffic to a mesh peer through the physical network.
+    let _ = writeln!(s, "\t\toifname \"lo\" return");
+    if mode == SplitMode::Exclude {
+        for (net, prefix) in &policy.mesh {
+            let family = if net.is_ipv4() { "ip" } else { "ip6" };
+            let _ = writeln!(s, "\t\t{family} daddr {net}/{prefix} return");
+        }
+    }
+    let mark = format!("meta mark set meta mark and {keep:#010x} or {MARK:#010x} ct mark set ct mark and {keep:#010x} or {MARK:#010x}");
     for p in cgroups {
         let level = p.split('/').count();
-        let _ = writeln!(
-            s,
-            "\t\tsocket cgroupv2 level {level} \"{p}\" meta mark set meta mark and {keep:#010x} or {MARK:#010x} ct mark set ct mark and {keep:#010x} or {MARK:#010x}"
-        );
+        let _ = writeln!(s, "\t\tsocket cgroupv2 level {level} \"{p}\" {mark}");
+    }
+    // One nft transaction installs the two address sets together. Both
+    // destinations and cgroups use the same lookup and terminal rule.
+    for (family, v4) in [("ip", true), ("ip6", false)] {
+        let addrs = policy
+            .hosts
+            .iter()
+            .filter(|ip| ip.is_ipv4() == v4)
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        if !addrs.is_empty() {
+            let _ = writeln!(s, "\t\t{family} daddr {{ {} }} {mark}", addrs.join(", "));
+        }
     }
     let _ = writeln!(s, "\t}}");
     // Replies carry the connection's mark, so a strict reverse-path check
     // (with `src_valid_mark`) looks them up in the app table too.
-    let _ = writeln!(s, "\tchain restore {{");
+    let _ = writeln!(s, "\tchain split_restore {{");
     let _ = writeln!(
         s,
         "\t\ttype filter hook prerouting priority mangle; policy accept;"
@@ -222,7 +254,23 @@ pub fn nft_ruleset(mode: SplitMode, device: &str, cgroups: &[String]) -> String 
         "\t\tct mark and {MASK:#010x} == {MARK:#010x} meta mark set meta mark and {keep:#010x} or {MARK:#010x}"
     );
     let _ = writeln!(s, "\t}}");
-    let _ = writeln!(s, "\tchain nat {{");
+    // Even if another rule or host route beats the dedicated lookup,
+    // a marked packet must not leave over the opposite interface.
+    let wrong = match mode {
+        SplitMode::Exclude => "==",
+        SplitMode::Include => "!=",
+    };
+    let _ = writeln!(s, "\tchain split_guard {{");
+    let _ = writeln!(
+        s,
+        "\t\ttype filter hook postrouting priority filter; policy accept;"
+    );
+    let _ = writeln!(
+        s,
+        "\t\tmeta mark and {MASK:#010x} == {MARK:#010x} oifname {wrong} \"{device}\" drop"
+    );
+    let _ = writeln!(s, "\t}}");
+    let _ = writeln!(s, "\tchain split_nat {{");
     let _ = writeln!(
         s,
         "\t\ttype nat hook postrouting priority srcnat; policy accept;"
@@ -263,6 +311,8 @@ struct KState {
     rules: [bool; 2],
     /// The loaded nft ruleset: its mode and the (path, id) it marks.
     nft: Option<(SplitMode, Vec<(String, u64)>)>,
+    mesh: Vec<(IpAddr, u8)>,
+    hosts: BTreeSet<IpAddr>,
 }
 
 /// The app policy yipd keeps in the kernel.
@@ -394,12 +444,14 @@ impl AppKernel {
             }
         }
         let want = Some((policy.mode, cgroups));
-        if self.k.nft != want {
+        if self.k.nft != want || self.k.hosts != policy.hosts || self.k.mesh != policy.mesh {
             let paths: Vec<String> = want
                 .as_ref()
                 .map(|(_, c)| c.iter().map(|(p, _)| p.clone()).collect())
                 .unwrap_or_default();
-            ops.load_nft(&nft_ruleset(policy.mode, &dev, &paths))?;
+            ops.load_nft(&nft_ruleset(policy, &dev, &paths))?;
+            self.k.mesh.clone_from(&policy.mesh);
+            self.k.hosts.clone_from(&policy.hosts);
             self.k.nft = want;
         }
         if loaded_mode.is_some() {
@@ -429,33 +481,31 @@ impl AppKernel {
         Ok(())
     }
 
-    /// Takes everything out: nft first (no new marks), then the rules,
-    /// then the table. Every step runs; the first error is returned.
+    /// Stop marking before removing either terminal rule. If nft
+    /// refuses the transaction, leave all existing routes in place.
     fn teardown(&mut self, ops: &mut dyn AppOps) -> Result<(), String> {
-        let mut first = None;
-        match ops.del_nft() {
-            Ok(()) => self.k.nft = None,
-            Err(e) => {
-                first.get_or_insert(e);
+        if self.k.nft.is_some() {
+            ops.del_nft()?;
+            self.k.nft = None;
+            self.k.mesh.clear();
+            self.k.hosts.clear();
+        }
+        for v6 in [false, true] {
+            let active = &mut self.k.rules[usize::from(v6)];
+            if *active {
+                ops.del_rules(v6)?;
+                *active = false;
             }
         }
         for v6 in [false, true] {
-            match ops.del_rules(v6) {
-                Ok(()) => self.k.rules[usize::from(v6)] = false,
-                Err(e) => {
-                    first.get_or_insert(e);
-                }
+            let table = &mut self.k.table[usize::from(v6)];
+            if table.is_some() {
+                ops.flush_table(v6)?;
+                *table = None;
             }
         }
-        for v6 in [false, true] {
-            match ops.flush_table(v6) {
-                Ok(()) => self.k.table[usize::from(v6)] = None,
-                Err(e) => {
-                    first.get_or_insert(e);
-                }
-            }
-        }
-        first.map_or(Ok(()), Err)
+        ops.release();
+        Ok(())
     }
 
     /// Puts `desired` in the kernel (`None`: takes the policy out). On an
@@ -468,18 +518,44 @@ impl AppKernel {
         desired: Option<&AppPolicy>,
     ) -> Result<(), String> {
         let Some(policy) = desired else {
-            let r = self.teardown(ops);
+            if let Err(e) = self.teardown(ops) {
+                if let Some(old) = self.policy.clone() {
+                    self.converge(ops, &old, true)
+                        .map_err(|why| format!("{e}; restore failed: {why}"))?;
+                }
+                return Err(e);
+            }
             self.policy = None;
             self.waiting.clear();
-            return r;
+            return Ok(());
         };
-        if self.policy.as_ref() == Some(policy) {
-            return self.refresh(ops, true);
+        if let Some(previous) = self.policy.as_ref() {
+            if previous == policy {
+                return self.refresh(ops, true);
+            }
+            // A DNS answer only changes the host sets. Never replace
+            // tables or re-resolve units while a client waits for it.
+            if previous.mode == policy.mode && previous.apps == policy.apps && self.k.nft.is_some()
+            {
+                let paths: Vec<_> = self.marked().into_iter().map(|(p, _)| p).collect();
+                ops.load_nft(&nft_ruleset(policy, &self.device, &paths))?;
+                self.k.mesh.clone_from(&policy.mesh);
+                self.k.hosts.clone_from(&policy.hosts);
+                self.policy = Some(policy.clone());
+                return Ok(());
+            }
         }
-        let r = match ops.preflight() {
-            Ok(()) => self.converge(ops, policy, true),
-            Err(e) => Err(e),
-        };
+        if self.device.is_empty()
+            || self.device.len() > 15
+            || !self
+                .device
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
+        {
+            return Err("split routes need a simple tunnel interface name".into());
+        }
+        ops.preflight()?;
+        let r = self.converge(ops, policy, true);
         let Err(e) = r else {
             self.policy = Some(policy.clone());
             return Ok(());
@@ -544,24 +620,27 @@ impl AppSync {
             .spawn(move || {
                 let mut k = AppKernel::new(device);
                 let mut last_underlay = std::time::Instant::now();
+                let mut poll = std::time::Instant::now();
                 loop {
-                    match rx.recv_timeout(CGROUP_POLL) {
+                    match rx.recv_timeout(CGROUP_POLL.saturating_sub(poll.elapsed())) {
                         Ok(Msg::Apply(p, reply)) => {
                             let _ = reply.send(k.apply(ops.as_mut(), p.as_ref()));
                         }
                         Ok(Msg::Waiting(reply)) => {
                             let _ = reply.send(k.waiting().to_vec());
                         }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                            let underlay = last_underlay.elapsed() >= UNDERLAY_REFRESH;
-                            if underlay {
-                                last_underlay = std::time::Instant::now();
-                            }
-                            if let Err(e) = k.refresh(ops.as_mut(), underlay) {
-                                eprintln!("yipd: split-tunnel app policy refresh: {e}");
-                            }
-                        }
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+                    if poll.elapsed() >= CGROUP_POLL {
+                        poll = std::time::Instant::now();
+                        let underlay = last_underlay.elapsed() >= UNDERLAY_REFRESH;
+                        if underlay {
+                            last_underlay = std::time::Instant::now();
+                        }
+                        if let Err(e) = k.refresh(ops.as_mut(), underlay) {
+                            eprintln!("yipd: split-tunnel app policy refresh: {e}");
+                        }
                     }
                 }
                 if k.is_installed() {
@@ -602,8 +681,10 @@ impl AppSync {
             .ok_or("the split-tunnel app thread is gone")?
             .send(Msg::Apply(policy, rtx))
             .map_err(|_| "the split-tunnel app thread is gone".to_string())?;
-        rrx.recv_timeout(Duration::from_secs(10))
-            .map_err(|_| "the split-tunnel app thread did not answer".to_string())?
+        // Never return an error while the worker could still install this
+        // policy. The system commands enforce their own deadlines.
+        rrx.recv()
+            .map_err(|_| "the split-tunnel app thread stopped".to_string())?
     }
 
     /// Apps whose cgroup does not exist yet.
@@ -651,10 +732,19 @@ impl Drop for AppSync {
     }
 }
 
+// Keep Linux command execution separate from command construction. This
+// also lets tests verify the exact policy without touching a live network.
+#[cfg(target_os = "linux")]
+type CommandRunner = dyn Fn(&str, &[&str], Option<&str>) -> Result<String, String> + Send + Sync;
+
 /// The real [`AppOps`]: `nft`, `ip` and `systemctl`.
 #[cfg(target_os = "linux")]
 pub struct SysAppOps {
     pub cgroup_root: std::path::PathBuf,
+    lock: Option<std::fs::File>,
+    lock_dir: std::path::PathBuf,
+    valid_mark: std::path::PathBuf,
+    command: Box<CommandRunner>,
 }
 
 #[cfg(target_os = "linux")]
@@ -662,38 +752,27 @@ impl Default for SysAppOps {
     fn default() -> Self {
         Self {
             cgroup_root: "/sys/fs/cgroup".into(),
+            lock: None,
+            lock_dir: "/run/yipd".into(),
+            valid_mark: "/proc/sys/net/ipv4/conf/all/src_valid_mark".into(),
+            command: Box::new(run),
         }
     }
 }
 
 #[cfg(target_os = "linux")]
 fn run(cmd: &str, args: &[&str], stdin: Option<&str>) -> Result<String, String> {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-    let mut c = Command::new(cmd);
-    c.args(args)
-        .stdin(if stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = c.spawn().map_err(|e| format!("cannot run `{cmd}`: {e}"))?;
-    if let (Some(input), Some(mut si)) = (stdin, child.stdin.take()) {
-        si.write_all(input.as_bytes())
-            .map_err(|e| format!("`{cmd}`: {e}"))?;
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("`{cmd}`: {e}"))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    use crate::dns::os::{OsDnsOps, RealOsDnsOps};
+    let out = RealOsDnsOps
+        .run_command(cmd, args, stdin, Duration::from_secs(3))
+        .map_err(|e| format!("cannot run {cmd}: {e}"))?;
+    if out.success {
+        Ok(out.stdout)
     } else {
         Err(format!(
-            "`{cmd} {}` failed: {}",
+            "{cmd} {} failed: {}",
             args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
+            out.stderr.trim()
         ))
     }
 }
@@ -770,16 +849,54 @@ impl AppOps for SysAppOps {
                 self.cgroup_root.display()
             ));
         }
-        run("nft", &["--version"], None)
-            .map(|_| ())
-            .map_err(|e| format!("split-tunnel app rules need nftables (`nft`): {e}"))
+        if self.lock.is_some() {
+            return Ok(());
+        }
+        use std::os::unix::fs::MetadataExt;
+        let ns = std::fs::metadata("/proc/thread-self/ns/net")
+            .map_err(|e| e.to_string())?
+            .ino();
+        let path = self.lock_dir.join(format!("split-{ns}.lock"));
+        let lock = crate::ctrl_routes::take_lock(&path)
+            .map_err(|e| e.to_string())?
+            .ok_or("another yipd owns split routing in this network namespace")?;
+        let tables = (self.command)("nft", &["list", "tables"], None)
+            .map_err(|e| format!("split-tunnel rules need nftables: {e}"))?;
+        if tables
+            .lines()
+            .any(|line| line.trim() == format!("table inet {NFT_TABLE}"))
+        {
+            return Err(format!("nft table inet {NFT_TABLE} is already in use"));
+        }
+        for family in ["-4", "-6"] {
+            let rules = (self.command)("ip", &[family, "-o", "rule", "show"], None)?;
+            if let Some(reason) = occupied_rule(&rules) {
+                return Err(reason);
+            }
+            match (self.command)(
+                "ip",
+                &[family, "route", "show", "table", &TABLE.to_string()],
+                None,
+            ) {
+                Ok(routes) if routes.trim().is_empty() => {}
+                Err(e) if e.contains("does not exist") => {}
+                Err(e) => return Err(e),
+                Ok(_) => return Err(format!("routing table {TABLE} is already in use")),
+            }
+        }
+        self.lock = Some(lock);
+        Ok(())
+    }
+
+    fn release(&mut self) {
+        self.lock = None;
     }
 
     fn cgroup_of(&mut self, app: &AppId) -> Result<Option<String>, String> {
         let path = match app {
             AppId::Cgroup(p) => p.clone(),
             AppId::Unit(u) => {
-                let out = run(
+                let out = (self.command)(
                     "systemctl",
                     &["show", "--property=ControlGroup", "--value", "--", u],
                     None,
@@ -803,7 +920,7 @@ impl AppOps for SysAppOps {
     }
 
     fn underlay_routes(&mut self, v6: bool, device: &str) -> Result<Vec<String>, String> {
-        let out = run(
+        let out = (self.command)(
             "ip",
             &[Self::fam(v6), "-o", "route", "show", "table", "main"],
             None,
@@ -823,14 +940,14 @@ impl AppOps for SysAppOps {
             let mut args = vec![Self::fam(v6), "route", "add"];
             args.extend(r.split_whitespace());
             args.extend(["table", table.as_str()]);
-            run("ip", &args, None)?;
+            (self.command)("ip", &args, None)?;
         }
         Ok(())
     }
 
     fn flush_table(&mut self, v6: bool) -> Result<(), String> {
         let table = TABLE.to_string();
-        match run(
+        match (self.command)(
             "ip",
             &[Self::fam(v6), "route", "flush", "table", &table],
             None,
@@ -843,17 +960,16 @@ impl AppOps for SysAppOps {
     }
 
     fn add_rules(&mut self, v6: bool) -> Result<(), String> {
-        let _ = self.del_rules(v6);
         let fw = format!("{MARK:#x}/{MASK:#x}");
         let (p0, p1, t) = (PRIO.to_string(), (PRIO + 1).to_string(), TABLE.to_string());
         let f = Self::fam(v6);
         if !v6 {
             // The reverse-path check uses the mark (replies restored from
             // the connection's), as wg-quick does; left on at exit.
-            std::fs::write("/proc/sys/net/ipv4/conf/all/src_valid_mark", "1")
+            std::fs::write(&self.valid_mark, "1")
                 .map_err(|e| format!("cannot set net.ipv4.conf.all.src_valid_mark: {e}"))?;
         }
-        run(
+        (self.command)(
             "ip",
             &[
                 f,
@@ -867,42 +983,66 @@ impl AppOps for SysAppOps {
             ],
             None,
         )?;
-        run(
+        if let Err(e) = (self.command)(
             "ip",
             &[
                 f, "rule", "add", "priority", &p0, "fwmark", &fw, "lookup", &t,
             ],
             None,
-        )?;
+        ) {
+            let _ = (self.command)(
+                "ip",
+                &[
+                    f,
+                    "rule",
+                    "del",
+                    "priority",
+                    &p1,
+                    "fwmark",
+                    &fw,
+                    "unreachable",
+                ],
+                None,
+            );
+            return Err(e);
+        }
         Ok(())
     }
 
     fn del_rules(&mut self, v6: bool) -> Result<(), String> {
         let f = Self::fam(v6);
-        let mut first = None;
-        for p in [PRIO, PRIO + 1] {
-            let p = p.to_string();
-            // Delete every copy; stop at the first "not found".
-            for _ in 0..8 {
-                match run("ip", &[f, "rule", "del", "priority", &p], None) {
-                    Ok(_) => {}
-                    Err(e) if e.contains("No such file") || e.contains("not exist") => break,
-                    Err(e) => {
-                        first.get_or_insert(e);
-                        break;
-                    }
-                }
+        let fw = format!("{MARK:#x}/{MASK:#x}");
+        let (lookup, block, table) = (PRIO.to_string(), (PRIO + 1).to_string(), TABLE.to_string());
+        // Never remove another application's rule by priority alone.
+        for args in [
+            &[
+                f, "rule", "del", "priority", &lookup, "fwmark", &fw, "lookup", &table,
+            ][..],
+            &[
+                f,
+                "rule",
+                "del",
+                "priority",
+                &block,
+                "fwmark",
+                &fw,
+                "unreachable",
+            ][..],
+        ] {
+            match (self.command)("ip", args, None) {
+                Err(e) if !e.contains("No such file") && !e.contains("not exist") => return Err(e),
+                _ => {}
             }
         }
-        first.map_or(Ok(()), Err)
+        Ok(())
     }
 
     fn load_nft(&mut self, ruleset: &str) -> Result<(), String> {
-        run("nft", &["-f", "-"], Some(ruleset)).map(|_| ())
+        (self.command)("nft", &["-f", "-"], Some(ruleset)).map(|_| ())
     }
 
     fn del_nft(&mut self) -> Result<(), String> {
-        match run("nft", &["delete", "table", "inet", NFT_TABLE], None) {
+        match (self.command)("nft", &["delete", "table", "inet", NFT_TABLE], None) {
             Ok(_) => Ok(()),
             Err(e) if e.contains("No such file") => Ok(()),
             Err(e) => Err(e),
@@ -910,20 +1050,24 @@ impl AppOps for SysAppOps {
     }
 }
 
-/// At daemon start: takes out an app policy a yipd that did not exit
-/// cleanly left behind (split rules are runtime-only, so nothing of it is
-/// wanted now). Only yipd's own nft table, rules and table are touched;
-/// errors (no `nft`, no privileges) are ignored. Until then, an include
-/// policy left behind blocks its apps (the device it routed to is gone),
-/// which is the fail-closed side.
-pub fn remove_stale() {
-    #[cfg(target_os = "linux")]
-    {
-        let mut ops = SysAppOps::default();
-        if run("nft", &["list", "table", "inet", NFT_TABLE], None).is_ok() {
-            let _ = AppKernel::new("").teardown(&mut ops);
+/// Refuse priorities and table numbers already in use before any flush.
+#[cfg(any(target_os = "linux", test))]
+fn occupied_rule(rules: &str) -> Option<String> {
+    for line in rules.lines() {
+        let mut fields = line.split_whitespace();
+        let priority = fields
+            .next()
+            .and_then(|v| v.trim_end_matches(':').parse::<u32>().ok());
+        if priority.is_some_and(|p| p == PRIO || p == PRIO + 1)
+            || fields
+                .skip_while(|v| *v != "lookup")
+                .nth(1)
+                .is_some_and(|t| t == TABLE.to_string())
+        {
+            return Some(format!("split routing conflicts with existing rule {line}"));
         }
     }
+    None
 }
 
 /// The real ops for this platform, or why there are none.
@@ -959,6 +1103,7 @@ pub(crate) mod fake {
         pub rules: [bool; 2],
         /// Cgroup ids the loaded nft ruleset marks (resolved at load).
         pub nft_marks: Option<Vec<u64>>,
+        pub nft_text: String,
         pub nft_mode: Option<SplitMode>,
         pub fail: Option<&'static str>,
         pub no_cgroup2: bool,
@@ -1041,16 +1186,23 @@ pub(crate) mod fake {
                     }
                 }
             }
-            k.nft_mode = Some(if ruleset.contains("oifname != ") {
-                SplitMode::Exclude
-            } else {
-                SplitMode::Include
-            });
+            k.nft_mode = Some(
+                if ruleset
+                    .lines()
+                    .any(|line| line.contains("oifname != ") && line.ends_with("masquerade"))
+                {
+                    SplitMode::Exclude
+                } else {
+                    SplitMode::Include
+                },
+            );
+            k.nft_text = ruleset.into();
             k.nft_marks = Some(ids);
             Ok(())
         }
         fn del_nft(&mut self) -> Result<(), String> {
             let mut k = self.step("delnft")?;
+            k.nft_text.clear();
             k.nft_marks = None;
             k.nft_mode = None;
             Ok(())
@@ -1108,6 +1260,11 @@ mod tests {
         AppPolicy {
             mode,
             apps: apps.iter().map(|a| parse_app(a).unwrap()).collect(),
+            mesh: vec![
+                ("fd00::".parse().unwrap(), 8),
+                ("10.2.0.0".parse().unwrap(), 16),
+            ],
+            hosts: BTreeSet::new(),
         }
     }
 
@@ -1152,7 +1309,23 @@ mod tests {
         let many: Vec<String> = (0..=MAX_APP_RULES)
             .map(|i| format!("a{i}.service"))
             .collect();
+        assert_eq!(
+            parse_apps(&many[..MAX_APP_RULES]).unwrap().len(),
+            MAX_APP_RULES
+        );
         assert!(parse_apps(&many).is_err());
+        assert_eq!(
+            parse_apps(&["x.slice".into(), "x.slice".into()])
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(check_cgroup_path(&"a".repeat(1024)).is_ok());
+        assert!(check_cgroup_path(&"a".repeat(1025)).is_err());
+        assert!(check_cgroup_path(&["x"; 32].join("/")).is_ok());
+        assert!(check_cgroup_path(&["x"; 33].join("/")).is_err());
+        assert!(parse_app(&format!("{}.scope", "x".repeat(249))).is_ok());
+        assert!(parse_app(&format!("{}.scope", "x".repeat(250))).is_err());
     }
 
     #[test]
@@ -1168,11 +1341,11 @@ mod tests {
     #[test]
     fn the_ruleset_marks_routes_and_masquerades() {
         let s = nft_ruleset(
-            SplitMode::Exclude,
+            &policy(SplitMode::Exclude, &["a.service"]),
             "yip0",
             &["system.slice/a.service".into()],
         );
-        assert!(s.starts_with("table inet yip_split\ndelete table inet yip_split\n"));
+        assert!(s.starts_with("add table inet yip_split\ndelete table inet yip_split\n"));
         assert!(s.contains("type route hook output priority mangle;"));
         assert!(s.contains(
             "socket cgroupv2 level 2 \"system.slice/a.service\" meta mark set meta mark and 0xf000ffff or 0x05970000 ct mark set ct mark and 0xf000ffff or 0x05970000"
@@ -1181,9 +1354,58 @@ mod tests {
             "ct mark and 0x0fff0000 == 0x05970000 meta mark set meta mark and 0xf000ffff or 0x05970000"
         ));
         assert!(s.contains("meta mark and 0x0fff0000 == 0x05970000 oifname != \"yip0\" masquerade"));
-        let s = nft_ruleset(SplitMode::Include, "yip0", &[]);
+        let before_app = s.split_once("socket cgroupv2").unwrap().0;
+        assert!(before_app.contains(&format!("meta mark {} return", yip_io::UNDERLAY_MARK)));
+        assert!(before_app.contains("ip6 daddr fd00::/8 return"));
+        assert!(before_app.contains("ip daddr 10.2.0.0/16 return"));
+        assert!(s.contains("oifname == \"yip0\" drop"));
+        let s = nft_ruleset(&policy(SplitMode::Include, &[]), "yip0", &[]);
+        assert!(s.contains("oifname \"lo\" return"));
+        assert!(s.contains("oifname != \"yip0\" drop"));
         assert!(s.contains("oifname == \"yip0\" masquerade"));
         assert!(!s.contains("socket cgroupv2"));
+    }
+
+    #[test]
+    fn refuse_conflicting_rules_and_non_interface_names_before_mutating() {
+        for line in [
+            "5970: from all lookup main",
+            "5971: from all unreachable",
+            "500: from all fwmark 0x1 lookup 5970",
+        ] {
+            let rules = format!("0: from all lookup local\n{line}\n32766: from all lookup main");
+            assert!(occupied_rule(&rules).unwrap().contains(line));
+        }
+        assert!(occupied_rule("5969: from all lookup 15970\n5972: from all lookup 5971").is_none());
+        let mut ops = kernel();
+        for name in ["", "yip 0", "abc\"def", "abcdefghijklmnop"] {
+            let mut k = AppKernel::new(name);
+            let err = k
+                .apply(&mut ops, Some(&policy(SplitMode::Include, &[])))
+                .unwrap_err();
+            assert!(err.contains("interface name"));
+        }
+        assert!(ops.0.lock().unwrap().log.is_empty());
+    }
+
+    #[test]
+    fn failed_policy_removal_keeps_the_matching_route_and_terminal_rule() {
+        let mut ops = kernel();
+        let mut k = AppKernel::new("yip0");
+        k.apply(&mut ops, Some(&policy(SplitMode::Exclude, &["a.service"])))
+            .unwrap();
+        ops.0.lock().unwrap().fail = Some("delnft");
+        assert!(k.apply(&mut ops, None).is_err());
+        assert!(k.is_installed());
+        {
+            let state = ops.0.lock().unwrap();
+            assert_eq!(state.rules, [true, true]);
+            assert_eq!(state.route(100, false, Path::Tunnel), Path::Outside);
+            assert_eq!(state.route(100, true, Path::Tunnel), Path::Outside);
+        }
+        ops.0.lock().unwrap().fail = None;
+        k.apply(&mut ops, None).unwrap();
+        assert!(!k.is_installed());
     }
 
     #[test]
@@ -1453,5 +1675,178 @@ mod tests {
         }
         drop(sync);
         assert!(ops.0.lock().unwrap().nft_marks.is_none());
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use super::*;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    use std::sync::{Arc, Mutex};
+
+    struct Fixture(std::path::PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("yip-split-{}", getrandom::u64().unwrap()));
+            std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            std::fs::write(dir.join("cgroup.controllers"), "").unwrap();
+            Self(dir)
+        }
+
+        fn ops(&self, command: Box<CommandRunner>) -> SysAppOps {
+            SysAppOps {
+                cgroup_root: self.0.clone(),
+                lock: None,
+                lock_dir: self.0.clone(),
+                valid_mark: self.0.join("src_valid_mark"),
+                command,
+            }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn preflight_checks_ownership_and_releases_the_namespace_lock() {
+        let dir = Fixture::new();
+        for (conflict, result) in [
+            ("nft list tables", Ok("table inet yip_split")),
+            ("ip -4 -o rule show", Ok("5971: from all lookup main")),
+            ("ip -6 route show table 5970", Ok("default dev vpn")),
+            ("ip -4 route show table 5970", Err("access denied")),
+        ] {
+            let mut ops = dir.ops(Box::new(move |program, args, _| {
+                if format!("{program} {}", args.join(" ")) == conflict {
+                    return result.map(str::to_owned).map_err(str::to_owned);
+                }
+                Ok(String::new())
+            }));
+            assert!(ops.preflight().is_err(), "{conflict}");
+            assert!(ops.lock.is_none());
+        }
+        let mut first = dir.ops(Box::new(|program, args, _| match (program, args) {
+            ("nft", ["list", "tables"]) => Ok("table inet existing".into()),
+            ("ip", ["-4", "route", "show", "table", "5970"]) => {
+                Err("FIB table does not exist".into())
+            }
+            _ => Ok(String::new()),
+        }));
+        let mut second = dir.ops(Box::new(|_, _, _| Ok(String::new())));
+        first.preflight().unwrap();
+        first.preflight().unwrap();
+        assert!(second.preflight().unwrap_err().contains("another yipd"));
+        first.release();
+        second.preflight().unwrap();
+        second.release();
+        std::fs::remove_file(dir.0.join("cgroup.controllers")).unwrap();
+        assert!(second.preflight().unwrap_err().contains("cgroup v2"));
+    }
+
+    #[test]
+    fn unit_and_cgroup_lookups_use_the_same_identifier() {
+        let dir = Fixture::new();
+        let path = "system.slice/app.service";
+        let cg = dir.0.join(path);
+        std::fs::create_dir_all(&cg).unwrap();
+        let mut ops = dir.ops(Box::new(|program, args, _| {
+            assert_eq!(program, "systemctl");
+            assert_eq!(
+                &args[..4],
+                &["show", "--property=ControlGroup", "--value", "--"]
+            );
+            match args[4] {
+                "app.service" => Ok("/system.slice/app.service\n".into()),
+                "unknown.service" => Ok(String::new()),
+                _ => Ok("/../other".into()),
+            }
+        }));
+        for id in ["app.service", "cgroup:system.slice/app.service"] {
+            assert_eq!(
+                ops.cgroup_of(&parse_app(id).unwrap()).unwrap().as_deref(),
+                Some(path)
+            );
+        }
+        assert_eq!(
+            ops.cgroup_id(path),
+            Some(std::fs::metadata(cg).unwrap().ino())
+        );
+        assert_eq!(ops.cgroup_id("missing"), None);
+        assert_eq!(
+            ops.cgroup_of(&parse_app("unknown.service").unwrap())
+                .unwrap(),
+            None
+        );
+        assert!(ops.cgroup_of(&parse_app("bad.service").unwrap()).is_err());
+    }
+
+    #[test]
+    fn linux_policy_writes_exact_routes_rules_and_nft_transaction() {
+        let dir = Fixture::new();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let record = calls.clone();
+        let mut ops = dir.ops(Box::new(move |program, args, stdin| {
+            let line = format!("{program} {}", args.join(" "));
+            if line == "ip -4 -o route show table main" {
+                return Ok("default via 192.0.2.1 dev eth0\n0.0.0.0/1 dev yip0\n".into());
+            }
+            if line == "nft -f -" {
+                assert_eq!(stdin, Some("table inet yip_split {}"));
+            } else {
+                assert!(stdin.is_none());
+            }
+            record.lock().unwrap().push(line);
+            Ok(String::new())
+        }));
+        let routes = ops.underlay_routes(false, "yip0").unwrap();
+        assert_eq!(routes, ["default via 192.0.2.1 dev eth0"]);
+        ops.set_table(false, &routes).unwrap();
+        ops.add_rules(true).unwrap();
+        assert!(!ops.valid_mark.exists());
+        ops.add_rules(false).unwrap();
+        assert_eq!(std::fs::read_to_string(&ops.valid_mark).unwrap(), "1");
+        ops.load_nft("table inet yip_split {}").unwrap();
+        ops.del_nft().unwrap();
+        ops.del_rules(true).unwrap();
+        ops.del_rules(false).unwrap();
+        ops.flush_table(true).unwrap();
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                "ip -4 route flush table 5970",
+                "ip -4 route add default via 192.0.2.1 dev eth0 table 5970",
+                "ip -6 rule add priority 5971 fwmark 0x5970000/0xfff0000 unreachable",
+                "ip -6 rule add priority 5970 fwmark 0x5970000/0xfff0000 lookup 5970",
+                "ip -4 rule add priority 5971 fwmark 0x5970000/0xfff0000 unreachable",
+                "ip -4 rule add priority 5970 fwmark 0x5970000/0xfff0000 lookup 5970",
+                "nft -f -",
+                "nft delete table inet yip_split",
+                "ip -6 rule del priority 5970 fwmark 0x5970000/0xfff0000 lookup 5970",
+                "ip -6 rule del priority 5971 fwmark 0x5970000/0xfff0000 unreachable",
+                "ip -4 rule del priority 5970 fwmark 0x5970000/0xfff0000 lookup 5970",
+                "ip -4 rule del priority 5971 fwmark 0x5970000/0xfff0000 unreachable",
+                "ip -6 route flush table 5970",
+            ]
+        );
+    }
+
+    #[test]
+    fn cleanup_tolerates_absent_objects_but_reports_other_failures() {
+        let dir = Fixture::new();
+        for err in ["No such file", "FIB table does not exist", "access denied"] {
+            let mut ops = dir.ops(Box::new(move |_, _, _| Err(err.to_owned())));
+            assert_eq!(
+                ops.flush_table(true).is_ok(),
+                err == "FIB table does not exist"
+            );
+            assert_eq!(ops.del_rules(false).is_ok(), err != "access denied");
+            assert_eq!(ops.del_nft().is_ok(), err == "No such file");
+        }
+        assert_eq!(run("echo", &["ok"], None).unwrap(), "ok\n");
+        assert!(run("false", &[], None).unwrap_err().contains("failed"));
     }
 }

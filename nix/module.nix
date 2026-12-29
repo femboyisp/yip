@@ -39,6 +39,18 @@ in
       '';
     };
 
+    controlSocket = mkOption {
+      type = types.nullOr types.str;
+      default = "/run/yipd/yip.sock";
+      description = ''
+        yipd's control socket, passed as `--control-default`: the config's
+        `control_socket=` wins, and if the socket cannot be opened yipd logs
+        it and runs without one. Root and yipd's own user control yipd;
+        members of the `yip` group read its status (`yipctl status`, `peers`).
+        `null` opens no control socket; `systemctl reload yipd` works either way.
+      '';
+    };
+
     certFile = mkOption {
       type = types.nullOr types.str;
       default = null;
@@ -89,6 +101,9 @@ in
     (mkIf cfg.enable {
       boot.kernelModules = [ "tun" ];
 
+      # yipctl (and yipd, yip-ca) on PATH for the control socket.
+      environment.systemPackages = [ cfg.package ];
+
       # Members of `yip` may use yipd's control socket without root.
       users.groups.yip = { };
       users.groups.yip-operators = { };
@@ -102,6 +117,11 @@ in
         ];
         wants = [ "network-online.target" ];
         wantedBy = [ "multi-user.target" ];
+        # Addresses and routes; nft for an exit route under rp_filter=1.
+        path = [
+          pkgs.iproute2
+          pkgs.nftables
+        ];
         serviceConfig = {
           Type = "simple";
           ExecStart = utils.escapeSystemdExecArgs (
@@ -113,15 +133,25 @@ in
               "--cert"
               cfg.certFile
             ]
+            ++ lib.optionals (cfg.controlSocket != null) [
+              "--control-default"
+              cfg.controlSocket
+            ]
           );
+          # `systemctl reload yipd`: SIGHUP re-reads the config.
+          ExecReload = "${pkgs.coreutils}/bin/kill -HUP $MAINPID";
           Restart = "always";
           RestartSec = "3s";
+          # yipd gives itself 45 s to put routes and DNS back after SIGTERM.
+          TimeoutStopSec = 50;
 
           CapabilityBoundingSet = [
             "CAP_NET_ADMIN"
             "CAP_NET_RAW"
             "CAP_BPF"
             "CAP_IPC_LOCK"
+            # Ports below 1024: listen=0.0.0.0:443, the DNS stub's port 53.
+            "CAP_NET_BIND_SERVICE"
             # Gives the control socket to the yip group.
             "CAP_CHOWN"
           ];
@@ -130,6 +160,7 @@ in
             "CAP_NET_RAW"
             "CAP_BPF"
             "CAP_IPC_LOCK"
+            "CAP_NET_BIND_SERVICE"
           ];
           LimitMEMLOCK = "infinity";
           DeviceAllow = [ "/dev/net/tun rw" ];
@@ -148,6 +179,9 @@ in
 
           RuntimeDirectory = "yipd";
           RuntimeDirectoryMode = "0755";
+          # The lock on exit routes is in there: a second yipd must not lose
+          # it when this one stops.
+          RuntimeDirectoryPreserve = "yes";
           ConfigurationDirectory = "yip";
           # ProtectSystem = "strict" leaves /etc/yip read-only; yipd saves a
           # renewed certificate over its cert= file there.

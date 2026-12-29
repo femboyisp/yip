@@ -1,0 +1,49 @@
+{
+  "benchmark": "chaos-compare",
+  "timestamp": "2026-12-24T09:05:25Z",
+  "iperf_duration_s": 10,
+  "tcp_cc": "cubic",
+  "scp_size_mb": 0,
+  "streams": [1, 4],
+  "results": [
+    {"contender": "yip", "profile": "rate-50mbit", "test": "ping", "ping_loss_pct": 0, "rtt_ms": 10.553, "cpu_pct": 4.1, "rss_mb": 81.2, "peak_rss_mb": 81.2, "fec_symbols_tx": 80, "fec_recovered_symbols": 0, "fec_unrecoverable_bursts": 0, "arq_retransmits": 0, "dropped_packets": 170, "netem_valid": true},
+    {"contender": "yip", "profile": "rate-50mbit", "test": "iperf-P1", "throughput_mbps": 39.0, "tcp_retx_pct": 1.2, "cpu_pct": 44.7, "rss_mb": 86.9, "peak_rss_mb": 86.9, "fec_symbols_tx": 231766, "fec_recovered_symbols": 183, "fec_unrecoverable_bursts": 0, "arq_retransmits": 15829, "dropped_packets": 87689, "netem_valid": true},
+    {"contender": "yip", "profile": "rate-50mbit", "test": "iperf-P4", "throughput_mbps": 38.5, "tcp_retx_pct": 1.2, "cpu_pct": 47.2, "rss_mb": 87.5, "peak_rss_mb": 87.5, "fec_symbols_tx": 243873, "fec_recovered_symbols": 351, "fec_unrecoverable_bursts": 0, "arq_retransmits": 22904, "dropped_packets": 104381, "netem_valid": true},
+    {"contender": "yip", "profile": "lte", "test": "ping", "ping_loss_pct": 0, "rtt_ms": 48.315, "cpu_pct": 3.5, "rss_mb": 89.0, "peak_rss_mb": 89.0, "fec_symbols_tx": 80, "fec_recovered_symbols": 22, "fec_unrecoverable_bursts": 0, "arq_retransmits": 0, "dropped_packets": 151, "netem_valid": true},
+    {"contender": "yip", "profile": "lte", "test": "iperf-P1", "throughput_mbps": 21.2, "tcp_retx_pct": 6.4, "cpu_pct": 21.9, "rss_mb": 96.5, "peak_rss_mb": 101.6, "fec_symbols_tx": 119983, "fec_recovered_symbols": 13984, "fec_unrecoverable_bursts": 0, "arq_retransmits": 11842, "dropped_packets": 81016, "netem_valid": true},
+    {"contender": "yip", "profile": "lte", "test": "iperf-P4", "throughput_mbps": 27.8, "tcp_retx_pct": 2.6, "cpu_pct": 29.3, "rss_mb": 96.9, "peak_rss_mb": 96.9, "fec_symbols_tx": 162106, "fec_recovered_symbols": 22297, "fec_unrecoverable_bursts": 0, "arq_retransmits": 14409, "dropped_packets": 97353, "netem_valid": true},
+    {"contender": "yip", "profile": "starlink", "test": "ping", "ping_loss_pct": 0, "rtt_ms": 32.276, "cpu_pct": 4.0, "rss_mb": 99.3, "peak_rss_mb": 99.3, "fec_symbols_tx": 86, "fec_recovered_symbols": 19, "fec_unrecoverable_bursts": 0, "arq_retransmits": 0, "dropped_packets": 165, "netem_valid": true},
+    {"contender": "yip", "profile": "starlink", "test": "iperf-P1", "throughput_mbps": 51.1, "tcp_retx_pct": 4.3, "cpu_pct": 33.5, "rss_mb": 108.8, "peak_rss_mb": 108.8, "fec_symbols_tx": 235775, "fec_recovered_symbols": 21079, "fec_unrecoverable_bursts": 0, "arq_retransmits": 29068, "dropped_packets": 175659, "netem_valid": true},
+    {"contender": "yip", "profile": "starlink", "test": "iperf-P4", "throughput_mbps": 69.4, "tcp_retx_pct": 2.0, "cpu_pct": 55.1, "rss_mb": 137.4, "peak_rss_mb": 137.4, "fec_symbols_tx": 397348, "fec_recovered_symbols": 51076, "fec_unrecoverable_bursts": 0, "arq_retransmits": 35018, "dropped_packets": 253621, "netem_valid": true},
+    {"contender": "yip", "profile": "wifi-lossy", "test": "ping", "ping_loss_pct": 0, "rtt_ms": 6.253, "cpu_pct": 4.1, "rss_mb": 132.4, "peak_rss_mb": 132.4, "fec_symbols_tx": 80, "fec_recovered_symbols": 24, "fec_unrecoverable_bursts": 0, "arq_retransmits": 0, "dropped_packets": 169, "netem_valid": true},
+    {"contender": "yip", "profile": "wifi-lossy", "test": "iperf-P1", "throughput_mbps": 13.4, "tcp_retx_pct": 1.9, "cpu_pct": 15.8, "rss_mb": 132.4, "peak_rss_mb": 132.4, "fec_symbols_tx": 67251, "fec_recovered_symbols": 6527, "fec_unrecoverable_bursts": 0, "arq_retransmits": 7120, "dropped_packets": 46398, "netem_valid": true},
+    {"contender": "yip", "profile": "wifi-lossy", "test": "iperf-P4", "throughput_mbps": 13.3, "tcp_retx_pct": 4.4, "cpu_pct": 19.6, "rss_mb": 132.4, "peak_rss_mb": 132.4, "fec_symbols_tx": 82484, "fec_recovered_symbols": 10505, "fec_unrecoverable_bursts": 0, "arq_retransmits": 8344, "dropped_packets": 46553, "netem_valid": true},
+    {"contender": "yip", "profile": "metro-congested", "test": "ping", "ping_loss_pct": 0, "rtt_ms": 23.254, "cpu_pct": 3.5, "rss_mb": 132.4, "peak_rss_mb": 132.4, "fec_symbols_tx": 80, "fec_recovered_symbols": 22, "fec_unrecoverable_bursts": 0, "arq_retransmits": 0, "dropped_packets": 148, "netem_valid": true},
+    {"contender": "yip", "profile": "metro-congested", "test": "iperf-P1", "throughput_mbps": 5.8, "tcp_retx_pct": 3.0, "cpu_pct": 9.8, "rss_mb": 134.2, "peak_rss_mb": 134.2, "fec_symbols_tx": 34023, "fec_recovered_symbols": 3481, "fec_unrecoverable_bursts": 0, "arq_retransmits": 3626, "dropped_packets": 23586, "netem_valid": true},
+    {"contender": "yip", "profile": "metro-congested", "test": "iperf-P4", "throughput_mbps": 5.6, "tcp_retx_pct": 4.8, "cpu_pct": 11.7, "rss_mb": 132.2, "peak_rss_mb": 133.7, "fec_symbols_tx": 41633, "fec_recovered_symbols": 5395, "fec_unrecoverable_bursts": 0, "arq_retransmits": 3538, "dropped_packets": 23095, "netem_valid": true}
+  ],
+  "netem_cells_checked": 10,
+  "netem_cells_invalid": 0,
+  "strict": true,
+  "skipped_contenders": [],
+  "underlay": [],
+  "netem_checks": [
+    {"contender": "yip", "profile": "rate-50mbit", "direction": "A-B", "loss_stated_pct": 0, "loss_measured_pct": 0.000, "loss_packets": 220850, "loss_check": "ok", "reorder_stated_pct": 0, "reorder_measured_pct": 0.000, "reorder_packets": 4000, "reorder_check": "ok", "skb_mean_bytes": 147, "skb_check": "ok", "drops_outside_netem": 0},
+    {"contender": "yip", "profile": "rate-50mbit", "direction": "B-A", "loss_stated_pct": 0, "loss_measured_pct": 0.000, "loss_packets": 326430, "loss_check": "ok", "reorder_stated_pct": 0, "reorder_measured_pct": 0.000, "reorder_packets": 4000, "reorder_check": "ok", "skb_mean_bytes": 1473, "skb_check": "ok", "drops_outside_netem": 0},
+    {"contender": "yip", "profile": "lte", "direction": "A-B", "loss_stated_pct": 0.5, "loss_measured_pct": 0.492, "loss_packets": 124369, "loss_check": "ok", "reorder_stated_pct": null, "reorder_measured_pct": 89.302, "reorder_packets": 3982, "reorder_check": "n/a", "skb_mean_bytes": 150, "skb_check": "ok", "drops_outside_netem": 0},
+    {"contender": "yip", "profile": "lte", "direction": "B-A", "loss_stated_pct": 0.5, "loss_measured_pct": 0.486, "loss_packets": 210760, "loss_check": "ok", "reorder_stated_pct": null, "reorder_measured_pct": 91.192, "reorder_packets": 3985, "reorder_check": "n/a", "skb_mean_bytes": 1450, "skb_check": "ok", "drops_outside_netem": 0},
+    {"contender": "yip", "profile": "starlink", "direction": "A-B", "loss_stated_pct": 1, "loss_measured_pct": 0.992, "loss_packets": 229034, "loss_check": "ok", "reorder_stated_pct": null, "reorder_measured_pct": 85.909, "reorder_packets": 3967, "reorder_check": "n/a", "skb_mean_bytes": 152, "skb_check": "ok", "drops_outside_netem": 0},
+    {"contender": "yip", "profile": "starlink", "direction": "B-A", "loss_stated_pct": 1, "loss_measured_pct": 0.995, "loss_packets": 511444, "loss_check": "ok", "reorder_stated_pct": null, "reorder_measured_pct": 85.233, "reorder_packets": 3948, "reorder_check": "n/a", "skb_mean_bytes": 1477, "skb_check": "ok", "drops_outside_netem": 0},
+    {"contender": "yip", "profile": "wifi-lossy", "direction": "A-B", "loss_stated_pct": 3, "loss_measured_pct": 3.030, "loss_packets": 66050, "loss_check": "ok", "reorder_stated_pct": null, "reorder_measured_pct": 74.787, "reorder_packets": 3879, "reorder_check": "n/a", "skb_mean_bytes": 144, "skb_check": "ok", "drops_outside_netem": 0},
+    {"contender": "yip", "profile": "wifi-lossy", "direction": "B-A", "loss_stated_pct": 3, "loss_measured_pct": 3.044, "loss_packets": 123230, "loss_check": "ok", "reorder_stated_pct": null, "reorder_measured_pct": 74.820, "reorder_packets": 3880, "reorder_check": "n/a", "skb_mean_bytes": 1407, "skb_check": "ok", "drops_outside_netem": 0},
+    {"contender": "yip", "profile": "metro-congested", "direction": "A-B", "loss_stated_pct": 0.5, "loss_measured_pct": 0.489, "loss_packets": 41285, "loss_check": "ok", "reorder_stated_pct": null, "reorder_measured_pct": 94.112, "reorder_packets": 3974, "reorder_check": "n/a", "skb_mean_bytes": 145, "skb_check": "ok", "drops_outside_netem": 0},
+    {"contender": "yip", "profile": "metro-congested", "direction": "B-A", "loss_stated_pct": 0.5, "loss_measured_pct": 0.455, "loss_packets": 58477, "loss_check": "ok", "reorder_stated_pct": null, "reorder_measured_pct": 93.621, "reorder_packets": 3982, "reorder_check": "n/a", "skb_mean_bytes": 1330, "skb_check": "ok", "drops_outside_netem": 0}
+  ],
+  "profiles": {
+    "rate-50mbit": {"netem": "delay 5ms", "tbf": "rate 50mbit burst 32kbit latency 50ms", "loss_stated_pct": 0, "reorder_stated_pct": 0},
+    "lte": {"netem": "delay 30ms 10ms distribution normal loss 0.5%", "tbf": "rate 40mbit burst 64kbit latency 60ms", "loss_stated_pct": 0.5, "reorder_stated_pct": null},
+    "starlink": {"netem": "delay 20ms 6ms distribution normal loss gemodel 0.7576% 75% 100% 0%", "tbf": "rate 100mbit burst 128kbit latency 50ms", "loss_stated_pct": 1, "reorder_stated_pct": null},
+    "wifi-lossy": {"netem": "delay 4ms 3ms distribution normal loss gemodel 2.3196% 75% 100% 0% duplicate 0.5% corrupt 0.1%", "tbf": "rate 20mbit burst 32kbit latency 40ms", "loss_stated_pct": 3, "reorder_stated_pct": null},
+    "metro-congested": {"netem": "delay 15ms 8ms distribution pareto loss 0.5% reorder 2%", "tbf": "rate 10mbit burst 16kbit latency 150ms", "loss_stated_pct": 0.5, "reorder_stated_pct": null}
+  }
+}
