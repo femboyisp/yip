@@ -11,6 +11,7 @@ All notable changes to this project are documented here, following
 
 ### Fixed
 - **LAN paths and late peers (`bin/yipd`, #600, #603).** Members behind the same public IP can switch from the relay to their LAN without publishing private addresses in the directory. Set `lan_discovery=false` to opt out. Configured peers without membership retry a direct connection when a peer comes online, in either key order.
+- **Missing ML-KEM Key Retry Flood (`bin/yipd`, #608).** `yipd` no longer retries handshakes on every tick for a peer or root whose ML-KEM public key is unknown: it skips the attempt, logs once per peer with the key prefix and remediation hint, applies exponential backoff (`1s`–`60s`) after any failed handshake start, and only charges the per-second relay send budget when a handshake datagram is actually emitted.
 - **Container Images of 0.3.0 (`packaging`, `.github/workflows`).** The release run built and tested the images but could not push them: the skopeo image it pins had been deleted from quay.io. The pin is now one that stays, pull requests read every image archive with it, and the new `publish-images.yml` pushes the archives of a finished release run. The signature of the 0.3.0 images names that workflow; `docs/01-getting-started.md` has the command to verify them, and the one for later releases.
 
 ## [0.3.0] - 2026-12-28

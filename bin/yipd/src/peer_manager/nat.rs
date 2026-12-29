@@ -4246,7 +4246,15 @@ pub(super) mod tests {
         );
         let t = now + super::REOPEN_GLARE_MS + 100;
         if exhaust_budget {
-            while pm_s.take_server_budget(0, t, true) {}
+            for _ in 0..=SERVER_SEND_BUDGET_PER_SEC {
+                if !pm_s.take_server_budget(0, t, true) {
+                    break;
+                }
+            }
+            assert!(
+                !pm_s.take_server_budget(0, t, true),
+                "server retry budget must be exhausted"
+            );
         }
         let out = relayed_payloads(&udp_of(&pm_s.on_udp(
             mock_server(),
