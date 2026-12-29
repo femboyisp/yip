@@ -4295,14 +4295,18 @@ peer_public=0000000000000000000000000000000000000000000000000000000000000003
             "{CTRL_BASE}[peer]\npublic_key={:064x}\nalias=old\nalias=\"  Home  \"\n\
              [peer]\npublic_key={:064x}\nalias=old\n\
              [peer]\npublic_key={:064x}\nalias=\"  \"\n\
-             [peer]\npublic_key={:064x}\nalias=\n",
-            10, 11, 12, 13
+             [peer]\npublic_key={:064x}\nalias=\n\
+             [peer]\npublic_key={:064x}\nalias=Ä\n\
+             [peer]\npublic_key={:064x}\nalias=ä\n",
+            10, 11, 12, 13, 15, 16
         );
         let cfg = Config::parse(&text).expect("blank and superseded aliases are free");
         assert_eq!(cfg.peers[0].alias.as_deref(), Some("Home"));
         assert_eq!(cfg.peers[1].alias.as_deref(), Some("old"));
         assert_eq!(cfg.peers[2].alias, None);
         assert_eq!(cfg.peers[3].alias, None);
+        assert_eq!(cfg.peers[4].alias.as_deref(), Some("Ä"));
+        assert_eq!(cfg.peers[5].alias.as_deref(), Some("ä"));
 
         let duplicate = format!("{text}[peer]\npublic_key={:064x}\nalias=' hOME '\n", 14);
         for suffix in ["", "[peer]\ninvalid\n"] {
