@@ -97,6 +97,37 @@ for edit in 'del(.lost_percent)' '.lost_percent=null' '.lost_percent=false' '.lo
     [ "$RC" != 0 ] && [ ! -s "$OUT" ] || fail "accepted bad UDP result ($edit)"
 done
 
+echo "==> high-RTT UDP summaries"
+# All unavailable, measured zero and a partial series must stay distinct.
+cat > "$TEMP_DIR/runs.json" <<'JSON'
+{"results":[
+    {"contender":"yip","tcp_mbps":"80.0","udp_mbps":"N/A"},
+    {"contender":"yip","tcp_mbps":"90.0","udp_mbps":null},
+    {"contender":"wireguard","tcp_mbps":"20.0","udp_mbps":0},
+    {"contender":"netmaker","tcp_mbps":"30.0"},
+    {"contender":"netmaker","tcp_mbps":"30.0","udp_mbps":"24.2"}
+]}
+JSON
+python3 "$TESTS_DIR/reduce_high_rtt.py" --input "100:$TEMP_DIR/runs.json" \
+    --csv "$TEMP_DIR/runs.csv" --md "$TEMP_DIR/runs.md" >/dev/null
+python3 - "$TEMP_DIR" <<'PY'
+import csv
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+with (root / "runs.csv").open() as f:
+    rows = {r["contender"]: r for r in csv.DictReader(f)}
+assert rows["yip"]["median_tcp_mbps"] == "85.0"
+assert rows["yip"]["median_udp_mbps"] == "N/A"
+assert rows["wireguard"]["median_udp_mbps"] == "0.0"
+assert rows["netmaker"]["median_udp_mbps"] == "24.2"
+md = (root / "runs.md").read_text()
+assert "| 80.0–90.0 | N/A |" in md
+assert "| 20.0–20.0 | 0.0 |" in md
+assert "| 30.0–30.0 | 24.2 |" in md
+PY
+
 echo "==> warm_tunnel"
 run strict 'warm_tunnel t ns 10.0.0.1; echo went on'
 [ "$RC" = 0 ] && [ "$(pings)" = 1 ] && [ "$(cat "$OUT")" = "went on" ] && [ ! -s "$ERR" ] || fail "answer to the first ping"

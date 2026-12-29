@@ -323,7 +323,9 @@ They require positive throughput, packet counts and a loss percentage in the
 receiver summary (or the aggregate summary on older iperf3). An invalid report
 triggers a retry. After three failed attempts both UDP fields show `N/A`,
 and a missing YIP result fails the sweep. Loss thresholds use the reported
-percentage without rounding small losses to zero.
+percentage without rounding small losses to zero. High-RTT CSV and Markdown
+summaries show `N/A` for UDP when the runs contain no valid UDP measurements.
+A measured zero remains `0.0`.
 
 ```sh
 # Standard sweep: ping (50 samples), TCP goodput (iperf3 -t 8), and UDP throughput/loss (2 Gbit/s offered):

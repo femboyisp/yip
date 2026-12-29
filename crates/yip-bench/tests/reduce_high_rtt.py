@@ -106,7 +106,6 @@ def summarize(grouped):
         med_tcp = statistics.median(tcps)
         min_tcp = tcps[0]
         max_tcp = tcps[-1]
-        med_udp = statistics.median(udps) if udps else 0.0
         med_rtt = statistics.median(rtts) if rtts else float(rtt_ms)
         rows.append(
             {
@@ -118,7 +117,7 @@ def summarize(grouped):
                 "min_tcp_mbps": round(min_tcp, 2),
                 "max_tcp_mbps": round(max_tcp, 2),
                 "spread_tcp_mbps": round(max_tcp - min_tcp, 2),
-                "median_udp_mbps": round(med_udp, 2),
+                "median_udp_mbps": round(statistics.median(udps), 2) if udps else None,
                 "median_rtt_ms": round(med_rtt, 2),
             }
         )
@@ -141,7 +140,10 @@ def write_csv(rows, out_path):
     with Path(out_path).open("w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=fieldnames)
         w.writeheader()
-        w.writerows(rows)
+        for row in rows:
+            if row["median_udp_mbps"] is None:
+                row = {**row, "median_udp_mbps": "N/A"}
+            w.writerow(row)
 
 
 def format_markdown(rows, cc):
@@ -154,9 +156,11 @@ def format_markdown(rows, cc):
     for r in rows:
         name = f"**{r['contender']}**" if r["contender"] == "yip" else r["contender"]
         med = f"**{r['median_tcp_mbps']:.1f}**" if r["contender"] == "yip" else f"{r['median_tcp_mbps']:.1f}"
+        udp = r["median_udp_mbps"]
+        udp_text = "N/A" if udp is None else f"{udp:.1f}"
         lines.append(
             f"| {r['rtt_ms']} | {r['loss_pct']}% | {name} | {r['runs']} | {med} | "
-            f"{r['min_tcp_mbps']:.1f}–{r['max_tcp_mbps']:.1f} | {r['median_udp_mbps']:.1f} | {r['median_rtt_ms']:.1f} |"
+            f"{r['min_tcp_mbps']:.1f}–{r['max_tcp_mbps']:.1f} | {udp_text} | {r['median_rtt_ms']:.1f} |"
         )
     return "\n".join(lines) + "\n"
 
