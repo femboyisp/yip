@@ -216,6 +216,8 @@ pub struct Transport {
     copies_built: u64,
     /// The codec this session codes copies with (#570).
     fec_codec: FecCodec,
+    /// Shared-window budget for a peer that announced RLC and can steer repairs.
+    sliding: Option<control::SlidingCredit>,
     /// RLNC repairs sent in place of copies, for [`Self::total_symbols_tx`].
     rlnc_repairs_built: u64,
     /// Members of RLNC repairs recovered and opened, for
@@ -261,6 +263,7 @@ impl Transport {
             copy_encoder: FecEncoder::with_arena_capacity(0, 0),
             copies_built: 0,
             fec_codec: FecCodec::Rs,
+            sliding: None,
             rlnc_repairs_built: 0,
             rlnc_recovered: 0,
             rlc_repairs_built: 0,
@@ -273,12 +276,70 @@ impl Transport {
     /// caller picks it per peer after matching the two offers.
     pub fn set_fec_codec(&mut self, codec: FecCodec) {
         self.fec_codec = codec;
+        if codec != FecCodec::Hybrid {
+            self.sliding = None;
+        }
+    }
+
+    /// Enable shared Default repair credit for a matched hybrid peer only
+    /// while it accepts RLC-v1 and can route a repair to its members.
+    pub fn set_sliding_default(&mut self, enabled: bool) {
+        let c = &self.controllers[class_index(FlowClass::Default)];
+        if enabled
+            && self.fec_codec == FecCodec::Hybrid
+            && c.min_ratio() <= f32::EPSILON
+            && c.max_ratio() > f32::EPSILON
+        {
+            // The RLC announcement may arrive after a queue has formed.
+            // Enabling windows must not clear the path's existing backoff.
+            let bulk = &self.controllers[class_index(FlowClass::Bulk)];
+            self.sliding
+                .get_or_insert_with(|| control::SlidingCredit::for_path(bulk));
+        } else {
+            self.sliding = None;
+        }
+    }
+
+    /// A one-symbol Default packet with no individual copy must be kept
+    /// for the shared repair windows of the preceding packets.
+    #[must_use]
+    pub fn default_sliding_source(&self) -> bool {
+        self.sliding.as_ref().is_some_and(|s| s.member)
     }
 
     /// The codec copies are coded with.
     #[must_use]
     pub fn fec_codec(&self) -> FecCodec {
         self.fec_codec
+    }
+
+    /// Did the last packet use the high-rate Default plan? A source
+    /// earns credit for this mode even if a clean path needs no copies.
+    #[must_use]
+    pub fn fast_sliding_default(&self) -> bool {
+        self.sliding.as_ref().is_some_and(|s| s.fast)
+    }
+
+    /// Whether the latest Default packet qualifies for timely selective
+    /// retry. The caller retains that packet under this epoch only.
+    #[must_use]
+    pub fn retain_sliding_default(&self) -> bool {
+        self.sliding.as_ref().is_some_and(|s| s.retain)
+    }
+
+    /// Check eligibility without charging a retry that may fail to seal.
+    #[must_use]
+    pub fn can_slide_retry(&self, len: u16, now_ms: u64) -> bool {
+        self.sliding
+            .as_ref()
+            .is_some_and(|s| s.can_retry(len, now_ms))
+    }
+
+    /// Charge one timely Default retry against recent high-rate traffic.
+    pub fn take_sliding_retry(&mut self, len: u16, now_ms: u64) -> bool {
+        self.sliding
+            .as_mut()
+            .is_some_and(|s| s.take_retry(len, now_ms))
     }
 
     /// Count one RLNC repair sent in place of a copy.
@@ -378,7 +439,7 @@ impl Transport {
         let source = u32::try_from(ciphertext.len().div_ceil(usize::from(params.symbol_size)))
             .unwrap_or(u32::MAX)
             .max(1);
-        let repair = self.next_repairs(class, source);
+        let repair = self.next_repairs(class, source, ciphertext.len());
         let syms = self.encoder.encode(ciphertext, params, repair);
         (class, syms)
     }
@@ -426,9 +487,26 @@ impl Transport {
     /// With [`Self::set_defer_copies`] on, the caller schedules eligible
     /// one-symbol copies via [`Self::take_deferred_copies`]. A TCP handshake
     /// segment keeps its copies inline.
-    fn next_repairs(&mut self, class: FlowClass, source: u32) -> u32 {
+    fn next_repairs(&mut self, class: FlowClass, source: u32, len: usize) -> u32 {
         let controller = &mut self.controllers[class_index(class)];
-        let repair = controller.next_repair_count(source, self.now_ms);
+        let mut repair = controller.next_repair_count(source, self.now_ms);
+        if let Some(sliding) = &mut self.sliding {
+            sliding.fast = false;
+            sliding.member = false;
+            sliding.retain = false;
+            if self.defer_copies
+                && class == FlowClass::Default
+                && source == 1
+                && len > 0
+                && len <= rlnc_window::MAX_CODED_LEN
+                && controller.min_ratio() <= f32::EPSILON
+                && controller.max_ratio() > f32::EPSILON
+                && !self.handshake
+                && !self.young_tcp
+            {
+                repair = sliding.plan(repair, len, self.now_ms);
+            }
+        }
         // FEC off (#560) is off for handshakes too: no raise, but both flags
         // are still cleared so they never carry over to a later object.
         let off = controller.max_ratio() <= f32::EPSILON;
@@ -548,7 +626,7 @@ impl Transport {
         let source = u32::try_from(ciphertext_len.div_ceil(usize::from(params.symbol_size)))
             .unwrap_or(u32::MAX)
             .max(1);
-        let repair = self.next_repairs(class, source);
+        let repair = self.next_repairs(class, source, ciphertext_len);
         let object_id = self.encoder.advance_object_id();
         (object_id, repair, params)
     }
@@ -583,7 +661,7 @@ impl Transport {
         let source = u32::try_from(ciphertext.len().div_ceil(usize::from(params.symbol_size)))
             .unwrap_or(u32::MAX)
             .max(1);
-        let repair = self.next_repairs(class, source);
+        let repair = self.next_repairs(class, source, ciphertext.len());
         self.encoder.encode_scratch(ciphertext, params, repair)
     }
 
@@ -599,7 +677,7 @@ impl Transport {
         let source = u32::try_from(ciphertext.len().div_ceil(usize::from(params.symbol_size)))
             .unwrap_or(u32::MAX)
             .max(1);
-        let repair = self.next_repairs(class, source);
+        let repair = self.next_repairs(class, source, ciphertext.len());
         let deferred = self.take_deferred_copies();
         (
             deferred,
@@ -725,7 +803,16 @@ impl Transport {
 
     /// Feed an observed loss fraction into `class`'s controller.
     pub fn observe_loss(&mut self, class: FlowClass, loss: f32) {
-        self.controllers[class_index(class)].observe_loss(loss);
+        let c = &mut self.controllers[class_index(class)];
+        c.observe_loss(loss);
+        if class == FlowClass::Default
+            && c.min_ratio() <= f32::EPSILON
+            && c.max_ratio() > f32::EPSILON
+        {
+            if let Some(sliding) = &mut self.sliding {
+                sliding.observe(loss, self.now_ms);
+            }
+        }
     }
 
     /// Carry adaptive FEC/loss controller state from a superseded epoch
@@ -773,10 +860,14 @@ impl Transport {
     /// See [`AdaptiveController::set_queue_standing`].
     pub fn set_queue_standing(&mut self, standing: bool) {
         self.controllers[class_index(FlowClass::Bulk)].set_queue_standing(standing);
+        if let Some(sliding) = &mut self.sliding {
+            sliding.queued = standing;
+        }
     }
 
     /// Dynamically override the repair ratio across all flow class controllers.
     pub fn set_fec_repair_ratio(&mut self, ratio: f32) {
+        self.sliding = None;
         for c in &mut self.controllers {
             c.set_max_ratio(1.0);
             c.set_ratio(ratio);
@@ -788,6 +879,7 @@ impl Transport {
     /// any loss, until [`Self::set_fec_repair_ratio`] or
     /// [`Self::clear_fec_repair_floor`] (#560).
     pub fn set_fec_off(&mut self) {
+        self.sliding = None;
         for c in &mut self.controllers {
             c.set_max_ratio(0.0);
         }
@@ -803,6 +895,7 @@ impl Transport {
     /// Remove any parity floor set by [`Self::set_fec_repair_ratio`], returning
     /// every class to its own adaptive controller defaults.
     pub fn clear_fec_repair_floor(&mut self) {
+        self.sliding = None;
         self.controllers = Self::default_controllers();
     }
 

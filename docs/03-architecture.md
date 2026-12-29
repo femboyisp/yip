@@ -843,6 +843,33 @@ holds up to 32 unknowns and 32 rows, with a one-second lifetime for each
 row. Every recovered ciphertext goes through normal packet authentication
 and replay checks before delivery.
 
+On a sender shard that exhausts the 5,000 packet/s allowance for Default
+traffic, matching hybrid peers with RLC support can share a repair across
+packets that have no copy of their own. The sender budgets in sealed bytes.
+It starts with one spare row per 16 packets plus 1.5 times the measured
+loss fraction, capped at five rows per 16 packets. Without further loss
+reports the fraction decreases by 1/16 every 250 ms. A standing queue
+stops this extra protection.
+
+The receiver can also report gaps through the existing authenticated
+feedback channel. A fast Default stream can borrow up to 8,192 spare
+slots from the 32,768-entry retransmission history. Ordinary entries
+always get priority when the buffer is full. A retry must
+fit the current MTU and leave a full smoothed RTT before the packet's
+100 ms deadline. At most three retries are allowed, spaced by at least
+one RTT. One eighth of eligible source bytes pays for these retries,
+with a 32 KiB burst limit and the existing session budget as an outer
+bound. Ordinary ARQ keeps its initial and earned credit, so a fully
+reserved budget can suppress Default retries.
+
+The first 50 eligible packets can pass before the sender detects a high
+packet rate. It keeps the unprotected ones in spare slots for at most
+100 ms. These packets earn no retry credit. If the rate stays low,
+they expire without triggering retries. A fast sender keeps recent
+sources for the first 100 ms, then keeps them only while responding
+to loss. Completed worker batches earn credit exactly once, even when
+the last packets finish after the TUN read loop ends.
+
 ---
 
 ### Thin Reactive ARQ Backstop

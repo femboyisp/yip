@@ -534,6 +534,150 @@ impl AdaptiveController {
     }
 }
 
+/// Shared rate budget for one-symbol Default packets in a negotiated
+/// hybrid session. A faster stream exhausts the ordinary duplicate budget.
+/// At that point charge coded windows and selective repeats in bytes.
+#[derive(Debug, Clone)]
+pub(crate) struct SlidingCredit {
+    pace: TokenBucket,
+    startup_left: u8,
+    fast_until_ms: u64,
+    warm_until_ms: u64,
+    rate: f64,
+    bytes: f64,
+    retry_bytes: u32,
+    decay_ms: u64,
+    pub(crate) queued: bool,
+    pub(crate) fast: bool,
+    pub(crate) member: bool,
+    pub(crate) retain: bool,
+}
+
+impl Default for SlidingCredit {
+    fn default() -> Self {
+        Self {
+            pace: TokenBucket::new(MAX_DUPLICATES_PER_SEC),
+            startup_left: 50,
+            fast_until_ms: 0,
+            warm_until_ms: 0,
+            rate: 0.0,
+            bytes: 0.0,
+            retry_bytes: 0,
+            decay_ms: 0,
+            queued: false,
+            fast: false,
+            member: false,
+            retain: false,
+        }
+    }
+}
+
+impl SlidingCredit {
+    pub(crate) fn for_path(bulk: &AdaptiveController) -> Self {
+        Self {
+            queued: bulk.queue_standing,
+            ..Self::default()
+        }
+    }
+
+    const DECAY_MS: u64 = 250;
+    const FAST_MS: u64 = 100;
+    const STEP: f64 = 1.0 / 16.0;
+    // One eighth of the eligible source bytes with a 32 KiB burst. The
+    // session's existing total retransmit budget is still enforced.
+    const RETRY_COST: u32 = 8;
+    const MAX_RETRY_CREDIT: u32 = 32 * 1024 * Self::RETRY_COST;
+
+    fn decay(&mut self, now_ms: u64) {
+        if self.rate > 0.0 && now_ms >= self.decay_ms {
+            let elapsed = (now_ms - self.decay_ms) / Self::DECAY_MS;
+            let steps = u32::try_from(elapsed.min(4)).unwrap_or(4) + 1;
+            self.rate = (self.rate - f64::from(steps) * Self::STEP).max(0.0);
+            self.decay_ms = now_ms.saturating_add(Self::DECAY_MS);
+            if self.rate == 0.0 {
+                self.bytes = 0.0;
+            }
+        }
+    }
+
+    pub(crate) fn observe(&mut self, loss: f32, now_ms: u64) {
+        self.decay(now_ms);
+        if !self.queued && loss >= 0.001 {
+            // One spare row per window, plus headroom for lost repairs.
+            // NACKs reflect residual loss. Keep working protection briefly,
+            // then probe downward one row at a time.
+            let requested = (Self::STEP + 1.5 * f64::from(loss)).min(5.0 * Self::STEP);
+            self.rate = self.rate.max(requested);
+            self.decay_ms = now_ms.saturating_add(Self::DECAY_MS);
+        }
+    }
+
+    pub(crate) fn plan(&mut self, ordinary: u32, len: usize, now_ms: u64) -> u32 {
+        self.decay(now_ms);
+        let low_rate = self.pace.take(1, now_ms);
+        if now_ms >= self.fast_until_ms {
+            self.retry_bytes = 0;
+            self.bytes = 0.0;
+            if low_rate {
+                // The initial token burst can hide the start of a fast
+                // stream. Keep at most 50 sources in spare history, without
+                // earning retry credit or sending anything extra. A stream
+                // that stays slow can never spend this history.
+                self.retain = self.startup_left > 0 && ordinary == 0 && !self.queued;
+                self.startup_left = self.startup_left.saturating_sub(1);
+                return ordinary;
+            }
+            self.startup_left = 0;
+            // Only the transition to a fast flow needs cover before the
+            // first loss report. Sustained clean traffic stops making
+            // copies once this first Default deadline has passed.
+            self.warm_until_ms = now_ms.saturating_add(Self::FAST_MS);
+        }
+        if !low_rate {
+            self.fast_until_ms = now_ms.saturating_add(Self::FAST_MS);
+        }
+        if self.queued {
+            self.bytes = 0.0;
+            self.retry_bytes = 0;
+            return u32::from(low_rate && ordinary > 0);
+        }
+        self.fast = true;
+        self.member = self.rate > 0.0;
+        self.retain = self.member || now_ms < self.warm_until_ms;
+        if !self.retain {
+            self.retry_bytes = 0;
+            return 0;
+        }
+        let cost = u16::try_from(len).expect("a single symbol fits in u16");
+        self.retry_bytes = (self.retry_bytes + u32::from(cost)).min(Self::MAX_RETRY_CREDIT);
+        if !self.member {
+            return 0;
+        }
+        let cost = f64::from(cost);
+        self.bytes += cost * self.rate;
+        if self.bytes < cost {
+            return 0;
+        }
+        self.bytes -= cost;
+        1
+    }
+
+    pub(crate) fn can_retry(&self, len: u16, now_ms: u64) -> bool {
+        !self.queued
+            && now_ms < self.fast_until_ms
+            && len > 0
+            && self.retry_bytes >= u32::from(len) * Self::RETRY_COST
+    }
+
+    pub(crate) fn take_retry(&mut self, len: u16, now_ms: u64) -> bool {
+        if !self.can_retry(len, now_ms) {
+            return false;
+        }
+        self.retry_bytes -= u32::from(len) * Self::RETRY_COST;
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1400,5 +1544,111 @@ mod tests {
         c.set_ratio(0.10);
         let after: u32 = (0..4).map(|_| c.next_repair_count(2, 0)).sum();
         assert_eq!(after, 0, "a clean spell still drops the credit");
+    }
+
+    #[test]
+    fn sliding_default_rate_and_retries_are_bounded() {
+        let mut credit = SlidingCredit::default();
+        credit.observe(0.5, 100);
+        for _ in 0..50 {
+            assert_eq!(credit.plan(1, 1_000, 100), 1);
+            assert!(!credit.retain);
+        }
+        let mut original = 0;
+        let mut repairs = 0;
+        for len in [1_000u16, 256, 512, 1_448, 448]
+            .into_iter()
+            .cycle()
+            .take(200)
+        {
+            original += u32::from(len);
+            let n = credit.plan(1, usize::from(len), 100);
+            assert!(credit.member && credit.retain && n <= 1);
+            repairs += n * u32::from(len);
+            assert!(repairs * 16 <= original * 5);
+        }
+        assert!(original * 5 - repairs * 16 < 16 * 1_448);
+        for _ in 0..original / 8 / 1_000 {
+            assert!(credit.take_retry(1_000, 102));
+        }
+        assert!(!credit.take_retry(1_000, 102));
+        credit.queued = true;
+        assert_eq!(credit.plan(1, 1_000, 100), 0);
+        assert!(!credit.take_retry(1, 103));
+        credit.queued = false;
+        assert!(!credit.take_retry(1, 103));
+        credit.plan(1, 1_000, 104);
+        assert!(!credit.take_retry(1, 200));
+    }
+
+    #[test]
+    fn sliding_default_credit_cools_without_a_feedback_clock() {
+        let mut credit = SlidingCredit::default();
+        credit.observe(0.5, 100);
+        credit.observe(0.0, 349);
+        assert_eq!(credit.rate, 0.3125);
+        credit.observe(0.0, 350);
+        assert_eq!(credit.rate, 0.25);
+        credit.observe(0.0, 1_349);
+        assert_eq!(credit.rate, 0.0625);
+        credit.observe(0.0, 1_599);
+        assert_eq!(credit.rate, 0.0);
+        credit.observe(0.1, 8_000);
+        credit.observe(0.01, 8_001);
+        assert!(credit.rate > 0.2);
+        credit.observe(0.0, u64::MAX);
+        assert_eq!(credit.rate, 0.0);
+    }
+
+    #[test]
+    fn sliding_default_clean_rate_does_not_keep_rearming_retry_memory() {
+        let mut credit = SlidingCredit::default();
+        for now in 10..=260 {
+            for _ in 0..32 {
+                assert_eq!(credit.plan(0, 1_000, now), 0);
+            }
+            if now == 11 || now == 110 {
+                assert!(credit.retain);
+            }
+            if now >= 111 {
+                assert!(credit.fast && !credit.retain && !credit.member);
+                assert!(!credit.can_retry(1, now));
+            }
+        }
+        credit.observe(0.1, 261);
+        for _ in 0..8 {
+            credit.plan(0, 1_000, 261);
+            assert!(credit.retain && credit.member);
+        }
+        assert!(credit.take_retry(1_000, 261));
+        assert!(!credit.take_retry(1, 261));
+        for now in 262..=1_600 {
+            for _ in 0..8 {
+                credit.plan(0, 1_000, now);
+            }
+        }
+        assert!(!credit.retain && !credit.member);
+        assert!(!credit.take_retry(1, 1_600));
+    }
+
+    #[test]
+    fn sliding_default_byte_burst_and_retry_failures_do_not_overdraw() {
+        let mut credit = SlidingCredit::default();
+        for _ in 0..4_096 {
+            credit.plan(0, 1024, 100);
+        }
+        for _ in 0..32 {
+            assert!(credit.can_retry(1024, 100));
+            assert!(credit.take_retry(1024, 100));
+        }
+        assert!(!credit.take_retry(1, 100));
+        for _ in 0..8 {
+            credit.plan(0, 1024, 100);
+        }
+        for len in [0, 1025, u16::MAX] {
+            assert!(!credit.take_retry(len, 100));
+        }
+        assert!(credit.take_retry(1024, 100));
+        assert!(!credit.take_retry(1, 100));
     }
 }
