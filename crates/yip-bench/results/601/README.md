@@ -17,13 +17,14 @@ Wire bytes per delivered byte and queue drops are medians, main → candidate.
 
 | Queue | RTT (ms) | Main | Candidate | Plain TCP | Wire / delivered | Queue drops |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| deep | 100 | 29.4 (27.3–34.2) | 39.2 (37.1–41.4) | 46.9 (46.9–46.9) | 1.56 → 1.21 | 22,023 → 837 |
-| deep | 200 | 42.3 (41.6–42.4) | 41.9 (41.9–42.6) | 45.8 (45.8–45.8) | 1.23 → 1.24 | 1,200 → 605 |
-| shallow | 100 | 8.7 (5.7–11.0) | 10.5 (9.6–11.0) | 35.7 (34.0–36.9) | 2.66 → 1.32 | 19,537 → 1,990 |
-| shallow | 200 | 17.6 (17.2–21.8) | 23.8 (21.1–24.5) | 29.9 (29.9–29.9) | 1.92 → 1.32 | 14,180 → 2,514 |
+| deep | 100 | 31.7 (25.3–32.1) | 38.0 (36.7–38.0) | 46.9 (46.9–46.9) | 1.63 → 1.26 | 24,079 → 1,364 |
+| deep | 200 | 41.8 (41.5–42.5) | 41.9 (41.8–41.9) | 45.8 (45.8–45.8) | 1.26 → 1.27 | 1,054 → 800 |
+| shallow | 100 | 7.4 (6.4–10.3) | 10.5 (10.0–10.6) | 34.1 (31.7–34.1) | 2.21 → 1.52 | 19,025 → 3,952 |
+| shallow | 200 | 19.1 (19.0–23.1) | 20.9 (19.7–23.5) | 29.9 (29.9–34.2) | 1.85 → 1.71 | 11,513 → 9,018 |
 
-On the deep 100 ms link, median drops fell by 96% and throughput improved
-by about a third. At 200 ms with a deep queue the throughput ranges overlap.
+On the deep 100 ms link, the candidate cut median drops by 94% and
+improved throughput by 20%. At 200 ms with a deep queue, throughput
+was essentially unchanged.
 On both shallow links the amount of data put on the wire for the same
 payload fell, but TCP still lost much more than it did without a tunnel.
 
@@ -31,7 +32,7 @@ payload fell, but TCP still lost much more than it did without a tunnel.
 counts, RTT, wire bytes, queue counters and scheduler load. All 72 directional
 checks passed. The host was running concurrent builds. The harness kept
 the host backlog setting and used `LOAD_MAX=100` instead of its usual 4.
-Load during these trials ranged from 14.18 to 42.26. Treat small differences as
+Load during these trials ranged from 9.80 to 32.03. Treat small differences as
 inconclusive. The link checks stayed enabled.
 
 ## Capped comparison
@@ -40,27 +41,28 @@ All five [#449](https://github.com/femboyisp/yip/issues/449) profiles,
 one and four streams, 10 seconds of CUBIC per cell. Each pair used
 the same configured rate, burst, jitter and loss model. These profiles use
 independent impairment draws. The three rounds ran in main/candidate,
-candidate/main, main/candidate order. The baseline in round two overlapped
-another benchmark on the same CPUs. It is included in the spread.
+candidate/main and main/candidate order. Concurrent work on the machine
+could affect the results.
 
 | Profile | Streams | Main (Mbit/s) | Candidate (Mbit/s) | Median change |
 | --- | ---: | ---: | ---: | ---: |
-| rate-50mbit | 1 | 36.9 (34.7–37.0) | 43.3 (43.2–43.5) | +17.3% |
-| rate-50mbit | 4 | 37.0 (37.0–37.1) | 43.5 (43.4–44.2) | +17.6% |
-| lte | 1 | 21.1 (20.8–21.3) | 20.4 (20.2–23.4) | -3.3% |
-| lte | 4 | 26.4 (26.0–27.6) | 26.7 (26.2–27.0) | +1.1% |
-| starlink | 1 | 51.9 (49.8–52.5) | 54.0 (42.1–60.6) | +4.0% |
-| starlink | 4 | 66.7 (63.0–67.6) | 66.6 (64.1–67.7) | -0.1% |
-| wifi-lossy | 1 | 13.7 (13.2–13.9) | 13.5 (12.8–13.8) | -1.5% |
-| wifi-lossy | 4 | 13.4 (12.7–13.7) | 13.8 (13.5–14.2) | +3.0% |
-| metro-congested | 1 | 5.8 (5.7–6.5) | 6.0 (5.8–6.2) | +3.4% |
-| metro-congested | 4 | 5.4 (5.3–5.6) | 5.9 (5.4–6.0) | +9.3% |
+| rate-50mbit | 1 | 35.4 (31.9–40.8) | 42.9 (42.9–43.4) | +21.2% |
+| rate-50mbit | 4 | 38.3 (37.0–38.5) | 42.9 (41.6–43.3) | +12.0% |
+| lte | 1 | 22.1 (20.8–23.5) | 23.8 (22.8–24.1) | +7.7% |
+| lte | 4 | 26.0 (24.9–27.1) | 25.1 (24.1–27.9) | -3.5% |
+| starlink | 1 | 58.3 (50.3–61.0) | 60.0 (48.8–61.9) | +2.9% |
+| starlink | 4 | 69.1 (67.3–70.3) | 73.1 (69.5–74.0) | +5.8% |
+| wifi-lossy | 1 | 14.2 (14.2–14.5) | 13.8 (13.0–13.8) | -2.8% |
+| wifi-lossy | 4 | 13.1 (12.8–13.4) | 13.5 (13.5–13.8) | +3.1% |
+| metro-congested | 1 | 5.5 (5.4–6.2) | 5.8 (5.7–6.0) | +5.5% |
+| metro-congested | 4 | 5.2 (5.0–5.7) | 5.8 (5.7–6.0) | +11.5% |
 
 [Full chaos results](capped.jsonl) include all six runs, their traffic
 shaping settings, FEC and ARQ counts, retransmission percentages and
-both directions of validation. All 60 directional checks passed. The 50 Mbit/s
-case improved with both stream counts. Single-stream LTE, single-stream
-Wi-Fi and four-stream Starlink were slightly lower.
+both directions of validation. All 60 directional checks passed.
+The 50 Mbit/s profile improved by 21.2% with one stream and 12.0% with
+four. Eight medians rose. Four-stream LTE fell 3.5% and single-stream
+Wi-Fi fell 2.8%.
 The comparison is between two yip builds. It does not measure the gap to
 WireGuard tracked by #449.
 
@@ -74,15 +76,24 @@ because the builds send different numbers of packets.
 
 | Loss | Pairs | Main (Mbit/s) | Candidate (Mbit/s) | Candidate wins |
 | --- | ---: | ---: | ---: | ---: |
-| random | 12 | 105.5 (77.5–150.9) | 106.7 (72.5–166.4) | 8/12 |
-| burst | 12 | 117.2 (7.3–205.9) | 88.7 (8.1–173.6) | 3/12 |
+| random | 12 | 127.5 (77.8–164.7) | 124.9 (90.4–194.7) | 7/12 |
+| burst | 12 | 164.7 (7.9–201.6) | 165.2 (8.2–195.3) | 5/12 |
 
 [Loss measurements](loss.jsonl) include the seeds and per-second TCP
-retransmissions. All directional checks passed. The cumulative UDP `too_big` counter was three at the end of every
-trial on both builds. Both use the baseline MTU implementation.
-Median burst throughput was 24% lower and the candidate won only three
-pairs. The burst results remain variable. The no-regression requirement needs
-more evidence before closing #601.
+retransmissions. All 96 directional checks passed. The cumulative UDP
+`too_big` counter was three at the end of every trial on both builds.
+Both use the baseline MTU implementation.
+Random loss was 2% slower by median and faster in seven pairs. Burst
+throughput was 0.3% faster by median and faster in five pairs. Both builds
+started slowly on burst seed 60110, reaching only about 8 Mbit/s. That seed
+remains in the results. The spread precludes a no-regression claim.
+
+The [initial 16-gap experiment](https://github.com/femboyisp/yip/blob/6328dbd5bb34d3ccc21a1ecc6d42b0101982fbd4/crates/yip-bench/results/601/README.md)
+had 24% lower median burst throughput than its own baseline. A short loss
+run can occur on a path with ordinary burst loss. Requiring 32 gaps means
+that half a feedback page must identify new consecutive losses before
+bulk retransmissions pause. Each experiment has its own interleaved
+baseline because machine load changes between runs.
 
 ## Why the sender waits for two signals
 
@@ -92,14 +103,20 @@ to the reorder floor. In four pairs the median fell from 124.9 to 82.5
 Mbit/s on random loss and from 150.3 to 97.6 on burst loss.
 A second variant required 32 consecutive gaps on a full page and removed
 extra retransmission copies whenever delay was high. It lost all eight
-comparisons across those two profiles. These experiments are excluded
-from the tables above.
+comparisons across those two profiles.
+
+One last variant shortened the receive hold only when a full page of
+64 gaps was consecutive and delay had increased. In a direct comparison
+with the 32-gap sender change, shallow 100 ms throughput dropped from
+10.2 to 9.8 Mbit/s across three runs. In six paired trials per loss model
+the median fell from 148.8 to 143.8 Mbit/s on random loss and from 194.2
+to 165.0 Mbit/s on burst loss. The tables exclude all three variants.
 
 The candidate retains one retry interval in the receive hold during
 a standing queue. Positive loss reports cannot raise the bulk parity
 ratio while the queue stands. Clean reports can still reduce it.
 A two-second pause in bulk retransmission and proactive copies requires
-16 **new** consecutive bulk gaps in the sender's own sequence, a delay
+32 **new** consecutive bulk gaps in the sender's own sequence, a delay
 increase of at least 5 ms, and an existing raw loss estimate below 2%.
 Repeated requests for the same packets cannot renew the pause. The pause
 follows a rekey on the same path and clears on a peer address change.
@@ -108,9 +125,10 @@ during jitter.
 
 ## Reproduction
 
-Build `yipd` in release mode from `862c9b7` and `f839de7`, keeping both
-binaries. The measured candidate predates test and readability edits
-that preserve the same thresholds and behavior. In the files, `main` is
+Build `yipd` in release mode from `862c9b7` and `840f3ae`, keeping both
+binaries. The measured candidate applied the 32-gap change to the initial
+build before the unrelated status-reporting change from #621 was merged.
+The labels in the results identify the builds. `main` is
 the baseline and `drain` is the candidate. Run the following from the
 repository root in an isolated Linux network and mount namespace with
 a private `/run` and permission to create network namespaces. Set `MAIN`
@@ -133,4 +151,4 @@ CONTENDERS=yip PROFILES='rate-50mbit lte starlink wifi-lossy metro-congested' \
 Run the [#522 loss harness at ed6ec6b](https://github.com/femboyisp/yip/blob/ed6ec6bc55b6885fa3c404a59eeb2734c1ed1d1c/crates/yip-bench/results/522/trial.sh)
 from that checkout with `SECS=10 SEED="$seed" bash crates/yip-bench/results/522/trial.sh "$BINARY" "$pattern" 5 "$trial"`.
 Use both `random` and `burst` for seeds 60101 through 60112. Use the seed
-and pattern to pair rows across batches, since trial numbers restart.
+and pattern to pair rows.
