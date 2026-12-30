@@ -1488,4 +1488,9 @@ mod tests {
         b.removals = vec!["x".into()];
         assert_ne!(manifest_signing_bytes(&a), manifest_signing_bytes(&b));
     }
+
+    #[test]
+    fn max_ctrl_body_bytes_is_16_mib() {
+        assert_eq!(MAX_CTRL_BODY_BYTES, 16_777_216);
+    }
 }
