@@ -2,33 +2,29 @@ use std::process::Command;
 
 #[test]
 fn policy_test_requires_true_assertions_and_never_needs_a_daemon() {
-    let path = std::env::temp_dir().join(format!("yip-policy-{}.json", std::process::id()));
-    let invoke = |action: &str| {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let invoke = |action: &str, path: &str| {
         Command::new(env!("CARGO_BIN_EXE_yip"))
             .args(["policy", action])
-            .arg(&path)
+            .arg(root.join(path))
             .output()
             .unwrap()
     };
-    let sample = include_str!("../../../examples/grants.json");
-    std::fs::write(&path, sample).unwrap();
-    let good = invoke("test");
+    let sample = "../../examples/grants.json";
+    let good = invoke("test", sample);
     assert!(
         good.status.success(),
         "{}",
         String::from_utf8_lossy(&good.stderr)
     );
     assert!(String::from_utf8_lossy(&good.stdout).contains("4 policy assertions passed"));
-    assert!(!invoke("apply").status.success());
-    std::fs::write(&path, sample.replace("\"allow\": false", "\"allow\": true")).unwrap();
-    let bad = invoke("test");
+    assert!(!invoke("apply", sample).status.success());
+    let bad = invoke("test", "tests/fixtures/failing-policy.json");
     assert!(!bad.status.success());
     assert!(String::from_utf8_lossy(&bad.stderr).contains("assertion"));
-    std::fs::write(&path, r#"{"grants":[]}"#).unwrap();
-    let empty = invoke("test");
+    let empty = invoke("test", "tests/fixtures/empty-policy.json");
     assert!(!empty.status.success());
     assert!(String::from_utf8_lossy(&empty.stderr).contains("no assertions"));
-    std::fs::remove_file(path).unwrap();
 }
 
 #[test]

@@ -1,0 +1,6 @@
+{
+  "grants": [],
+  "tests": [
+    {"src": "laptop", "dst": "web", "ip": "tcp:443", "allow": true}
+  ]
+}
