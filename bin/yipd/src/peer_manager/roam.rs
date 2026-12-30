@@ -274,7 +274,7 @@ impl PeerManager {
     /// Only UDP peers can change addresses, and a configured QUIC or
     /// TLS endpoint cannot become the destination of a raw UDP peer.
     fn can_roam_to(&self, idx: usize, addr: SocketAddr) -> bool {
-        !self.peers[idx].path.is_direct_only() && !self.carrier_endpoint(addr)
+        !self.peers[idx].path.is_direct_only() && self.raw_endpoint_available(addr)
     }
 
     /// Peer `idx` sent an authenticated, fresh packet from its listen socket,

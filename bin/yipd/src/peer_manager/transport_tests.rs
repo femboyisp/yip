@@ -259,8 +259,8 @@ fn tls_dialers_at_one_ip_keep_their_own_streams_in_both_orders() {
         // Reconnect one client, leaving the server's routes untouched.
         let c = nodes[first].pm.carriers.as_mut().unwrap();
         let now = std::time::Instant::now();
-        c.set_route(key, None, TransportMode::RawUdp, now);
-        c.set_route(key, Some(ep), TransportMode::Tls, now);
+        c.set_route(key, None, TransportMode::RawUdp, now).unwrap();
+        c.set_route(key, Some(ep), TransportMode::Tls, now).unwrap();
         pump(&mut nodes, &mut now_ms, 120);
         for client in [second, first] {
             assert!(ping(&mut nodes, server, client, &mut now_ms));
@@ -417,6 +417,7 @@ fn a_busy_tls_port_preserves_the_session_and_rolls_back_a_peer_add() {
     assert_eq!(established_tag(&pm, 0), Some(tag));
     assert_eq!(pm.peer_transport_at(0), TransportMode::RawUdp);
 
+    pm.set_mdns_config(true, 100);
     let cfg = peer_cfg(0, "127.0.0.1:41002");
     let pk = cfg.public_key;
     let err = pm
@@ -424,6 +425,7 @@ fn a_busy_tls_port_preserves_the_session_and_rolls_back_a_peer_add() {
         .unwrap_err();
     assert!(err.contains("cannot listen"), "{err}");
     assert!(pm.index_of_pubkey(&pk).is_none());
+    assert!(pm.take_mdns_evicted_peers().is_empty());
     assert_eq!(pm.peer_count(), 1);
     assert!(!pm.carriers_engaged());
 
@@ -989,4 +991,34 @@ fn udp_roaming_and_pending_challenges_respect_carrier_routes() {
     pm.roam_to(1, carried, 2);
     assert_eq!(pm.peers[1].endpoint, Some(raw));
     assert!(!pm.peers[1].roam.pending());
+}
+
+#[test]
+fn raw_candidates_cannot_claim_a_carrier_even_through_mapped_ipv4() {
+    let mut pm = test_peer_manager();
+    pm.enable_test_carriers();
+    let alias = peer_cfg(2, "[::ffff:10.0.0.1]:1000");
+    let ep = alias.endpoint.unwrap();
+    let key = pm.peers[0].pubkey;
+    pm.add_peer(alias.clone()).unwrap();
+    assert!(pm.set_peer_transport(&key, TransportMode::Quic).is_err());
+    pm.remove_peer(&alias.public_key).unwrap();
+    pm.set_peer_transport(&key, TransportMode::Quic).unwrap();
+    assert!(pm.add_peer(alias.clone()).is_err());
+    assert!(pm.add_peer_with_transport(alias.clone(), None).is_err());
+
+    let allowed = "192.0.2.99:444".parse().unwrap();
+    pm.admit_member(alias.public_key, vec![ep, allowed], 0);
+    assert_eq!(pm.peers[1].endpoint, Some(allowed));
+    assert!(pm.begin_handshake(1, ep, false, 0).is_none());
+    pm.begin_handshake(1, allowed, false, 0).unwrap();
+    // The candidate list could have been populated before the switch.
+    pm.dial_candidates
+        .insert(alias.public_key, vec![allowed, ep]);
+    pm.tick(HANDSHAKE_RETRY_MS);
+    let PeerSessionState::Handshaking(h) = &pm.peers[1].state else {
+        panic!("expected a direct handshake");
+    };
+    assert_eq!(h.target, allowed);
+    assert_eq!(pm.peers[1].endpoint, Some(allowed));
 }

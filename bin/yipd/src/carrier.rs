@@ -44,7 +44,7 @@ use bytes::BytesMut;
 use yip_io::epoll::Epoll;
 use yip_io::poll::EgressDatagram;
 
-use crate::config::TransportMode;
+use crate::config::{canonical_endpoint, TransportMode};
 use crate::quic::{self, ConnRole, OutPacket, QuicEndpoint, QuicSendError};
 use crate::tls::{self, FrameReader, PeerConn, Role};
 
@@ -206,7 +206,7 @@ impl Carriers {
 
     /// The transport egress to `dst` takes, if it is a costume peer's.
     pub(crate) fn kind_to(&self, dst: SocketAddr) -> Option<TransportMode> {
-        self.routes.get(&dst).map(|r| r.kind)
+        self.routes.get(&canonical_endpoint(dst)).map(|r| r.kind)
     }
 
     /// Whether the TLS listener is bound.
@@ -286,7 +286,7 @@ impl Carriers {
     /// subsequent `set_route` refreshes admission from the remaining routes.
     pub(crate) fn detach_route(&mut self, pubkey: [u8; 32], now: Instant) {
         if let Some(old_addr) = self.by_peer.remove(&pubkey) {
-            if let Some(old) = self.routes.remove(&old_addr) {
+            if let Some(old) = self.routes.remove(&canonical_endpoint(old_addr)) {
                 match old.kind {
                     TransportMode::Quic => {
                         self.quic.close_to(old_addr, now);
@@ -309,10 +309,20 @@ impl Carriers {
         endpoint: Option<SocketAddr>,
         kind: TransportMode,
         now: Instant,
-    ) {
+    ) -> Result<(), String> {
+        // Check ownership before tearing down the caller's current route.
+        // A reload has already detached every peer that is moving.
+        if let Some(ep) = endpoint.map(canonical_endpoint) {
+            if self.routes.get(&ep).is_some_and(|r| r.pubkey != pubkey) {
+                return Err(format!(
+                    "duplicate peer endpoint {ep}: already assigned to another carrier"
+                ));
+            }
+        }
         self.detach_route(pubkey, now);
         if let (true, Some(ep)) = (kind.is_costume(), endpoint) {
-            self.routes.insert(ep, Route { pubkey, kind });
+            self.routes
+                .insert(canonical_endpoint(ep), Route { pubkey, kind });
             self.by_peer.insert(pubkey, ep);
             match kind {
                 TransportMode::Quic => {
@@ -358,6 +368,7 @@ impl Carriers {
         if any_quic != self.quic.accepting() {
             self.quic.set_accepting(any_quic);
         }
+        Ok(())
     }
 
     /// The inner peer authenticated a datagram on this QUIC connection.
@@ -450,14 +461,17 @@ impl Carriers {
         let Some(pending) = out.get(start..) else {
             return;
         };
-        if !pending.iter().any(|d| self.routes.contains_key(&d.dst)) {
+        if !pending
+            .iter()
+            .any(|d| self.routes.contains_key(&canonical_endpoint(d.dst)))
+        {
             return;
         }
         let mut scratch = std::mem::take(&mut self.scratch);
         scratch.extend(out.drain(start..));
         let mut wrote_tls = false;
         for d in scratch.drain(..) {
-            let Some(route) = self.routes.get(&d.dst).copied() else {
+            let Some(route) = self.routes.get(&canonical_endpoint(d.dst)).copied() else {
                 out.push(d);
                 continue;
             };
@@ -517,7 +531,7 @@ impl Carriers {
         let Some(&addr) = self.by_peer.get(pubkey) else {
             return false;
         };
-        match self.routes.get(&addr).map(|r| r.kind) {
+        match self.kind_to(addr) {
             Some(TransportMode::Quic) => self.quic.is_up_to(addr),
             Some(TransportMode::Tls) => self
                 .slots
@@ -1135,7 +1149,8 @@ mod tests {
         let mut initial = vec![0u8; 1200];
         initial[..5].copy_from_slice(&[0xc0, 0, 0, 0, 1]);
         assert!(!c.may_accept_initial(&initial));
-        c.set_route(pk(9), Some(ep), TransportMode::Quic, now);
+        c.set_route(pk(9), Some(ep), TransportMode::Quic, now)
+            .unwrap();
         assert!(c.engaged() && c.may_accept_initial(&initial));
         assert!(!c.may_accept_initial(&[0u8; 200]));
         let mut out = Vec::new();
@@ -1202,12 +1217,49 @@ mod tests {
         let mut c = carriers(9);
         let ep: SocketAddr = "192.0.2.1:443".parse().unwrap();
         let now = Instant::now();
-        c.set_route(pk(1), Some(ep), TransportMode::Quic, now);
+        c.set_route(pk(1), Some(ep), TransportMode::Quic, now)
+            .unwrap();
         assert!(c.quic_accepting());
         assert_eq!(c.kind_to(ep), Some(TransportMode::Quic));
-        c.set_route(pk(1), Some(ep), TransportMode::RawUdp, now);
+        c.set_route(pk(1), Some(ep), TransportMode::RawUdp, now)
+            .unwrap();
         assert!(!c.quic_accepting());
         assert_eq!(c.kind_to(ep), None);
+    }
+
+    #[test]
+    fn route_collision_preserves_both_owners_and_canonicalizes_egress() {
+        let mut c = carriers(1);
+        let now = Instant::now();
+        let ep = "192.0.2.1:443".parse().unwrap();
+        let mapped = "[::ffff:192.0.2.1]:443".parse().unwrap();
+        let other = "192.0.2.1:444".parse().unwrap();
+        c.set_route(pk(2), Some(mapped), TransportMode::Tls, now)
+            .unwrap();
+        c.set_route(pk(3), Some(other), TransportMode::Quic, now)
+            .unwrap();
+        for mode in [
+            TransportMode::RawUdp,
+            TransportMode::Tls,
+            TransportMode::Quic,
+        ] {
+            let err = c.set_route(pk(3), Some(ep), mode, now).unwrap_err();
+            assert!(err.contains("duplicate peer endpoint"));
+            assert_eq!(c.by_peer[&pk(2)], mapped);
+            assert_eq!(c.by_peer[&pk(3)], other);
+            assert_eq!(c.quic_dials[&pk(3)].addr, other);
+            assert_eq!(c.kind_to(ep), Some(TransportMode::Tls));
+            assert_eq!(c.kind_to(mapped), Some(TransportMode::Tls));
+            assert_eq!(c.kind_to(other), Some(TransportMode::Quic));
+            assert_eq!(c.slots.len(), 1);
+        }
+        let mut out = vec![dg(ep, 2)];
+        c.take_egress(now, &mut out, 0);
+        assert!(out.is_empty());
+        c.set_route(pk(2), None, TransportMode::RawUdp, now)
+            .unwrap();
+        assert_eq!(c.kind_to(ep), None);
+        assert!(c.slots.is_empty());
     }
 
     #[test]
@@ -1217,15 +1269,20 @@ mod tests {
         let first: SocketAddr = "192.0.2.1:443".parse().unwrap();
         let second: SocketAddr = "192.0.2.1:444".parse().unwrap();
         let moved: SocketAddr = "192.0.2.2:443".parse().unwrap();
-        c.set_route(pk(1), Some(first), TransportMode::Quic, now);
-        c.set_route(pk(2), Some(second), TransportMode::Quic, now);
+        c.set_route(pk(1), Some(first), TransportMode::Quic, now)
+            .unwrap();
+        c.set_route(pk(2), Some(second), TransportMode::Quic, now)
+            .unwrap();
         assert_eq!(c.quic.peer_ips(), &[first.ip(), second.ip()]);
 
-        c.set_route(pk(2), Some(second), TransportMode::Tls, now);
+        c.set_route(pk(2), Some(second), TransportMode::Tls, now)
+            .unwrap();
         assert_eq!(c.quic.peer_ips(), &[first.ip()]);
-        c.set_route(pk(1), Some(moved), TransportMode::Quic, now);
+        c.set_route(pk(1), Some(moved), TransportMode::Quic, now)
+            .unwrap();
         assert_eq!(c.quic.peer_ips(), &[moved.ip()]);
-        c.set_route(pk(1), None, TransportMode::RawUdp, now);
+        c.set_route(pk(1), None, TransportMode::RawUdp, now)
+            .unwrap();
         assert!(c.quic.peer_ips().is_empty());
     }
 
@@ -1236,8 +1293,10 @@ mod tests {
         let quic_ep: SocketAddr = "192.0.2.1:443".parse().unwrap();
         let tls_ep: SocketAddr = "192.0.2.2:443".parse().unwrap();
         let raw_ep: SocketAddr = "192.0.2.3:443".parse().unwrap();
-        c.set_route(pk(1), Some(quic_ep), TransportMode::Quic, now);
-        c.set_route(pk(2), Some(tls_ep), TransportMode::Tls, now);
+        c.set_route(pk(1), Some(quic_ep), TransportMode::Quic, now)
+            .unwrap();
+        c.set_route(pk(2), Some(tls_ep), TransportMode::Tls, now)
+            .unwrap();
         // Neither carrier is up yet: the costume datagrams are dropped, the
         // raw one goes out, and nothing raw goes to a costume endpoint.
         let mut out = vec![dg(quic_ep, 1), dg(raw_ep, 2), dg(tls_ep, 3)];
@@ -1256,7 +1315,8 @@ mod tests {
         let mut c = carriers(9);
         let now = Instant::now();
         let ep: SocketAddr = "192.0.2.2:443".parse().unwrap();
-        c.set_route(pk(2), Some(ep), TransportMode::Tls, now);
+        c.set_route(pk(2), Some(ep), TransportMode::Tls, now)
+            .unwrap();
         let mut out = vec![dg(ep, 1), dg(ep, 2)];
         c.take_egress(now, &mut out, 1);
         assert_eq!(
@@ -1271,9 +1331,11 @@ mod tests {
         let mut c = carriers(9);
         let now = Instant::now();
         let ep: SocketAddr = "192.0.2.2:443".parse().unwrap();
-        c.set_route(pk(2), Some(ep), TransportMode::Tls, now);
+        c.set_route(pk(2), Some(ep), TransportMode::Tls, now)
+            .unwrap();
         assert_eq!(c.slots.len(), 1);
-        c.set_route(pk(2), Some(ep), TransportMode::Quic, now);
+        c.set_route(pk(2), Some(ep), TransportMode::Quic, now)
+            .unwrap();
         assert!(c.slots.is_empty());
         assert_eq!(c.kind_to(ep), Some(TransportMode::Quic));
     }
@@ -1283,10 +1345,14 @@ mod tests {
         let now = Instant::now();
         let ep: SocketAddr = "192.0.2.1:443".parse().unwrap();
         let mut small = carriers(1);
-        small.set_route(pk(9), Some(ep), TransportMode::Quic, now);
+        small
+            .set_route(pk(9), Some(ep), TransportMode::Quic, now)
+            .unwrap();
         assert_eq!(small.quic_dials.len(), 1);
         let mut large = carriers(9);
-        large.set_route(pk(1), Some(ep), TransportMode::Quic, now);
+        large
+            .set_route(pk(1), Some(ep), TransportMode::Quic, now)
+            .unwrap();
         assert!(large.quic_dials.is_empty());
     }
 
@@ -1348,7 +1414,8 @@ mod tests {
         let mut c = Carriers::new(pk(200), addr, "www.apple.com").unwrap();
         for i in 1..=n {
             let peer: SocketAddr = format!("127.0.0.{}:9", 10 + i).parse().unwrap();
-            c.set_route(pk(i), Some(peer), TransportMode::Tls, Instant::now());
+            c.set_route(pk(i), Some(peer), TransportMode::Tls, Instant::now())
+                .unwrap();
         }
         c.ensure_tls_listener().unwrap();
         (c, addr)
@@ -1371,20 +1438,24 @@ mod tests {
         poll_n(&mut c, now, 3);
         assert_eq!(c.half_open.len(), 2);
         let client_ep = "127.0.0.13:9".parse().unwrap();
-        c.set_route(pk(201), Some(client_ep), TransportMode::Tls, now);
-        c.set_route(pk(1), None, TransportMode::RawUdp, now);
+        c.set_route(pk(201), Some(client_ep), TransportMode::Tls, now)
+            .unwrap();
+        c.set_route(pk(1), None, TransportMode::RawUdp, now)
+            .unwrap();
         assert!(c.tls_listening());
         assert!(closed_by_server(&a));
         assert_eq!(c.half_open.len(), 1);
         let server_ep = "127.0.0.12:9".parse().unwrap();
-        c.set_route(pk(2), Some(server_ep), TransportMode::RawUdp, now);
+        c.set_route(pk(2), Some(server_ep), TransportMode::RawUdp, now)
+            .unwrap();
         assert!(!c.tls_listening());
         assert!(c.acceptor.is_none() && c.half_open.is_empty());
         assert!(closed_by_server(&b));
         assert_eq!(c.kind_to(client_ep), Some(TransportMode::Tls));
         drop(TcpListener::bind(listen).expect("the old listener still holds the port"));
         c.ensure_tls_listener().unwrap();
-        c.set_route(pk(2), Some(server_ep), TransportMode::Tls, now);
+        c.set_route(pk(2), Some(server_ep), TransportMode::Tls, now)
+            .unwrap();
         let _again = silent_client("127.0.0.12", listen);
         poll_n(&mut c, now, 3);
         assert_eq!(c.half_open.len(), 1);
@@ -1396,13 +1467,16 @@ mod tests {
         let now = Instant::now();
         let peer = "127.0.0.11:42".parse().unwrap();
         c.defer_tls_cleanup(true);
-        c.set_route(pk(1), None, TransportMode::RawUdp, now);
+        c.set_route(pk(1), None, TransportMode::RawUdp, now)
+            .unwrap();
         assert!(c.tls_listening());
-        c.set_route(pk(1), Some(peer), TransportMode::Tls, now);
+        c.set_route(pk(1), Some(peer), TransportMode::Tls, now)
+            .unwrap();
         c.defer_tls_cleanup(false);
         assert!(c.tls_listening());
         c.defer_tls_cleanup(true);
-        c.set_route(pk(1), None, TransportMode::RawUdp, now);
+        c.set_route(pk(1), None, TransportMode::RawUdp, now)
+            .unwrap();
         c.defer_tls_cleanup(false);
         assert!(!c.tls_listening());
         drop(TcpListener::bind(addr).unwrap());
@@ -1480,8 +1554,10 @@ mod tests {
         let mut a = Carriers::new(pk(1), a_ep, "www.apple.com").unwrap();
         let mut b = Carriers::new(pk(9), b_ep, "www.apple.com").unwrap();
         let now = Instant::now();
-        a.set_route(pk(9), Some(b_ep), TransportMode::Tls, now);
-        b.set_route(pk(1), Some(a_ep), TransportMode::Tls, now);
+        a.set_route(pk(9), Some(b_ep), TransportMode::Tls, now)
+            .unwrap();
+        b.set_route(pk(1), Some(a_ep), TransportMode::Tls, now)
+            .unwrap();
         b.ensure_tls_listener().unwrap();
         let mut out = Vec::new();
         for _ in 0..400 {
@@ -1567,8 +1643,10 @@ mod tests {
         let mut a = carriers(1);
         let mut b = carriers(9);
         let mut now = Instant::now();
-        a.set_route(pk(9), Some(b_ep), TransportMode::Quic, now);
-        b.set_route(pk(1), Some(a_ep), TransportMode::Quic, now);
+        a.set_route(pk(9), Some(b_ep), TransportMode::Quic, now)
+            .unwrap();
+        b.set_route(pk(1), Some(a_ep), TransportMode::Quic, now)
+            .unwrap();
         let mut got = Vec::new();
         for round in 0..200 {
             let mut a_out = Vec::new();

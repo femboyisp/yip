@@ -1885,7 +1885,9 @@ impl PeerManager {
         if pubkey == self.local_pub || self.index_of_pubkey(&pubkey).is_some() {
             return;
         }
-        endpoints.retain(|ep| !ep.ip().is_unspecified() && ep.port() != 0);
+        endpoints.retain(|ep| {
+            !ep.ip().is_unspecified() && ep.port() != 0 && self.raw_endpoint_available(*ep)
+        });
         crate::membership::dial_order(&mut endpoints);
         if endpoints.len() > 1 {
             self.dial_candidates.insert(pubkey, endpoints.clone());
@@ -4712,6 +4714,9 @@ impl PeerManager {
                 .endpoint
                 .as_deref()
                 .and_then(|s| s.parse::<SocketAddr>().ok());
+            if endpoint.is_some_and(|ep| !self.raw_endpoint_available(ep)) {
+                continue;
+            }
             let pq_public_key = peer
                 .pq_public_key
                 .as_deref()
@@ -5958,7 +5963,11 @@ impl PeerManager {
 
     /// Dynamically add a new remote peer.
     pub fn add_peer(&mut self, cfg: PeerConfig) -> Result<(), &'static str> {
-        self.add_peer_inner(cfg)
+        let alias = self.check_peer_add(&cfg)?;
+        self.check_endpoint_change(&cfg.public_key, cfg.endpoint, self.transport_mode)
+            .map_err(|_| "peer endpoint already assigned to a carrier")?;
+        self.insert_peer(cfg, alias, None);
+        Ok(())
     }
 
     /// Dynamically add a new remote peer that rides `transport` (#565), or
@@ -5998,19 +6007,22 @@ impl PeerManager {
                 return Err(why);
             }
         }
-        let idx = self.peers.len();
-        self.add_peer_inner(cfg)?;
-        if let Some(t) = transport.filter(|&t| t != self.transport_mode) {
-            if let Err(e) = self.init_peer_transport(idx, t) {
-                let pk = self.peers[idx].pubkey;
-                let _ = self.remove_peer(&pk);
-                return Err(e);
+        // Complete all fallible work before publishing the peer. Removing
+        // a partially added peer would signal an eviction to mDNS.
+        let alias = self.check_peer_add(&cfg)?;
+        let transport = transport.filter(|&t| t != self.transport_mode);
+        if let Some(t) = transport {
+            let carriers = self.carriers.as_mut().expect("checked above");
+            if t == crate::config::TransportMode::Tls {
+                carriers.prepare_tls(&cfg.public_key)?;
             }
+            carriers.set_route(cfg.public_key, cfg.endpoint, t, std::time::Instant::now())?;
         }
+        self.insert_peer(cfg, alias, transport);
         Ok(())
     }
 
-    fn add_peer_inner(&mut self, cfg: PeerConfig) -> Result<(), &'static str> {
+    fn check_peer_add(&self, cfg: &PeerConfig) -> Result<Option<String>, &'static str> {
         let node = node_id(&cfg.public_key);
         if self.by_node.contains_key(&node) {
             return Err("peer already exists");
@@ -6024,15 +6036,32 @@ impl PeerManager {
             }
             _ => None,
         };
+        Ok(normalized_alias)
+    }
+
+    fn insert_peer(
+        &mut self,
+        cfg: PeerConfig,
+        normalized_alias: Option<String>,
+        transport: Option<crate::config::TransportMode>,
+    ) {
+        let node = node_id(&cfg.public_key);
         let idx = self.peers.len();
         let addr = node_addr(&cfg.public_key);
         let mut path = if self.relay_only {
-            PathState::relay_only(0)
+            PathState::relay_only(self.last_tick_ms)
         } else {
-            PathState::new(cfg.endpoint.is_some(), !self.relays.is_empty(), 0)
+            PathState::new(
+                cfg.endpoint.is_some(),
+                !self.relays.is_empty(),
+                self.last_tick_ms,
+            )
         };
         if let Some(ep) = cfg.endpoint {
             path.on_direct_addr(ep);
+        }
+        if let Some(t) = transport {
+            path.set_direct_only(t.is_costume(), self.last_tick_ms);
         }
         self.by_node.insert(node, idx);
         self.by_addr.insert(addr, idx);
@@ -6086,7 +6115,7 @@ impl PeerManager {
             rx_bytes: 0,
             tx_packets: 0,
             rx_packets: 0,
-            transport: None,
+            transport,
             path_transport: None,
             rtt_us: None,
             rtt_path: (false, None),
@@ -6096,11 +6125,10 @@ impl PeerManager {
             daita_engine: None,
         });
         self.idle_until_ms.push(0);
-        self.set_endpoint(idx, cfg.endpoint);
+        self.set_endpoint_unpinned(idx, cfg.endpoint);
         self.names_changed();
         self.metrics
             .update_shard_peer_stats(self.shard_id, self.list_peers());
-        Ok(())
     }
 
     /// Dynamically remove an existing peer by public key, tearing down any session
@@ -6149,7 +6177,8 @@ impl PeerManager {
                 None,
                 crate::config::TransportMode::RawUdp,
                 std::time::Instant::now(),
-            );
+            )
+            .expect("removing a route cannot claim an endpoint");
         }
         self.mdns_rate_limiter.remove_peer(&node);
         self.record_mdns_evicted_peer(node);
@@ -8588,8 +8617,14 @@ impl PeerManager {
                         // directory's candidates never replace it (#527).
                         if !relay && !self.peers[i].configured_endpoint {
                             let pubkey = self.peers[i].pubkey;
-                            if let Some(next) = self.dial_candidates.get(&pubkey).map(|c| {
-                                c[usize::try_from(handshaking.retries).unwrap_or(0) % c.len()]
+                            if let Some(next) = self.dial_candidates.get(&pubkey).and_then(|c| {
+                                let start =
+                                    usize::try_from(handshaking.retries).unwrap_or(0) % c.len();
+                                c[start..]
+                                    .iter()
+                                    .chain(&c[..start])
+                                    .copied()
+                                    .find(|ep| self.raw_endpoint_available(*ep))
                             }) {
                                 handshaking.target = next;
                                 self.set_endpoint(i, Some(next));

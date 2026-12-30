@@ -5546,10 +5546,12 @@ peer_public=0000000000000000000000000000000000000000000000000000000000000003
 
     #[test]
     fn a_carrier_endpoint_uses_one_key_for_both_views_of_ipv4() {
-        let mixed = two_peer_cfg("", "transport=quic\n")
-            .replace("10.0.0.3:443", "[::ffff:10.0.0.2]:443");
+        let mixed =
+            two_peer_cfg("", "transport=quic\n").replace("10.0.0.3:443", "[::ffff:10.0.0.2]:443");
         let err = Config::parse(&mixed).unwrap_err();
-        assert!(err.to_string().contains("duplicate peer endpoint 10.0.0.2:443"));
+        assert!(err
+            .to_string()
+            .contains("duplicate peer endpoint 10.0.0.2:443"));
         let scoped: SocketAddr = "[fe80::1%7]:443".parse().unwrap();
         assert_eq!(canonical_endpoint(scoped), scoped);
     }

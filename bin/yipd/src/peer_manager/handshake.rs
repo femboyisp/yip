@@ -90,9 +90,11 @@ impl PeerManager {
         emit_junk: bool,
         now_ms: u64,
     ) -> Option<Vec<EgressDatagram>> {
-        if self.peers[idx].path.is_direct_only()
-            && (via_relay || self.peers[idx].endpoint != Some(target))
-        {
+        if self.peers[idx].path.is_direct_only() {
+            if via_relay || self.peers[idx].endpoint != Some(target) {
+                return None;
+            }
+        } else if !via_relay && !self.raw_endpoint_available(target) {
             return None;
         }
         let pubkey = self.peers[idx].pubkey;

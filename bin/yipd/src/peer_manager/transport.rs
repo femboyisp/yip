@@ -79,13 +79,6 @@ impl PeerManager {
         self.carriers.is_none() || self.peer_transport_at(idx) == self.ingress_carrier
     }
 
-    /// Raw UDP cannot claim an endpoint reserved for a carrier.
-    pub(super) fn carrier_endpoint(&self, addr: SocketAddr) -> bool {
-        self.carriers
-            .as_ref()
-            .is_some_and(|c| c.kind_to(addr).is_some())
-    }
-
     /// Whether any peer rides QUIC or TLS.
     pub(crate) fn any_costume_peer(&self) -> bool {
         (0..self.peers.len()).any(|i| self.peer_transport_at(i).is_costume())
@@ -105,6 +98,13 @@ impl PeerManager {
         )
     }
 
+    /// A dynamic raw UDP peer cannot claim an address a carrier owns.
+    pub(super) fn raw_endpoint_available(&self, ep: SocketAddr) -> bool {
+        self.carriers
+            .as_ref()
+            .is_none_or(|c| c.kind_to(ep).is_none())
+    }
+
     /// Validate a live add or transport switch against peers at that address.
     pub(super) fn check_endpoint_change(
         &self,
@@ -112,17 +112,22 @@ impl PeerManager {
         endpoint: Option<SocketAddr>,
         t: TransportMode,
     ) -> Result<(), String> {
-        if self.carriers.is_none() {
+        let (Some(carriers), Some(ep)) = (&self.carriers, endpoint) else {
             return Ok(());
-        }
-        if let Some(ep) = endpoint {
-            if let Some(indices) = self.endpoint_index.get(&ep) {
-                let others = indices
-                    .iter()
-                    .filter(|&&i| self.peers[i].pubkey != *pk)
-                    .map(|&i| (ep, self.peer_transport_at(i)));
-                crate::config::check_carrier_endpoints(others.chain([(ep, t)]))?;
-            }
+        };
+        let ep = crate::config::canonical_endpoint(ep);
+        // Only a switch to a carrier needs to check raw UDP peers too.
+        // Live changes are rare and the packet-path index deliberately
+        // preserves the original socket addresses, including mapped IPv4.
+        if (t.is_costume() || carriers.kind_to(ep).is_some())
+            && self.peers.iter().any(|peer| {
+                peer.pubkey != *pk
+                    && peer.endpoint.map(crate::config::canonical_endpoint) == Some(ep)
+            })
+        {
+            return Err(format!(
+                "duplicate peer endpoint {ep}: each QUIC or TLS peer needs a distinct IP:port"
+            ));
         }
         Ok(())
     }
@@ -176,7 +181,7 @@ impl PeerManager {
         }
         let pubkey = self.peers[idx].pubkey;
         let endpoint = self.peers[idx].endpoint;
-        carriers.set_route(pubkey, endpoint, t, Instant::now());
+        carriers.set_route(pubkey, endpoint, t, Instant::now())?;
         self.discard_pending_handshake(idx);
         self.peers[idx].transport = Some(t);
         self.peers[idx].path.set_direct_only(t.is_costume(), now_ms);
@@ -230,9 +235,11 @@ impl PeerManager {
         }
         let pubkey = self.peers[idx].pubkey;
         let endpoint = self.peers[idx].endpoint;
-        carriers.set_route(pubkey, endpoint, t, Instant::now());
+        carriers.set_route(pubkey, endpoint, t, Instant::now())?;
         self.peers[idx].transport = Some(t);
-        self.peers[idx].path.set_direct_only(t.is_costume(), 0);
+        self.peers[idx]
+            .path
+            .set_direct_only(t.is_costume(), self.last_tick_ms);
         Ok(())
     }
 
@@ -246,7 +253,8 @@ impl PeerManager {
             return;
         };
         if t.is_costume() {
-            c.set_route(pubkey, endpoint, t, Instant::now());
+            c.set_route(pubkey, endpoint, t, Instant::now())
+                .expect("reload validated all destinations and detached moving peers");
         }
         // Established sessions already follow the configured endpoint.
         // A cold Init has its own retry target and can carry a cookie for
@@ -323,7 +331,7 @@ impl PeerManager {
             self.deliver_carrier_inbound(now_ms, out, &mut tun, &mut wire);
         } else {
             self.ingress_carrier = TransportMode::RawUdp;
-            if self.carrier_endpoint(src) {
+            if !self.raw_endpoint_available(src) {
                 self.raw_from_costume += 1;
                 self.metrics.record_drop(1);
             } else {

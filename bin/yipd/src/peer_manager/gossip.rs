@@ -594,7 +594,9 @@ impl PeerManager {
         else {
             return;
         };
-        eps.retain(|ep| !ep.ip().is_unspecified() && ep.port() != 0);
+        eps.retain(|ep| {
+            !ep.ip().is_unspecified() && ep.port() != 0 && self.raw_endpoint_available(*ep)
+        });
         if eps.is_empty() {
             return;
         }
