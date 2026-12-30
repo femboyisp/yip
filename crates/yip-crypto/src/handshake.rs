@@ -10,6 +10,7 @@
 //! Flight 2 contributes a separate encapsulation to that key before the PSK.
 //! The initiator retains the typed decapsulation key only while awaiting a reply.
 
+use std::borrow::Borrow;
 use std::str::FromStr;
 
 use chacha20poly1305::aead::inout::InOutBuf;
@@ -378,7 +379,7 @@ impl InitiatorHandshake {
         out: &mut [u8],
     ) -> Result<usize, CryptoError> {
         let eph = fresh_secret().inspect_err(|_| self.abort())?;
-        self.write_message_1_with_ephemeral(payload, out, *eph, None)
+        self.write_message_1_borrowed(payload, out, &eph, None)
     }
 
     /// Keep the X25519 ephemeral on retries. The ML-KEM keypair used for
@@ -388,6 +389,16 @@ impl InitiatorHandshake {
         payload: &[u8],
         out: &mut [u8],
         eph_priv: [u8; 32],
+        kem_seed: Option<[u8; 32]>,
+    ) -> Result<usize, CryptoError> {
+        self.write_message_1_borrowed(payload, out, &Zeroizing::new(eph_priv), kem_seed)
+    }
+
+    fn write_message_1_borrowed(
+        &mut self,
+        payload: &[u8],
+        out: &mut [u8],
+        eph_priv: &[u8; 32],
         kem_seed: Option<[u8; 32]>,
     ) -> Result<usize, CryptoError> {
         let coins = match kem_seed {
@@ -402,7 +413,7 @@ impl InitiatorHandshake {
         &mut self,
         payload: &[u8],
         out: &mut [u8],
-        eph_priv: [u8; 32],
+        eph_priv: impl Borrow<[u8; 32]>,
         kem_seed: &[u8; 32],
         ephemeral_pq_seed: &[u8; 64],
     ) -> Result<usize, CryptoError> {
@@ -419,18 +430,17 @@ impl InitiatorHandshake {
         }
 
         // 1. Process ephemeral keypair e_i
-        let mut eph_priv_buf = eph_priv;
-        let eph_secret = x25519_dalek::StaticSecret::from(eph_priv_buf);
+        let eph_priv = eph_priv.borrow();
+        let eph_secret = x25519_dalek::StaticSecret::from(*eph_priv);
         let eph_pub = x25519_dalek::PublicKey::from(&eph_secret).to_bytes();
 
         out[0..32].copy_from_slice(&eph_pub);
         self.symmetric.mix_hash(&eph_pub);
 
         // 2. es: DH(e_i, rs_x25519)
-        let mut dh_es = match constant_time_dh(&eph_priv_buf, &self.remote_static) {
+        let mut dh_es = match constant_time_dh(eph_priv, &self.remote_static) {
             Ok(dh) => dh,
             Err(e) => {
-                eph_priv_buf.zeroize();
                 self.abort();
                 return Err(e);
             }
@@ -443,7 +453,6 @@ impl InitiatorHandshake {
         let mut s_tag = [0u8; 16];
         if let Err(e) = encrypt_and_tag(&k_1, &self.symmetric.h, &mut s_buf, &mut s_tag) {
             k_1.zeroize();
-            eph_priv_buf.zeroize();
             self.abort();
             return Err(e);
         }
@@ -457,7 +466,6 @@ impl InitiatorHandshake {
         let mut dh_ss = match constant_time_dh(&self.static_private, &self.remote_static) {
             Ok(dh) => dh,
             Err(e) => {
-                eph_priv_buf.zeroize();
                 self.abort();
                 return Err(e);
             }
@@ -480,7 +488,6 @@ impl InitiatorHandshake {
             &mut ss_kem,
         );
         if let Err(e) = encaps_res {
-            eph_priv_buf.zeroize();
             self.abort();
             return Err(e);
         }
@@ -508,7 +515,6 @@ impl InitiatorHandshake {
             &mut payload_tag,
         ) {
             k_3.zeroize();
-            eph_priv_buf.zeroize();
             self.abort();
             return Err(e);
         }
@@ -517,8 +523,7 @@ impl InitiatorHandshake {
         self.symmetric.mix_hash(&out[payload_offset..tag_end]);
 
         self.flight_1_keys = Some((*k_1_copy, *k_2_copy, *k_3_copy));
-        self.ephemeral_private = Some(eph_priv_buf);
-        eph_priv_buf.zeroize();
+        self.ephemeral_private = Some(*eph_priv);
         self.ephemeral_pq = Some(dk);
         self.state = InitiatorState::ReadyToRead2;
         Ok(total_len)
@@ -556,7 +561,7 @@ impl InitiatorHandshake {
             &self.psk,
             prologue,
         )?;
-        let n = next.write_message_1_with_ephemeral(payload, out, *eph, None)?;
+        let n = next.write_message_1_borrowed(payload, out, eph, None)?;
         Ok((next, n))
     }
 
@@ -798,9 +803,8 @@ impl ResponderHandshake {
         self.static_private.zeroize();
         self.psk.zeroize();
         self.local_pq_ek.zeroize();
-        if let Some(mut eph) = self.remote_ephemeral.take() {
-            eph.zeroize();
-        }
+        self.remote_ephemeral.zeroize();
+        self.remote_ephemeral_pq.zeroize();
         self.transport_keys.zeroize();
         self.symmetric.zeroize();
         self.remote_static = None;
@@ -940,7 +944,7 @@ impl ResponderHandshake {
         out: &mut [u8],
     ) -> Result<usize, CryptoError> {
         let eph = fresh_secret().inspect_err(|_| self.abort())?;
-        self.write_message_2_with_ephemeral(payload, out, *eph)
+        self.write_message_2_borrowed(payload, out, &eph)
     }
 
     /// Use the supplied X25519 ephemeral and fresh ML-KEM randomness.
@@ -950,6 +954,15 @@ impl ResponderHandshake {
         out: &mut [u8],
         eph_priv: [u8; 32],
     ) -> Result<usize, CryptoError> {
+        self.write_message_2_borrowed(payload, out, &Zeroizing::new(eph_priv))
+    }
+
+    fn write_message_2_borrowed(
+        &mut self,
+        payload: &[u8],
+        out: &mut [u8],
+        eph_priv: &[u8; 32],
+    ) -> Result<usize, CryptoError> {
         let coins = fresh_secret().inspect_err(|_| self.abort())?;
         self.write_message_2_with_seeds(payload, out, eph_priv, &coins)
     }
@@ -958,7 +971,7 @@ impl ResponderHandshake {
         &mut self,
         payload: &[u8],
         out: &mut [u8],
-        eph_priv: [u8; 32],
+        eph_priv: impl Borrow<[u8; 32]>,
         kem_seed: &[u8; 32],
     ) -> Result<usize, CryptoError> {
         if self.state != ResponderState::ReadyToWrite2 {
@@ -991,18 +1004,17 @@ impl ResponderHandshake {
         };
 
         // 1. Process ephemeral keypair e_r
-        let mut eph_priv_buf = eph_priv;
-        let eph_secret = x25519_dalek::StaticSecret::from(eph_priv_buf);
+        let eph_priv = eph_priv.borrow();
+        let eph_secret = x25519_dalek::StaticSecret::from(*eph_priv);
         let eph_pub = x25519_dalek::PublicKey::from(&eph_secret).to_bytes();
 
         out[0..32].copy_from_slice(&eph_pub);
         self.symmetric.mix_hash(&eph_pub);
 
         // 2. ee: DH(e_r, e_i)
-        let mut dh_ee = match constant_time_dh(&eph_priv_buf, &e_i) {
+        let mut dh_ee = match constant_time_dh(eph_priv, &e_i) {
             Ok(dh) => dh,
             Err(e) => {
-                eph_priv_buf.zeroize();
                 self.abort();
                 return Err(e);
             }
@@ -1012,15 +1024,13 @@ impl ResponderHandshake {
         k_4.zeroize();
 
         // 3. se: DH(e_r, s_i)
-        let mut dh_se = match constant_time_dh(&eph_priv_buf, &remote_static) {
+        let mut dh_se = match constant_time_dh(eph_priv, &remote_static) {
             Ok(dh) => dh,
             Err(e) => {
-                eph_priv_buf.zeroize();
                 self.abort();
                 return Err(e);
             }
         };
-        eph_priv_buf.zeroize();
         let mut k_5 = self.symmetric.mix_key(&dh_se);
         dh_se.zeroize();
         k_5.zeroize();
@@ -1132,12 +1142,11 @@ mod tests {
     use super::*;
     use crate::{generate_keypair, generate_pq_keypair, HANDSHAKE_PROLOGUE};
 
-    #[test]
-    fn outstanding_ephemerals_are_released_on_abort_or_authenticated_completion() {
+    fn peers() -> (InitiatorHandshake, ResponderHandshake, Zeroizing<Vec<u8>>) {
         let local = generate_keypair();
         let remote = generate_keypair();
         let (ek, dk) = generate_pq_keypair();
-        let mut initiator = InitiatorHandshake::new(
+        let initiator = InitiatorHandshake::new(
             &local.private,
             &remote.public,
             &ek,
@@ -1145,13 +1154,37 @@ mod tests {
             HANDSHAKE_PROLOGUE,
         )
         .unwrap();
-        let mut responder =
+        let responder =
             ResponderHandshake::new(&remote.private, &ek, &[0; 32], HANDSHAKE_PROLOGUE).unwrap();
+        (initiator, responder, Zeroizing::new(dk.to_bytes()))
+    }
+
+    #[test]
+    fn explicit_ephemerals_still_select_the_supplied_public_keys() {
+        let (mut initiator, mut responder, dk) = peers();
+        let mut init = [0; FLIGHT_1_BASE_LEN];
+        let first = generate_keypair();
+        initiator
+            .write_message_1_with_ephemeral(&[], &mut init, first.private, None)
+            .unwrap();
+        assert_eq!(init[..32], first.public);
+        responder.read_message_1(&init, &dk, &mut []).unwrap();
+        let mut reply = [0; FLIGHT_2_BASE_LEN];
+        let second = generate_keypair();
+        responder
+            .write_message_2_with_ephemeral(&[], &mut reply, second.private)
+            .unwrap();
+        assert_eq!(reply[..32], second.public);
+        initiator.read_message_2(&reply, &mut []).unwrap();
+        assert_eq!(initiator.split().unwrap(), responder.split().unwrap());
+    }
+
+    #[test]
+    fn outstanding_ephemerals_are_released_on_abort_or_authenticated_completion() {
+        let (mut initiator, mut responder, dk) = peers();
         let mut init = [0; FLIGHT_1_BASE_LEN];
         initiator.write_message_1(&[], &mut init).unwrap();
-        responder
-            .read_message_1(&init, &Zeroizing::new(dk.to_bytes()), &mut [])
-            .unwrap();
+        responder.read_message_1(&init, &dk, &mut []).unwrap();
         let mut reply = [0; FLIGHT_2_BASE_LEN];
         responder.write_message_2(&[], &mut reply).unwrap();
 
@@ -1175,5 +1208,12 @@ mod tests {
         assert!(initiator.ephemeral_private.is_none());
         assert!(initiator.flight_1_keys().is_none());
         assert_eq!(initiator.split().unwrap(), responder.split().unwrap());
+
+        assert!(responder.remote_ephemeral_pq.iter().any(|&b| b != 0));
+        responder.abort();
+        assert_eq!(responder.remote_ephemeral_pq, [0; MLKEM1024_ENCAPS_KEY_LEN]);
+        assert!(responder.remote_ephemeral.is_none());
+        assert!(responder.remote_static().is_none());
+        assert!(responder.split().is_err());
     }
 }
