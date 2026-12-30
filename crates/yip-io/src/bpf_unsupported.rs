@@ -50,6 +50,31 @@ impl XdpRedirectFilter {
     pub fn attached_flags(&self) -> u32 {
         match self.never {}
     }
+
+    /// Whether the frags-aware program is loaded.
+    pub fn frags(&self) -> bool {
+        match self.never {}
+    }
+
+    /// Why the frags-aware program was refused, if it was asked for.
+    pub fn frags_refused(&self) -> Option<&str> {
+        match self.never {}
+    }
+
+    /// Why native mode was refused, when auto mode fell back to generic.
+    pub fn native_refused(&self) -> Option<&str> {
+        match self.never {}
+    }
+
+    /// The kernel id of the loaded program.
+    pub fn prog_id(&self) -> Option<u32> {
+        match self.never {}
+    }
+
+    /// Detach the program and close its descriptors.
+    pub fn detach(&mut self) -> std::io::Result<()> {
+        match self.never {}
+    }
 }
 
 #[cfg(test)]
