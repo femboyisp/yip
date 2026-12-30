@@ -7,6 +7,7 @@ All notable changes to this project are documented here, following
 
 ### Changed
 - **Per-network obfuscation keys on multi-network relays (`yip-rendezvous`, `yip-ctrl`, `yip-proto`, #628).** Multi-network relays (`--roots-dir`) now load optional `<network_id>.obf-psk` files (mode `0600`/`0640`, 1–2 keys for zero-downtime primary/grace rotation) on the same incremental rescan, authenticate UDP and TLS clients per network with an O(1) source-address key cache and bounded unknown-source trial-scan limiter, and wrap outbound replies/relayed frames under each member's key. `yip-ctrl`'s mesh roots API and signed relay manifests also carry optional `obf_psks_hex` (written mode `0600` on pull).
+- **Indexed large static IPv6 route tables (`bin/yipd`, #624).** `yipd` now indexes large static IPv6 route tables by prefix length and network. Small and sparse tables keep the direct scan.
 - **Faster `yipctl status` on large meshes (`bin/yipd`, #621).** The daemon counts peers directly without collecting statistics for each one.
 - **Faster sync in restricted meshes (`bin/yip-ctrl`, #622).** Full snapshots read only visible peers. A presence update checks visibility for the affected peer alone.
 - **Faster configuration loading (`bin/yipd`, #623).** Checking peer aliases for duplicates now takes one pass over the peers.
