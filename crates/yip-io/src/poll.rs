@@ -542,7 +542,8 @@ pub(crate) enum TunRead {
 }
 
 /// One TUN read, shared by [`drain_tun`] and the pipeline TUN reader so both
-/// handle a read identically. With `vnet_hdr`, a kernel-GRO'd super-frame is
+/// handle a read identically. With `vnet_hdr`, a single packet gets its
+/// partial checksum completed in place. A kernel-GRO'd super-frame is
 /// `split_gro`'d into `split_out`/`split_offs` and each MTU packet is pushed
 /// through `ack`; an unparseable frame feeds its body (post-prefix) as one
 /// packet; a read shorter than the prefix is dropped. Without `vnet_hdr` the
@@ -576,7 +577,13 @@ pub(crate) fn tun_read_once(
     let n = usize::try_from(n).expect("non-negative read return fits usize");
     let mut go = true;
     if vnet_hdr {
-        if crate::tun_offload::split_gro(&buf[..n], split_out, split_offs) {
+        if let Some(h) = crate::tun_offload::read_vnet_hdr(&buf[..n]).filter(|h| h.is_single()) {
+            // The compressor consumes this borrow before the next read,
+            // copying any ACK it buffers into its own storage.
+            let body = &mut buf[crate::tun_offload::VNET_HDR_LEN..n];
+            h.finish_checksum(body);
+            ack.push(body, |pkt| go &= emit(pkt));
+        } else if crate::tun_offload::split_gro(&buf[..n], split_out, split_offs) {
             for &(s, l) in split_offs.iter() {
                 ack.push(&split_out[s..s + l], |pkt| go &= emit(pkt));
                 if !go {
@@ -584,9 +591,7 @@ pub(crate) fn tun_read_once(
                 }
             }
         } else if let Some(body) = buf.get(crate::tun_offload::VNET_HDR_LEN..n) {
-            // Unparseable vnet_hdr framing (e.g. GSO_NONE with a non-IPv4/TCP
-            // body, or any other read that isn't a segmentable TCP run):
-            // feed the frame body as a single packet, same as the plain path.
+            // Preserve the single-packet fallback for unparseable GSO frames.
             ack.push(body, |pkt| go &= emit(pkt));
         }
         // else: read shorter than the vnet_hdr prefix itself — drop it.
@@ -3247,6 +3252,80 @@ mod tests {
     }
 
     #[test]
+    fn single_vnet_reads_complete_checksums_in_place_and_preserve_buffered_acks() {
+        use crate::tun_offload::{
+            split_gro, write_vnet_hdr, VnetHdr, F_DATA_VALID, F_NEEDS_CSUM, GSO_NONE, GSO_TCPV6,
+            VNET_HDR_LEN,
+        };
+        let (rd, wr) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let mut buf = [0u8; 1500];
+        let mut ack = crate::ack_coalesce::AckCompressor::new();
+        let (mut scratch, mut offsets) = (Vec::new(), Vec::new());
+        let mut udp = vec![0u8; 1229];
+        udp[0] = 0x45;
+        udp[9] = 17;
+        udp[26..28].copy_from_slice(&0x1234u16.to_be_bytes());
+        udp[1228] = 1;
+        let mut tcp = vec![0u8; 60];
+        tcp[0] = 0x60;
+        tcp[5] = 20;
+        tcp[6] = 6;
+        tcp[52] = 0x50;
+        tcp[53] = 0x10;
+        tcp[56..58].copy_from_slice(&0x1234u16.to_be_bytes());
+        // A zero GSO size is a single packet even with a TCP GSO type.
+        // A nonzero size with GSO_NONE is also a single packet.
+        for (body, gso_type, gso_size, flags, csum_start, csum_offset, checksum) in [
+            (&udp, GSO_NONE, 1200, F_NEEDS_CSUM, 20, 6, 0xeccbu16),
+            (&udp, GSO_NONE, 0, F_DATA_VALID, 20, 6, 0x1234),
+            (&tcp, GSO_TCPV6, 0, F_NEEDS_CSUM, 40, 16, 0x9dbb),
+        ] {
+            let mut frame = vec![0; VNET_HDR_LEN];
+            write_vnet_hdr(
+                &VnetHdr {
+                    flags,
+                    gso_type,
+                    gso_size,
+                    csum_start,
+                    csum_offset,
+                    ..VnetHdr::default()
+                },
+                &mut frame,
+            );
+            frame.extend_from_slice(body);
+            let (mut expected, mut ranges) = (Vec::new(), Vec::new());
+            assert!(split_gro(&frame, &mut expected, &mut ranges));
+            assert_eq!(ranges, [(0, body.len())]);
+            let field = usize::from(csum_start + csum_offset);
+            assert_eq!(&expected[field..field + 2], &checksum.to_be_bytes());
+
+            wr.send(&frame).unwrap();
+            let body_ptr = buf[VNET_HDR_LEN..].as_ptr();
+            let mut emitted = Vec::new();
+            let read = tun_read_once(
+                rd.as_raw_fd(),
+                true,
+                &mut buf,
+                &mut scratch,
+                &mut offsets,
+                &mut ack,
+                |packet| {
+                    assert_eq!(packet.as_ptr(), body_ptr);
+                    emitted.push(packet.to_vec());
+                    true
+                },
+            )
+            .unwrap();
+            assert_eq!(read, TunRead::Packets);
+            assert!(scratch.is_empty() && offsets.is_empty());
+            assert_eq!(emitted.is_empty(), gso_type == GSO_TCPV6);
+            buf.fill(0);
+            ack.flush(|packet| emitted.push(packet.to_vec()));
+            assert_eq!(emitted, [expected]);
+        }
+    }
+
+    #[test]
     fn tun_read_once_covers_eof_dry_err_and_early_stop() {
         let mut fds = [0 as RawFd; 2];
         // SAFETY: `fds` is a valid 2-element fd array.
@@ -3296,7 +3375,7 @@ mod tests {
         );
         assert_eq!(called, 1);
 
-        // vnet_hdr unparseable fallback with emit returning false
+        // GSO_NONE with emit returning false
         let frame = [0u8; crate::tun_offload::VNET_HDR_LEN + 4];
         // SAFETY: `frame` is a live stack array and `wr` is an open pipe write fd.
         let frame_rc = unsafe { libc::write(wr, frame.as_ptr().cast(), frame.len()) };
