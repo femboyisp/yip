@@ -314,31 +314,70 @@ pub fn peer_hung_up(fd: RawFd) -> bool {
 /// Wakes coalesce: after one [`EventWake::wake`], further ones cost no
 /// syscall until the waiter calls [`EventWake::drain`].
 pub struct EventWake {
+    #[cfg(target_os = "linux")]
     fd: std::os::fd::OwnedFd,
+    #[cfg(not(target_os = "linux"))]
+    read_fd: std::os::fd::OwnedFd,
+    #[cfg(not(target_os = "linux"))]
+    write_fd: std::os::fd::OwnedFd,
     pending: std::sync::atomic::AtomicBool,
 }
 
+#[cfg(not(target_os = "linux"))]
+fn open_bsd_wake_pipe() -> io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+    use std::os::fd::FromRawFd;
+    let mut fds = [-1 as libc::c_int; 2];
+    // SAFETY: `fds` is a valid 2-element array; return value is checked.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `pipe2` succeeded and returned two newly owned file descriptors.
+    let read_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[0]) };
+    // SAFETY: `pipe2` succeeded and returned two newly owned file descriptors.
+    let write_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[1]) };
+    Ok((read_fd, write_fd))
+}
+
 impl EventWake {
-    /// A fresh, non-blocking eventfd with nothing pending.
+    /// A fresh, non-blocking wake fd with nothing pending.
     pub fn new() -> io::Result<Self> {
-        use std::os::fd::FromRawFd;
-        // SAFETY: plain eventfd(2) call with no pointers; the result is checked.
-        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::FromRawFd;
+            // SAFETY: plain eventfd(2) call with no pointers; the result is checked.
+            let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: eventfd(2) just returned this fd and nothing else owns it.
+            let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+            Ok(Self {
+                fd,
+                pending: std::sync::atomic::AtomicBool::new(false),
+            })
         }
-        // SAFETY: eventfd(2) just returned this fd and nothing else owns it.
-        let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
-        Ok(Self {
-            fd,
-            pending: std::sync::atomic::AtomicBool::new(false),
-        })
+        #[cfg(not(target_os = "linux"))]
+        {
+            let (read_fd, write_fd) = open_bsd_wake_pipe()?;
+            Ok(Self {
+                read_fd,
+                write_fd,
+                pending: std::sync::atomic::AtomicBool::new(false),
+            })
+        }
     }
 
     /// The fd to add to the waiter's [`Epoll`]; readable once woken.
     pub fn fd(&self) -> RawFd {
         use std::os::fd::AsRawFd;
-        self.fd.as_raw_fd()
+        #[cfg(target_os = "linux")]
+        {
+            self.fd.as_raw_fd()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.read_fd.as_raw_fd()
+        }
     }
 
     /// Make [`EventWake::fd`] readable, unless a wake is already pending.
@@ -348,10 +387,26 @@ impl EventWake {
         if self.pending.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
         }
-        let one: u64 = 1;
-        // SAFETY: writes 8 bytes from a live u64 to our own open eventfd.
-        // A failed write (EAGAIN at counter saturation) already means "woken".
-        let _ = unsafe { libc::write(self.fd.as_raw_fd(), std::ptr::from_ref(&one).cast(), 8) };
+        #[cfg(target_os = "linux")]
+        {
+            let one: u64 = 1;
+            // SAFETY: writes 8 bytes from a live u64 to our own open eventfd.
+            // A failed write (EAGAIN at counter saturation) already means "woken".
+            let _ = unsafe { libc::write(self.fd.as_raw_fd(), std::ptr::from_ref(&one).cast(), 8) };
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let one: u8 = 1;
+            // SAFETY: writes 1 byte from a live u8 to our own open nonblocking pipe.
+            // EAGAIN (pipe full) already means "woken".
+            let _ = unsafe {
+                libc::write(
+                    self.write_fd.as_raw_fd(),
+                    std::ptr::from_ref(&one).cast(),
+                    1,
+                )
+            };
+        }
     }
 
     /// Consume a wake, before looking for the work: the fd is no longer
@@ -360,10 +415,24 @@ impl EventWake {
     /// before this returns, so the waiter's look afterwards sees it.
     pub fn drain(&self) {
         use std::os::fd::AsRawFd;
-        let mut buf: u64 = 0;
-        // SAFETY: reads 8 bytes into a live u64 from our own nonblocking
-        // eventfd; EAGAIN (nothing to drain) is fine.
-        let _ = unsafe { libc::read(self.fd.as_raw_fd(), std::ptr::from_mut(&mut buf).cast(), 8) };
+        #[cfg(target_os = "linux")]
+        {
+            let mut buf: u64 = 0;
+            // SAFETY: reads 8 bytes into a live u64 from our own nonblocking
+            // eventfd; EAGAIN (nothing to drain) is fine.
+            let _ =
+                unsafe { libc::read(self.fd.as_raw_fd(), std::ptr::from_mut(&mut buf).cast(), 8) };
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let mut buf = [0u8; 64];
+            // SAFETY: drains bytes into a live stack buffer from our own
+            // nonblocking pipe until EAGAIN (<= 0).
+            while unsafe {
+                libc::read(self.read_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
+            } > 0
+            {}
+        }
         // Cleared after the read: a wake between the two found `pending`
         // set and skipped its write, and its work is already published.
         // A swap (a read-modify-write) synchronizes with that wake's swap,

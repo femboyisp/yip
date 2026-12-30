@@ -377,6 +377,7 @@ exclude_re = [
     "crates/yip-io/src/poll\\.rs:.*(in |replace )(send_batch|recv_batch|set_nonblocking)",
     "crates/yip-io/src/tun_fd\\.rs:.*(in |replace )(read_tun|write_tun|tun_read|tun_write)",
     "crates/yip-io/src/pipeline/waker\\.rs:.*wake_fds",
+    "crates/yip-io/src/epoll\\.rs:.*open_bsd_wake_pipe",
     "bin/yipd/src/port\\.rs:.*reuse_port",
     "bin/yipd/src/relay_client\\.rs:.*set_dont_fragment",
     # 52. yip-ctrl client (#370):
