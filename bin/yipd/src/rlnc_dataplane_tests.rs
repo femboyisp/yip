@@ -364,6 +364,47 @@ fn lost_startup_offer_keeps_copies_decodable_until_confirmed() {
     }
 }
 
+/// A already knows B received its offer. If A's last acknowledgement
+/// goes missing, B has to ask for a reply even though it knows A's offer.
+#[test]
+fn lost_final_codec_ack_is_retried_without_an_ack_loop() {
+    for codec in [FecCodec::Hybrid, FecCodec::Rlnc] {
+        let (mut a, mut b) = test_dataplane_pair(TunnelMode::L3Tun, false);
+        a.fec_offer = codec;
+        b.fec_offer = codec;
+        tick_into(&mut a, &mut b, 10);
+        tick_into(&mut b, &mut a, 20);
+        assert_eq!(a.tick(30).unwrap().len(), 1); // Lose the last reply.
+        assert!(a.rlnc_send_ok(30));
+        assert!(!b.rlnc_send_ok(30));
+        assert!(!b.capabilities_due(269));
+        assert!(b.capabilities_due(270));
+        tick_into(&mut b, &mut a, 270);
+        assert!(a.capabilities_due(280));
+        tick_into(&mut a, &mut b, 280);
+        assert!(b.rlnc_send_ok(280));
+        for t in [290, 520, 1_000, 100_000] {
+            assert!(!a.capabilities_due(t) && !b.capabilities_due(t));
+        }
+    }
+}
+
+#[test]
+fn matching_offer_retries_stay_within_the_epoch_budget() {
+    let (mut a, mut b) = test_dataplane_pair(TunnelMode::L3Tun, false);
+    a.fec_offer = FecCodec::Hybrid;
+    b.fec_offer = FecCodec::Hybrid;
+    tick_into(&mut a, &mut b, 10);
+    for t in [20, 270, 520, 770] {
+        assert!(b.capabilities_due(t));
+        let _ = b.tick(t);
+    }
+    assert_eq!(b.caps_sends, 4);
+    assert!(!b.capabilities_due(1_020));
+    assert!(!b.capabilities_due(100_000));
+    assert!(!b.rlnc_send_ok(1_020));
+}
+
 /// A synthetic, ratchet-only notification and an unrelated codec offer
 /// cannot confirm the matching offer even when both carry the seen bit.
 #[test]
@@ -803,6 +844,36 @@ fn a_late_source_completes_a_waiting_repair() {
         assert_eq!(late_got, BTreeSet::from([3, 4]), "{preopened}");
         assert_eq!(b.last_traffic_ms, 1_020);
         assert!(!b.transport.rlnc_decoder().is_waiting_on(sent[2].counter));
+    }
+}
+
+#[test]
+fn late_source_reports_only_gaps_still_open_after_recovery() {
+    for preopened in [false, true] {
+        let (mut a, mut b) = pair(true, true);
+        let (sent, repairs) = capture(&mut a, 24, 1_000);
+        let _ = deliver_until_waiting(&mut b, &sent, &repairs, &[3, 4], preopened, 1_010);
+        // An unrelated loss after the window must still be reported.
+        let missing = sent.last().unwrap().counter + 1;
+        b.detector.on_control(missing + 1, 1_011);
+        let p = &sent[3];
+        let result = if preopened {
+            b.on_preopened_single_symbol(p.counter, false, p.class, &p.inner, 1_100)
+        } else {
+            b.on_udp_datagram(&p.dg.bytes, 1_100)
+        };
+        let Outcome::TunWriteBatchThenSend(batch, feedback) = result else {
+            panic!("expected both recovered batch and feedback, preopened={preopened}");
+        };
+        assert_eq!(batch.len(), 2);
+        assert_eq!(feedback.len(), 1);
+        let bytes = &feedback[0].bytes;
+        let counter = u64::from_be_bytes(bytes[1..9].try_into().unwrap());
+        let plain = a.session.open(counter, &bytes[9..]).unwrap();
+        let Some(ControlFrame::Feedback(report)) = ControlFrame::decode(&plain) else {
+            panic!("expected a loss report");
+        };
+        assert_eq!(report.missing, [missing]);
     }
 }
 
@@ -1464,7 +1535,9 @@ fn rlc_announcement_is_bounded_and_only_for_active_matched_hybrids() {
         let (mut a, b) = pair_offers(local, remote);
         assert_eq!((a.rlc_sends, b.rlc_sends), (0, 0));
         let _ = a.on_shared_control(1, &ControlFrame::RlcV1.encode(), 100);
-        assert!(!a.caps.rlc && !b.caps.rlc);
+        assert_eq!(a.caps.rlc, local == Hybrid);
+        assert!(!b.caps.rlc);
+        assert_eq!(a.rlnc_send_ok(100), local == Rlnc && remote == Rlnc);
     }
     let (mut a, mut b) = pair_with_hello_loss(Hybrid, Hybrid, true, true);
     assert_eq!(a.rlc_sends, 1);
@@ -1487,6 +1560,25 @@ fn rlc_announcement_is_bounded_and_only_for_active_matched_hybrids() {
     let (quiet, _) = pair_offers(Hybrid, Hybrid);
     assert!(quiet.carried_data() && !quiet.is_active(100_000));
     assert!(!quiet.rlc_announcement_due(100_000));
+}
+
+#[test]
+fn reordered_rlc_announcement_is_remembered_until_hybrid_is_confirmed() {
+    let (mut a, mut b) = test_dataplane_pair(TunnelMode::L3Tun, false);
+    a.fec_offer = FecCodec::Hybrid;
+    b.fec_offer = FecCodec::Hybrid;
+    tick_into(&mut a, &mut b, 10);
+    let offer = b.tick(20).unwrap()[0].bytes.clone();
+    let hello = b.emit_control(&ControlFrame::RlcV1, 30).unwrap()[0]
+        .bytes
+        .clone();
+    let _ = a.on_udp_datagram(&hello, 30);
+    assert!(a.caps.rlc);
+    assert!(!a.rlnc_send_ok(30));
+    let _ = a.on_udp_datagram(&offer, 40);
+    assert!(a.rlnc_send_ok(40));
+    let _ = capture(&mut a, 2, 1_000);
+    assert_eq!(a.transport.rlc_repairs_built(), 1);
 }
 
 #[test]

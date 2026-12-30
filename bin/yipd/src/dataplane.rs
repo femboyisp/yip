@@ -70,7 +70,8 @@ const CAPS_RESENDS: u8 = 3;
 /// Even an announcement from the peer cannot acknowledge ours, so a lost
 /// announcement in one direction does not suppress the retries.
 const RLC_ANNOUNCEMENTS: u8 = 3;
-const RLC_RETRY_MS: u64 = 250;
+/// Space retries of matching sliding offers and RLC announcements.
+const CODEC_RETRY_MS: u64 = 250;
 
 /// How often an epoch's keys step on the clock, before the per-session spread
 /// of [`crate::epoch::rekey_interval_for`] (96–120 s).
@@ -137,7 +138,7 @@ struct PeerCapabilities {
     shards: Option<u8>,
     /// Peer offer for this epoch. Only matching modes enable sliding repairs.
     codec: FecCodec,
-    /// The peer explicitly advertised RLC-v1 after matching hybrid offers.
+    /// The peer advertised RLC-v1. This may arrive before its hybrid offer.
     rlc: bool,
 }
 
@@ -2004,9 +2005,9 @@ impl DataPlane {
 
     /// Whether this shard should send `Capabilities`: in reply to the peer's,
     /// or unprompted on this epoch's first tick and then at most
-    /// [`CAPS_RESENDS`] more times, one per [`IDLE_KEEPALIVE_MS`], until the
-    /// peer says it has ours. While idle, only in place of a keepalive that is
-    /// due, so that an idle session sends nothing more than it did.
+    /// [`CAPS_RESENDS`] more times until the peer says it has ours.
+    /// While idle, only in place of a keepalive that is due, so that an
+    /// idle session sends nothing more than it did.
     fn capabilities_due(&self, now_ms: u64) -> bool {
         self.shard.0 == 0
             && self.ratchet_supported
@@ -2077,12 +2078,25 @@ impl DataPlane {
         self.last_feedback_ms.saturating_add(self.keepalive_gap())
     }
 
+    fn codec_ack_pending(&self) -> bool {
+        self.rlnc_negotiated() && self.transport.fec_codec() == FecCodec::Rs
+    }
+
     fn capabilities_resend_due(&self, now_ms: u64) -> bool {
-        !self.caps.acked
-            && self.caps_sends <= CAPS_RESENDS
-            && self
-                .caps_sent_ms
-                .is_none_or(|at| now_ms.saturating_sub(at) >= self.keepalive_interval_ms)
+        if self.caps_sends > CAPS_RESENDS {
+            return false;
+        }
+        // Only accelerate retries after an explicit, matching offer.
+        // Other peers keep the existing keepalive cadence.
+        let gap = if self.codec_ack_pending() {
+            CODEC_RETRY_MS
+        } else if !self.caps.acked {
+            self.keepalive_interval_ms
+        } else {
+            return false;
+        };
+        self.caps_sent_ms
+            .is_none_or(|at| now_ms.saturating_sub(at) >= gap)
     }
 
     /// Whether this shard should tell the peer how many there are.
@@ -2876,8 +2890,7 @@ impl DataPlane {
         if current && self.rlnc_on_source(counter, phase, class, plaintext, false, now_ms) {
             self.tun_drained_count = 0;
             self.append_delivered(plaintext, now_ms);
-            self.deliver_rlnc_recovered(now_ms);
-            return self.tun_outcome(false);
+            return self.finish_recovered_source(class, now_ms);
         }
         let (has_fb, single_is_inner) =
             self.process_opened_plaintext_slice(plaintext, class, now_ms);
@@ -3195,11 +3208,21 @@ impl DataPlane {
             self.reorder_buffer.process(inner, l2, now_ms, emit);
         }
 
-        let has_fb = (class == FlowClass::Bulk || class == FlowClass::Default)
+        (self.emit_gap_feedback(class, now_ms), single_is_inner)
+    }
+
+    fn finish_recovered_source(&mut self, class: FlowClass, now_ms: u64) -> Outcome<'_> {
+        // Resolve the whole batch first so only outstanding gaps get NACKs.
+        self.deliver_rlnc_recovered(now_ms);
+        let has_fb = self.emit_gap_feedback(class, now_ms);
+        self.tun_outcome(has_fb)
+    }
+
+    fn emit_gap_feedback(&mut self, class: FlowClass, now_ms: u64) -> bool {
+        (class == FlowClass::Bulk || class == FlowClass::Default)
             && now_ms.saturating_sub(self.last_feedback_ms) >= self.gap_feedback_interval_ms
             && self.detector.has_expired_pending(now_ms)
-            && self.emit_feedback_into_scratch(now_ms);
-        (has_fb, single_is_inner)
+            && self.emit_feedback_into_scratch(now_ms)
     }
 
     fn tun_outcome(&self, has_fb: bool) -> Outcome<'_> {
@@ -3317,12 +3340,7 @@ impl DataPlane {
                 {
                     Some(ct) => ct,
                     None => {
-                        if (class == FlowClass::Bulk || class == FlowClass::Default)
-                            && now_ms.saturating_sub(self.last_feedback_ms)
-                                >= self.gap_feedback_interval_ms
-                            && self.detector.has_expired_pending(now_ms)
-                            && self.emit_feedback_into_scratch(now_ms)
-                        {
+                        if self.emit_gap_feedback(class, now_ms) {
                             return Outcome::Send(&self.tick_scratch);
                         }
                         return Outcome::None;
@@ -3393,8 +3411,7 @@ impl DataPlane {
                     self.tun_drained_count = 0;
                     self.append_delivered(&pt, now_ms);
                     self.inner_scratch = pt;
-                    self.deliver_rlnc_recovered(now_ms);
-                    return self.tun_outcome(false);
+                    return self.finish_recovered_source(class, now_ms);
                 }
 
                 // Traffic is a delivered, non-empty inner packet: a rekey's
@@ -3827,7 +3844,9 @@ impl DataPlane {
             }
 
             ControlFrame::RlcV1 => {
-                if self.fec_offer == FecCodec::Hybrid && self.rlnc_negotiated() {
+                // The announcement may overtake Capabilities. The transmit
+                // path still requires a confirmed, matching hybrid offer.
+                if self.fec_offer == FecCodec::Hybrid {
                     self.caps.rlc = true;
                 }
                 Outcome::None
@@ -4113,12 +4132,17 @@ impl DataPlane {
                 self.caps_sends += 1;
                 self.caps_sent_ms = Some(now_ms);
             }
+            // If our peer's final acknowledgement went missing, repeating
+            // a seen offer would never prompt another answer. On a retry
+            // request a reply, while always acknowledging a pending reply.
+            let request_ack = !self.caps_reply_due && self.codec_ack_pending();
             self.caps_reply_due = false;
             let caps = ControlFrame::Capabilities {
                 ratchet: true,
                 // A stepped packet alone carries neither codec nor shard
                 // count. Ask for the actual offer before confirming it.
                 seen: self.caps.ratchets
+                    && !request_ack
                     && (self.fec_offer == FecCodec::Rs
                         || self.caps.codec != FecCodec::Rs
                         || self.caps.shards.is_some()),
@@ -4131,7 +4155,7 @@ impl DataPlane {
 
         if self.rlc_announcement_due(now_ms) {
             self.rlc_sends += 1;
-            self.next_rlc_ms = now_ms.saturating_add(RLC_RETRY_MS);
+            self.next_rlc_ms = now_ms.saturating_add(CODEC_RETRY_MS);
             return self.emit_control(&ControlFrame::RlcV1, now_ms);
         }
 
