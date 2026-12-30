@@ -76,6 +76,9 @@ impl ControlStream for PipeStream {
     fn finish(&mut self) {
         self.linger(LINGER);
     }
+    fn peer_hung_up(&self) -> bool {
+        false
+    }
 }
 
 impl From<&ClientIdentity> for PipePeer {

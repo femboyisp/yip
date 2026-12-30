@@ -54,9 +54,7 @@ pub(crate) trait ControlStream: Read + Write + Sized + Send + 'static {
     fn finish(&mut self) {}
     /// True when the peer has closed its end of the connection while we are
     /// waiting for the event loop to answer (e.g. a cancelled ping, #558).
-    fn peer_hung_up(&self) -> bool {
-        false
-    }
+    fn peer_hung_up(&self) -> bool;
 }
 
 #[cfg(unix)]
