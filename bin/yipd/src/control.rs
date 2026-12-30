@@ -24,7 +24,8 @@ use crate::config::ControlRolesSpec;
 #[cfg(unix)]
 use crate::config::{ControlPrincipal, PeerConfig};
 #[cfg(unix)]
-use crate::peer_manager::{PeerManager, PeerStats};
+use crate::peer_manager::PeerManager;
+use yip_proto::PeerStats;
 
 pub use yip_proto::control::*;
 
@@ -2253,6 +2254,7 @@ pub fn server_is_trusted(server_uid: u32, caller_uid: u32, server_user: Option<u
 
 /// The uid `yipctl --server-user <name|uid>` names: a number is taken as
 /// a uid, anything else is looked up in the user database.
+#[cfg(unix)]
 pub fn resolve_server_user(arg: &str) -> Result<u32, String> {
     if let Ok(uid) = arg.parse::<u32>() {
         return Ok(uid);
@@ -2263,6 +2265,7 @@ pub fn resolve_server_user(arg: &str) -> Result<u32, String> {
 /// Refuse a control socket served by anyone but root, the caller, or the
 /// `--server-user` given (#567). The kernel's `SO_PEERCRED` says who
 /// listens; the socket file's owner and mode are not consulted.
+#[cfg(unix)]
 fn check_server(
     socket_path: &Path,
     stream: &UnixStream,
@@ -2312,13 +2315,18 @@ pub fn client_wait(cmd: &ControlCmd) -> std::time::Duration {
         ControlCmd::PingPeer {
             count, timeout_ms, ..
         } => {
-            base + std::time::Duration::from_millis(crate::peer_manager::ping::ping_budget_ms(
-                *count,
-                *timeout_ms,
-            ))
+            #[cfg(unix)]
+            let budget_ms = crate::peer_manager::ping::ping_budget_ms(*count, *timeout_ms);
+            #[cfg(not(unix))]
+            let budget_ms = u64::from((*count).clamp(1, 20)) * (*timeout_ms).clamp(100, 10_000);
+            base + std::time::Duration::from_millis(budget_ms)
         }
         ControlCmd::TracePath { .. } => {
-            base + std::time::Duration::from_millis(crate::peer_manager::ping::TRACE_TIMEOUT_MS)
+            #[cfg(unix)]
+            let trace_ms = crate::peer_manager::ping::TRACE_TIMEOUT_MS;
+            #[cfg(not(unix))]
+            let trace_ms = 3_000;
+            base + std::time::Duration::from_millis(trace_ms)
         }
         ControlCmd::SetXdpMode { .. } => XDP_SET_TIMEOUT,
         _ => base,

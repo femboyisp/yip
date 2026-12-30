@@ -674,6 +674,7 @@ pub struct Config {
     pub allow_plaintext_gossip: Option<bool>,
     /// Bit error rate test limits (#557): `bert_allow` (default off: peers'
     /// tests are refused), `bert_max_rate_kbps`, `bert_max_duration_secs`.
+    #[cfg(unix)]
     pub bert: crate::bert::BertPolicy,
     /// Optional local IPv4 overlay address and prefix length (`ipv4 = "10.99.0.1/24"`).
     pub node_ipv4: Option<(std::net::Ipv4Addr, u8)>,
@@ -730,6 +731,7 @@ pub struct Config {
     pub require_exit: bool,
     /// Prefixes for which the host's own routes stay in force beside an exit,
     /// whatever their width and wherever they come from (`exit_local=`).
+    #[cfg(unix)]
     pub exit_local: Vec<crate::ctrl_routes::Route>,
     /// The daemon flags that override the file (`yipd <conf> --mtu …`),
     /// kept so a reload applies them again (#567). Empty for a parsed file.
@@ -1965,6 +1967,7 @@ impl Config {
         let mut xdp_ifname: Option<String> = None;
         let mut xdp_mode: Option<String> = None;
         let mut allow_plaintext_gossip: Option<bool> = None;
+        #[cfg(unix)]
         let mut bert = crate::bert::BertPolicy::default();
         let mut node_ipv4: Option<(std::net::Ipv4Addr, u8)> = None;
         let mut advertise_routes_v4: Vec<(std::net::Ipv4Addr, u8)> = Vec::new();
@@ -1992,6 +1995,7 @@ impl Config {
         let mut control_accept_v6 = Vec::new();
         let mut control_accept_split_dns = Vec::new();
         let mut require_exit = false;
+        #[cfg(unix)]
         let mut exit_local = Vec::new();
         // #567: `overlay_ip=` (an alias of `ipv4=`), `daita_padding=`, the
         // REALITY sugar keys, and the `reality://` URL they complete.
@@ -2610,6 +2614,7 @@ impl Config {
                     };
                     allow_plaintext_gossip = Some(b);
                 }
+                #[cfg(unix)]
                 "bert_allow" => {
                     bert.allow = match val.to_ascii_lowercase().as_str() {
                         "true" | "1" | "yes" | "on" => true,
@@ -2622,6 +2627,7 @@ impl Config {
                         }
                     };
                 }
+                #[cfg(unix)]
                 "bert_max_rate_kbps" => {
                     let v = val
                         .parse::<u32>()
@@ -2637,6 +2643,7 @@ impl Config {
                         )
                     })?;
                 }
+                #[cfg(unix)]
                 "bert_max_duration_secs" => {
                     let v = val
                         .parse::<u32>()
@@ -2744,6 +2751,7 @@ impl Config {
                     control_accept_split_dns.extend(parse_domain_list(val)?);
                 }
                 "require_exit" => require_exit = parse_bool_key("require_exit", val)?,
+                #[cfg(unix)]
                 "exit_local" => {
                     use crate::ctrl_routes::Route;
                     let (v4, v6) = parse_mixed_cidr_list(val)?;
@@ -3270,6 +3278,7 @@ impl Config {
             kem: global_kem.unwrap_or(yip_crypto::PqKemAlgorithm::MlKem768),
             config_path: None,
             allow_plaintext_gossip,
+            #[cfg(unix)]
             bert,
             node_ipv4,
             advertise_routes_v4,
@@ -3292,6 +3301,7 @@ impl Config {
             control_accept_v6,
             control_accept_split_dns,
             require_exit,
+            #[cfg(unix)]
             exit_local,
             cli_overrides: CliOverrides::default(),
             control_socket_optional: false,

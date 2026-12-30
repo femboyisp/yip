@@ -24,4 +24,4 @@ pub mod device;
 #[cfg(windows)]
 pub mod pipe;
 #[cfg(windows)]
-mod sid;
+pub mod sid;

@@ -946,14 +946,26 @@ fn run_client_subcommand(subcmd: &str, args: impl Iterator<Item = String>) -> st
     // `yipctl bert`: the first Ctrl-C ends the wait, and the client then
     // stops the test on the daemon (and so at the peer); a second one
     // kills the client as usual.
+    #[cfg(unix)]
     if subcmd == "bert" {
         let _ = yip_io::signal::install();
     }
     let (server_user, args) = take_server_user(args)?;
+    #[cfg(not(unix))]
+    let _ = server_user;
     client_subcommand(
         subcmd,
         args.into_iter(),
-        &mut |path, cmd| control::client_query_as(path, server_user, cmd),
+        &mut |path, cmd| {
+            #[cfg(unix)]
+            {
+                control::client_query_as(path, server_user, cmd)
+            }
+            #[cfg(not(unix))]
+            {
+                control::client_query(path, cmd)
+            }
+        },
         &mut std::io::stdout(),
         &mut std::io::stderr(),
         // Wait in 50 ms steps, so Ctrl-C is seen at once (a second one
@@ -961,6 +973,7 @@ fn run_client_subcommand(subcmd: &str, args: impl Iterator<Item = String>) -> st
         &mut |interval| {
             let end = std::time::Instant::now() + interval;
             loop {
+                #[cfg(unix)]
                 if yip_io::signal::stop_requested() {
                     return false;
                 }
@@ -1017,7 +1030,10 @@ fn control_socket_override_note(
 fn take_server_user(
     mut args: impl Iterator<Item = String>,
 ) -> std::io::Result<(Option<u32>, Vec<String>)> {
+    #[cfg(unix)]
     let mut server_user = None;
+    #[cfg(not(unix))]
+    let server_user: Option<u32> = None;
     let mut rest = Vec::new();
     while let Some(arg) = args.next() {
         if arg == "--server-user" {
@@ -1027,9 +1043,20 @@ fn take_server_user(
                     "--server-user requires a user name or uid",
                 )
             })?;
-            let uid = control::resolve_server_user(&name)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-            server_user = Some(uid);
+            #[cfg(unix)]
+            {
+                let uid = control::resolve_server_user(&name)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+                server_user = Some(uid);
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = name;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "--server-user is only supported on Unix",
+                ));
+            }
         } else {
             rest.push(arg);
         }
@@ -2109,6 +2136,7 @@ fn exit_code(result: std::io::Result<()>, err: &mut dyn std::io::Write) -> std::
 /// Installed before the file is first read: a `SIGHUP` during start is
 /// held for the first tick.
 fn install_sighup() {
+    #[cfg(unix)]
     if let Err(e) = yipd::peer_manager::install_sighup() {
         eprintln!("yipd: warning: cannot handle SIGHUP ({e}); a SIGHUP will stop yipd");
     }
@@ -2251,6 +2279,7 @@ fn run() -> std::io::Result<()> {
             let overrides = parse_daemon_flags(&mut args)?;
             // Before the config is read: a crashed run may have left the
             // host without a working resolver, also if DNS is off now.
+            #[cfg(unix)]
             yipd::dns::os::recover_at_start();
 
             let text = std::fs::read_to_string(path)?;

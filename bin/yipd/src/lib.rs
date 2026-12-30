@@ -82,4 +82,5 @@ pub mod tunnel;
 pub mod windows;
 #[cfg(unix)]
 pub mod wire_glue;
+#[cfg(unix)]
 pub mod xdp_switch;
