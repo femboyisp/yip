@@ -2326,6 +2326,11 @@ mod tests {
         assert_eq!(upload(&current.to_uppercase()).unwrap(), (rev, false));
         let (_, delayed) = issue(now - 700, now + 100);
         assert!(matches!(upload(&delayed), Err(StoreError::Conflict(_))));
+        // A distinct cert with the same `not_before` (e.g. extended `not_after`)
+        // is not older and must be accepted.
+        let (_, same_start) = issue(renewed.not_before, renewed.not_after + 60);
+        let (rev, changed) = upload(&same_start).unwrap();
+        assert!(changed);
         // Simulate a controller that never received the renewal. Upload
         // still rejects expired certs. Administrative revocation must work.
         assert!(matches!(upload(&old), Err(StoreError::Unauthorized(_))));

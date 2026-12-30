@@ -664,6 +664,13 @@ exclude_re = [
     #     - `schedule` `self.next_id += 1` -> `*=`: every copy gets the same id,
     #       and taking due copies off the line spins until the 120 s timeout.
     "bin/yipd/src/copy_line\\.rs:171:.*replace \\+= with \\*= in CopyLine::schedule",
+    # 78. #372:
+    #     - `JournalWriter::spawn` `&&` -> `||`: `Condvar::wait_while` blocks
+    #       forever when a snapshot is queued before shutdown (TIMEOUT).
+    #     - `JournalWriter::spawn` `delete !`: only deduplicates the stderr
+    #       warning when repeated journal writes fail.
+    "bin/yipd/src/membership/revocations_journal\\.rs:.*replace && with \\|\\| in JournalWriter::spawn",
+    "bin/yipd/src/membership/revocations_journal\\.rs:.*delete ! in JournalWriter::spawn",
 ]
 
 skip_calls = ["reserve"]

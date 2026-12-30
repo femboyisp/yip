@@ -1129,4 +1129,76 @@ mod tests {
         assert!(shown.contains(&signer.public_hex()), "{shown}");
         assert!(!shown.contains(&hex_encode(&[1; 32])), "{shown}");
     }
+
+    #[tokio::test]
+    async fn seq_zero_keepalive_checks_for_fresh_delegation_grant() {
+        use yip_membership::revocation::{Delegation, Revocation, Revocations};
+
+        let dir = test_dir("seq0-grant");
+        let key = SigningKey::from_bytes(&[21; 32]);
+        let issuer = SigningKey::from_bytes(&[22; 32]);
+        let ca = issuer.verifying_key().to_bytes();
+        let network = [23; 16];
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let make_grant = |valid_until| {
+            let mut g = Delegation {
+                network,
+                delegate: key.verifying_key().to_bytes(),
+                valid_from: now - 60,
+                valid_until,
+                signature: [0; 64],
+            };
+            g.signature = issuer.sign(&g.signing_bytes()).to_bytes();
+            g
+        };
+        let key_path = dir.join("rev.key");
+        let mut opts = std::fs::OpenOptions::new();
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        std::io::Write::write_all(
+            &mut opts.write(true).create_new(true).open(&key_path).unwrap(),
+            hex_encode(&key.to_bytes()).as_bytes(),
+        )
+        .unwrap();
+
+        let g1 = make_grant(now + 600);
+        let entry = Revocation::issue(g1.clone(), &key, [24; 32], [25; 32], now - 30, now).unwrap();
+        let mut records = Revocations::default();
+        records.apply(entry, &[ca], &network, now).unwrap();
+        std::fs::write(dir.join("revoked.bin"), records.journal()).unwrap();
+        std::fs::write(dir.join("delegation.bin"), g1.encode()).unwrap();
+
+        let authority = Arc::new(
+            crate::revocation::Authority::open(
+                "m".into(),
+                dir.clone(),
+                &key_path,
+                &hex_encode(&ca),
+            )
+            .unwrap(),
+        );
+        // Prime the notice cache with g1.
+        let initial = authority.notices(true).await.unwrap();
+        assert_eq!(initial.len(), 1);
+
+        // Immediately publish a longer delegation g2 within the 1s batch window.
+        let g2 = make_grant(now + 1200);
+        std::fs::write(dir.join("delegation.bin"), g2.encode()).unwrap();
+
+        let mut signer = NetmapSigner::new(SigningKey::from_bytes(&[26; 32]), None).unwrap();
+        signer.revocations = Some(authority);
+        let mut stream = StreamSigner::new(Some(&signer), "m", "n0", "nonce", 1);
+        let mut keepalive = delta(1, false);
+        keepalive.keepalive = true;
+        // `seq == 0` with `full_snapshot == false` must still pass `check_grant = true`
+        // so the fresh g2 attestation is picked up immediately.
+        let frame = stream.frame(keepalive).await.unwrap();
+        assert!(!frame.delta.keepalive);
+        assert_eq!(frame.delta.revocations.len(), 1);
+        assert_ne!(frame.delta.revocations[0], initial[0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
