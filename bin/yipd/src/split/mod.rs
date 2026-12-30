@@ -160,7 +160,7 @@ impl SplitRuntime {
             );
         }
         let app_ids = apps::parse_apps(&next.apps)?;
-        apps::check_app_platform(&app_ids, std::env::consts::OS)?;
+        apps::check_platform(&app_ids, !rules.is_empty(), std::env::consts::OS)?;
         let active_domains = next.enabled && !rules.is_empty();
         let active = next.enabled && (!app_ids.is_empty() || active_domains);
         if active && self.apps.is_none() {

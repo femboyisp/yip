@@ -76,7 +76,7 @@ impl std::fmt::Display for AppId {
 }
 
 fn cgroup_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@' | ':' | '\\')
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@' | ':')
 }
 
 /// Checks a cgroup path relative to the cgroup2 root.
@@ -97,7 +97,7 @@ pub fn check_cgroup_path(p: &str) -> Result<(), String> {
             return bad("empty, `.` and `..` components are refused");
         }
         if !part.chars().all(cgroup_char) {
-            return bad("letters, digits and `-_.@:\\` only");
+            return bad("letters, digits and `-_.@:` only");
         }
     }
     Ok(())
@@ -144,14 +144,13 @@ pub fn parse_apps(list: &[String]) -> Result<Vec<AppId>, String> {
 
 fn unsupported_platform(os: &str) -> String {
     format!(
-        "split-tunnel app rules need Linux (cgroup v2 and nftables); they are not \
-         supported on {os}"
+        "split-tunnel app and domain rules need Linux with nftables and iproute2. This host runs {os}"
     )
 }
 
-/// Check app support even for a disabled policy, before accepting its settings.
-pub(super) fn check_app_platform(apps: &[AppId], os: &str) -> Result<(), String> {
-    if apps.is_empty() || os == "linux" {
+/// Validate both kinds of kernel rules before accepting even a disabled policy.
+pub(super) fn check_platform(apps: &[AppId], domains: bool, os: &str) -> Result<(), String> {
+    if (apps.is_empty() && !domains) || os == "linux" {
         Ok(())
     } else {
         Err(unsupported_platform(os))
@@ -179,9 +178,8 @@ pub enum PolicyRule {
 /// What the kernel policy works with. The real one runs `nft`, `ip` and
 /// `systemctl`; tests use a fake.
 pub trait AppOps: Send + Sync {
-    /// `Err` with the reason when this host cannot run app rules (no
-    /// cgroup2, no `nft`).
-    fn preflight(&mut self) -> Result<(), String>;
+    /// Check routing support and, for app rules only, cgroup v2.
+    fn preflight(&mut self, needs_cgroups: bool) -> Result<(), String>;
     /// Release the namespace reservation once all owned objects are gone.
     fn release(&mut self) {}
     /// The cgroup an app runs in, relative to the cgroup2 root; `None`
@@ -192,8 +190,13 @@ pub trait AppOps: Send + Sync {
     /// `main`'s routes of a family that do not use `device`, as `ip route`
     /// arguments.
     fn underlay_routes(&mut self, v6: bool, device: &str) -> Result<Vec<String>, String>;
-    /// Replaces [`TABLE`]'s routes of a family.
-    fn set_table(&mut self, v6: bool, routes: &[String]) -> Result<(), String>;
+    /// Reconcile one family. Record each successful step even on partial failure.
+    fn set_table(
+        &mut self,
+        v6: bool,
+        installed: &mut Vec<String>,
+        routes: &[String],
+    ) -> Result<(), String>;
     /// Empties [`TABLE`] for a family.
     fn flush_table(&mut self, v6: bool) -> Result<(), String>;
     /// Install or remove exactly one rule so rollback sees partial progress.
@@ -328,11 +331,10 @@ struct KState {
 ///
 /// A change goes table, rules, nft. nft loads in one transaction, so a
 /// failed load leaves the previous ruleset; the rules are the same for both
-/// modes and stay; a table that fails to fill is emptied, so marked packets
-/// hit the terminal `unreachable` rule (blocked, in either mode) rather
-/// than half a table. On a failed change the previous policy is put back;
-/// whatever of it does not go back in leaves its traffic blocked, never on
-/// the other path.
+/// modes and stay. Underlay refresh updates routes in place. A mode switch
+/// empties both families before changing the marks. The terminal rule blocks
+/// a lookup with no matching route. On a failed change the previous policy
+/// is put back.
 #[derive(Debug)]
 pub struct AppKernel {
     device: String,
@@ -394,7 +396,7 @@ impl AppKernel {
         Ok(out)
     }
 
-    /// Fills a family's table, or empties it if that fails.
+    /// Update changed routes without disrupting unrelated active routes.
     fn put_table(
         &mut self,
         ops: &mut dyn AppOps,
@@ -405,18 +407,8 @@ impl AppKernel {
         if self.k.table[f].as_ref() == Some(&routes) {
             return Ok(());
         }
-        match ops.set_table(v6, &routes) {
-            Ok(()) => {
-                self.k.table[f] = Some(routes);
-                Ok(())
-            }
-            Err(e) => {
-                if ops.flush_table(v6).is_ok() {
-                    self.k.table[f] = Some(Vec::new());
-                }
-                Err(e)
-            }
-        }
+        let installed = self.k.table[f].get_or_insert_with(Vec::new);
+        ops.set_table(v6, installed, &routes)
     }
 
     /// Brings the kernel to `policy`, each step only if needed. `underlay`
@@ -550,12 +542,25 @@ impl AppKernel {
             if previous == policy {
                 return self.refresh(ops, true);
             }
-            // A DNS answer only changes the host sets. Never replace
-            // tables or re-resolve units while a client waits for it.
+            // Avoid systemctl and route lookups on a DNS host update.
+            // If a marked unit disappeared since the last poll, nft cannot
+            // resolve its cached path. Retry just the nft transaction with
+            // fresh cgroups, keeping the installed policy on any error.
             if previous.mode == policy.mode && previous.apps == policy.apps && self.k.nft.is_some()
             {
                 let paths: Vec<_> = self.marked().into_iter().map(|(p, _)| p).collect();
-                ops.load_nft(&nft_ruleset(policy, &self.device, &paths))?;
+                if let Err(error) = ops.load_nft(&nft_ruleset(policy, &self.device, &paths)) {
+                    if paths.is_empty() {
+                        return Err(error);
+                    }
+                    let cgroups = self.resolve(ops, &policy.apps)?;
+                    if self.k.nft.as_ref().is_some_and(|(_, old)| *old == cgroups) {
+                        return Err(error);
+                    }
+                    let fresh: Vec<_> = cgroups.iter().map(|(path, _)| path.clone()).collect();
+                    ops.load_nft(&nft_ruleset(policy, &self.device, &fresh))?;
+                    self.k.nft = Some((policy.mode, cgroups));
+                }
                 self.k.mesh.clone_from(&policy.mesh);
                 self.k.hosts.clone_from(&policy.hosts);
                 self.policy = Some(policy.clone());
@@ -571,7 +576,7 @@ impl AppKernel {
         {
             return Err("split routes need a simple tunnel interface name".into());
         }
-        ops.preflight()?;
+        ops.preflight(!policy.apps.is_empty())?;
         let r = self.converge(ops, policy, true);
         let Err(e) = r else {
             self.policy = Some(policy.clone());
@@ -849,6 +854,24 @@ pub fn underlay_route_args(line: &str, device: &str) -> Option<String> {
     has_dev.then(|| out.join(" "))
 }
 
+/// Routes with these same selectors compete for one slot in the split
+/// table. Keep the first underlay route in kernel order for each slot.
+#[cfg(target_os = "linux")]
+fn route_key(route: &str) -> (&str, &str, &str, &str) {
+    let mut fields = route.split_whitespace();
+    let prefix = fields.next().unwrap_or_default();
+    let (mut source, mut tos, mut metric) = ("", "", "0");
+    while let Some(field) = fields.next() {
+        match field {
+            "from" => source = fields.next().unwrap_or_default(),
+            "tos" => tos = fields.next().unwrap_or_default(),
+            "metric" => metric = fields.next().unwrap_or_default(),
+            _ => {}
+        }
+    }
+    (prefix, source, tos, metric)
+}
+
 #[cfg(target_os = "linux")]
 impl SysAppOps {
     fn fam(v6: bool) -> &'static str {
@@ -862,8 +885,8 @@ impl SysAppOps {
 
 #[cfg(target_os = "linux")]
 impl AppOps for SysAppOps {
-    fn preflight(&mut self) -> Result<(), String> {
-        if !self.cgroup_root.join("cgroup.controllers").exists() {
+    fn preflight(&mut self, needs_cgroups: bool) -> Result<(), String> {
+        if needs_cgroups && !self.cgroup_root.join("cgroup.controllers").exists() {
             return Err(format!(
                 "split-tunnel app rules need cgroup v2 mounted at {}",
                 self.cgroup_root.display()
@@ -925,10 +948,10 @@ impl AppOps for SysAppOps {
                 if p.is_empty() {
                     return Ok(None);
                 }
-                check_cgroup_path(&p)?;
                 p
             }
         };
+        check_cgroup_path(&path)?;
         Ok(self.cgroup_root.join(&path).is_dir().then_some(path))
     }
 
@@ -945,23 +968,70 @@ impl AppOps for SysAppOps {
             &[Self::fam(v6), "-o", "route", "show", "table", "main"],
             None,
         )?;
-        let mut v: Vec<String> = out
+        let mut unique = BTreeSet::new();
+        Ok(out
             .lines()
-            .filter_map(|l| underlay_route_args(l, device))
-            .collect();
-        v.sort();
-        Ok(v)
+            .filter_map(|line| underlay_route_args(line, device).map(|route| (line, route)))
+            .filter(|(line, _)| unique.insert(route_key(line)))
+            .map(|(_, route)| route)
+            .collect())
     }
 
-    fn set_table(&mut self, v6: bool, routes: &[String]) -> Result<(), String> {
-        self.flush_table(v6)?;
+    fn set_table(
+        &mut self,
+        v6: bool,
+        installed: &mut Vec<String>,
+        routes: &[String],
+    ) -> Result<(), String> {
         let table = TABLE.to_string();
-        for r in routes {
-            let mut args = vec![Self::fam(v6), "route", "add"];
-            args.extend(r.split_whitespace());
+        let change = |verb: &str, route: &str| {
+            let mut args = vec![Self::fam(v6), "route", verb];
+            args.extend(route.split_whitespace());
             args.extend(["table", table.as_str()]);
-            (self.command)("ip", &args, None)?;
+            (self.command)("ip", &args, None)
+        };
+        // Replace changed destinations before retiring old ones. An error
+        // leaves unrelated routes in place. Remember each successful update
+        // so a retry can also remove a route that has since disappeared.
+        let snapshot = installed.clone();
+        let slots: std::collections::BTreeMap<_, _> = snapshot
+            .iter()
+            .enumerate()
+            .map(|(i, route)| (route_key(route), i))
+            .collect();
+        let mut failure = None;
+        for route in routes {
+            let slot = slots.get(&route_key(route)).copied();
+            if slot.is_some_and(|i| &installed[i] == route) {
+                continue;
+            }
+            if let Err(error) = change("replace", route) {
+                failure.get_or_insert(error);
+                continue;
+            }
+            if let Some(i) = slot {
+                installed[i].clone_from(route);
+            } else {
+                installed.push(route.clone());
+            }
         }
+        let keep: BTreeSet<_> = routes.iter().map(|r| route_key(r)).collect();
+        for i in (0..installed.len()).rev() {
+            if !keep.contains(&route_key(&installed[i])) {
+                if let Err(e) = change("del", &installed[i]) {
+                    // An interface disappearing also removes its routes.
+                    if !e.contains("No such process") && !e.contains("Cannot find device") {
+                        failure.get_or_insert(e);
+                        continue;
+                    }
+                }
+                installed.swap_remove(i);
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        *installed = routes.to_vec();
         Ok(())
     }
 
@@ -1105,9 +1175,9 @@ pub(crate) mod fake {
     }
 
     impl AppOps for FakeOps {
-        fn preflight(&mut self) -> Result<(), String> {
+        fn preflight(&mut self, needs_cgroups: bool) -> Result<(), String> {
             let k = self.step("preflight")?;
-            if k.no_cgroup2 {
+            if needs_cgroups && k.no_cgroup2 {
                 return Err("split-tunnel app rules need cgroup v2".into());
             }
             Ok(())
@@ -1130,9 +1200,15 @@ pub(crate) mod fake {
             let k = self.step("underlay")?;
             Ok(k.main[usize::from(v6)].clone())
         }
-        fn set_table(&mut self, v6: bool, routes: &[String]) -> Result<(), String> {
+        fn set_table(
+            &mut self,
+            v6: bool,
+            installed: &mut Vec<String>,
+            routes: &[String],
+        ) -> Result<(), String> {
             let mut k = self.step(if v6 { "table6" } else { "table4" })?;
             k.table[usize::from(v6)] = routes.to_vec();
+            installed.clone_from(&k.table[usize::from(v6)]);
             Ok(())
         }
         fn flush_table(&mut self, v6: bool) -> Result<(), String> {
@@ -1284,6 +1360,7 @@ mod tests {
             "/usr/bin/curl",
             "a b.service",
             "-x.service",
+            r"my\app.service",
         ] {
             let e = parse_app(bad).unwrap_err();
             assert!(e.contains("not by process name"), "{bad}: {e}");
@@ -1293,6 +1370,8 @@ mod tests {
             "cgroup:/system.slice",
             "cgroup:system.slice/../x",
             "cgroup:a//b",
+            "cgroup:trailing\\",
+            r"cgroup:system.slice/my\app.service",
             "cgroup:a/./b",
             "cgroup:a\"b",
             "cgroup:a\nb",
@@ -1324,9 +1403,13 @@ mod tests {
     #[test]
     fn the_platform_check_names_the_os() {
         let apps = [parse_app("a.service").unwrap()];
-        check_app_platform(&apps, "linux").unwrap();
-        check_app_platform(&[], "freebsd").unwrap();
-        let err = check_app_platform(&apps, "freebsd").unwrap_err();
+        check_platform(&apps, true, "linux").unwrap();
+        check_platform(&[], true, "linux").unwrap();
+        check_platform(&[], false, "freebsd").unwrap();
+        assert!(check_platform(&[], true, "freebsd")
+            .unwrap_err()
+            .contains("domain rules"));
+        let err = check_platform(&apps, false, "freebsd").unwrap_err();
         assert!(
             err.contains("need Linux") && err.contains("freebsd"),
             "{err}"
@@ -1597,6 +1680,66 @@ mod tests {
     }
 
     #[test]
+    fn domain_policy_does_not_need_cgroups_but_adding_an_app_does() {
+        let mut ops = kernel();
+        ops.0.lock().unwrap().no_cgroup2 = true;
+        let mut kernel = AppKernel::new("yip0");
+        let mut domain = policy(SplitMode::Exclude, &[]);
+        domain.hosts.insert("192.0.2.7".parse().unwrap());
+        kernel.apply(&mut ops, Some(&domain)).unwrap();
+        let mut mixed = domain.clone();
+        mixed.apps.push(parse_app("a.service").unwrap());
+        assert!(kernel
+            .apply(&mut ops, Some(&mixed))
+            .unwrap_err()
+            .contains("cgroup v2"));
+        assert_eq!(kernel.policy.as_ref(), Some(&domain));
+        let state = ops.0.lock().unwrap();
+        assert!(state.nft_text.contains("ip daddr { 192.0.2.7 }"));
+        assert!(!state.nft_text.contains("socket cgroupv2"));
+    }
+
+    #[test]
+    fn host_updates_refresh_disappeared_cgroups_without_touching_routes() {
+        let mut ops = kernel();
+        let mut kernel = AppKernel::new("yip0");
+        let mut p = policy(SplitMode::Exclude, &["a.service"]);
+        kernel.apply(&mut ops, Some(&p)).unwrap();
+        {
+            let mut state = ops.0.lock().unwrap();
+            state.log.clear();
+            state.cgroups.remove("system.slice/a.service");
+        }
+        p.hosts.insert("192.0.2.7".parse().unwrap());
+        kernel.apply(&mut ops, Some(&p)).unwrap();
+        assert!(kernel.marked().is_empty());
+        assert_eq!(kernel.waiting(), &[parse_app("a.service").unwrap()]);
+        {
+            let mut state = ops.0.lock().unwrap();
+            assert_eq!(state.log, ["nft", "nft"]);
+            assert!(state.nft_text.contains("ip daddr { 192.0.2.7 }"));
+            state.cgroups.insert("system.slice/a.service".into(), 201);
+        }
+        kernel.refresh(&mut ops, false).unwrap();
+        assert_eq!(kernel.marked(), [("system.slice/a.service".into(), 201)]);
+        {
+            let mut state = ops.0.lock().unwrap();
+            state.log.clear();
+            state.cgroups.remove("system.slice/a.service");
+            state
+                .units
+                .insert("a.service".into(), "new.slice/a.service".into());
+            state.cgroups.insert("new.slice/a.service".into(), 202);
+        }
+        p.hosts.clear();
+        kernel.apply(&mut ops, Some(&p)).unwrap();
+        assert_eq!(kernel.marked(), [("new.slice/a.service".into(), 202)]);
+        let state = ops.0.lock().unwrap();
+        assert_eq!(state.log, ["nft", "nft"]);
+        assert!(!state.nft_text.contains("192.0.2.7"));
+    }
+
+    #[test]
     fn no_cgroup2_is_refused_with_the_reason() {
         let ops = kernel();
         ops.0.lock().unwrap().no_cgroup2 = true;
@@ -1818,7 +1961,7 @@ mod linux_tests {
                 }
                 Ok(String::new())
             }));
-            assert!(ops.preflight().is_err(), "{conflict}");
+            assert!(ops.preflight(true).is_err(), "{conflict}");
             assert!(ops.lock.is_none());
         }
         let mut first = dir.ops(Box::new(|program, args, _| match (program, args) {
@@ -1829,14 +1972,18 @@ mod linux_tests {
             _ => Ok(String::new()),
         }));
         let mut second = dir.ops(Box::new(|_, _, _| Ok(String::new())));
-        first.preflight().unwrap();
-        first.preflight().unwrap();
-        assert!(second.preflight().unwrap_err().contains("another yipd"));
+        first.preflight(true).unwrap();
+        first.preflight(true).unwrap();
+        assert!(second.preflight(true).unwrap_err().contains("another yipd"));
         first.release();
-        second.preflight().unwrap();
+        second.preflight(true).unwrap();
         second.release();
         std::fs::remove_file(dir.0.join("cgroup.controllers")).unwrap();
-        assert!(second.preflight().unwrap_err().contains("cgroup v2"));
+        assert!(second.preflight(true).unwrap_err().contains("cgroup v2"));
+        second.preflight(false).unwrap();
+        // Adding the first app to a running domain policy still requires cgroups.
+        assert!(second.preflight(true).unwrap_err().contains("cgroup v2"));
+        second.release();
         let path = dir.0.clone();
         drop(dir);
         assert!(!path.exists());
@@ -1899,7 +2046,7 @@ mod linux_tests {
         }));
         let routes = ops.underlay_routes(false, "yip0").unwrap();
         assert_eq!(routes, ["default via 192.0.2.1 dev eth0"]);
-        ops.set_table(false, &routes).unwrap();
+        ops.set_table(false, &mut Vec::new(), &routes).unwrap();
         ops.set_rule(true, PolicyRule::Unreachable, true).unwrap();
         ops.set_rule(true, PolicyRule::Lookup, true).unwrap();
         assert!(!ops.valid_mark.exists());
@@ -1916,8 +2063,7 @@ mod linux_tests {
         assert_eq!(
             *calls.lock().unwrap(),
             [
-                "ip -4 route flush table 5970",
-                "ip -4 route add default via 192.0.2.1 dev eth0 table 5970",
+                "ip -4 route replace default via 192.0.2.1 dev eth0 table 5970",
                 "ip -6 rule add priority 5971 fwmark 0x5970000/0xfff0000 unreachable",
                 "ip -6 rule add priority 5970 fwmark 0x5970000/0xfff0000 lookup 5970",
                 "ip -4 rule add priority 5971 fwmark 0x5970000/0xfff0000 unreachable",
@@ -1929,6 +2075,52 @@ mod linux_tests {
                 "ip -4 rule del priority 5970 fwmark 0x5970000/0xfff0000 lookup 5970",
                 "ip -4 rule del priority 5971 fwmark 0x5970000/0xfff0000 unreachable",
                 "ip -6 route flush table 5970",
+            ]
+        );
+    }
+
+    #[test]
+    fn refresh_keeps_unaffected_routes_and_records_partial_progress() {
+        let dir = Fixture::new();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let record = calls.clone();
+        let mut ops = dir.ops(Box::new(move |_, args, _| {
+            if args[1] == "-o" {
+                return Ok("default via 10.0.0.1 dev eth0 metric 1\ndefault via 10.0.0.2 dev eth1 metric 1\ndefault via 10.0.0.3 dev eth2 metric 2\n".into());
+            }
+            let line = args.join(" ");
+            record.lock().unwrap().push(line.clone());
+            if line.contains("broken") {
+                return Err("interface down".into());
+            }
+            Ok(String::new())
+        }));
+        let mut installed = ops.underlay_routes(false, "yip0").unwrap();
+        assert_eq!(
+            installed,
+            [
+                "default via 10.0.0.1 dev eth0 metric 1",
+                "default via 10.0.0.3 dev eth2 metric 2"
+            ]
+        );
+        installed.push("198.51.100.0/24 dev eth0".into());
+        let mut desired = vec![
+            installed[0].clone(),
+            "default via 10.0.0.4 dev eth3 metric 2".into(),
+            "192.0.2.0/24 dev broken".into(),
+        ];
+        assert!(ops.set_table(false, &mut installed, &desired).is_err());
+        assert_eq!(installed, desired[..2]);
+        desired.truncate(1);
+        ops.set_table(false, &mut installed, &desired).unwrap();
+        assert_eq!(installed, desired);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                "-4 route replace default via 10.0.0.4 dev eth3 metric 2 table 5970",
+                "-4 route replace 192.0.2.0/24 dev broken table 5970",
+                "-4 route del 198.51.100.0/24 dev eth0 table 5970",
+                "-4 route del default via 10.0.0.4 dev eth3 metric 2 table 5970",
             ]
         );
     }

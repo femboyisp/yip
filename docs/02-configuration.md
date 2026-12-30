@@ -1456,7 +1456,7 @@ such as `backup.service`, `browser.scope` or `jobs.slice`, `yipd` asks
 paths are refused. Only root and the daemon's user can give a cgroup
 directly, for example `cgroup:system.slice/backup.service`. The path is
 relative to `/sys/fs/cgroup`. A leading slash, empty components, `.` and
-`..` are refused.
+`..` are refused. Backslashes in unit names and cgroup paths are unsupported.
 
 `split set` reports apps waiting for a cgroup. `yipd` checks every 500 ms
 for new or recreated cgroups. Until the rules refresh, sockets in a new
@@ -1475,21 +1475,24 @@ resulting A and AAAA addresses before returning the answer. The rule then
 applies to **all apps using each learned address**, even when they look
 up a different name that shares the same IP. Queries that bypass the stub
 (such as browser DoH), `/etc/hosts` entries and previously cached answers
-teach it no addresses.
+teach it no addresses. The stub also ignores `ipv4hint` and `ipv6hint` in
+HTTPS and SVCB records. Clients using only those hints can bypass a rule.
 
 `yipd` keeps addresses for the shortest TTL in the chain, bounded to
 30 seconds through one hour, plus two minutes of grace. It lowers longer
 TTLs in the reply. For matching names, the stub returns `SERVFAIL` when
 a reply exceeds 64 answer records or 32 distinct addresses, would push
 the table over 4,096 addresses, or requires a route it cannot install.
-It also refuses loopback, link-local, mesh and peer endpoint addresses.
+It also refuses loopback, link-local and mesh addresses, peer endpoints,
+relay and rendezvous servers, the threshold CA and upstream DNS servers.
 Unrelated names are exempt from these split-routing limits. A background
-worker removes expired routes. If removal fails, the matcher keeps the
-address until a retry succeeds. An excluded address that still reaches
-the tunnel is dropped.
+worker removes expired routes and addresses that become reserved. If
+removal fails, the matcher keeps the address until a retry succeeds. An
+excluded address that still reaches the tunnel is dropped.
 
-**Linux routing requirements.** App and domain rules need cgroup v2 at
-`/sys/fs/cgroup`, `nft`, iproute2 and permission to change network policy.
+**Linux routing requirements.** App and domain rules need `nft`, iproute2
+and permission to change network policy. App rules additionally require
+cgroup v2 at `/sys/fs/cgroup`.
 Only one daemon per network namespace can own these rules. It reserves
 the nftables table `inet yip_split`, mark `0x05970000/0x0fff0000`, routing
 table 5970 and rule priorities 5970 and 5971 for IPv4 and IPv6.
@@ -1497,7 +1500,10 @@ table 5970 and rule priorities 5970 and 5971 for IPv4 and IPv6.
 The first rule looks up marked packets in table 5970. In `include` mode
 the default route uses the tunnel. In `exclude` mode `yipd` copies the
 non-tunnel unicast routes from `main` every five seconds, skipping
-multipath routes. The second rule returns `unreachable` if the lookup fails.
+multipath routes. When several routes share a prefix, source, TOS
+and metric, it uses the first matching route in kernel order. Refreshes
+change routes in place and leave unrelated routes intact. The second
+rule returns `unreachable` if the lookup fails.
 A postrouting guard drops marked packets
 on the wrong interface. The daemon masquerades marked packets and sets
 `net.ipv4.conf.all.src_valid_mark=1` for reverse-path checks, leaving it

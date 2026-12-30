@@ -691,6 +691,7 @@ mod tests {
         r
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn split_dns_waits_for_kernel_transaction_and_sweeps_both_families() {
         use crate::control::SplitTunnelState;

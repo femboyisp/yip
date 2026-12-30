@@ -2768,6 +2768,8 @@ impl PeerManager {
             .iter()
             .filter_map(|p| p.endpoint.map(|e| e.ip()))
             .chain(self.rdv_server_addrs.iter().map(SocketAddr::ip))
+            .chain(self.relays.addrs().into_iter().map(|a| a.ip()))
+            .chain(self.threshold_ca_server.map(|a| a.ip()))
             .collect();
         if let Some(handle) = &self.dns_handle {
             let snap = handle.snapshot();

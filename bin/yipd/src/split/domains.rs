@@ -251,12 +251,15 @@ impl Table {
         self.entries.keys().copied().collect()
     }
 
-    /// Takes entries past their grace out: route first, then the matcher.
-    fn sweep(&mut self, now: Instant, set: &LearnedSet) {
+    /// Remove expired and newly reserved addresses, route first, then matcher.
+    fn sweep(&mut self, now: Instant, set: &LearnedSet, refused: &Refused) {
         let gone: Vec<IpAddr> = self
             .entries
             .iter()
-            .filter(|(_, e)| self.until(e) <= now)
+            .filter(|(ip, e)| {
+                self.until(e) <= now
+                    || refused_addr(**ip, &refused.deny, &refused.underlay).is_some()
+            })
             .map(|(ip, _)| *ip)
             .collect();
         if gone.is_empty() {
@@ -332,10 +335,13 @@ impl DomainSplit {
         }
     }
 
-    /// Takes expired entries out.
+    /// Takes expired and newly reserved entries out.
     pub fn sweep(&self, now: Instant) {
         if let Ok(mut t) = self.table.lock() {
-            t.sweep(now, &self.learned);
+            let Ok(refused) = self.refused.read().map(|r| Arc::clone(&r)) else {
+                return;
+            };
+            t.sweep(now, &self.learned, &refused);
         }
     }
 
@@ -402,7 +408,7 @@ impl DomainSplit {
                 return Verdict::ServFail(format!("{q}: {ip} is {why}"));
             }
         }
-        t.sweep(now, set);
+        t.sweep(now, set, refused);
         let new: Vec<IpAddr> = ans
             .addrs
             .iter()
@@ -760,6 +766,30 @@ mod tests {
         // LAN addresses are fine.
         let mut r = build_reply("x.example.com", &[("x.example.com", 60, a("192.168.1.5"))]);
         assert_eq!(s.on_answer(&mut r, t0), Verdict::Release);
+    }
+
+    #[test]
+    fn sweep_retires_new_underlay_addresses_before_their_ttl() {
+        let (s, routes) = split(&["example.com"], Limits::default());
+        let now = Instant::now();
+        let mut answer = build_reply(
+            "example.com",
+            &[
+                ("example.com", 300, a("192.0.2.1")),
+                ("example.com", 300, a("192.0.2.2")),
+            ],
+        );
+        assert_eq!(s.on_answer(&mut answer, now), Verdict::Release);
+        assert_eq!(s.learned().len(), 2);
+        s.set_refused(vec![], [ip("192.0.2.1")].into());
+        s.sweep(now);
+        assert_eq!(routes.0.lock().unwrap().0, [ip("192.0.2.2")].into());
+        assert!(!s.learned().contains(ip("192.0.2.1")));
+        assert!(s.learned().contains(ip("192.0.2.2")));
+        assert!(matches!(
+            s.on_answer(&mut answer, now),
+            Verdict::ServFail(_)
+        ));
     }
 
     #[test]

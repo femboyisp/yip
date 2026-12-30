@@ -334,6 +334,7 @@ fn listed_traffic_never_takes_the_wrong_path_whatever_the_steps() {
 
 /// Without domain rules nothing learned is matched, and turning the rules
 /// off empties the shared set.
+#[cfg(target_os = "linux")]
 #[test]
 fn turning_domain_rules_off_empties_the_learned_set() {
     let mut rt = super::SplitRuntime {
@@ -361,6 +362,7 @@ fn turning_domain_rules_off_empties_the_learned_set() {
     assert!(off.learned.is_empty());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn changing_mode_preserves_hosts_and_switches_both_families_together() {
     let ops = FakeOps::default();
@@ -437,6 +439,10 @@ fn domains_without_the_dns_stub_and_apps_off_linux_are_refused() {
     assert!(format!("{rt:?}").contains("dns_stub: false"));
     let e = rt.apply(&cur, &next).unwrap_err();
     assert!(e.contains("DNS stub"), "{e}");
+    if !cfg!(target_os = "linux") {
+        rt.dns_stub = true;
+        assert!(rt.apply(&cur, &next).unwrap_err().contains("need Linux"));
+    }
     let mut next = cur.clone();
     next.enabled = true;
     next.apps = vec!["a.service".into()];
@@ -544,6 +550,7 @@ fn packet_ticks_progress_during_blocked_dns_install_and_expiry() {
     ));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_sweep_that_already_holds_the_old_policy_cannot_reinstall_it() {
     let ops = FakeOps::default();

@@ -1420,7 +1420,7 @@ fn check_fields(cmd: &ControlCmd, version: u32) -> Result<Option<&'static str>, 
             apps: Some(apps), ..
         } if version >= 1
             && apps.iter().any(|a| {
-                !a.trim_start().starts_with("cgroup:") && (a.contains('/') || a.contains('\\'))
+                a.contains('\\') || (!a.trim_start().starts_with("cgroup:") && a.contains('/'))
             }) =>
         {
             refuse("split-tunnel `apps` are systemd units or `cgroup:<path>`, not executable paths")
@@ -6044,6 +6044,9 @@ mod tests {
         assert!(names_a_file(&split(&["  cgroup:my-app  "])));
         assert!(!names_a_file(&split(&["my-app.service"])));
         assert!(matches!(super::check_fields(&cg, 1), Ok(None)));
+        for invalid in [r"my\app.service", "cgroup:trailing\\"] {
+            assert!(super::check_fields(&split(&[invalid]), 1).is_err());
+        }
         let exe = split(&["a.service", "/usr/bin/curl"]);
         assert!(
             super::check_fields(&exe, 1).is_err_and(|(_, m)| m.contains("not executable paths"))

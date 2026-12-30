@@ -7533,6 +7533,7 @@ fn reload_refuses_an_unknown_key_and_changes_nothing() {
     assert!(err.contains("log_level is not supported"), "{err}");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn split_exclusions_reject_require_exit_reload_before_any_live_change() {
     let mut h = ReloadHarness::new("split-exit", RELOAD_OBF);
@@ -10510,13 +10511,21 @@ fn ipv4_to(dst: [u8; 4]) -> Vec<u8> {
 /// exclude mode a learned address that reaches the TUN is dropped (its
 /// bypass route should have kept it off), other traffic goes through; once
 /// the entry expires, the address is tunnelled again.
+#[cfg(target_os = "linux")]
 #[test]
 fn split_domain_rule_learns_from_answers_and_expires() {
     use crate::split::dns_answer::{build_reply, Rdata};
     use crate::split::domains::Verdict;
     let (mut pm, _tag, peer) = pm_with_established_peer([1u8; 32], [2u8; 32], 100);
     let rdv: SocketAddr = "[2001:db8::42]:443".parse().unwrap();
+    let relay: SocketAddr = "192.0.2.42:51821".parse().unwrap();
+    pm.add_relay(
+        "relay".into(),
+        Box::new(crate::rendezvous::ConfiguredServerRendezvous::new(relay)),
+    );
     pm.set_rdv_server_addrs(vec![rdv]);
+    let ca: SocketAddr = "192.0.2.43:443".parse().unwrap();
+    pm.set_threshold_ca_server(Some(ca));
     pm.set_local_ipv4(Some(("10.42.0.1".parse().unwrap(), 24)));
     // Without the stub in the path, refused and nothing changes.
     let e = pm
@@ -10547,6 +10556,8 @@ fn split_domain_rule_learns_from_answers_and_expires() {
     for ip in [
         peer.ip(),
         rdv.ip(),
+        relay.ip(),
+        ca.ip(),
         "10.42.0.2".parse().unwrap(),
         "fd12::1".parse().unwrap(),
     ] {
@@ -10586,6 +10597,7 @@ fn split_domain_rule_learns_from_answers_and_expires() {
     assert_eq!(pm.split_tunnel.telemetry.blocked_packets, 1);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn split_refuses_exit_bypass_and_shares_only_active_rules_between_shards() {
     use crate::control::SplitMode;
