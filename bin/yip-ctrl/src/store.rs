@@ -1652,7 +1652,9 @@ impl PolicyCache {
         {
             let policy = load_mesh_policy(conn, mesh)?;
             if self.entries.len() >= 8 && !self.entries.contains_key(mesh) {
-                self.entries.clear();
+                if let Some(evict) = self.entries.keys().next().cloned() {
+                    self.entries.remove(&evict);
+                }
             }
             self.entries.insert(mesh.to_owned(), (revision, policy));
         }
