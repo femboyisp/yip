@@ -81,39 +81,56 @@ pub(crate) struct BoundDnsSockets {
 /// first and TCP is bound on the exact same assigned port so both transports
 /// share one address.
 pub(crate) async fn bind_dns_sockets(listen_addr: SocketAddr) -> BoundDnsSockets {
-    let udp = match UdpSocket::bind(listen_addr).await {
-        Ok(sock) => Some(Arc::new(sock)),
-        Err(e) => {
-            eprintln!(
-                "yipd: warning: failed to bind DNS UDP stub on {listen_addr}: {e} \
-                 (hint: grant CAP_NET_BIND_SERVICE for port 53 or set dns_listen=)"
-            );
-            None
-        }
-    };
+    bind_dns_sockets_with(listen_addr, TcpListener::bind).await
+}
 
-    let tcp_target = udp
-        .as_ref()
-        .and_then(|u| u.local_addr().ok())
-        .unwrap_or(listen_addr);
+async fn bind_dns_sockets_with<F>(
+    listen_addr: SocketAddr,
+    mut bind_tcp: impl FnMut(SocketAddr) -> F,
+) -> BoundDnsSockets
+where
+    F: std::future::Future<Output = std::io::Result<TcpListener>>,
+{
+    // The kernel allocates ephemeral UDP and TCP ports independently. If
+    // another TCP socket owns the UDP port, release UDP and ask for a new
+    // pair. A configured port must never move. Keep UDP on the last try.
+    let mut retries = 0..3;
+    loop {
+        let udp = match UdpSocket::bind(listen_addr).await {
+            Ok(sock) => Some(Arc::new(sock)),
+            Err(e) => {
+                eprintln!(
+                    "yipd: warning: failed to bind DNS UDP stub on {listen_addr}: {e} \
+                     (hint: grant CAP_NET_BIND_SERVICE for port 53 or set dns_listen=)"
+                );
+                None
+            }
+        };
 
-    let tcp = match TcpListener::bind(tcp_target).await {
-        Ok(listener) => Some(listener),
-        Err(e) => {
-            eprintln!(
-                "yipd: warning: failed to bind DNS TCP stub on {tcp_target}: {e} \
-                 (hint: grant CAP_NET_BIND_SERVICE for port 53 or set dns_listen=)"
-            );
-            None
-        }
-    };
+        let bound_addr = udp.as_ref().and_then(|u| u.local_addr().ok());
+        let tcp_target = bound_addr.unwrap_or(listen_addr);
+        let tcp = match bind_tcp(tcp_target).await {
+            Ok(listener) => Some(listener),
+            Err(e) => {
+                if listen_addr.port() == 0
+                    && e.kind() == std::io::ErrorKind::AddrInUse
+                    && retries.next().is_some()
+                {
+                    continue;
+                }
+                eprintln!(
+                    "yipd: warning: failed to bind DNS TCP stub on {tcp_target}: {e} \
+                     (hint: grant CAP_NET_BIND_SERVICE for port 53 or set dns_listen=)"
+                );
+                None
+            }
+        };
 
-    let bound_addr = udp.as_ref().and_then(|u| u.local_addr().ok());
-
-    BoundDnsSockets {
-        udp,
-        tcp,
-        bound_addr,
+        return BoundDnsSockets {
+            udp,
+            tcp,
+            bound_addr,
+        };
     }
 }
 
@@ -544,6 +561,59 @@ mod tests {
             guard.read_at = Instant::now().checked_sub(LOCAL_ADDRS_TTL);
             assert!(!guard.allow(ip("192.0.2.77"), &snap));
         }
+    }
+
+    #[tokio::test]
+    async fn an_ephemeral_tcp_collision_retries_the_pair() {
+        let addr = "127.0.0.1:0".parse().unwrap();
+        let mut first = true;
+        let sockets = bind_dns_sockets_with(addr, |target| {
+            let collide = std::mem::take(&mut first);
+            async move {
+                if collide {
+                    return Err(std::io::ErrorKind::AddrInUse.into());
+                }
+                TcpListener::bind(target).await
+            }
+        })
+        .await;
+        assert!(!first);
+        let udp = sockets.udp.unwrap().local_addr().unwrap();
+        assert_eq!(sockets.bound_addr, Some(udp));
+        assert_eq!(sockets.tcp.unwrap().local_addr().unwrap(), udp);
+    }
+
+    #[tokio::test]
+    async fn only_ephemeral_tcp_collisions_retry_and_retries_are_bounded() {
+        use std::io::ErrorKind;
+        for (error, attempts) in [(ErrorKind::AddrInUse, 4), (ErrorKind::PermissionDenied, 1)] {
+            let mut calls = 0;
+            let sockets = bind_dns_sockets_with("127.0.0.1:0".parse().unwrap(), |_| {
+                calls += 1;
+                assert!(calls <= attempts);
+                std::future::ready(Err(error.into()))
+            })
+            .await;
+            assert_eq!(calls, attempts);
+            assert!(sockets.tcp.is_none());
+            assert_eq!(
+                sockets.bound_addr,
+                Some(sockets.udp.unwrap().local_addr().unwrap())
+            );
+        }
+
+        let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fixed = taken.local_addr().unwrap();
+        let mut calls = 0;
+        let sockets = bind_dns_sockets_with(fixed, |target| {
+            calls += 1;
+            assert_eq!(calls, 1);
+            assert_eq!(target, fixed);
+            TcpListener::bind(target)
+        })
+        .await;
+        assert_eq!(calls, 1);
+        assert!(sockets.tcp.is_none());
     }
 
     #[tokio::test]
