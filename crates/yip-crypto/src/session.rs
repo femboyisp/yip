@@ -1616,11 +1616,13 @@ pub mod kani_proofs {
     #[kani::unwind(10)]
     pub fn verify_replay_window_commit_and_duplicate_rejection() {
         let mut win = ReplayWindow::new_with_profile(ReplayProfile::PerClass);
+        // Bound counters to 2 full wraparounds of the 8-word (512-bit) PerClass
+        // ring so CBMC stays fast while exercising every word, bit, wraparound,
+        // forward/backward, and too-old boundary.
         let c1: u64 = kani::any();
         let c2: u64 = kani::any();
-        // 1024 counters span 16 words = 2 full wraparounds of the 8-word PerClass ring,
-        // exercising every boundary while keeping CBMC propositional reduction small.
-        kani::assume(c1 < 1024 && c2 < 1024);
+        kani::assume(c1 < 1024);
+        kani::assume(c2 < 1024);
 
         assert!(win.check(c1));
         win.commit(c1);
@@ -1636,6 +1638,11 @@ pub mod kani_proofs {
         kani::cover!(c2 == c1, "exact duplicate");
 
         if c2_was_accepted {
+            // Re-affirm `grows = false` concretely after the symbolic bitmap
+            // write in `commit(c1)` so CBMC symex does not explore the dead
+            // `promote_to_high_throughput` branch (which allocates 16 KB).
+            assert!(!win.grows);
+            win.grows = false;
             win.commit(c2);
             assert!(!win.check(c2), "second committed counter must be rejected");
             // c1 must remain rejected whether it is still in-window or evicted as too old.
