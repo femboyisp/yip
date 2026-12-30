@@ -223,8 +223,8 @@ jobs:
       - name: Run TCP matrix on the same binary
         run: |
           chmod +x target/release/yipd
-          python3 -B crates/yip-bench/results/491/rate/test_udp_wire.py
-          python3 -B crates/yip-bench/results/491/rate/test_tcp.py
+          python3 -B crates/yip-bench/tests/rate/test_udp_wire.py
+          python3 -B crates/yip-bench/tests/rate/test_tcp.py
           # Probe only on a fresh loopback device. Older tc versions lack seed.
           seed=58201
           if ! sudo unshare --net tc qdisc replace dev lo root netem loss 10% seed "$seed"; then
@@ -232,7 +232,7 @@ jobs:
             echo "::notice::Fixed netem seed unavailable. Recording independent loss draws."
             seed=random
           fi
-          sudo env SEED="$seed" python3 -B crates/yip-bench/results/491/rate/tcp_matrix.py target/release/yipd > tcp-rate.tsv
+          sudo env SEED="$seed" python3 -B crates/yip-bench/tests/rate/tcp_matrix.py target/release/yipd > tcp-rate.tsv
       - name: Upload TCP trials
         if: always()
         uses: actions/upload-artifact@v4
@@ -243,7 +243,7 @@ jobs:
         if: always()
         run: |
           if [ -s tcp-rate.tsv ]; then
-            python3 -B crates/yip-bench/results/491/rate/tcp_matrix.py --summary < tcp-rate.tsv >> "$GITHUB_STEP_SUMMARY"
+            python3 -B crates/yip-bench/tests/rate/tcp_matrix.py --summary < tcp-rate.tsv >> "$GITHUB_STEP_SUMMARY"
           fi
 
   high-rtt-netem:

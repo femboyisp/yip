@@ -18,6 +18,21 @@ sudo bash crates/yip-bench/tests/run-compare.sh
 sudo PING_COUNT=1000 PING_INTERVAL=0.005 bash crates/yip-bench/tests/run-compare.sh
 ```
 
+## TCP and UDP rate measurements
+
+The [TCP matrix](tests/rate/tcp_matrix.py) compares receiver goodput with
+CUBIC and BBR over IPv4 and IPv6. The [UDP runner](tests/rate/run.sh)
+reports unique delivery, residual loss and pre-loss forward wire traffic.
+Run both from the repository root. See the [setup and example commands](results/491/dual/README.md#reproduction)
+and [UDP field definitions](results/491/rate/README.md#what-the-probe-measures).
+
+Run the offline fixtures without network privileges or a daemon build.
+
+```sh
+python3 -B crates/yip-bench/tests/rate/test_tcp.py
+python3 -B crates/yip-bench/tests/rate/test_udp_wire.py
+```
+
 ---
 
 ## Hot-path micro-benchmark results

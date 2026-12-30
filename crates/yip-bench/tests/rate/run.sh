@@ -168,7 +168,7 @@ fi
 shape "$NS_A" "$VETH_A" 1
 shape "$NS_B" "$VETH_B" 0
 if [[ $probe == --tcp ]]; then
-    source crates/yip-bench/results/491/rate/tcp.sh
+    source crates/yip-bench/tests/rate/tcp.sh
     exit 0
 fi
 host_a=$TUN_A_IP
@@ -213,7 +213,7 @@ netem_cell_begin ba "$NS_B" "$VETH_B"
 # the loss checks over the entire cell, including delayed repairs.
 read -r wire_ns wire_dev <<<"${NETEM_INGRESS["$NS_B/$VETH_B"]}"
 coproc WIRE {
-    exec ip netns exec "$wire_ns" python3 -IS crates/yip-bench/results/491/rate/udp_wire.py "$wire_dev"
+    exec ip netns exec "$wire_ns" python3 -IS crates/yip-bench/tests/rate/udp_wire.py "$wire_dev"
 }
 wire_pid=$WIRE_PID
 wire_mark() {

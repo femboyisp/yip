@@ -1,6 +1,6 @@
 """Run from the repo root, redirecting stdout to a TSV.
 
-python3 crates/yip-bench/results/491/rate/tcp_matrix.py target/release/yipd > tcp.tsv
+python3 crates/yip-bench/tests/rate/tcp_matrix.py target/release/yipd > tcp.tsv
 The default includes a plain reference on clean paths.
 Add --loss 0 10 15 --contenders hybrid rs wireguard plain openvpn for a wider run.
 Override FLOWS, SECONDS_PER_TRIAL, WIRE_MBIT, DELAY_MS, SEED or YIP_OUTER_FAMILY

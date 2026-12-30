@@ -190,10 +190,11 @@ The runner now queries the interface after enrollment. The subsequent
 
 For separate IPv4 and IPv6 runs, capped wire rates and a CUBIC/BBR
 matrix, see [the follow-up and reproduction steps](../dual/README.md).
-The current runner appends family, cap, queue and startup loss columns
-to the original UDP output. Use `bash run.sh --header` for the new schema.
+The current runner appends family, cap, queue, startup loss and wire
+measurement columns to the original UDP output. From the repository
+root, run `bash crates/yip-bench/tests/rate/run.sh --header` for the schema.
 
-- Each [trial](run.sh) creates a fresh pair of namespaces separated by
+- Each [trial](../../../tests/rate/run.sh) creates a fresh pair of namespaces separated by
   the standard netem wire with segmentation and receive offloads disabled.
   The tunnel answers a ping before delay and loss are applied. The
   loss comes on abruptly. Both directions must pass the existing wire
@@ -230,7 +231,7 @@ to the original UDP output. Use `bash run.sh --header` for the new schema.
   `goodput_mbps` counts unique intact bytes through the later of send
   completion and last unique delivery. The probe limits catch-up to
   100 µs after a scheduling stall and reports the resulting offered rate.
-- The [wire sampler](udp_wire.py) measures Ethernet bytes at the near
+- The [wire sampler](../../../tests/rate/udp_wire.py) measures Ethernet bytes at the near
   ingress port before netem applies loss. It takes timestamped snapshots
   immediately before launching the senders and after the last one exits.
   `wire_mbps` equals `wire_active_bytes * 8000 / wire_active_ns`. The
@@ -276,7 +277,7 @@ repository’s normal dependencies. Run from the candidate repository root.
 ```bash
 cargo build --release --locked -p yipd --bin yipd
 cargo build --release --locked -p yip-bench --example udp_goodput
-runner=crates/yip-bench/results/491/rate/run.sh
+runner=crates/yip-bench/tests/rate/run.sh
 probe=target/release/examples/udp_goodput
 export YIP_EXTRA_CONFIG=fec_codec=hybrid YIP_SHARDS=1 FLOWS=2 SECONDS_PER_TRIAL=3
 export SEED=57011 RATE=200 SCENARIO=10

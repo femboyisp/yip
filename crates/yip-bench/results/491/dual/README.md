@@ -339,7 +339,7 @@ comparing results. Keep nonzero exits with the raw data.
 ```bash
 cargo build --release --locked -p yipd --bin yipd
 cargo build --release --locked -p yip-bench --example udp_goodput
-run=crates/yip-bench/results/491/rate
+run=crates/yip-bench/tests/rate
 bin=target/release/yipd
 probe=target/release/examples/udp_goodput
 export YIP_SHARDS=1 YIP_EXTRA_CONFIG=fec_codec=hybrid
@@ -366,7 +366,7 @@ bytes. Its `wire_mbps` uses only the two active measurements.
 
 ### TCP matrix
 
-The [TCP runner](../rate/tcp.sh) binds each end of the connection
+The [TCP runner](../../../tests/rate/tcp.sh) binds each end of the connection
 and checks the sender's congestion control in iperf3 output. It reports
 receiver bytes over receiver time, TCP retransmissions and sender RTT.
 The congestion control belongs to the inner TCP flows. Comparing TCP
