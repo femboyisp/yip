@@ -468,6 +468,7 @@ impl PeerManager {
                 bound = Some(endpoint);
             }
         }
+        self.ingress_carrier = TransportMode::RawUdp;
     }
 
     /// On a new dialed stream speak first, even when the only queued

@@ -570,9 +570,12 @@ impl Carriers {
         self.poll_tls(now);
     }
 
-    /// How soon quinn needs [`Carriers::poll`], in ms (at most 10), if any
-    /// QUIC connection exists.
+    /// How soon quinn (or a buffered TLS stream) needs [`Carriers::poll`], in
+    /// ms (at most 10).
     pub(crate) fn next_timeout_ms(&mut self, now: Instant) -> Option<u64> {
+        if !self.reread.is_empty() {
+            return Some(0);
+        }
         if self.quic.conn_count() == 0 {
             return None;
         }
@@ -761,11 +764,14 @@ impl Carriers {
                 return;
             }
         };
-        if let Err(e) = self.poller.add(stream.get_ref().as_raw_fd(), token) {
+        let fd = stream.get_ref().as_raw_fd();
+        if let Err(e) = self.poller.add(fd, token) {
             eprintln!("carrier: cannot watch the TLS stream to {}: {e}", slot.addr);
             slot.conn.record_failure(now);
             return;
         }
+        // Nonblocking TCP connect() signals completion via EPOLLOUT.
+        let _ = self.poller.set_write_interest(fd, token, true);
         slot.conn = PeerConn::Connecting { stream, start: now };
     }
 
@@ -774,11 +780,12 @@ impl Carriers {
         match slot.conn.drive_handshake(now, false) {
             Ok(true) => {
                 // The queue can grow or drain a prefix across a retry.
-                slot.conn
-                    .stream_mut()
-                    .expect("connected")
+                let stream = slot.conn.stream_mut().expect("connected");
+                let fd = stream.get_ref().as_raw_fd();
+                stream
                     .ssl_mut()
                     .set_mode(SslMode::ACCEPT_MOVING_WRITE_BUFFER);
+                let _ = self.poller.set_write_interest(fd, token, false);
                 self.tls_connected.push(slot.pubkey);
             }
             Ok(false) => {}
@@ -1964,5 +1971,14 @@ mod tests {
             }
         }
         assert!(saw_err, "flush on a shut-down TLS socket must return Err");
+    }
+
+    #[test]
+    fn next_timeout_ms_returns_zero_when_reread_is_pending() {
+        let (mut a, _b, _, _) = tls_pair();
+        let now = Instant::now();
+        assert_eq!(a.next_timeout_ms(now), None);
+        a.reread.push(42);
+        assert_eq!(a.next_timeout_ms(now), Some(0));
     }
 }
