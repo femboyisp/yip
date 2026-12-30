@@ -1,0 +1,10 @@
+| setup | rtt ms | loss % | cc | run | goodput Mbit/s | retransmits | wire/goodput | srtt ms | stalled s | netem loss % (data, acks) | bytes/skb | queue drops (data) |
+|-------|--------|--------|----|-----|----------------|-------------|--------------|---------|-----------|------|------|------|
+| veth | 100 | 0 | cubic | 1 | 171.7 | 0 | 1.18 | 514 | 0 | N/A, N/A | N/A | N/A |
+| wire | 100 | 0 | cubic | 1 | 129.3 | 209 | 1.46 | 411 | 0 | 0.000, 0.000 | 1490 | 39724 |
+
+Setups: veth (netem on each end's veth, as before) gates; wire (netem between the ends, every packet single) is measured,
+not gating yet: more bytes on the wire when the queue overflows; cause not yet separated. Queue: 200 Mbit/s for 2*(rtt+50) - rtt/2 ms;
+bandwidth-delay product: 200 Mbit/s * rtt. Wire checks that would have failed: 0.
+netem: 0 of 2 cells INVALID (voided)
+[done] high-RTT sweep complete

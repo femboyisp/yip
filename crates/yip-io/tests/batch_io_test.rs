@@ -204,6 +204,11 @@ fn test_batch_size_64_burst() {
             .recvmmsg_batch(&mut buffers, &mut out)
             .expect("recvmmsg 64");
         if recvd == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "received {total_recvd} of {} datagrams in 5 s",
+                BATCH_SIZE_64
+            );
             std::thread::sleep(std::time::Duration::from_millis(10));
             continue;
         }
@@ -262,6 +267,11 @@ fn test_batch_size_128_burst() {
             .recvmmsg_batch(&mut buffers, &mut out)
             .expect("recvmmsg 128");
         if recvd == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "received {total_recvd} of {} datagrams in 5 s",
+                BATCH_SIZE_128
+            );
             std::thread::sleep(std::time::Duration::from_millis(10));
             continue;
         }

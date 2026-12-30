@@ -89,9 +89,11 @@ echo "[setup] generating keypairs"
 GENKEY_A="$("$YIPD" --genkey)"
 GENKEY_B="$("$YIPD" --genkey)"
 PRIV_A="$(echo "$GENKEY_A" | grep '^private=' | cut -d= -f2)"
+PQ_SEED_A="$(echo "$GENKEY_A" | grep '^local_pq_seed=' | cut -d= -f2)"
 PUB_A="$(echo "$GENKEY_A" | grep '^public=' | cut -d= -f2)"
 PQ_PUB_A="$(echo "$GENKEY_A" | grep '^pq_public=' | cut -d= -f2)"
 PRIV_B="$(echo "$GENKEY_B" | grep '^private=' | cut -d= -f2)"
+PQ_SEED_B="$(echo "$GENKEY_B" | grep '^local_pq_seed=' | cut -d= -f2)"
 PUB_B="$(echo "$GENKEY_B" | grep '^public=' | cut -d= -f2)"
 PQ_PUB_B="$(echo "$GENKEY_B" | grep '^pq_public=' | cut -d= -f2)"
 
@@ -100,23 +102,23 @@ CFG_A="$TMPDIR_TEST/arqA.conf"
 CFG_B="$TMPDIR_TEST/arqB.conf"
 cat > "$CFG_A" <<EOF
 local_private=${PRIV_A}
+local_pq_seed=${PQ_SEED_A}
 local_public=${PUB_A}
 peer_public=${PUB_B}
 pq_public_key=${PQ_PUB_B}
 listen=${VETH_A_IP}:${PORT_A}
 peer_endpoint=${VETH_B_IP}:${PORT_B}
 device=${TUN_DEV}
-initiate=false
 EOF
 cat > "$CFG_B" <<EOF
 local_private=${PRIV_B}
+local_pq_seed=${PQ_SEED_B}
 local_public=${PUB_B}
 peer_public=${PUB_A}
 pq_public_key=${PQ_PUB_A}
 listen=${VETH_B_IP}:${PORT_B}
 peer_endpoint=${VETH_A_IP}:${PORT_A}
 device=${TUN_DEV}
-initiate=true
 metrics_listen=127.0.0.1:9184
 EOF
 

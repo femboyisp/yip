@@ -243,16 +243,19 @@ fn renew(
     let mut request = yip_ca::enroll::CertRequest::renewal_of(&own_cert);
     request.ttl_secs = ttl_secs;
     rt.block_on(async {
-        tokio::time::timeout(
-            RENEWAL_TIMEOUT,
-            yip_ca::enroll::enroll_node_for_ca(
-                ca,
+        tokio::time::timeout(RENEWAL_TIMEOUT, async {
+            let stream = crate::port::dial_async(&[ca])
+                .await
+                .map_err(|e| format!("connection error: {e}"))?;
+            yip_ca::enroll::enroll_node_over(
+                stream,
                 signing_key,
                 request,
                 yip_ca::enroll::EnrollAuth::Renewal(own_cert),
                 ca_pubkeys,
-            ),
-        )
+            )
+            .await
+        })
         .await
         .unwrap_or_else(|_| {
             Err(format!(

@@ -1,0 +1,13 @@
+| setup | rtt ms | loss % | cc | run | goodput Mbit/s | retransmits | wire/goodput | srtt ms | stalled s | netem loss % (data, acks) | bytes/skb | queue drops (data) |
+|-------|--------|--------|----|-----|----------------|-------------|--------------|---------|-----------|------|------|------|
+| veth | 100 | 0 | cubic | 1 | 172.2 | 0 | 1.19 | 596 | 0 | N/A, N/A | N/A | N/A |
+[ratio] veth rtt=100ms loss=0% cc=cubic run=1: 1.1 wire bytes per byte sent (gate: max 1.25 on a clean path, checked with ASSERT=true)
+| wire | 100 | 0 | cubic | 1 | 128.5 | 224 | 1.48 | 405 | 0 | 0.000, 0.000 | 1490 | 42113 |
+[ratio] wire rtt=100ms loss=0% cc=cubic run=1: 1.38 wire bytes per byte sent (gate: max 1.25 on a clean path, checked with ASSERT=true)
+[not gating yet] wire: rtt=100ms loss=0% cc=cubic run=1: 1.38 wire bytes per byte sent on a clean path (max 1.25)
+
+Setups: veth (netem on each end's veth, as before) gates; wire (netem between the ends, every packet single) is measured,
+not gating yet: more bytes on the wire when the queue overflows; cause not yet separated. Queue: 200 Mbit/s for 2*(rtt+50) - rtt/2 ms;
+bandwidth-delay product: 200 Mbit/s * rtt. Wire checks that would have failed: 1.
+netem: 0 of 2 cells INVALID (voided)
+[done] high-RTT sweep complete

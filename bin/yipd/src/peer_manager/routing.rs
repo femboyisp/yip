@@ -27,9 +27,40 @@ pub(super) struct RouteTableV4 {
     /// The membership's `v4_generation` these cert routes were last checked
     /// against ([`PeerManager::reconcile_v4_owners`]).
     v4_owner_gen: Option<u64>,
+    /// Peers whose cert routes lost a mesh IPv4 to the directory's
+    /// ownership check: IPv4 routing is in use for them, so the one-peer
+    /// fallback must not hand them every address.
+    withheld_cert: std::collections::HashSet<[u8; 32]>,
+    /// The same for the controller's routes
+    /// ([`PeerManager::refresh_allowed_ips`]).
+    withheld_ctrl: std::collections::HashSet<[u8; 32]>,
+    /// Bumped whenever [`Self::lookup`] or [`Self::routes_for`] may have
+    /// changed.
+    generation: u64,
+    /// Each peer's cert routes as offered, before the ownership check:
+    /// what [`PeerManager::reconcile_v4_owners`] checks again when owners
+    /// change.
+    offered_cert: HashMap<[u8; 32], Vec<(Ipv4Addr, u8)>>,
+    /// The peers whose static routes are the controller's, not the
+    /// operator's: a longer cert route (a mesh IPv4's owner) beats them.
+    ctrl_static: std::collections::HashSet<[u8; 32]>,
+    /// Every mesh IPv4 the directory gives a member other than this node,
+    /// with that member (`None`: contested, two certificates tie). Where
+    /// the longest match is a controller or a certificate route, such an address
+    /// goes only to its owner's own route, or nowhere (contested, or the
+    /// owner has no session yet). Kept whether or not a controller route
+    /// covers it, so it changes only with the owners, not with routes.
+    /// Shard 0 computes it; workers take shard 0's.
+    ctrl_yield: crate::sharding::V4Owners,
+    ctrl_yield_map: HashMap<Ipv4Addr, Option<[u8; 32]>>,
 }
 
 impl RouteTableV4 {
+    /// Changes whenever a route does.
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     fn mask_for(prefix: u8) -> u32 {
         if prefix == 0 {
             0
@@ -65,8 +96,45 @@ impl RouteTableV4 {
     }
 
     pub(super) fn set_static_routes(&mut self, map: HashMap<[u8; 32], Vec<(Ipv4Addr, u8)>>) {
+        if self.static_routes == map {
+            return;
+        }
+        self.generation = self.generation.wrapping_add(1);
         self.static_routes = map;
         self.compiled_static = Self::compile_map(&self.static_routes);
+    }
+
+    /// Which peers' static routes come from the controller.
+    pub(super) fn set_ctrl_static(&mut self, peers: std::collections::HashSet<[u8; 32]>) {
+        // [`Self::lookup`] depends on it, and so do the names' IPv4 (#596).
+        if self.ctrl_static != peers {
+            self.generation = self.generation.wrapping_add(1);
+            self.ctrl_static = peers;
+        }
+    }
+
+    pub(super) fn set_ctrl_yield(&mut self, owners: crate::sharding::V4Owners) {
+        let map: HashMap<Ipv4Addr, Option<[u8; 32]>> = owners.iter().copied().collect();
+        // As for `set_ctrl_static`: a changed yield changes [`Self::lookup`].
+        if map != self.ctrl_yield_map {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        self.ctrl_yield_map = map;
+        self.ctrl_yield = owners;
+    }
+
+    pub(super) fn ctrl_yield(&self) -> &crate::sharding::V4Owners {
+        &self.ctrl_yield
+    }
+
+    /// `pubkey`'s cert routes as offered, before the ownership check.
+    pub(super) fn offered_cert_routes(&self, pubkey: &[u8; 32]) -> Vec<(Ipv4Addr, u8)> {
+        self.offered_cert.get(pubkey).cloned().unwrap_or_default()
+    }
+
+    /// The peers the ownership check withheld a mesh IPv4 from.
+    pub(super) fn cert_withheld_peers(&self) -> Vec<[u8; 32]> {
+        self.withheld_cert.iter().copied().collect()
     }
 
     /// Install all of `cert`'s IPv4 claims, unfiltered: tests only. Daemon
@@ -102,6 +170,10 @@ impl RouteTableV4 {
     /// [`PeerManager::install_owned_v4_routes`], so no path skips the mesh
     /// IPv4 ownership filter.
     fn set_cert_routes(&mut self, pubkey: [u8; 32], routes: Vec<(Ipv4Addr, u8)>) {
+        if self.cert_routes.get(&pubkey).map_or(&[][..], Vec::as_slice) == routes {
+            return;
+        }
+        self.generation = self.generation.wrapping_add(1);
         if routes.is_empty() {
             self.cert_routes.remove(&pubkey);
         } else {
@@ -110,32 +182,112 @@ impl RouteTableV4 {
         self.compiled_cert = Self::compile_map(&self.cert_routes);
     }
 
+    /// Record whether the ownership check withheld a mesh IPv4 from
+    /// `pubkey`'s cert routes.
+    pub(super) fn set_cert_withheld(&mut self, pubkey: [u8; 32], withheld: bool) {
+        if withheld {
+            self.withheld_cert.insert(pubkey);
+        } else {
+            self.withheld_cert.remove(&pubkey);
+        }
+    }
+
+    pub(super) fn cert_withheld(&self, pubkey: &[u8; 32]) -> bool {
+        self.withheld_cert.contains(pubkey)
+    }
+
+    /// The controller peers whose listed routes lost a mesh IPv4 to the
+    /// ownership check (or, on a worker, are not checked yet).
+    pub(super) fn set_ctrl_withheld(&mut self, peers: std::collections::HashSet<[u8; 32]>) {
+        self.withheld_ctrl = peers;
+    }
+
+    /// Whether IPv4 routing is in use: any route, or an address the
+    /// ownership check withheld. Without either, a node with one peer
+    /// sends it all IPv4 and takes any IPv4 source from it.
+    pub(super) fn ipv4_in_use(&self) -> bool {
+        self.has_any_routes() || !self.withheld_cert.is_empty() || !self.withheld_ctrl.is_empty()
+    }
+
     pub(super) fn cert_routes_for(&self, pubkey: &[u8; 32]) -> Vec<(Ipv4Addr, u8)> {
         self.cert_routes.get(pubkey).cloned().unwrap_or_default()
     }
 
     pub(super) fn remove_peer(&mut self, pubkey: &[u8; 32]) {
         if self.static_routes.remove(pubkey).is_some() {
+            self.generation = self.generation.wrapping_add(1);
             self.compiled_static = Self::compile_map(&self.static_routes);
         }
         if self.cert_routes.remove(pubkey).is_some() {
+            self.generation = self.generation.wrapping_add(1);
             self.compiled_cert = Self::compile_map(&self.cert_routes);
         }
+        self.withheld_cert.remove(pubkey);
+        self.withheld_ctrl.remove(pubkey);
+        self.offered_cert.remove(pubkey);
+        self.ctrl_static.remove(pubkey);
     }
 
     pub(super) fn lookup(&self, dst: Ipv4Addr) -> Option<[u8; 32]> {
+        self.decide(dst, &ScanV4(self))
+    }
+
+    /// The one routing decision, over the longest matches `m` finds: by
+    /// scan ([`Self::lookup`]) or by hash ([`RouteIndexV4::lookup`]).
+    fn decide(&self, dst: Ipv4Addr, m: &impl V4Matches) -> Option<[u8; 32]> {
         let dst_u32 = u32::from(dst);
-        if let Some(entry) = self
-            .compiled_static
-            .iter()
-            .find(|e| (dst_u32 & e.mask) == e.net)
-        {
-            return Some(entry.pubkey);
+        let Some((static_pk, static_prefix)) = m.longest_static(dst_u32) else {
+            // A certificate's subnet does not take another member's mesh
+            // IPv4 either: only its owner's own route does.
+            let (pk, _) = m.longest_cert(dst_u32)?;
+            return match self.ctrl_yield_map.get(&dst) {
+                Some(Some(owner)) => m.cert_covers(owner, dst_u32).then_some(*owner),
+                Some(None) => None,
+                None => Some(pk),
+            };
+        };
+        // The longest static match wins, unless it is the controller's:
+        // then another member's mesh IPv4 goes only to that member's own
+        // route, or nowhere (contested, or no session yet: the packet
+        // waits for, or makes shard 0 dial, the owner), and otherwise a
+        // longer cert route wins. The cert routes are looked at only then.
+        if self.ctrl_static.contains(&static_pk) {
+            match self.ctrl_yield_map.get(&dst) {
+                // The controller route's own peer's address: no third
+                // member's longer cert route takes it.
+                Some(Some(owner)) if *owner == static_pk => return Some(static_pk),
+                Some(Some(owner)) => return m.cert_covers(owner, dst_u32).then_some(*owner),
+                Some(None) => return None,
+                None => {}
+            }
+            if let Some((pk, _)) = m
+                .longest_cert(dst_u32)
+                .filter(|(_, prefix)| *prefix > static_prefix)
+            {
+                return Some(pk);
+            }
         }
-        self.compiled_cert
-            .iter()
-            .find(|e| (dst_u32 & e.mask) == e.net)
-            .map(|e| e.pubkey)
+        Some(static_pk)
+    }
+
+    /// An index that answers [`Self::lookup`] without a scan, for looking
+    /// up many addresses at once.
+    pub(super) fn index(&self) -> RouteIndexV4<'_> {
+        let routes = [&self.compiled_static, &self.compiled_cert].map(|entries| {
+            // Sorted longest prefix first, so equal masks are adjacent; and
+            // by key, so each net's first key is the one that wins a tie.
+            let mut masks: Vec<u32> = entries.iter().map(|e| e.mask).collect();
+            masks.dedup();
+            let mut nets: HashMap<(u32, u32), Vec<[u8; 32]>> = HashMap::new();
+            for e in entries {
+                nets.entry((e.mask, e.net)).or_default().push(e.pubkey);
+            }
+            (masks, nets)
+        });
+        RouteIndexV4 {
+            table: self,
+            routes,
+        }
     }
 
     pub(super) fn has_any_routes(&self) -> bool {
@@ -165,12 +317,114 @@ impl RouteTableV4 {
     }
 }
 
+/// The longest matches a [`RouteTableV4::decide`] needs.
+trait V4Matches {
+    /// The longest static route over `dst`: its peer (the lowest key of a
+    /// tie) and prefix.
+    fn longest_static(&self, dst: u32) -> Option<([u8; 32], u8)>;
+    /// The same for the certificate routes.
+    fn longest_cert(&self, dst: u32) -> Option<([u8; 32], u8)>;
+    /// Whether one of `owner`'s certificate routes covers `dst`.
+    fn cert_covers(&self, owner: &[u8; 32], dst: u32) -> bool;
+}
+
+/// [`RouteTableV4::lookup`]'s matches: a scan of the sorted entries.
+struct ScanV4<'a>(&'a RouteTableV4);
+
+impl V4Matches for ScanV4<'_> {
+    fn longest_static(&self, dst: u32) -> Option<([u8; 32], u8)> {
+        let e = self
+            .0
+            .compiled_static
+            .iter()
+            .find(|e| dst & e.mask == e.net)?;
+        Some((e.pubkey, e.prefix))
+    }
+
+    fn longest_cert(&self, dst: u32) -> Option<([u8; 32], u8)> {
+        let e = self
+            .0
+            .compiled_cert
+            .iter()
+            .find(|e| dst & e.mask == e.net)?;
+        Some((e.pubkey, e.prefix))
+    }
+
+    fn cert_covers(&self, owner: &[u8; 32], dst: u32) -> bool {
+        self.0
+            .compiled_cert
+            .iter()
+            .any(|c| c.pubkey == *owner && dst & c.mask == c.net)
+    }
+}
+
+/// Masks, longest first, and the peers of each `(mask, net)`, lowest key
+/// first.
+type IndexedRoutesV4 = (Vec<u32>, HashMap<(u32, u32), Vec<[u8; 32]>>);
+
+/// [`RouteTableV4::index`]: static routes, then certificate routes, and the
+/// table, whose [`RouteTableV4::decide`] it shares.
+pub(super) struct RouteIndexV4<'a> {
+    table: &'a RouteTableV4,
+    routes: [IndexedRoutesV4; 2],
+}
+
+impl RouteIndexV4<'_> {
+    pub(super) fn lookup(&self, dst: Ipv4Addr) -> Option<[u8; 32]> {
+        self.table.decide(dst, self)
+    }
+
+    fn longest(&self, tier: usize, dst: u32) -> Option<([u8; 32], u8)> {
+        let (masks, nets) = &self.routes[tier];
+        masks.iter().find_map(|m| {
+            let pk = nets.get(&(*m, dst & m))?.first()?;
+            Some((*pk, u8::try_from(m.count_ones()).unwrap_or(32)))
+        })
+    }
+}
+
+impl V4Matches for RouteIndexV4<'_> {
+    fn longest_static(&self, dst: u32) -> Option<([u8; 32], u8)> {
+        self.longest(0, dst)
+    }
+
+    fn longest_cert(&self, dst: u32) -> Option<([u8; 32], u8)> {
+        self.longest(1, dst)
+    }
+
+    fn cert_covers(&self, owner: &[u8; 32], dst: u32) -> bool {
+        let (masks, nets) = &self.routes[1];
+        masks.iter().any(|m| {
+            nets.get(&(*m, dst & m))
+                .is_some_and(|pks| pks.contains(owner))
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RouteEntryV6 {
     net: u128,
     mask: u128,
     prefix: u8,
     pubkey: [u8; 32],
+}
+
+#[derive(Debug, Clone)]
+struct PrefixRoutesV6 {
+    mask: u128,
+    owners: FxHashMap<u128, [u8; 32]>,
+}
+
+#[derive(Debug, Clone)]
+enum CompiledV6 {
+    Scan(Vec<RouteEntryV6>),
+    Index(Vec<PrefixRoutesV6>),
+}
+
+impl Default for CompiledV6 {
+    fn default() -> Self {
+        Self::Scan(Vec::new())
+    }
 }
 
 /// IPv6 L3 routing table for static `[[peer]] allowed_ips` / `allowed_ips_v6`
@@ -182,7 +436,7 @@ struct RouteEntryV6 {
 #[derive(Debug, Clone, Default)]
 pub(super) struct RouteTableV6 {
     static_routes: HashMap<[u8; 32], Vec<(Ipv6Addr, u8)>>,
-    compiled_static: Vec<RouteEntryV6>,
+    compiled_static: CompiledV6,
 }
 
 impl RouteTableV6 {
@@ -196,7 +450,7 @@ impl RouteTableV6 {
         }
     }
 
-    fn compile_map(map: &HashMap<[u8; 32], Vec<(Ipv6Addr, u8)>>) -> Vec<RouteEntryV6> {
+    fn compile_map(map: &HashMap<[u8; 32], Vec<(Ipv6Addr, u8)>>) -> CompiledV6 {
         let mut entries = Vec::new();
         for (&pubkey, cidrs) in map {
             for &(addr, prefix) in cidrs {
@@ -216,10 +470,33 @@ impl RouteTableV6 {
                 .then_with(|| a.pubkey.cmp(&b.pubkey))
                 .then_with(|| a.net.cmp(&b.net))
         });
-        entries
+
+        // A hash probe per prefix length costs more than scanning a few
+        // entries, especially when almost every route has a different mask.
+        let groups = || entries.chunk_by(|a, b| a.prefix == b.prefix);
+        let lengths = groups().count();
+        if entries.len() <= 8 * lengths {
+            return CompiledV6::Scan(entries);
+        }
+        let mut index = Vec::with_capacity(lengths);
+        for group in groups() {
+            let mut owners = FxHashMap::with_capacity_and_hasher(group.len(), Default::default());
+            for entry in group {
+                // Equal prefixes are sorted by key, so the first owner wins.
+                owners.entry(entry.net).or_insert(entry.pubkey);
+            }
+            index.push(PrefixRoutesV6 {
+                mask: group[0].mask,
+                owners,
+            });
+        }
+        CompiledV6::Index(index)
     }
 
     pub(super) fn set_static_routes(&mut self, map: HashMap<[u8; 32], Vec<(Ipv6Addr, u8)>>) {
+        if self.static_routes == map {
+            return;
+        }
         self.static_routes = map;
         self.compiled_static = Self::compile_map(&self.static_routes);
     }
@@ -232,18 +509,63 @@ impl RouteTableV6 {
 
     pub(super) fn lookup(&self, dst: Ipv6Addr) -> Option<[u8; 32]> {
         let dst_u128 = u128::from(dst);
-        self.compiled_static
-            .iter()
-            .find(|e| (dst_u128 & e.mask) == e.net)
-            .map(|e| e.pubkey)
+        match &self.compiled_static {
+            CompiledV6::Scan(entries) => entries
+                .iter()
+                .find(|e| (dst_u128 & e.mask) == e.net)
+                .map(|e| e.pubkey),
+            CompiledV6::Index(prefixes) => prefixes
+                .iter()
+                .find_map(|routes| routes.owners.get(&(dst_u128 & routes.mask)).copied()),
+        }
     }
 
     pub(super) fn has_any_routes(&self) -> bool {
-        !self.compiled_static.is_empty()
+        match &self.compiled_static {
+            CompiledV6::Scan(entries) => !entries.is_empty(),
+            CompiledV6::Index(_) => true,
+        }
     }
 
     pub(super) fn routes_for(&self, pubkey: &[u8; 32]) -> Vec<(Ipv6Addr, u8)> {
         self.static_routes.get(pubkey).cloned().unwrap_or_default()
+    }
+}
+
+/// Puts `pk`'s entry into `updates` in place of the one it had, if any.
+fn replace_update<R>(
+    updates: &mut Vec<([u8; 32], R, bool)>,
+    pk: [u8; 32],
+    routes: R,
+    withheld: bool,
+) {
+    updates.retain(|(u, ..)| *u != pk);
+    updates.push((pk, routes, withheld));
+}
+
+/// The kind of a [`DispatchOut`], without its borrow of the scratch buffers:
+/// a function that returns the borrow on one path only cannot use them on the
+/// others.
+#[derive(Clone, Copy)]
+enum Shape {
+    None,
+    Tun,
+    Udp,
+    Both,
+    TunBatch,
+    TunBatchThenUdp,
+}
+
+impl Shape {
+    fn of(out: &DispatchOut<'_>) -> Self {
+        match out {
+            DispatchOut::None => Self::None,
+            DispatchOut::Tun(_) => Self::Tun,
+            DispatchOut::Udp(_) => Self::Udp,
+            DispatchOut::Both(..) => Self::Both,
+            DispatchOut::TunBatch(_) => Self::TunBatch,
+            DispatchOut::TunBatchThenUdp(..) => Self::TunBatchThenUdp,
+        }
     }
 }
 
@@ -267,6 +589,7 @@ impl PeerManager {
     /// keeping only the mesh IPv4s `pubkey` owns ([`Self::owned_v4_routes`]).
     pub(super) fn install_cert_routes(&mut self, pubkey: [u8; 32], cert: &Cert) {
         self.install_owned_v4_routes(pubkey, routing::RouteTableV4::routes_from_cert(cert));
+        self.refresh_names();
     }
 
     /// Replace `pubkey`'s cert routes with `routes`, less any mesh IPv4 it
@@ -278,15 +601,66 @@ impl PeerManager {
         pubkey: [u8; 32],
         routes: Vec<(Ipv4Addr, u8)>,
     ) {
+        let offered = routes.len();
+        self.route_table_v4
+            .offered_cert
+            .insert(pubkey, routes.clone());
         let routes = self.owned_v4_routes(&pubkey, routes);
+        self.route_table_v4
+            .set_cert_withheld(pubkey, routes.len() < offered);
         self.route_table_v4.set_cert_routes(pubkey, routes);
     }
 
     /// Worker shard: replace `pubkey`'s cert routes with shard 0's
     /// ([`crate::sharding::ShardMsg::CertRoutesV4`]), unfiltered: a worker
     /// has no directory to check them against, and shard 0 already did.
-    pub(crate) fn set_shard_cert_routes(&mut self, pubkey: [u8; 32], routes: Vec<(Ipv4Addr, u8)>) {
+    /// `withheld`: shard 0's check took a mesh IPv4 from them.
+    pub(crate) fn set_shard_cert_routes(
+        &mut self,
+        pubkey: [u8; 32],
+        routes: Vec<(Ipv4Addr, u8)>,
+        withheld: bool,
+    ) {
+        self.route_table_v4.set_cert_withheld(pubkey, withheld);
         self.route_table_v4.set_cert_routes(pubkey, routes);
+    }
+
+    /// Shard 0: recompute [`RouteTableV4::ctrl_yield`] (every mesh IPv4
+    /// the directory gives another member, or that is contested), and send
+    /// the workers the result when it changed. No peer is added here: a member is admitted and dialled
+    /// only once traffic is sent to it (the directory lookup in `on_tun`).
+    /// A member whose certificate expires leaves the directory, so its
+    /// address follows the controller route again.
+    pub(super) fn refresh_ctrl_yield(&mut self) {
+        if self.shard_id != 0 {
+            return;
+        }
+        let Some(m) = self.membership.as_ref() else {
+            return;
+        };
+        let mut owners: Vec<(Ipv4Addr, Option<[u8; 32]>)> = Vec::new();
+        owners.extend(
+            m.v4_owners()
+                .into_iter()
+                .filter(|(_, o)| *o != Some(self.local_pub)),
+        );
+        owners.sort_unstable();
+        if owners == **self.route_table_v4.ctrl_yield() {
+            return;
+        }
+        let owners = std::sync::Arc::new(owners);
+        if self.num_shards > 1 {
+            self.shard_msgs
+                .push(ShardMsg::CtrlYieldV4(std::sync::Arc::clone(&owners)));
+        }
+        self.route_table_v4.set_ctrl_yield(owners);
+    }
+
+    /// Worker shard: shard 0's [`RouteTableV4::ctrl_yield`]
+    /// ([`ShardMsg::CtrlYieldV4`]).
+    pub(crate) fn set_shard_ctrl_yield(&mut self, owners: &crate::sharding::V4Owners) {
+        self.route_table_v4
+            .set_ctrl_yield(std::sync::Arc::clone(owners));
     }
 
     /// Bring the installed mesh-IPv4 routes in line with the directory
@@ -301,14 +675,37 @@ impl PeerManager {
         if self.route_table_v4.v4_owner_gen == Some(generation) {
             return;
         }
+        // (peer, routes, whether a mesh IPv4 was withheld)
         let mut updates = Vec::new();
         for pk in self.route_table_v4.cert_route_peers() {
             let mut routes = self.route_table_v4.cert_routes_for(&pk);
             let before = routes.len();
             routes.retain(|(ip, len)| *len != 32 || m.may_route_v4(ip, &pk));
             if routes.len() != before {
-                updates.push((pk, routes));
+                updates.push((pk, routes, true));
             }
+        }
+        // A peer the check withheld an address from gets back whichever of
+        // its offered addresses are free again (with or without a record of
+        // its own in the directory), and stays withheld while any is not.
+        // Only a peer with a session and a valid certificate: its offered
+        // routes are what that certificate claimed. This replaces what the
+        // loop above computed for it.
+        let now_s = now_secs();
+        for pk in self.route_table_v4.cert_withheld_peers() {
+            let live = self.index_of_pubkey(&pk).is_some_and(|i| {
+                let p = &self.peers[i];
+                matches!(p.state, PeerSessionState::Established(_))
+                    && m.member_or_admitted_cert_valid(&pk, p.admitted_cert_not_after, now_s)
+            });
+            if !live {
+                continue;
+            }
+            let mut routes = self.route_table_v4.offered_cert_routes(&pk);
+            let offered = routes.len();
+            routes.retain(|(ip, len)| *len != 32 || m.may_route_v4(ip, &pk));
+            let withheld = routes.len() < offered;
+            replace_update(&mut updates, pk, routes, withheld);
         }
         for peer in &self.peers {
             if !matches!(peer.state, PeerSessionState::Established(_)) {
@@ -320,26 +717,46 @@ impl PeerManager {
             if m.v4_claim(&v4) != crate::membership::V4Claim::Owner(peer.pubkey) {
                 continue;
             }
-            let mut routes = match updates.iter().position(|(pk, _)| *pk == peer.pubkey) {
-                Some(i) => updates.swap_remove(i).1,
-                None => self.route_table_v4.cert_routes_for(&peer.pubkey),
-            };
+            // Its `/32` back, and still marked if another of its addresses
+            // stays withheld.
+            let (mut routes, withheld) =
+                match updates.iter().position(|(pk, ..)| *pk == peer.pubkey) {
+                    Some(i) => {
+                        let (_, routes, withheld) = updates.swap_remove(i);
+                        (routes, withheld)
+                    }
+                    None => (
+                        self.route_table_v4.cert_routes_for(&peer.pubkey),
+                        self.route_table_v4.cert_withheld(&peer.pubkey),
+                    ),
+                };
             if !routes.contains(&(v4, 32)) {
                 routes.insert(0, (v4, 32));
             }
-            updates.push((peer.pubkey, routes));
+            updates.push((peer.pubkey, routes, withheld));
         }
-        for (pk, routes) in updates {
+        for (pk, routes, withheld) in updates {
+            // An owner whose routes already hold its `/32` is re-pushed on
+            // every generation bump; leave its table (and the workers') be.
+            if routes == self.route_table_v4.cert_routes_for(&pk)
+                && withheld == self.route_table_v4.cert_withheld(&pk)
+            {
+                continue;
+            }
             // Worker shards hold no directory: they take shard 0's result.
             if self.num_shards > 1 && self.shard_id == 0 {
                 self.shard_msgs.push(ShardMsg::CertRoutesV4 {
                     peer_pk: pk,
                     routes: routes.clone(),
+                    withheld,
                 });
             }
+            self.route_table_v4.set_cert_withheld(pk, withheld);
             self.route_table_v4.set_cert_routes(pk, routes);
         }
         self.route_table_v4.v4_owner_gen = Some(generation);
+        self.refresh_ctrl_yield();
+        self.recheck_ctrl_v4_owners();
     }
 
     /// Map a path stage to the committed [`PathKind`] for a session that
@@ -362,17 +779,21 @@ impl PeerManager {
     /// egress into `tick_egress`. Only called when a rendezvous is configured.
     pub(super) fn drive_path_idle(&mut self, idx: usize, now_ms: u64) {
         match self.peers[idx].path.advance(now_ms) {
+            // The peer just looked us up: its Init is on the way (#568).
+            PathAction::Probe(_) if self.nat_answer_wait(idx, now_ms) => {}
             PathAction::Probe(addr) => {
                 if let Some(dgs) = self.begin_handshake(idx, addr, false, now_ms) {
+                    self.nat_note_own_start(idx);
                     self.tick_egress.extend(dgs);
                 }
             }
             PathAction::Relay => {
-                if !self.take_server_budget(idx, now_ms, false) {
+                if !self.has_server_budget(idx, now_ms, false) {
                     return; // paced; still Relaying, so asked again next pass
                 }
                 let server = self.server_addr();
                 if let Some(dgs) = self.begin_handshake(idx, server, true, now_ms) {
+                    self.charge_server_budget(false);
                     self.tick_egress.extend(dgs);
                 }
             }
@@ -444,7 +865,7 @@ impl PeerManager {
                             return Some(idx);
                         }
                     }
-                    if (!self.has_membership || !self.route_table_v4.has_any_routes())
+                    if (!self.has_membership || !self.route_table_v4.ipv4_in_use())
                         && self.peers.len() == 1
                     {
                         return Some(0);
@@ -469,7 +890,11 @@ impl PeerManager {
         let Some(src4) = ipv4_src(inner) else {
             return true;
         };
-        if self.peers.len() == 1 && !self.route_table_v4.has_any_routes() {
+        if src4.is_link_local() || src4.is_multicast() || src4.is_loopback() || src4.is_broadcast()
+        {
+            return false;
+        }
+        if self.peers.len() == 1 && !self.route_table_v4.ipv4_in_use() {
             return true;
         }
         self.route_table_v4.lookup(src4) == Some(self.peers[idx].pubkey)
@@ -487,6 +912,13 @@ impl PeerManager {
         let Some(src6) = ipv6_src(inner) else {
             return true;
         };
+        if src6.is_unicast_link_local()
+            || src6.is_multicast()
+            || src6.is_loopback()
+            || src6.to_ipv4_mapped().is_some()
+        {
+            return false;
+        }
         if src6 == self.peers[idx].addr {
             return true;
         }
@@ -523,7 +955,9 @@ impl PeerManager {
     /// decision — does not touch any `DataPlane` state. See the module doc
     /// for why source-address matching is primary and the raw `dg[1..9]`
     /// `by_tag` hint is secondary. The address match is an index lookup
-    /// ([`established_at`](Self::established_at)), not a scan.
+    /// (`endpoint_index`), not a scan, and decides only when one Established
+    /// peer is there and did not roam there: otherwise the sender may be
+    /// another peer behind the same NAT, and the caller tries their sessions.
     pub(super) fn route_data(&self, src: SocketAddr, dg: &[u8]) -> Option<usize> {
         if dg.len() >= 9 && dg[0] == PacketType::Data as u8 {
             let tag_bytes: [u8; 8] = dg[1..9].try_into().expect("checked len >= 9 above");
@@ -534,65 +968,14 @@ impl PeerManager {
                 }
             }
         }
-        self.established_at(src)
-    }
-
-    /// WireGuard-style roaming: after a datagram has AUTHENTICATED and passed
-    /// the replay window (a non-`None` `inbound_open`), point a direct peer's
-    /// `endpoint` at the observed source AND redirect its egress there. A
-    /// `relay` peer's `endpoint` is a rendezvous placeholder and must not roam.
-    /// Gated on `src` differing so steady-state traffic is a no-op. This never
-    /// runs for an unauthenticated Init (that path does not call `inbound_open`),
-    /// preserving #34.
-    ///
-    /// When authenticated data packets arrive from varying source ports (e.g. from
-    /// a multi-port UDP egress pool for remote NIC RSS scaling), preserve the
-    /// peer's configured/learned base endpoint port when only the source port changes.
-    ///
-    /// Updating `endpoint` alone heals ingress demux/deobfuscation, but egress
-    /// datagrams are stamped from each epoch's `DataPlane::peer_addr` (not
-    /// `endpoint`), so the roam must also be pushed into the live `EpochSet` or
-    /// return traffic keeps targeting the peer's stale (post-rebind, dead)
-    /// address.
-    pub fn relearn_endpoint(&mut self, idx: usize, src: SocketAddr) {
-        if self.move_endpoint(idx, src) && self.num_shards > 1 {
-            let peer_pk = self.peers[idx].pubkey;
-            let addr = self.peers[idx].endpoint.unwrap_or(src);
-            self.shard_msgs.push(ShardMsg::PeerRoamed { peer_pk, addr });
-        }
-    }
-
-    /// Another shard saw peer `peer_pk` arrive from `addr`, authenticated.
-    pub fn follow_roam(&mut self, peer_pk: &[u8; 32], addr: SocketAddr) {
-        if let Some(idx) = self.index_of_pubkey(peer_pk) {
-            self.move_endpoint(idx, addr);
-        }
-    }
-
-    /// Point peer `idx` at `src`, keeping its port when only that differs.
-    /// Returns whether the endpoint changed.
-    fn move_endpoint(&mut self, idx: usize, src: SocketAddr) -> bool {
-        if self.peers[idx].relay {
-            return false;
-        }
-        if let Some(ref mut ep) = self.peers[idx].endpoint {
-            if ep.ip() != src.ip() {
-                ep.set_ip(src.ip());
-                let new_endpoint = *ep;
-                if let PeerSessionState::Established(epochs) = &mut self.peers[idx].state {
-                    epochs.set_peer_addr(new_endpoint);
-                }
-                eprintln!("peer_manager: relearn_endpoint: peer {idx} roamed to {new_endpoint}");
-                return true;
-            }
-            false
-        } else {
-            self.set_endpoint(idx, Some(src));
-            if let PeerSessionState::Established(epochs) = &mut self.peers[idx].state {
-                epochs.set_peer_addr(src);
-            }
-            true
-        }
+        let mut at = self
+            .endpoint_index
+            .get(&src)?
+            .iter()
+            .copied()
+            .filter(|&i| self.is_established_at(i, src));
+        let only = at.next().filter(|_| at.next().is_none())?;
+        (!self.peers[only].has_roamed()).then_some(only)
     }
 
     /// Dispatch a `Data`/`Control` datagram to peer `idx`'s `EpochSet` (via
@@ -606,11 +989,37 @@ impl PeerManager {
         dg: &[u8],
         now_ms: u64,
     ) -> DispatchOut<'_> {
-        self.dispatch_opened(idx, src, |epochs, tun_buf| {
+        self.dispatch_opened(idx, src, now_ms, |epochs, tun_buf| {
             let out = epochs.inbound_open_into(dg, now_ms, tun_buf);
-            epochs.count_failed_open(now_ms);
+            if dg[0] != PacketType::Control as u8 {
+                // It got past the header's MAC, so it is this peer's. Whose a
+                // control packet is, only the caller can find out.
+                epochs.count_failed_open(now_ms);
+            }
             out
         })
+    }
+
+    /// The last datagram given to peer `idx` is its own, or nobody else's: if
+    /// it did not open there, count that against the peer's step clock.
+    fn count_failed_open(&mut self, idx: usize, now_ms: u64) {
+        let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
+            return;
+        };
+        epochs.count_failed_open(now_ms);
+        if epochs.take_desync_rekey() {
+            self.rekey_desynced(idx);
+        }
+    }
+
+    /// Whether `dg` is data whose header names a session of peer `idx`'s.
+    pub(super) fn is_data_of(&self, idx: usize, dg: &[u8]) -> bool {
+        match &self.peers[idx].state {
+            PeerSessionState::Established(epochs) if dg[0] != PacketType::Control as u8 => {
+                epochs.may_open(dg)
+            }
+            _ => false,
+        }
     }
 
     #[expect(
@@ -627,7 +1036,7 @@ impl PeerManager {
         plaintext: &[u8],
         now_ms: u64,
     ) -> DispatchOut<'_> {
-        self.dispatch_opened(idx, src, |epochs, tun_buf| {
+        self.dispatch_opened(idx, src, now_ms, |epochs, tun_buf| {
             epochs.inbound_preopened_single_symbol_into(
                 epoch, counter, class, plaintext, now_ms, tun_buf,
             )
@@ -649,11 +1058,11 @@ impl PeerManager {
             crate::epoch::EpochSet::from_owned_into(out, tun_buf)
         };
         if self.obf_key.is_none() {
-            return self.dispatch_opened(idx, msg.src, open);
+            return self.dispatch_opened(idx, msg.src, now_ms, open);
         }
         // What a shared control packet makes this shard send (a repair, say)
         // is wrapped like every other egress datagram.
-        let (tun, tun_batch, udp) = own_dispatch(self.dispatch_opened(idx, msg.src, open));
+        let (tun, tun_batch, udp) = own_dispatch(self.dispatch_opened(idx, msg.src, now_ms, open));
         self.finish_wrapped(tun, tun_batch, udp, now_ms)
     }
 
@@ -663,6 +1072,7 @@ impl PeerManager {
         if self.num_shards <= 1 {
             return;
         }
+        let direct = !self.rdv_server_addrs.contains(&src);
         let peer_pk = self.peers[idx].pubkey;
         let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
             return;
@@ -671,6 +1081,7 @@ impl PeerManager {
             self.shard_msgs.push(ShardMsg::EpochConfirmed {
                 peer_pk,
                 conn_tag: epochs.conn_tag(),
+                direct,
             });
         }
         // Each of the (at most three) epochs holds at most two: an opened
@@ -711,13 +1122,17 @@ impl PeerManager {
     }
 
     /// Run `open` on peer `idx`'s epochs and re-map its `EpochInboundInto` into a
-    /// `DispatchOut`.
+    /// `DispatchOut`. A datagram that did not authenticate (`self.opened`) is
+    /// not counted as dropped: another peer may take it.
     fn dispatch_opened(
         &mut self,
         idx: usize,
         src: SocketAddr,
+        now_ms: u64,
         open: impl FnOnce(&mut crate::epoch::EpochSet, &mut Vec<u8>) -> crate::epoch::EpochInboundInto,
     ) -> DispatchOut<'_> {
+        self.egress_peer = Some(idx);
+        let pubkey = self.peers[idx].pubkey;
         let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
             return DispatchOut::None;
         };
@@ -732,7 +1147,12 @@ impl PeerManager {
         // candidate or `None`).
         let prev_epoch = epochs.epoch();
         let opened = open(epochs, &mut self.tun_scratch);
+        let unproven = epochs.take_unproven();
+        let proven = epochs.current().last_opened();
         let desync = epochs.take_desync_rekey();
+        let heard = epochs.take_control_heard();
+        let data = epochs.take_data_heard();
+        self.opened = heard.is_some() || data;
         let promoted_epoch = if epochs.epoch() != prev_epoch {
             let ep = epochs.epoch();
             let obf = epochs.current_obf_key();
@@ -740,6 +1160,9 @@ impl PeerManager {
         } else {
             None
         };
+        if proven {
+            self.proven_sender = Some(pubkey);
+        }
         // A promotion mid-call restarts the count; saturating skips that one.
         let arq_diff = epochs.arq_retransmit_count().saturating_sub(prev_arq);
         if arq_diff > 0 {
@@ -758,17 +1181,29 @@ impl PeerManager {
             self.rekey_desynced(idx);
         }
         if let Some((ep, obf)) = promoted_epoch {
+            self.peers[idx].clear_cached_resp();
             self.peers[idx].session_obf_key = obf;
             self.note_rekey();
             self.metrics.set_current_epoch(ep);
+            let direct = !self.rdv_server_addrs.contains(&src);
+            self.follow_next_path(idx, direct, now_ms);
         }
-        if !matches!(opened, crate::epoch::EpochInboundInto::None) {
-            // Authenticated + non-replayed (M2 roaming) — safe to roam.
-            self.relearn_endpoint(idx, src);
+        if !unproven {
+            if heard.is_some() || data {
+                self.peers[idx].clear_cached_resp();
+            }
+            if let Some(heard) = heard {
+                self.heard_from(idx, src, heard.path_ack, now_ms);
+            }
+            if data {
+                self.heard_data(idx, src, now_ms);
+            }
         }
         match opened {
             crate::epoch::EpochInboundInto::None => {
-                self.metrics.record_drop(1);
+                if self.opened {
+                    self.metrics.record_drop(1);
+                }
                 DispatchOut::None
             }
             crate::epoch::EpochInboundInto::TunInBuf => {
@@ -836,25 +1271,40 @@ impl PeerManager {
         }
     }
 
+    /// The Established peer last found at `src` by trying sessions.
+    pub(super) fn trial_hint(&self, src: SocketAddr) -> Option<usize> {
+        self.trials.last_at(src).filter(|&i| {
+            let state = self.peers.get(i).map(|p| &p.state);
+            matches!(state, Some(PeerSessionState::Established(_)))
+        })
+    }
+
     pub(super) fn handle_data_or_control(
         &mut self,
         src: SocketAddr,
         dg: &[u8],
         now_ms: u64,
     ) -> DispatchOut<'_> {
+        let mut tried = None;
         if let Some(idx) = self.route_data(src, dg) {
-            // Real Data ingress for this peer (3b Task 4): only the `Data`
-            // ptype counts as activity, not `Control` (the loss-feedback
-            // packet also routes through here).
-            if dg[0] == PacketType::Data as u8 || dg[0] == PacketType::SteeredData as u8 {
-                self.peers[idx].last_activity_ms = now_ms;
-                self.wake_peer(idx);
+            let shape = Shape::of(&self.dispatch_established(idx, src, dg, now_ms));
+            if self.opened {
+                return self.shaped(shape);
             }
-            return self.dispatch_established(idx, src, dg, now_ms);
+            if self.is_data_of(idx, dg) {
+                // A copy or a corrupted packet: no other session opens it.
+                self.metrics.record_drop(1);
+                return DispatchOut::None;
+            }
+            // Not from the peer known there. Another one may have the address
+            // now (a NAT gave it away), or a forged handshake put the known
+            // one there.
+            tried = Some(idx);
         }
-        // No address/tag match at all (e.g. the peer roamed) — try every
-        // Established peer's codec once each. Safe (see module doc): a
-        // failed authentication is a no-op, not corrupted state.
+        // The address and tag do not name one peer (it roamed, or shares the
+        // address) — try every Established peer's codec once each, those at
+        // `src` first. Safe (see module doc): a failed authentication is a
+        // no-op, not corrupted state.
         //
         // This loop materializes owned copies of any hit rather than
         // returning a slice borrowed straight from `DataPlane::on_udp_datagram`:
@@ -866,22 +1316,41 @@ impl PeerManager {
         // self`. Cloning decouples each attempt from any borrow so the loop
         // itself is unremarkable; the final hit (if any) is copied once into
         // `self.tun_scratch`/`self.egress` and returned borrowed from there.
-        let candidates: Vec<usize> = self
-            .peers
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| matches!(p.state, PeerSessionState::Established(_)))
-            .map(|(i, _)| i)
-            .collect();
-        for idx in candidates {
-            let (hit, rec_diff, burst_diff, promoted_epoch) = {
+        let mut known: Vec<usize> = self.all_established_at(src).collect();
+        if let Some(i) = self.trial_hint(src).filter(|i| !known.contains(i)) {
+            known.push(i);
+        }
+        // Anyone can make us search, so that is budgeted.
+        let share = self
+            .trials
+            .begin(src, self.peers.len(), trial::cost(dg), now_ms);
+        let others =
+            (0..if share.is_some() { self.peers.len() } else { 0 }).filter(|i| !known.contains(i));
+        for (n, idx) in known.iter().copied().chain(others).enumerate() {
+            if tried == Some(idx)
+                || !matches!(self.peers[idx].state, PeerSessionState::Established(_))
+            {
+                continue;
+            }
+            if let Some(share) = share.filter(|_| n >= known.len()) {
+                self.trials.charge(share, trial::cost(dg));
+            }
+            let pubkey = self.peers[idx].pubkey;
+            let (hit, unproven, heard, data, rec_diff, burst_diff, promoted_epoch) = {
                 let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
                     continue;
                 };
+                if !epochs.may_open(dg) {
+                    continue;
+                }
                 let prev_rec = epochs.fec_recovered_count();
                 let prev_burst = epochs.fec_unrecoverable_count();
                 let prev_epoch = epochs.epoch();
                 let opened = epochs.inbound_open(dg, now_ms);
+                let unproven = epochs.take_unproven();
+                if epochs.current().last_opened() {
+                    self.proven_sender = Some(pubkey);
+                }
                 let promoted_epoch = if epochs.epoch() != prev_epoch {
                     let ep = epochs.epoch();
                     let obf = epochs.current_obf_key();
@@ -905,13 +1374,24 @@ impl PeerManager {
                         Some((None, Some(batch), dgs))
                     }
                 };
-                (h, rec_diff, burst_diff, promoted_epoch)
+                (
+                    h,
+                    unproven,
+                    epochs.take_control_heard(),
+                    epochs.take_data_heard(),
+                    rec_diff,
+                    burst_diff,
+                    promoted_epoch,
+                )
             };
             self.share_with_shards(idx, src, promoted_epoch.is_some());
             if let Some((ep, obf)) = promoted_epoch {
+                self.peers[idx].clear_cached_resp();
                 self.peers[idx].session_obf_key = obf;
                 self.note_rekey();
                 self.metrics.set_current_epoch(ep);
+                let direct = !self.rdv_server_addrs.contains(&src);
+                self.follow_next_path(idx, direct, now_ms);
             }
             if rec_diff > 0 {
                 self.metrics.record_fec_recovered(rec_diff);
@@ -919,9 +1399,35 @@ impl PeerManager {
             if burst_diff > 0 {
                 self.metrics.record_fec_burst_drop(burst_diff);
             }
+            if !unproven && (heard.is_some() || data) {
+                self.peers[idx].clear_cached_resp();
+            }
+            if heard.is_some() || data {
+                self.trials.found(src, idx, self.peers.len());
+            }
+            if dg[0] != PacketType::Control as u8 {
+                self.count_failed_open(idx, now_ms);
+            }
+            if !unproven && data {
+                self.heard_data(idx, src, now_ms);
+            }
+            if let Some(heard) = heard {
+                if !unproven {
+                    self.heard_from(idx, src, heard.path_ack, now_ms);
+                }
+                if hit.is_none() {
+                    // It was this peer's, and asks for nothing.
+                    return DispatchOut::None;
+                }
+            }
             let Some((mut tun, mut tun_batch, udp)) = hit else {
-                continue;
+                if dg[0] == PacketType::Control as u8 {
+                    continue;
+                }
+                // Data names its session: no other one opens it.
+                break;
             };
+            self.egress_peer = Some(idx);
             if let Some(ref t) = tun {
                 if !self.verify_ingress_ip(idx, t) {
                     self.metrics.record_drop(1);
@@ -947,8 +1453,6 @@ impl PeerManager {
                 self.peers[idx].rx_packets += b.len() as u64;
                 self.metrics.record_rx(total_bytes, b.len() as u64);
             }
-            // Authenticated + non-replayed (M2 roaming) — safe to roam.
-            self.relearn_endpoint(idx, src);
             // `udp` already carries each datagram's real `dst`/`fate` (see
             // `EpochInbound`); no reconstruction from `self.peers[idx].endpoint`
             // needed (that placeholder is wrong for relay-established peers).
@@ -978,8 +1482,28 @@ impl PeerManager {
                 (None, None, true) => DispatchOut::None,
             };
         }
+        // Everyone was asked, and it is nobody else's: if the one peer known
+        // at `src` sent it, our step clocks may be out of line. Several peers
+        // there: no telling whose it is, and their data tells for itself.
+        if let Some(idx) = tried.filter(|_| share.is_some()) {
+            self.count_failed_open(idx, now_ms);
+        }
         self.metrics.record_drop(1);
         DispatchOut::None
+    }
+
+    /// The [`DispatchOut`] of kind `shape` over what the last dispatch left.
+    fn shaped(&self, shape: Shape) -> DispatchOut<'_> {
+        match shape {
+            Shape::None => DispatchOut::None,
+            Shape::Tun => DispatchOut::Tun(&self.tun_scratch),
+            Shape::Udp => DispatchOut::Udp(&self.egress),
+            Shape::Both => DispatchOut::Both(&self.tun_scratch, &self.egress),
+            Shape::TunBatch => DispatchOut::TunBatch(&self.tun_batch_scratch),
+            Shape::TunBatchThenUdp => {
+                DispatchOut::TunBatchThenUdp(&self.tun_batch_scratch, &self.egress)
+            }
+        }
     }
 }
 
@@ -987,6 +1511,124 @@ impl PeerManager {
 mod tests {
     use super::*;
     use crate::peer_manager::testutil::*;
+
+    /// A peer's new entry takes the place of its old one, and leaves the
+    /// other peers' alone.
+    #[test]
+    fn a_peers_update_replaces_only_its_own() {
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        let mut updates = vec![(a, "a's", true), (b, "b's", true)];
+        replace_update(&mut updates, b, "b's new", false);
+        assert_eq!(updates, vec![(a, "a's", true), (b, "b's new", false)]);
+    }
+
+    /// The names' IPv4 follow the routing decision (#596: through the
+    /// index, which shares `lookup`'s), so whatever changes it bumps
+    /// the generation: the controller's static peers and the yield (#597)
+    /// too, and setting the same again does not.
+    #[test]
+    fn what_changes_lookup_bumps_the_generation() {
+        let mut t = RouteTableV4::default();
+        let g = t.generation();
+        t.set_ctrl_static([[1; 32]].into_iter().collect());
+        assert_ne!(t.generation(), g);
+        let g = t.generation();
+        t.set_ctrl_static([[1; 32]].into_iter().collect());
+        assert_eq!(t.generation(), g);
+        let owners: crate::sharding::V4Owners =
+            std::sync::Arc::new(vec![(Ipv4Addr::new(10, 0, 0, 7), Some([2; 32]))]);
+        t.set_ctrl_yield(std::sync::Arc::clone(&owners));
+        assert_ne!(t.generation(), g);
+        let g = t.generation();
+        t.set_ctrl_yield(std::sync::Arc::new(owners.to_vec()));
+        assert_eq!(t.generation(), g);
+        t.set_ctrl_yield(std::sync::Arc::new(Vec::new()));
+        assert_ne!(t.generation(), g);
+    }
+
+    /// The index says what `lookup` says: ties, a static `/32` over a
+    /// certificate's, a wider static route over a certificate's `/32`, and
+    /// addresses with no route of their own or none at all.
+    #[test]
+    fn the_route_index_agrees_with_lookup() {
+        let ip = |d| Ipv4Addr::new(10, 0, 0, d);
+        let other = |d| Ipv4Addr::new(10, 1, 0, d);
+        let cert_only = |d| Ipv4Addr::new(10, 9, 0, d);
+        let mut t = RouteTableV4::default();
+        t.set_static_routes(
+            [
+                ([1; 32], vec![(ip(0), 24), (other(1), 32)]),
+                ([2; 32], vec![(ip(5), 32), (other(1), 32)]),
+                ([3; 32], vec![(ip(0), 16)]),
+            ]
+            .into(),
+        );
+        for (pk, routes) in [
+            ([4; 32], vec![(ip(5), 32), (ip(6), 32), (other(7), 32)]),
+            ([5; 32], vec![(other(1), 32), (other(7), 32)]),
+            ([6; 32], vec![(cert_only(1), 32), (cert_only(0), 24)]),
+            ([7; 32], vec![(cert_only(1), 32), (cert_only(2), 32)]),
+        ] {
+            t.set_cert_routes(pk, routes);
+        }
+        let index = t.index();
+        for (dst, want) in [
+            (ip(5), Some([2; 32])),
+            (ip(6), Some([1; 32])), // the static /24, not the cert's /32
+            (ip(99), Some([1; 32])),
+            (Ipv4Addr::new(10, 0, 9, 1), Some([3; 32])),
+            (other(1), Some([1; 32])), // the lower key
+            (other(7), Some([4; 32])),
+            (other(8), None),
+            (cert_only(1), Some([6; 32])),
+            (cert_only(2), Some([7; 32])), // the longer prefix
+            (cert_only(3), Some([6; 32])),
+        ] {
+            assert_eq!(index.lookup(dst), want, "{dst}");
+            assert_eq!(t.lookup(dst), want, "{dst}");
+        }
+        assert_eq!(RouteTableV4::default().index().lookup(ip(5)), None);
+
+        // Controller routes: [10] has 0.0.0.0/0 and [11] 10.42.0.0/24.
+        // Members [12] (10.42.0.7, with a session) and [13] (10.42.0.8, no
+        // session yet: no cert route) own addresses in them; 10.42.0.9 is
+        // contested; 10.42.0.1 is [11]'s own.
+        let mesh = |d| Ipv4Addr::new(10, 42, 0, d);
+        let mut t = RouteTableV4::default();
+        t.set_static_routes(
+            [
+                ([10; 32], vec![(Ipv4Addr::UNSPECIFIED, 0)]),
+                ([11; 32], vec![(mesh(0), 24)]),
+            ]
+            .into(),
+        );
+        t.set_ctrl_static([[10; 32], [11; 32]].into());
+        t.set_cert_routes(
+            [12; 32],
+            vec![(mesh(7), 32), (Ipv4Addr::new(10, 50, 0, 1), 32)],
+        );
+        t.set_ctrl_yield(std::sync::Arc::new(vec![
+            (mesh(1), Some([11; 32])),
+            (mesh(7), Some([12; 32])),
+            (mesh(8), Some([13; 32])),
+            (mesh(9), None),
+            (Ipv4Addr::new(10, 50, 0, 2), Some([12; 32])),
+        ]));
+        let index = t.index();
+        for (dst, want) in [
+            (mesh(7), Some([12; 32])),                     // the owner, over the /24
+            (mesh(8), None),                               // the owner has no session yet
+            (mesh(9), None),                               // contested
+            (mesh(1), Some([11; 32])),                     // the controller route's own peer
+            (mesh(20), Some([11; 32])),                    // nobody's: the /24
+            (Ipv4Addr::new(10, 50, 0, 1), Some([12; 32])), // a longer cert route
+            (Ipv4Addr::new(10, 50, 0, 2), None),           // owned, but not by that route
+            (Ipv4Addr::new(192, 0, 2, 1), Some([10; 32])), // the /0
+        ] {
+            assert_eq!(index.lookup(dst), want, "{dst}");
+            assert_eq!(t.lookup(dst), want, "{dst}");
+        }
+    }
 
     #[test]
     fn route_tun_index_picks_peer_owning_the_inner_ipv6_dst() {
@@ -1133,47 +1775,17 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_established_relearns_endpoint_directly() {
-        // The `route_data` address-match path always calls
-        // `dispatch_established` with `src == endpoint` (by construction of
-        // the match), so `on_udp` alone can never exercise
-        // `dispatch_established`'s own relearn call with a DIFFERING `src` —
-        // real masked traffic that roams is only ever caught by the fallback
-        // loop (see `authenticated_data_from_new_src_roams_endpoint`'s
-        // comment). This test calls `dispatch_established` directly (it's a
-        // private inherent method, reachable from `mod tests`) with a src
-        // that differs from the learned endpoint, proving that authenticated-
-        // decrypt site's own relearn call (added per the brief as
-        // defense-in-depth for a future/hand-built `by_tag` hit) is wired
-        // correctly, independent of which routing path reaches it.
-        let (mut pm_i, mut pm_r, old_ep) = established_pair_for_roaming();
-        let dg = pm_i.on_tun(&dummy_tun_pkt(), 0).to_vec()[0].bytes.clone();
-        let new_src: SocketAddr = "198.51.100.7:5000".parse().unwrap();
-        assert_ne!(new_src, old_ep);
-
-        let out_is_none = matches!(
-            pm_r.dispatch_established(0, new_src, &dg, 1_000),
-            DispatchOut::None
-        );
-        assert!(!out_is_none, "a genuine Data datagram must authenticate");
-        let expected = SocketAddr::new(new_src.ip(), old_ep.port());
-        assert_eq!(
-            pm_r.peers[0].endpoint,
-            Some(expected),
-            "dispatch_established's own relearn call must update IP while preserving port"
-        );
-    }
-
-    #[test]
     fn relay_peer_endpoint_does_not_roam() {
         // A relay-established peer (`established_relay_pm`: `relay = true`,
         // `endpoint` is whatever placeholder the config left it as).
-        // `relearn_endpoint` must be a no-op regardless of `src`.
+        // Hearing it from elsewhere asks nothing and moves nothing.
         let (mut pm, _local, _peer_kp, _old_tag) = established_relay_pm(100);
         assert!(pm.peers[0].relay);
         let placeholder = pm.peers[0].endpoint;
 
-        pm.relearn_endpoint(0, "198.51.100.9:7000".parse().unwrap());
+        pm.heard_from(0, "198.51.100.9:7000".parse().unwrap(), None, 0);
+        assert!(!pm.peers[0].roam.pending());
+        pm.move_endpoint(0, "198.51.100.9:7000".parse().unwrap());
 
         assert_eq!(
             pm.peers[0].endpoint, placeholder,
@@ -1196,35 +1808,6 @@ mod tests {
             Some(old_ep),
             "endpoint must preserve the configured/learned base port when only src port changes"
         );
-    }
-
-    #[test]
-    fn test_relearn_endpoint_preserves_port_on_ip_roam() {
-        let (_pm_i, mut pm_r, old_ep) = established_pair_for_roaming();
-
-        // 1. Same IP, different port -> port preserved
-        let diff_port = SocketAddr::new(old_ep.ip(), old_ep.port() + 100);
-        pm_r.relearn_endpoint(0, diff_port);
-        assert_eq!(pm_r.peers[0].endpoint, Some(old_ep));
-
-        // 2. Different IP and different port -> IP updated, old base port preserved
-        let diff_ip: SocketAddr = "198.51.100.77:33333".parse().unwrap();
-        assert_ne!(diff_ip.port(), old_ep.port());
-        pm_r.relearn_endpoint(0, diff_ip);
-        let expected = SocketAddr::new(diff_ip.ip(), old_ep.port());
-        assert_eq!(pm_r.peers[0].endpoint, Some(expected));
-
-        // 3. Peer with endpoint None -> sets endpoint to src
-        pm_r.peers[0].endpoint = None;
-        let fresh_src: SocketAddr = "203.0.113.5:12345".parse().unwrap();
-        pm_r.relearn_endpoint(0, fresh_src);
-        assert_eq!(pm_r.peers[0].endpoint, Some(fresh_src));
-
-        // 4. Relay peer -> ignored
-        let (mut pm_relay, _, _, _) = established_relay_pm(100);
-        let relay_ep = pm_relay.peers[0].endpoint;
-        pm_relay.relearn_endpoint(0, "198.51.100.99:9999".parse().unwrap());
-        assert_eq!(pm_relay.peers[0].endpoint, relay_ep);
     }
 
     fn make_ipv4_packet(src: Ipv4Addr, dst: Ipv4Addr) -> Vec<u8> {
@@ -1344,6 +1927,83 @@ mod tests {
         );
         assert_eq!(single_pm.route_tun_index(&to_unknown), Some(0));
         assert!(single_pm.verify_ingress_ipv4(0, &from_a));
+    }
+
+    #[test]
+    fn ipv6_lookup_uses_the_longest_matching_prefix_at_every_length() {
+        let mut table = RouteTableV6::default();
+        let routes = (0..=128)
+            .map(|prefix| ([prefix; 32], vec![(Ipv6Addr::UNSPECIFIED, prefix)]))
+            .collect();
+        table.set_static_routes(routes);
+        assert!(matches!(table.compiled_static, CompiledV6::Scan(_)));
+        for prefix in 0..=128 {
+            // Exactly this many leading zero bits match the all-zero network.
+            let dst = u128::MAX.checked_shr(u32::from(prefix)).unwrap_or_default();
+            assert_eq!(table.lookup(Ipv6Addr::from(dst)), Some([prefix; 32]));
+        }
+    }
+
+    #[test]
+    fn ipv6_table_scans_up_to_eight_routes_per_prefix_length() {
+        let mut table = RouteTableV6::default();
+        assert!(!table.has_any_routes());
+        let mut routes: Vec<_> = (0..15u128).map(|i| (Ipv6Addr::from(i), 128)).collect();
+        routes.push((Ipv6Addr::UNSPECIFIED, 64));
+        let outside = Ipv6Addr::from(u128::MAX);
+        table.set_static_routes(HashMap::from([([1; 32], routes.clone())]));
+        assert!(matches!(table.compiled_static, CompiledV6::Scan(_)));
+        assert_eq!(table.lookup(outside), None);
+        routes.push((outside, 128));
+        table.set_static_routes(HashMap::from([([1; 32], routes)]));
+        assert!(matches!(table.compiled_static, CompiledV6::Index(_)));
+        assert_eq!(table.lookup(outside), Some([1; 32]));
+        assert_eq!(table.lookup(Ipv6Addr::from(u128::MAX - 1)), None);
+    }
+
+    #[test]
+    fn ipv6_dense_index_preserves_ties_and_fallbacks_across_removal() {
+        let mut table = RouteTableV6::default();
+        let host = Ipv6Addr::LOCALHOST;
+        let net = Ipv6Addr::UNSPECIFIED;
+        let mut routes: Vec<_> = (0..24u128).map(|i| (Ipv6Addr::from(i << 64), 64)).collect();
+        routes.push((net, 0));
+        table.set_static_routes(HashMap::from([
+            ([3; 32], routes),
+            ([2; 32], vec![(host, 64)]),
+            ([4; 32], vec![(host, 128)]),
+        ]));
+        assert!(matches!(table.compiled_static, CompiledV6::Index(_)));
+        assert!(table.has_any_routes());
+        assert_eq!(table.lookup(net), Some([2; 32]));
+        assert_eq!(table.lookup(host), Some([4; 32]));
+        assert_eq!(table.lookup(Ipv6Addr::from(u128::MAX)), Some([3; 32]));
+        table.remove_peer(&[2; 32]);
+        assert!(matches!(table.compiled_static, CompiledV6::Index(_)));
+        assert_eq!(table.lookup(net), Some([3; 32]));
+        table.remove_peer(&[3; 32]);
+        assert!(matches!(table.compiled_static, CompiledV6::Scan(_)));
+        assert_eq!(table.lookup(net), None);
+        assert_eq!(table.lookup(host), Some([4; 32]));
+    }
+
+    #[test]
+    fn ipv6_ties_ignore_host_bits_and_removing_the_winner_restores_the_next_peer() {
+        let mut table = RouteTableV6::default();
+        let a = [1; 32];
+        let b = [2; 32];
+        let host = Ipv6Addr::LOCALHOST;
+        let net = Ipv6Addr::UNSPECIFIED;
+        table.set_static_routes(HashMap::from([(b, vec![(net, 64)]), (a, vec![(host, 64)])]));
+        assert_eq!(table.lookup(net), Some(a));
+        assert_eq!(table.routes_for(&a), [(host, 64)]);
+        table.remove_peer(&a);
+        assert_eq!(table.lookup(host), Some(b));
+        table.set_static_routes(HashMap::from([(a, vec![(host, 128)])]));
+        assert_eq!(table.lookup(net), None);
+        assert_eq!(table.lookup(host), Some(a));
+        table.remove_peer(&a);
+        assert!(!table.has_any_routes());
     }
 
     fn make_ipv6_packet(src: Ipv6Addr, dst: Ipv6Addr) -> Vec<u8> {
@@ -1472,5 +2132,113 @@ mod tests {
             false,
         );
         assert!(tap_pm.verify_ingress_ipv6(0, &from_local));
+    }
+
+    #[test]
+    fn verify_ingress_ipv6_rejects_link_local_source() {
+        let peer_a = PeerConfig {
+            public_key: [1u8; 32],
+            endpoint: None,
+            alias: None,
+            kem: Default::default(),
+            pq_public_key: None,
+        };
+        let mut pm = PeerManager::new(
+            [9u8; 32],
+            [8u8; 32],
+            std::slice::from_ref(&peer_a),
+            TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+        let fe80_pkt = make_ipv6_packet("fe80::1".parse().unwrap(), "ff02::fb".parse().unwrap());
+        assert!(
+            !pm.verify_ingress_ipv6(0, &fe80_pkt),
+            "L3Tun verify_ingress_ipv6 must reject fe80::/10 link-local sources even without v6 routes"
+        );
+
+        let mut default_v6 = HashMap::new();
+        default_v6.insert(peer_a.public_key, vec![(Ipv6Addr::UNSPECIFIED, 0)]);
+        pm.set_peer_allowed_ips_v6(default_v6);
+        assert!(
+            !pm.verify_ingress_ipv6(0, &fe80_pkt),
+            "L3Tun verify_ingress_ipv6 must reject fe80::/10 link-local sources even with ::/0"
+        );
+
+        for special_v6 in [
+            Ipv6Addr::LOCALHOST,
+            "ff02::1".parse::<Ipv6Addr>().unwrap(),
+            "::ffff:169.254.7.7".parse::<Ipv6Addr>().unwrap(),
+        ] {
+            let pkt = make_ipv6_packet(special_v6, "fd00::1".parse().unwrap());
+            assert!(
+                !pm.verify_ingress_ipv6(0, &pkt),
+                "L3Tun verify_ingress_ipv6 must reject special-use source {special_v6}"
+            );
+        }
+
+        let mut single_pm = PeerManager::new(
+            [9u8; 32],
+            [8u8; 32],
+            std::slice::from_ref(&peer_a),
+            TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+        for special_v4 in [
+            Ipv4Addr::new(169, 254, 7, 7),
+            Ipv4Addr::new(169, 254, 1, 2),
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::BROADCAST,
+            Ipv4Addr::new(224, 0, 0, 251),
+        ] {
+            let pkt = make_ipv4_packet(special_v4, Ipv4Addr::new(10, 0, 0, 1));
+            assert!(
+                !single_pm.verify_ingress_ipv4(0, &pkt),
+                "L3Tun verify_ingress_ipv4 must reject special-use source {special_v4}"
+            );
+        }
+        let mut default_v4 = HashMap::new();
+        default_v4.insert(peer_a.public_key, vec![(Ipv4Addr::UNSPECIFIED, 0)]);
+        single_pm.route_table_v4.set_static_routes(default_v4);
+        let ll_v4 = make_ipv4_packet(Ipv4Addr::new(169, 254, 7, 7), Ipv4Addr::new(10, 0, 0, 1));
+        assert!(
+            !single_pm.verify_ingress_ipv4(0, &ll_v4),
+            "L3Tun verify_ingress_ipv4 must reject 169.254.0.0/16 even with 0.0.0.0/0"
+        );
+    }
+
+    /// A packet the reorder buffer held for a gap that never closed gets the
+    /// same source check as one delivered on arrival.
+    #[test]
+    fn packets_drained_after_a_gap_get_the_source_check() {
+        let segment = |src: [u8; 4], port: u16, seq: u32| {
+            let mut p = vec![0x45, 0, 0, 60, 0, 0, 0x40, 0, 64, 6, 0, 0];
+            p.extend_from_slice(&src);
+            p.extend_from_slice(&[10, 0, 0, 2]);
+            p.extend_from_slice(&port.to_be_bytes());
+            p.extend_from_slice(&443u16.to_be_bytes());
+            p.extend_from_slice(&seq.to_be_bytes());
+            p.extend_from_slice(&1u32.to_be_bytes());
+            p.extend_from_slice(&[0x50, 0x18, 0xff, 0xff, 0, 0, 0, 0]);
+            p.resize(60, 0);
+            p
+        };
+        let (mut pm, _, _) = pm_with_established_peer([1; 32], [2; 32], u64::MAX);
+        let (good, bad) = ([10, 0, 0, 1], [169, 254, 7, 7]);
+        let PeerSessionState::Established(epochs) = &mut pm.peers[0].state else {
+            panic!("established above");
+        };
+        let first = vec![segment(good, 1000, 100), segment(bad, 2000, 100)];
+        assert_eq!(epochs.current_mut().reorder_inner(first, 1_000).len(), 2);
+        let late = vec![segment(good, 1000, 140), segment(bad, 2000, 140)];
+        assert!(epochs.current_mut().reorder_inner(late, 1_001).is_empty());
+
+        let _ = pm.tick(5_000);
+        let mut out = Vec::new();
+        pm.drain_tun(&mut out);
+        assert_eq!(out, [segment(good, 1000, 140)]);
     }
 }

@@ -10,6 +10,7 @@ pub mod af_xdp;
 #[path = "af_xdp_unsupported.rs"]
 pub mod af_xdp;
 pub mod batch;
+pub mod bert_socket;
 #[cfg(target_os = "linux")]
 pub mod bpf;
 #[cfg(not(target_os = "linux"))]
@@ -21,11 +22,13 @@ mod epoll_sys;
 pub(crate) mod gso;
 pub mod ifaddrs;
 pub mod local_mtu;
+mod mark;
 pub mod nonce;
 pub mod pipeline;
 #[cfg(target_os = "linux")]
 pub mod pktinfo;
 pub mod poll;
+pub mod send_error;
 pub mod signal;
 pub mod spsc;
 mod tun_fd;
@@ -94,7 +97,10 @@ pub mod reuseport;
 pub use ack_coalesce::AckCompressor;
 pub use addr::{sockaddr_to_std, std_to_sockaddr};
 pub use bpf::{BpfFilterStatus, XdpRedirectFilter};
-pub use ifaddrs::{interface_addrs, local_interface_addrs};
+pub use ifaddrs::{interface_addrs, local_interface_addrs, local_interfaces, LocalInterfaceInfo};
+#[cfg(target_os = "linux")]
+pub use mark::mark_of;
+pub use mark::{mark_failure, mark_underlay, UNDERLAY_MARK};
 
 /// Parse the default gateway interface name from the contents of Linux `/proc/net/route`.
 pub fn parse_default_gateway_from_route(content: &str) -> Option<String> {
@@ -1399,7 +1405,13 @@ mod tests {
         let mut lens = [0usize; 8];
         // recvmmsg may return fewer than sent per call; loop until we have 2.
         let mut got: Vec<Vec<u8>> = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while got.len() < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "received {} of 2 datagrams in 5 s",
+                got.len()
+            );
             let n = rx_io.recv_batch(&mut bufs, &mut lens).unwrap();
             for i in 0..n {
                 got.push(bufs[i][..lens[i]].to_vec());

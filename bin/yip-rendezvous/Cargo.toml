@@ -10,7 +10,7 @@ documentation.workspace = true
 keywords.workspace = true
 categories.workspace = true
 rust-version.workspace = true
-description = "Blind rendezvous server, STUN traversal, and anti-DPI REALITY relay daemon for yip"
+description = "Blind rendezvous server, hole-punch coordination, and anti-DPI REALITY relay daemon for yip"
 
 [package.metadata.cargo-binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/yip-v{ version }-{ target }.tar.gz"

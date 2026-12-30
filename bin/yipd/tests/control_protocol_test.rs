@@ -713,3 +713,121 @@ fn an_outsider_gets_eacces_and_then_forbidden() {
     let r = ask(&nobody, &[]);
     assert!(forbidden(&r[0]), "{}", r[0]);
 }
+
+/// Run as root (`sudo`, CI's netns job): `yipctl` refuses a control socket
+/// served by a user that is neither root nor itself, and says which, unless
+/// `--server-user` names that user (#567).
+#[test]
+#[ignore = "needs root: run with --ignored under sudo"]
+fn yipctl_refuses_a_socket_another_user_serves() {
+    use yip_proto::control::{ControlCmd, ControlResponse};
+    use yipd::control::client_query_as;
+    let uid = std::fs::metadata("/proc/self").expect("self").uid();
+    assert_eq!(uid, 0, "run this test as root");
+    let dir = std::env::temp_dir().join(format!("yipd-foreign-sock-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let sock = dir.join("ctl.sock");
+    // nobody serves it, open to all, and answers every connection like a
+    // daemon would.
+    let mut server = std::process::Command::new("python3")
+        .args([
+            "-c",
+            concat!(
+                "import os,socket,sys\n",
+                "os.setgroups([]); os.setgid(65534); os.setuid(65534)\n",
+                "s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); os.chmod(sys.argv[1],0o666)\n",
+                "s.listen(8)\n",
+                "while True:\n",
+                "  c,_=s.accept()\n",
+                "  try:\n",
+                "    c.recv(65536); c.sendall(b'{\"ok\":true,\"message\":\"hi\"}\\n')\n",
+                "  except OSError:\n",
+                "    pass\n",
+                "  c.close()\n",
+            ),
+        ])
+        .arg(&sock)
+        .spawn()
+        .expect("python3");
+    // The file appears at bind, before listen: retry until it connects.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let ask = |server_user: Option<u32>| loop {
+        let r = client_query_as(&sock, server_user, ControlCmd::Status);
+        match &r {
+            Err(e)
+                if e.starts_with("failed to connect") && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            _ => break r,
+        }
+    };
+    let refused = ask(None);
+    let other = ask(Some(65533));
+    let named = ask(Some(65534));
+    let _ = server.kill();
+    let _ = server.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let err = refused.expect_err("a socket nobody serves is refused");
+    assert!(err.contains("refusing the control socket"), "{err}");
+    assert!(err.contains("served by uid 65534"), "{err}");
+    assert!(
+        err.contains("--server-user"),
+        "the error names the way out: {err}"
+    );
+    let err = other.expect_err("--server-user trusts only the user it names");
+    assert!(err.contains("served by uid 65534"), "{err}");
+    match named {
+        Ok(ControlResponse::Ack { ok: true, .. }) => {}
+        r => panic!("--server-user 65534 talks to nobody's socket: {r:?}"),
+    }
+}
+
+/// `xdp set` on a daemon whose shards can reattach the XDP program (#564)
+/// goes to the switch, which answers once it is done; an unknown mode is
+/// refused without reaching it. Without a switch the change is refused.
+#[test]
+fn xdp_set_is_answered_by_the_switch() {
+    let (mut pm, path) = daemon("xdp-switch");
+    let mut c = Client::connect(&path);
+    let r = c.ask(&mut pm, &json!({"cmd": "set_xdp_mode", "mode": "native"}));
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(
+        r["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("driver=xdp is not in use")),
+        "{r}"
+    );
+
+    let (tx, rx) = std::sync::mpsc::channel::<yipd::xdp_switch::SwitchRequest>();
+    pm.set_xdp_switch(Some(tx));
+    let switch = std::thread::spawn(move || {
+        let req = rx.recv().expect("the request reaches the switch");
+        let mode = req.mode;
+        req.reply
+            .send(yipd::control::ControlResponse::Ack {
+                ok: true,
+                message: format!("reattached in {mode} mode"),
+            })
+            .expect("the connection waits");
+        // Nothing else arrives: the bad mode below is refused first.
+        rx.recv_timeout(std::time::Duration::from_millis(500))
+            .err()
+            .map(|_| mode)
+    });
+    let r = c.ask(&mut pm, &json!({"cmd": "set_xdp_mode", "mode": "drv"}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["message"], "reattached in native mode");
+    let r = c.ask(&mut pm, &json!({"cmd": "set_xdp_mode", "mode": "bogus"}));
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(
+        r["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("invalid xdp mode")),
+        "{r}"
+    );
+    assert_eq!(switch.join().unwrap(), Some(yipd::control::XdpMode::Native));
+}

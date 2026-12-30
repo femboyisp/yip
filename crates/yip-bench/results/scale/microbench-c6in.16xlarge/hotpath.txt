@@ -1,0 +1,14 @@
+aead_seal_1300          time:   [867.34 ns 867.48 ns 867.63 ns]
+Found 6 outliers among 100 measurements (6.00%)
+aead_open_1300          time:   [1.7764 µs 1.7767 µs 1.7771 µs]
+Found 8 outliers among 100 measurements (8.00%)
+wire_frame_1300         time:   [443.42 ns 443.48 ns 443.54 ns]
+Found 3 outliers among 100 measurements (3.00%)
+wire_deframe_1300       time:   [449.90 ns 449.96 ns 450.04 ns]
+Found 10 outliers among 100 measurements (10.00%)
+transport_encode_1300   time:   [331.26 ns 331.39 ns 331.51 ns]
+Found 1 outliers among 100 measurements (1.00%)
+fec_encode_r1_p         time:   [474.36 ns 474.71 ns 475.02 ns]
+Found 14 outliers among 100 measurements (14.00%)
+fec_encode_r2_pq        time:   [787.54 ns 787.95 ns 788.42 ns]
+Found 14 outliers among 100 measurements (14.00%)

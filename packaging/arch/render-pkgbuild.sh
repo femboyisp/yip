@@ -28,7 +28,10 @@ x86_64=$(sum_for x86_64-unknown-linux-musl)
 aarch64=$(sum_for aarch64-unknown-linux-musl)
 armv7h=$(sum_for armv7-unknown-linux-musleabihf)
 
+pkgver=$(sh "$(dirname "$0")/../scripts/pkg-version.sh" arch "$version")
+
 sed -e "s|@VERSION@|${version}|" \
+    -e "s|@PKGVER@|${pkgver}|" \
     -e "s|@BASE@|${base}|g" \
     -e "s|@SHA256_X86_64@|${x86_64}|" \
     -e "s|@SHA256_AARCH64@|${aarch64}|" \

@@ -1,0 +1,115 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 752" width="100%" height="100%">
+  <defs>
+    <style>
+      text { text-rendering: geometricPrecision; }
+    </style>
+  </defs>
+  <rect width="100%" height="100%" rx="10" fill="#000000" stroke="#1f1f1f" stroke-width="1.5"/>
+  <text x="32.00" y="34.00" fill="#ededed" font-size="16" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="bold" text-anchor="start">Clean-Path TCP Throughput, Every Tunnel Measured</text>
+  <text x="32.00" y="53.00" fill="#a3a3a3" font-size="10.5" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">61.1 ms idle RTT · iperf3, 0% injected loss</text>
+  <line x1="80.00" y1="80.00" x2="98.00" y2="80.00" stroke="#ededed" stroke-width="6.00"/>
+  <circle cx="89.00" cy="80.00" r="3.20" fill="#ededed"/>
+  <text x="104.00" y="84.00" fill="#ededed" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="start">1 stream</text>
+  <line x1="171.20" y1="80.00" x2="189.20" y2="80.00" stroke="#737373" stroke-width="6.00"/>
+  <circle cx="180.20" cy="80.00" r="3.20" fill="#737373"/>
+  <text x="195.20" y="84.00" fill="#ededed" font-size="10" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="start">4 streams</text>
+  <line x1="180.00" y1="100.00" x2="180.00" y2="682.00" stroke="#141414" stroke-width="1.00"/>
+  <text x="180.00" y="698.00" fill="#a3a3a3" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="middle">0</text>
+  <line x1="310.00" y1="100.00" x2="310.00" y2="682.00" stroke="#141414" stroke-width="1.00"/>
+  <text x="310.00" y="698.00" fill="#a3a3a3" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="middle">1000</text>
+  <line x1="440.00" y1="100.00" x2="440.00" y2="682.00" stroke="#141414" stroke-width="1.00"/>
+  <text x="440.00" y="698.00" fill="#a3a3a3" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="middle">2000</text>
+  <line x1="570.00" y1="100.00" x2="570.00" y2="682.00" stroke="#141414" stroke-width="1.00"/>
+  <text x="570.00" y="698.00" fill="#a3a3a3" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="middle">3000</text>
+  <line x1="700.00" y1="100.00" x2="700.00" y2="682.00" stroke="#141414" stroke-width="1.00"/>
+  <text x="700.00" y="698.00" fill="#a3a3a3" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="middle">4000</text>
+  <line x1="830.00" y1="100.00" x2="830.00" y2="682.00" stroke="#141414" stroke-width="1.00"/>
+  <text x="830.00" y="698.00" fill="#a3a3a3" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="middle">5000</text>
+  <text x="505.00" y="716.00" fill="#ededed" font-size="11" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="middle">Mbit/s</text>
+  <text x="170.00" y="122.00" fill="#ededed" font-size="11" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="end">No tunnel (baseline)</text>
+  <rect x="180.00" y="108.00" width="552.44" height="12.00" fill="#737373" rx="2.00"/>
+  <text x="738.44" y="118.00" fill="#a3a3a3" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">4250</text>
+  <rect x="180.00" y="122.00" width="591.41" height="10.00" fill="#737373" rx="2.00" opacity="0.45"/>
+  <text x="777.41" y="131.00" fill="#737373" font-size="9" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">4549</text>
+  <text x="170.00" y="156.00" fill="#ededed" font-size="11" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="end">Tailscale</text>
+  <rect x="180.00" y="142.00" width="547.86" height="12.00" fill="#6366f1" rx="2.00"/>
+  <text x="733.86" y="152.00" fill="#a3a3a3" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">4214</text>
+  <rect x="180.00" y="156.00" width="453.90" height="10.00" fill="#6366f1" rx="2.00" opacity="0.45"/>
+  <text x="639.89" y="165.00" fill="#737373" font-size="9" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">3492</text>
+  <text x="170.00" y="190.00" fill="#ededed" font-size="11" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="end">AmneziaWG</text>
+  <rect x="180.00" y="176.00" width="506.69" height="12.00" fill="#14b8a6" rx="2.00"/>
+  <text x="692.69" y="186.00" fill="#a3a3a3" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">3898</text>
+  <rect x="180.00" y="190.00" width="558.17" height="10.00" fill="#14b8a6" rx="2.00" opacity="0.45"/>
+  <text x="744.17" y="199.00" fill="#737373" font-size="9" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">4294</text>
+  <text x="170.00" y="224.00" fill="#ededed" font-size="11" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="end">yip (4 shards)</text>
+  <rect x="180.00" y="210.00" width="404.99" height="12.00" fill="#ffb070" rx="2.00"/>
+  <text x="590.99" y="220.00" fill="#a3a3a3" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">3115</text>
+  <rect x="180.00" y="224.00" width="381.36" height="10.00" fill="#ffb070" rx="2.00" opacity="0.45"/>
+  <text x="567.36" y="233.00" fill="#737373" font-size="9" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">2934</text>
+  <text x="170.00" y="258.00" fill="#ededed" font-size="11" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="end">wireguard-go</text>
+  <rect x="180.00" y="244.00" width="343.12" height="12.00" fill="#06b6d4" rx="2.00"/>
+  <text x="529.12" y="254.00" fill="#a3a3a3" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">2639</text>
+  <rect x="180.00" y="258.00" width="415.52" height="10.00" fill="#06b6d4" rx="2.00" opacity="0.45"/>
+  <text x="601.52" y="267.00" fill="#737373" font-size="9" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">3196</text>
+  <text x="170.00" y="292.00" fill="#ededed" font-size="11" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="bold" text-anchor="end">yip</text>
+  <rect x="180.00" y="278.00" width="292.44" height="12.00" fill="#ff6600" rx="2.00"/>
+  <text x="478.44" y="288.00" fill="#a3a3a3" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">2250</text>
+  <rect x="180.00" y="292.00" width="371.44" height="10.00" fill="#ff6600" rx="2.00" opacity="0.45"/>
+  <text x="557.44" y="301.00" fill="#737373" font-size="9" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">2857</text>
+  <text x="170.00" y="326.00" fill="#ededed" font-size="11" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="end">ZeroTier</text>
+  <rect x="180.00" y="312.00" width="259.97" height="12.00" fill="#eab308" rx="2.00"/>
+  <text x="445.97" y="322.00" fill="#a3a3a3" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">2000</text>
+  <rect x="180.00" y="326.00" width="312.36" height="10.00" fill="#eab308" rx="2.00" opacity="0.45"/>
+  <text x="498.36" y="335.00" fill="#737373" font-size="9" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">2403</text>
+  <text x="170.00" y="360.00" fill="#ededed" font-size="11" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="end">yip (io_uring)</text>
+  <rect x="180.00" y="346.00" width="199.00" height="12.00" fill="#e65c00" rx="2.00"/>
+  <text x="385.00" y="356.00" fill="#a3a3a3" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">1531</text>
+  <rect x="180.00" y="360.00" width="246.95" height="10.00" fill="#e65c00" rx="2.00" opacity="0.45"/>
+  <text x="432.95" y="369.00" fill="#737373" font-size="9" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">1900</text>
+  <text x="170.00" y="394.00" fill="#ededed" font-size="11" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="end">WireGuard (kernel)</text>
+  <rect x="180.00" y="380.00" width="196.70" height="12.00" fill="#38bdf8" rx="2.00"/>
+  <text x="382.70" y="390.00" fill="#a3a3a3" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">1513</text>
+  <rect x="180.00" y="394.00" width="99.84" height="10.00" fill="#38bdf8" rx="2.00" opacity="0.45"/>
+  <text x="285.84" y="403.00" fill="#737373" font-size="9" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">768</text>
+  <text x="170.00" y="428.00" fill="#ededed" font-size="11" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="end">yip (obfuscated)</text>
+  <rect x="180.00" y="414.00" width="132.09" height="12.00" fill="#ff8c42" rx="2.00"/>
+  <text x="318.09" y="424.00" fill="#a3a3a3" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">1016</text>
+  <rect x="180.00" y="428.00" width="141.06" height="10.00" fill="#ff8c42" rx="2.00" opacity="0.45"/>
+  <text x="327.06" y="437.00" fill="#737373" font-size="9" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">1085</text>
+  <text x="170.00" y="462.00" fill="#ededed" font-size="11" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="end">NetBird</text>
+  <rect x="180.00" y="448.00" width="127.39" height="12.00" fill="#ec4899" rx="2.00"/>
+  <text x="313.39" y="458.00" fill="#a3a3a3" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">980</text>
+  <rect x="180.00" y="462.00" width="48.78" height="10.00" fill="#ec4899" rx="2.00" opacity="0.45"/>
+  <text x="234.78" y="471.00" fill="#737373" font-size="9" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">375</text>
+  <text x="170.00" y="496.00" fill="#ededed" font-size="11" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="end">yip (QUIC transport)</text>
+  <rect x="180.00" y="482.00" width="114.05" height="12.00" fill="#ffa366" rx="2.00"/>
+  <text x="300.05" y="492.00" fill="#a3a3a3" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">877</text>
+  <rect x="180.00" y="496.00" width="143.26" height="10.00" fill="#ffa366" rx="2.00" opacity="0.45"/>
+  <text x="329.26" y="505.00" fill="#737373" font-size="9" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">1102</text>
+  <text x="170.00" y="530.00" fill="#ededed" font-size="11" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="end">Netmaker</text>
+  <rect x="180.00" y="516.00" width="106.05" height="12.00" fill="#f472b6" rx="2.00"/>
+  <text x="292.05" y="526.00" fill="#a3a3a3" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">816</text>
+  <rect x="180.00" y="530.00" width="52.05" height="10.00" fill="#f472b6" rx="2.00" opacity="0.45"/>
+  <text x="238.05" y="539.00" fill="#737373" font-size="9" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">400</text>
+  <text x="170.00" y="564.00" fill="#ededed" font-size="11" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="end">Nebula</text>
+  <rect x="180.00" y="550.00" width="90.05" height="12.00" fill="#a855f7" rx="2.00"/>
+  <text x="276.05" y="560.00" fill="#a3a3a3" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">693</text>
+  <rect x="180.00" y="564.00" width="104.17" height="10.00" fill="#a855f7" rx="2.00" opacity="0.45"/>
+  <text x="290.17" y="573.00" fill="#737373" font-size="9" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">801</text>
+  <text x="170.00" y="598.00" fill="#ededed" font-size="11" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="end">OpenVPN</text>
+  <rect x="180.00" y="584.00" width="80.44" height="12.00" fill="#ef4444" rx="2.00"/>
+  <text x="266.44" y="594.00" fill="#a3a3a3" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">619</text>
+  <rect x="180.00" y="598.00" width="58.47" height="10.00" fill="#ef4444" rx="2.00" opacity="0.45"/>
+  <text x="244.47" y="607.00" fill="#737373" font-size="9" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">450</text>
+  <text x="170.00" y="632.00" fill="#ededed" font-size="11" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="end">n2n</text>
+  <rect x="180.00" y="618.00" width="62.32" height="12.00" fill="#84cc16" rx="2.00"/>
+  <text x="248.32" y="628.00" fill="#a3a3a3" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">479</text>
+  <rect x="180.00" y="632.00" width="79.61" height="10.00" fill="#84cc16" rx="2.00" opacity="0.45"/>
+  <text x="265.61" y="641.00" fill="#737373" font-size="9" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">612</text>
+  <text x="170.00" y="666.00" fill="#ededed" font-size="11" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="600" text-anchor="end">OpenZiti</text>
+  <rect x="180.00" y="652.00" width="31.99" height="12.00" fill="#10b981" rx="2.00"/>
+  <text x="217.99" y="662.00" fill="#a3a3a3" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">246</text>
+  <rect x="180.00" y="666.00" width="122.16" height="10.00" fill="#10b981" rx="2.00" opacity="0.45"/>
+  <text x="308.16" y="675.00" fill="#737373" font-size="9" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">940</text>
+  <text x="80.00" y="738.00" fill="#737373" font-size="10" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="normal" text-anchor="start">Measured 2026-12-28 · EC2 us-east-1 (c7i.2xlarge)-&gt;EC2 us-west-2 (c7i.2xlarge) · yip fc0fee1 · wan/results/20261228T021603Z/wan.csv</text>
+</svg>

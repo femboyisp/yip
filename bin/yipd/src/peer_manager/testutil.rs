@@ -12,7 +12,7 @@ use yip_membership::{Record, RootSet};
 
 pub(super) const TEST_NET: [u8; 16] = [7u8; 16];
 
-pub(super) fn peer_cfg(tag_byte: u8, endpoint: &str) -> PeerConfig {
+pub(crate) fn peer_cfg(tag_byte: u8, endpoint: &str) -> PeerConfig {
     let dummy_priv = [tag_byte; 32];
     let (ek, _) = yip_crypto::derive_pq_keypair(&dummy_priv, yip_crypto::PqKemAlgorithm::MlKem768);
     peer_test_key_registry()
@@ -47,13 +47,8 @@ pub fn make_test_peer_manager() -> PeerManager {
     test_peer_manager()
 }
 
-/// Build a real `DataPlane` (via an in-process Noise handshake) with a
-/// specific `conn_tag`, standing in for "a peer that has already
-/// completed its handshake" — the "test seam" for demux tests: rather
-/// than a special production API, the test module (being a child of
-/// `peer_manager`) can just construct a `DataPlane` directly and splice
-/// it into a `PeerManager`'s private `peers`/`by_tag` fields.
-pub(super) fn fake_established_dataplane(conn_tag: u64, peer_addr: SocketAddr) -> DataPlane {
+/// What a handshake leaves its initiator with, the responder gone.
+pub(super) fn fake_established() -> Established {
     let resp_kp = generate_keypair();
     let init_kp = generate_keypair();
     let mut res = Handshake::responder(&resp_kp.private).unwrap();
@@ -72,7 +67,7 @@ pub(super) fn fake_established_dataplane(conn_tag: u64, peer_addr: SocketAddr) -
     let (auth_key, hp_key) = derive_wire_keys(&cb);
     let (ini_send_k, ini_recv_k) = ini.raw_split_keys();
     let (init_ctrl, resp_ctrl) = crate::control_codec::derive_control_keys(&auth_key);
-    let established = Established {
+    Established {
         session: ini.into_session().unwrap(),
         auth_key,
         hp_key,
@@ -81,7 +76,17 @@ pub(super) fn fake_established_dataplane(conn_tag: u64, peer_addr: SocketAddr) -
         ctrl_codec: crate::control_codec::ControlCodec::new(init_ctrl, resp_ctrl),
         ctrl_send_nonce: 0,
         ctrl_replay: yip_crypto::ReplayWindow::new(),
-    };
+    }
+}
+
+/// Build a real `DataPlane` (via an in-process Noise handshake) with a
+/// specific `conn_tag`, standing in for "a peer that has already
+/// completed its handshake" — the "test seam" for demux tests: rather
+/// than a special production API, the test module (being a child of
+/// `peer_manager`) can just construct a `DataPlane` directly and splice
+/// it into a `PeerManager`'s private `peers`/`by_tag` fields.
+pub(super) fn fake_established_dataplane(conn_tag: u64, peer_addr: SocketAddr) -> DataPlane {
+    let established = fake_established();
     let mut dp = DataPlane::new(
         established,
         conn_tag,
@@ -175,12 +180,27 @@ pub(crate) fn dummy_tun_pkt() -> Vec<u8> {
 
 // ── #34: handshake anti-replay test helpers ─────────────────────────────
 
-/// Build a msg1 app payload `[ts || cert]` with an EXPLICIT, caller-chosen
+/// Build a plain msg1 app payload `[form || ts || cert]` with an EXPLICIT, caller-chosen
 /// `ts` label — the test-only counterpart of `handshake::frame_init_payload`
 /// (which always stamps `now_tai64n()`), needed to hand-craft stale/fresh
 /// Inits deterministically.
 pub(super) fn init_payload_with_ts(ts: [u8; crate::handshake::TAI64N_LEN], cert: &[u8]) -> Vec<u8> {
-    let mut out = ts.to_vec();
+    let mut out = vec![crate::handshake::INIT_FORM_PLAIN];
+    out.extend_from_slice(&ts);
+    out.extend_from_slice(cert);
+    out
+}
+
+/// The cookie-echoing counterpart of [`init_payload_with_ts`] (#566):
+/// `[form || ts || cookie || cert]`.
+pub(super) fn init_payload_with_ts_and_cookie(
+    ts: [u8; crate::handshake::TAI64N_LEN],
+    cookie: &[u8],
+    cert: &[u8],
+) -> Vec<u8> {
+    let mut out = vec![crate::handshake::INIT_FORM_COOKIE];
+    out.extend_from_slice(&ts);
+    out.extend_from_slice(cookie);
     out.extend_from_slice(cert);
     out
 }
@@ -243,8 +263,10 @@ pub(super) fn pm_with_established_peer(
     pm.rekey_interval_ms = interval_ms;
     const FAKE_TAG: u64 = 0x1234_5678_9abc_def0;
     // The session has carried data, so the rekey schedule applies to it.
-    let dp = fake_established_dataplane(FAKE_TAG, ep);
+    let mut dp = fake_established_dataplane(FAKE_TAG, ep);
     dp.note_data();
+    // As `PeerManager::new_dataplane` does for every session.
+    dp.share_copy_hint(pm.copy_hint.clone());
     pm.peers[0].state =
         PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(Box::new(dp), 0)));
     pm.by_tag.insert(FAKE_TAG, 0);
@@ -506,8 +528,33 @@ impl Rendezvous for MockRdv {
             None => Some(self.to_server(yip_rendezvous::Message::Register { node, counter: 0 })),
         }
     }
+    fn request_challenge(&mut self) -> Option<EgressDatagram> {
+        Some(self.to_server(yip_rendezvous::Message::RegChallengeReq))
+    }
+    fn register_v2(
+        &mut self,
+        record: yip_membership::Record,
+        relay_id: [u8; 32],
+        transport: u8,
+        nonce: [u8; 16],
+        reg_sig: [u8; 64],
+    ) -> Option<EgressDatagram> {
+        Some(self.to_server(yip_rendezvous::Message::RegisterSignedV2 {
+            record: Box::new(record),
+            relay_id,
+            transport,
+            nonce,
+            reg_sig,
+        }))
+    }
     fn lookup(&mut self, node: NodeId) -> EgressDatagram {
         self.to_server(yip_rendezvous::Message::Lookup { node })
+    }
+    fn nat_obs(&mut self, obs: yip_rendezvous::NatObservations) -> Option<EgressDatagram> {
+        Some(self.to_server(yip_rendezvous::Message::NatObs {
+            seen: None,
+            obs: Box::new(obs),
+        }))
     }
     fn relay(&mut self, src: NodeId, dst: NodeId, payload: &[u8]) -> EgressDatagram {
         self.to_server(yip_rendezvous::Message::RelaySend {
@@ -535,6 +582,20 @@ impl Rendezvous for MockRdv {
                 RdvEvent::Relayed { src, payload }
             }
             Some(yip_rendezvous::Message::NotFound { node }) => RdvEvent::NotFound { node },
+            Some(m @ yip_rendezvous::Message::Reflected { .. }) => RdvEvent::Reflected(Box::new(m)),
+            Some(yip_rendezvous::Message::NatObs {
+                seen: Some(seen),
+                obs,
+            }) => RdvEvent::NatObs { seen, obs },
+            Some(yip_rendezvous::Message::RegChallenge {
+                relay_id,
+                transport,
+                nonce,
+            }) => RdvEvent::RegChallenge {
+                relay_id,
+                transport,
+                nonce,
+            },
             _ => RdvEvent::Ignored,
         }
     }
@@ -809,6 +870,17 @@ pub(super) fn established_relay_pm(
     (pm, local, peer_kp, OLD_TAG)
 }
 
+pub(crate) fn established_direct_pm(
+    rekey_interval_ms: u64,
+    endpoint: SocketAddr,
+) -> (PeerManager, yip_crypto::Keypair, yip_crypto::Keypair, u64) {
+    let (mut pm, local, peer_kp, tag) = established_relay_pm(rekey_interval_ms);
+    pm.peers[0].relay = false;
+    pm.peers[0].endpoint = Some(endpoint);
+    pm.peers[0].path_kind = Some(PathKind::Direct);
+    (pm, local, peer_kp, tag)
+}
+
 /// Wrap `payload` (raw handshake bytes) as a `RelayDeliver` datagram from
 /// `src_kp`, as the server would forward it — the input side of the
 /// relay tests below, mirroring `anti_hijack_established_peer_ignores_relayed_handshake_init`.
@@ -831,7 +903,7 @@ pub(super) fn relay_deliver(src_kp: &yip_crypto::Keypair, payload: Vec<u8>) -> V
 // `now_secs()`, not the loop's `now_ms`), so `verify_cert` accepts them
 // when the daemon runs today.
 
-pub(super) fn test_ca() -> SigningKey {
+pub(crate) fn test_ca() -> SigningKey {
     SigningKey::from_bytes(&[42u8; 32])
 }
 
@@ -863,7 +935,7 @@ pub(super) fn empty_roots() -> RootSet {
 
 /// A `Membership` for a node whose own data-plane key is `own_pub`, trusting
 /// `ca`, on `TEST_NET`, with no roots.
-pub(super) fn membership_for(ca: &SigningKey, own_pub: [u8; 32]) -> Membership {
+pub(crate) fn membership_for(ca: &SigningKey, own_pub: [u8; 32]) -> Membership {
     let ca_pub = ca.verifying_key().to_bytes();
     let own_sign = SigningKey::from_bytes(&[200u8; 32]);
     let own_cert = mk_cert(ca, own_pub, own_sign.verifying_key().to_bytes());
@@ -894,6 +966,7 @@ pub(super) fn mk_record(
         cert,
         endpoints,
         seq,
+        tags: Vec::new(),
         sig: [0u8; 64],
     };
     let body = record_signing_body(&r);
@@ -1202,4 +1275,72 @@ thread_local! {
     /// expire without waiting for them.
     pub(crate) static TEST_WALL_SECS: std::cell::Cell<Option<u64>> =
         const { std::cell::Cell::new(None) };
+}
+
+/// #566: a stale-timestamp Init is answered by at most one cookie reply to
+/// where it came from, never by a handshake response. Panics with `why`
+/// otherwise. (Plaintext types only: callers run without obfuscation.)
+pub(super) fn assert_cookie_reply_only(out: &DispatchOut<'_>, src: SocketAddr, why: &str) {
+    let egress: &[EgressDatagram] = match out {
+        DispatchOut::None => &[],
+        DispatchOut::Udp(e) => e,
+        _ => panic!("{why}"),
+    };
+    assert!(egress.len() <= 1, "{why}");
+    for d in egress {
+        assert_eq!(
+            d.bytes.first(),
+            Some(&(PacketType::HandshakeCookie as u8)),
+            "{why}"
+        );
+        assert_eq!(d.dst, src, "{why}");
+    }
+}
+
+/// Everything `pm` sends its peer 0 a little after passing it a packet: a
+/// control packet at least.
+pub(super) fn control_from(pm: &mut PeerManager, now_ms: u64) -> Vec<Vec<u8>> {
+    pm.on_tun(&dummy_tun_pkt(), now_ms);
+    let sent = pm.tick(now_ms + 50).expect("feedback from an active peer");
+    sent.iter().map(|d| d.bytes.clone()).collect()
+}
+
+/// What `pm` sends to `dst` on its tick at `now_ms`.
+pub(super) fn tick_to(pm: &mut PeerManager, dst: SocketAddr, now_ms: u64) -> Vec<Vec<u8>> {
+    let sent = pm.tick(now_ms).unwrap_or_default().iter();
+    sent.filter(|d| d.dst == dst)
+        .map(|d| d.bytes.clone())
+        .collect()
+}
+
+/// Hand `dgs` from `src` to `pm`; what it sends in reply.
+pub(super) fn deliver(
+    pm: &mut PeerManager,
+    src: SocketAddr,
+    dgs: &[Vec<u8>],
+    now_ms: u64,
+) -> Vec<Vec<u8>> {
+    let mut replies = Vec::new();
+    for dg in dgs {
+        let (_, _, udp) = own_dispatch(pm.on_udp(src, dg, now_ms));
+        replies.extend(udp.into_iter().map(|d| d.bytes));
+    }
+    replies
+}
+
+/// `mover` now sends to `other` (at `other_addr`) from `new`: carry its
+/// control packets, `other`'s challenge and the answer. Takes 100 ms.
+pub(super) fn roam(
+    mover: &mut PeerManager,
+    other: &mut PeerManager,
+    other_addr: SocketAddr,
+    new: SocketAddr,
+    now_ms: u64,
+) {
+    let control = control_from(mover, now_ms);
+    deliver(other, new, &control, now_ms + 60);
+    let challenge = tick_to(other, new, now_ms + 70);
+    assert!(!challenge.is_empty(), "the new address is challenged");
+    let answer = deliver(mover, other_addr, &challenge, now_ms + 80);
+    deliver(other, new, &answer, now_ms + 90);
 }

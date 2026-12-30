@@ -70,8 +70,13 @@ def cmd_up():
         "nodes": []
     }
 
+    # The instances power off, and so terminate (shutdown behaviour below),
+    # by themselves after WAN_MAX_LIFETIME_MIN minutes, should nobody tear
+    # them down.
+    lifetime = int(os.environ.get("WAN_MAX_LIFETIME_MIN", "400"))
     user_data = f"""#cloud-config
 runcmd:
+  - [ sh, -c, "systemd-run --unit=yb-max-lifetime --on-active={lifetime}min systemctl poweroff || shutdown -P +{lifetime}" ]
   - mkdir -p /root/.ssh
   - echo "{pubkey}" >> /root/.ssh/authorized_keys
   - chmod 700 /root/.ssh
@@ -96,7 +101,7 @@ runcmd:
 
         ami_id = AMI_MAP[reg]
         print(f"[{reg}] Launching instance ({ami_id})...")
-        inst_id = run_cmd(["aws", "ec2", "run-instances", "--region", reg, "--image-id", ami_id, "--instance-type", "t3.small", "--key-name", key_name, "--security-group-ids", sg_id, "--user-data", f"file://{ud_path}", "--tag-specifications", f"ResourceType=instance,Tags=[{{Key=Name,Value=yip-mesh-{reg}}}]", "--output", "text", "--query", "Instances[0].InstanceId"])
+        inst_id = run_cmd(["aws", "ec2", "run-instances", "--region", reg, "--image-id", ami_id, "--instance-type", "t3.small", "--key-name", key_name, "--security-group-ids", sg_id, "--instance-initiated-shutdown-behavior", "terminate", "--user-data", f"file://{ud_path}", "--tag-specifications", f"ResourceType=instance,Tags=[{{Key=Name,Value=yip-mesh-{reg}}}]", "--output", "text", "--query", "Instances[0].InstanceId"])
 
         print(f"[{reg}] Waiting for instance {inst_id} to be running...")
         run_cmd(["aws", "ec2", "wait", "instance-running", "--region", reg, "--instance-ids", inst_id])

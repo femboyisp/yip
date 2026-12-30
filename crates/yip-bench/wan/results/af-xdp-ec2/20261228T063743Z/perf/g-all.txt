@@ -1,0 +1,45 @@
+    19.65%  [.] ring_core_0_17_14__chacha20_poly1305_seal_avx2
+     9.22%  [.] <siphasher::sip::Hasher<siphasher::sip::Sip13Rounds> as core::hash::Hasher>::write
+             --8.69%--0xe802792f6b788c59
+     7.41%  [k] _raw_spin_lock
+             --6.84%--xsk_sendmsg
+     4.31%  [k] rep_movs_alternative
+            |--3.64%--simple_copy_to_iter
+            |          |--1.35%--0x4d0a1451da280000
+            |          |--1.30%--0x4d0a1451da260000
+            |           --0.77%--0x4d0a1451da160000
+             --0.66%--skb_do_copy_data_nocache
+     3.88%  [k] intel_idle
+             --3.87%--cpuidle_enter_state
+     3.03%  [.] yip_io::tun_offload::split_gro
+     2.92%  [k] intel_idle_xstate
+             --2.91%--cpuidle_enter_state
+     2.73%  [.] <yip_transport::retxbuf::RetxBuffer>::put_inner
+     2.51%  [k] kernel_init_pages
+             --2.50%--post_alloc_hook
+                        --2.50%--tcp_sendmsg_locked
+     2.36%  [.] yip_io::af_xdp::frame::build_udp_frame
+     2.02%  [.] <yipd::dataplane::SentLog>::insert
+     1.51%  [k] memset_orig
+             --1.34%--kmalloc_reserve
+                        --1.30%--__alloc_skb
+                                   --1.21%--alloc_skb_with_frags
+                                              --1.20%--xsk_build_skb
+     1.35%  [k] memcpy_orig
+             --1.06%--xsk_build_skb
+     1.15%  [.] <yipd::peer_manager::PeerManager>::on_tun_dispatch_into
+     1.07%  [.] <yipd::dataplane::DataPlane>::on_opened_control
+     1.01%  [k] ena_start_xmit
+             --0.97%--__dev_direct_xmit
+     0.85%  [k] skb_set_owner_w
+             --0.82%--sock_alloc_send_pskb
+                        --0.79%--xsk_build_skb
+     0.80%  [k] ena_io_poll
+             --0.79%--__napi_poll
+                        --0.79%--common_interrupt
+     0.77%  [k] __alloc_skb
+             --0.69%--alloc_skb_with_frags
+                        --0.68%--xsk_build_skb
+     0.58%  [.] <yip_io::af_xdp::path::XdpPath>::send
+     0.57%  [.] 0x0000000000000a09
+     0.55%  [.] yipd::dataplane::frame_symbols_with_class_into
