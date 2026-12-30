@@ -10,6 +10,9 @@ use std::collections::BTreeMap;
 
 const GRANT: &[u8] = b"yip/revocation-delegation/v1\0";
 const NOTICE: &[u8] = b"yip/revocation/v1\0";
+/// Same five-minute wall clock tolerance as the CA, controller and daemon
+/// use for certificates. Signed times and stored receipt times stay exact.
+pub const CLOCK_SKEW_SECS: u64 = 300;
 pub const MAX_DELEGATION_SECS: u64 = 86_400;
 pub const MAX_REVOCATIONS: usize = 4096;
 pub const DELEGATION_LEN: usize = 16 + 32 + 8 + 8 + 64;
@@ -63,9 +66,13 @@ impl Delegation {
         [GRANT, &self.encode()[..64]].concat()
     }
 
+    /// The signed interval must be nonempty and bounded before accounting
+    /// for clock differences. Its upper edge remains exclusive.
     pub fn valid_at(&self, now: u64) -> bool {
-        (self.valid_from..self.valid_until).contains(&now)
-            && self.valid_until.saturating_sub(self.valid_from) <= MAX_DELEGATION_SECS
+        self.valid_from < self.valid_until
+            && self.valid_until - self.valid_from <= MAX_DELEGATION_SECS
+            && self.valid_from <= now.saturating_add(CLOCK_SKEW_SECS)
+            && now.saturating_sub(CLOCK_SKEW_SECS) < self.valid_until
             && VerifyingKey::from_bytes(&self.delegate).is_ok_and(|k| !k.is_weak())
     }
 
@@ -100,7 +107,12 @@ impl Revocation {
         cutoff: u64,
         now: u64,
     ) -> Option<Self> {
-        if grant.delegate != key.verifying_key().to_bytes() || !grant.valid_at(now) || cutoff > now
+        // A controller behind the CA can use a freshly delivered grant.
+        // Do not use a receiver's late-delivery tolerance to mint new notices.
+        if grant.delegate != key.verifying_key().to_bytes()
+            || !grant.valid_at(now)
+            || now >= grant.valid_until
+            || cutoff > now
         {
             return None;
         }
@@ -144,7 +156,8 @@ impl Revocation {
     /// Check delegation freshness at receipt. Once accepted, the identity
     /// cutoff survives a controller restart and expiration of the signing key.
     pub fn verify(&self, roots: &[Key], network: &Mesh, received_at: u64) -> bool {
-        self.cutoff <= received_at
+        self.cutoff < self.grant.valid_until
+            && self.cutoff <= received_at.saturating_add(CLOCK_SKEW_SECS)
             && self.grant.verify(roots, network, received_at)
             && verifies(&self.grant.delegate, &self.signing_bytes(), &self.signature)
     }
@@ -245,7 +258,14 @@ impl Revocations {
         for row in rows {
             let seen = u64::from_be_bytes(row[..8].try_into().expect("complete receipt"));
             let entry = Revocation::decode(&row[8..]).ok_or("invalid revocation entry")?;
-            if seen > now || !restored.apply(entry, roots, network, seen)? {
+            // Receipt may be on another host. Bound all future timestamps
+            // against this clock too, so the grant and cutoff cannot gain
+            // a second skew interval through a later receipt. Validate
+            // expiry at the original receipt, even after the grant lapses.
+            if seen.max(entry.cutoff).max(entry.grant.valid_from)
+                > now.saturating_add(CLOCK_SKEW_SECS)
+                || !restored.apply(entry, roots, network, seen)?
+            {
                 return Err("invalid revocation journal receipt");
             }
         }
@@ -278,17 +298,21 @@ mod tests {
     const MESH: Mesh = [8; 16];
 
     fn signed() -> (Key, SigningKey, Revocation) {
+        signed_at(10, 20, 11)
+    }
+
+    fn signed_at(valid_from: u64, valid_until: u64, cutoff: u64) -> (Key, SigningKey, Revocation) {
         let root = SigningKey::from_bytes(&[7; 32]);
         let key = SigningKey::from_bytes(&[6; 32]);
         let mut grant = Delegation {
             network: MESH,
             delegate: key.verifying_key().to_bytes(),
-            valid_from: 10,
-            valid_until: 20,
+            valid_from,
+            valid_until,
             signature: [0; 64],
         };
         grant.signature = root.sign(&grant.signing_bytes()).to_bytes();
-        let notice = Revocation::issue(grant, &key, [1; 32], [2; 32], 11, 11).unwrap();
+        let notice = Revocation::issue(grant, &key, [1; 32], [2; 32], cutoff, cutoff).unwrap();
         (root.verifying_key().to_bytes(), key, notice)
     }
 
@@ -297,10 +321,10 @@ mod tests {
         let (ca, key, notice) = signed();
         let mut grant = notice.grant.clone();
         assert!(grant.valid_at(10));
-        assert!(!grant.valid_at(9));
+        assert!(grant.valid_at(9));
         assert!(notice.verify(&[ca], &MESH, 11));
-        assert!(!notice.verify(&[ca], &MESH, 10));
-        assert!(!notice.verify(&[ca], &MESH, 20));
+        assert!(notice.verify(&[ca], &MESH, 10));
+        assert!(!notice.verify(&[ca], &MESH, 20 + CLOCK_SKEW_SECS));
         assert!(!notice.verify(&[ca], &[9; 16], 11));
         assert!(!notice.verify(&[key.verifying_key().to_bytes()], &MESH, 11));
         assert!(Revocation::issue(grant.clone(), &key, [0; 32], [2; 32], 12, 11).is_none());
@@ -329,6 +353,80 @@ mod tests {
     }
 
     #[test]
+    fn revocation_crosses_clocks_without_moving_the_cutoff() {
+        assert_eq!(CLOCK_SKEW_SECS, 300);
+        let (ca, key, entry) = signed_at(1_000, 2_000, 1_010);
+        let grant = &entry.grant;
+        assert!(!grant.valid_at(699));
+        assert!(grant.valid_at(700));
+        assert!(grant.valid_at(2_299));
+        assert!(!grant.valid_at(2_300));
+        // A newly issued CA delegation reaches a controller whose clock
+        // is slow. A signer cannot use the delivery grace after expiry.
+        let issue = |now| Revocation::issue(grant.clone(), &key, [1; 32], [2; 32], now, now);
+        assert!(issue(699).is_none());
+        let slow = issue(700).unwrap();
+        assert!(slow.verify(&[ca], &MESH, 1_000));
+        assert!(issue(2_000).is_none());
+        assert!(!entry.verify(&[ca], &MESH, 709));
+        assert!(entry.verify(&[ca], &MESH, 710));
+        assert!(entry.verify(&[ca], &MESH, 2_299));
+        assert!(!entry.verify(&[ca], &MESH, 2_300));
+
+        let mut set = Revocations::default();
+        assert_eq!(set.apply(entry.clone(), &[ca], &MESH, 710), Ok(true));
+        assert!(set.denies(&entry.member, &entry.signing, 1_010));
+        assert!(!set.denies(&entry.member, &entry.signing, 1_011));
+        assert_eq!(set.get(entry.member, entry.signing), Some(&entry));
+
+        // A notice signed for a cutoff at expiry is invalid even though
+        // a receiver can still process an earlier one at that time.
+        let mut late = entry;
+        late.cutoff = late.grant.valid_until;
+        late.signature = key.sign(&late.signing_bytes()).to_bytes();
+        assert!(!late.verify(&[ca], &MESH, 2_000));
+    }
+
+    #[test]
+    fn journal_skew_is_bounded_once_across_hosts() {
+        let (ca, key, entry) = signed_at(1_000, 2_000, 1_010);
+        let journal = |notice, seen| {
+            let mut set = Revocations::default();
+            assert_eq!(set.apply(notice, &[ca], &MESH, seen), Ok(true));
+            set.journal()
+        };
+        let restore = |bytes: &[u8], now| Revocations::restore(bytes, &[ca], &MESH, now);
+        let bytes = journal(entry.clone(), 1_300);
+        assert_eq!(restore(&bytes, 1_000).unwrap().journal(), bytes);
+        assert!(restore(&bytes, 999).is_err());
+        // The receipt can be in the future by up to 300 s, but neither
+        // a controller's cutoff nor the CA's start can add another 300 s.
+        let bytes = journal(entry.clone(), 710);
+        assert_eq!(restore(&bytes, 710).unwrap().journal(), bytes);
+        assert!(restore(&bytes, 709).is_err());
+        let slow = Revocation::issue(entry.grant, &key, [1; 32], [2; 32], 700, 700).unwrap();
+        let bytes = journal(slow, 700);
+        assert_eq!(restore(&bytes, 700).unwrap().journal(), bytes);
+        assert!(restore(&bytes, 699).is_err());
+        // Restore checks the exact original receipt, even after expiry.
+        assert_eq!(restore(&bytes, u64::MAX).unwrap().journal(), bytes);
+        let mut expired = bytes;
+        expired[..8].copy_from_slice(&2_300u64.to_be_bytes());
+        assert!(restore(&expired, u64::MAX).is_err());
+    }
+
+    #[test]
+    fn skew_never_repairs_empty_or_inverted_lifetimes_or_wraps_the_clock() {
+        let (ca, _, entry) = signed_at(u64::MAX - 10, u64::MAX, u64::MAX - 1);
+        assert!(entry.verify(&[ca], &MESH, u64::MAX));
+        let mut grant = entry.grant;
+        grant.valid_until = grant.valid_from;
+        assert!(!grant.valid_at(grant.valid_from));
+        grant.valid_until -= 1;
+        assert!(!grant.valid_at(grant.valid_from));
+    }
+
+    #[test]
     fn both_identities_keep_the_highest_cutoff_after_restart() {
         let (ca, key, entry) = signed();
         let mut set = Revocations::default();
@@ -348,8 +446,8 @@ mod tests {
         let bytes = set.journal();
         assert_eq!(bytes.len(), NOTICE_LEN + 8);
         assert!(Revocations::restore(&bytes[1..], &[ca], &MESH, 30).is_err());
-        assert!(Revocations::restore(&bytes, &[ca], &MESH, 14).is_err());
-        let restored = Revocations::restore(&bytes, &[ca], &MESH, 30).unwrap();
+        assert!(Revocations::restore(&bytes, &[ca], &MESH, 14).is_ok());
+        let restored = Revocations::restore(&bytes, &[ca], &MESH, 30 + CLOCK_SKEW_SECS).unwrap();
         assert!(restored.denies(&entry.member, &[0; 32], 15));
         assert!(restored.denies(&[0; 32], &entry.signing, 15));
         assert!(!restored.denies(&entry.member, &entry.signing, 16));
@@ -370,7 +468,7 @@ mod tests {
         let signing = notice.signing;
         let mut set = Revocations::default();
         assert_eq!(
-            set.apply(notice.clone(), &[ca], &MESH, 10),
+            set.apply(notice.clone(), &[ca], &MESH, 20 + CLOCK_SKEW_SECS),
             Err("invalid or expired revocation")
         );
         assert_eq!(set.apply(notice.clone(), &[ca], &MESH, 11), Ok(true));
