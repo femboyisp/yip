@@ -299,6 +299,16 @@ const RETX_COST_PER_SYMBOL: u32 = 5;
 const RETX_BUDGET_MAX: u32 = 16_384 * RETX_COST_PER_SYMBOL;
 const RETX_BUDGET_START: u32 = 256 * RETX_COST_PER_SYMBOL;
 
+// Loss already visible on the uncongested path merits recovery even
+// during a queue spike. Match the controller's loss-ended threshold.
+const LOW_PATH_LOSS: f64 = 0.02;
+// One burst can otherwise drive successive rounds of NACKs while TCP
+// is still reducing its window. Count new gaps in one shard's sequence.
+const OVERFLOW_COOLDOWN_MS: u64 = 2_000;
+// Shorter runs also occur during natural bursts on a lossy path. A
+// two-second pause is costly there, so require half a feedback page.
+const OVERFLOW_RUN: u32 = 32;
+
 // NACK repeat interval before the path's round trip is known, and its floor.
 const NACK_RETRY_DEFAULT_MS: u64 = 100;
 const NACK_RETRY_MIN_MS: u64 = 20;
@@ -634,6 +644,12 @@ pub struct DataPlane {
     detector: LossDetector,
     mac_table: MacTable,
     last_loss_report_high: u64,
+    // A shallow queue can overflow before the smoothed RTT crosses the
+    // standing-queue threshold. Let one burst drain before sending copies.
+    overflow_until_ms: u64,
+    // A page timed by another shard can still contain a local bulk burst.
+    // Keep it for one feedback interval, awaiting our own timing sample.
+    burst_until_ms: u64,
 
     // Feedback / log timers (mirror what ingress thread holds in tunnel.rs).
     last_feedback_ms: u64,
@@ -816,8 +832,10 @@ pub struct DataPlane {
     /// Counters the peer has already reported missing, so a repeated NACK is
     /// not counted as fresh loss. Bounded to `SENT_LOG_CAPACITY`.
     reported_missing: BTreeSet<u64>,
-    /// Bare losses reported but not yet counted against sent traffic.
+    /// Delayed bare losses awaiting a window of sent packets on this path.
     bare_lost: u32,
+    /// The current queue has a separate loss estimate and pending count.
+    queued_bare_lost: u32,
     /// Remaining retransmission budget, in `RETX_COST_PER_SYMBOL` units.
     retx_budget: u32,
     /// Last timestamp (`now_ms`) when a feedback report reported missing packets
@@ -1140,6 +1158,8 @@ impl DataPlane {
             },
             mac_table: MacTable::new(DEFAULT_MAC_TABLE_CAPACITY, DEFAULT_MAC_TABLE_TTL_MS),
             last_loss_report_high: 0,
+            overflow_until_ms: 0,
+            burst_until_ms: 0,
             last_feedback_ms: 0,
             keepalive_wanted: false,
             last_traffic_ms: 0,
@@ -1208,6 +1228,7 @@ impl DataPlane {
             gap_feedback_interval_ms: MIN_GAP_FEEDBACK_INTERVAL_MS,
             reported_missing: BTreeSet::new(),
             bare_lost: 0,
+            queued_bare_lost: 0,
             retx_budget: RETX_BUDGET_START,
             last_loss_seen_ms: None,
             // Scratch buffers are sized on first use (`warm_drained`) and then
@@ -1301,6 +1322,10 @@ impl DataPlane {
                 self.set_df_clear(false);
                 self.df_raise = DfClearRaise::default();
                 self.rtt.reset();
+                self.bare_lost = 0;
+                self.overflow_until_ms = 0;
+                self.burst_until_ms = 0;
+                self.refresh_bulk_protection();
                 self.detector.set_retry_ms(NACK_RETRY_DEFAULT_MS);
                 self.detector.reset_reorder();
             }
@@ -1322,7 +1347,15 @@ impl DataPlane {
     pub fn apply_fec_config(&mut self, config: &yip_proto::control::FecConfig) {
         match config.parity_floor_pct() {
             Some(pct) => self.transport.set_fec_repair_ratio(f32::from(pct) / 100.0),
-            None => self.transport.clear_fec_repair_floor(),
+            None => {
+                // Replacing the controllers clears both loss estimates. Keep
+                // the path state even if the next report times another shard.
+                self.transport.clear_fec_repair_floor();
+                self.bare_lost = 0;
+                self.queued_bare_lost = 0;
+                self.burst_until_ms = 0;
+                self.refresh_bulk_protection();
+            }
         }
         // `off` is a ceiling of zero (#560), not a floor loss can raise.
         if config.is_off() {
@@ -1448,12 +1481,16 @@ impl DataPlane {
     pub fn adopt_path_state(&mut self, old: &mut Self) {
         self.inherit_peer_shards(old);
         std::mem::swap(&mut self.reorder_buffer, &mut old.reorder_buffer);
+        self.transport.adopt_controllers_from(&old.transport);
         // Another address, another path: from a relay to direct, say.
         if old.peer_addr == self.peer_addr {
             self.rtt = old.rtt.for_new_counters();
+            self.overflow_until_ms = old.overflow_until_ms;
+        } else {
+            // The cloned controller carries the previous path's queue state.
+            self.refresh_bulk_protection();
         }
         self.detector.adopt_reorder_from(&old.detector);
-        self.transport.adopt_controllers_from(&old.transport);
         // The loss runs carry over; copies owed under the old keys do not.
         self.copy_line.adopt_from(&mut old.copy_line);
         old.copy_out.clear();
@@ -2850,17 +2887,31 @@ impl DataPlane {
                 Outcome::None
             }
 
-            ControlFrame::Feedback(report) => {
-                // Reports reach every shard, but a counter only means
-                // something to the shard whose sequence it belongs to.
-                let own_high = self.is_own_counter(report.high_counter);
-                if own_high {
-                    self.on_feedback_rtt(report.high_counter, now_ms);
+            ControlFrame::Feedback(mut report) => {
+                self.expire_overflow(now_ms);
+                self.retx_scratch.clear();
+                // Keep the peer-wide hint to buffer packets for retransmission.
+                if !report.missing.is_empty() {
+                    self.last_loss_seen_ms = Some(now_ms);
                 }
+                // A page can name several shards. A faster shard's losses
+                // would evict our smaller counters from reported_missing and
+                // make retries look like fresh gaps. Keep local NACKs even
+                // when the timing sample belongs to another shard.
+                report.missing.retain(|&c| self.is_own_counter(c));
+                let own_high = self.is_own_counter(report.high_counter);
+                if !own_high && report.missing.is_empty() {
+                    self.release_copies(now_ms);
+                    return Outcome::None;
+                }
+                let sampled = own_high && self.on_feedback_rtt(report.high_counter, now_ms);
 
                 // Attribute missing counters to flow classes and size buckets via the sent-log.
                 let mut missing_rt: u32 = 0;
                 let mut missing_bulk: u32 = 0;
+                let mut previous_bulk = None;
+                let mut run = 0;
+                let mut longest = 0;
                 let mut missing_default: u32 = 0;
                 let mut unmapped_missing: u32 = 0;
                 let mut missing_bare: u32 = 0;
@@ -2884,6 +2935,15 @@ impl DataPlane {
                             }
                             FlowClass::Bulk => {
                                 missing_bulk = missing_bulk.saturating_add(1);
+                                run = if previous_bulk.is_some_and(|last| {
+                                    c.checked_sub(last) == Some(self.session.stride())
+                                }) {
+                                    run + 1
+                                } else {
+                                    1
+                                };
+                                longest = longest.max(run);
+                                previous_bulk = Some(c);
                             }
                             FlowClass::Default => {
                                 missing_default = missing_default.saturating_add(1);
@@ -2926,6 +2986,30 @@ impl DataPlane {
                             self.sent_log.count_class(FlowClass::Default),
                         )
                     };
+
+                // A foreign high counter cannot time our stream. Preserve
+                // a fresh local burst once without counting its losses twice.
+                // Only a new RTT sample can confirm or dismiss that burst.
+                if !own_high && longest >= OVERFLOW_RUN && self.overflow_until_ms == 0 {
+                    self.burst_until_ms = now_ms.saturating_add(FEEDBACK_INTERVAL_MS);
+                }
+                let deferred = sampled && now_ms < std::mem::take(&mut self.burst_until_ms);
+
+                // Only pause ARQ where repairs are slow enough to warrant
+                // proactive copies. On fast paths, a batch loss and ordinary
+                // feedback delay can otherwise cost hundreds of repair rounds.
+                // Don't renew a pause while the path loss estimate is frozen.
+                if own_high
+                    && (longest >= OVERFLOW_RUN || deferred)
+                    && self.overflow_until_ms == 0
+                    && self.long_path()
+                    && self.rtt.queue_rising()
+                    && self.transport.bulk_unqueued_loss() < LOW_PATH_LOSS
+                {
+                    self.burst_until_ms = 0;
+                    self.overflow_until_ms = now_ms.saturating_add(OVERFLOW_COOLDOWN_MS);
+                    self.refresh_bulk_protection();
+                }
 
                 if unmapped_missing > 0 {
                     let total_class_sent = sent_default
@@ -2974,9 +3058,8 @@ impl DataPlane {
                 let frac_bulk = compute_frac(missing_bulk, sent_bulk);
                 let frac_default = compute_frac(missing_default, sent_default);
 
-                if !report.missing.is_empty() {
-                    self.last_loss_seen_ms = Some(now_ms);
-                }
+                // Loss on this shard still informs every traffic class.
+                // A sparse class may have sent nothing in this window.
                 if sent_rt > 0 || missing_rt > 0 || channel_loss > 0.0 {
                     self.transport
                         .observe_loss(FlowClass::Realtime, frac_rt.max(channel_loss));
@@ -2990,18 +3073,18 @@ impl DataPlane {
                         .observe_loss(FlowClass::Default, frac_default.max(channel_loss));
                 }
 
-                // A window may name losses from earlier ones; carry what
-                // exceeds it rather than discard the evidence.
-                self.bare_lost = self.bare_lost.saturating_add(missing_bare);
-                let lost = self.bare_lost.min(sent_bare);
-                self.bare_lost -= lost;
+                // A late NACK can name more bare losses than this window sent.
+                // Charge the remainder only to windows of the same estimate.
+                let pending = if self.bulk_queue_standing() {
+                    &mut self.queued_bare_lost
+                } else {
+                    &mut self.bare_lost
+                };
+                *pending = pending.saturating_add(missing_bare);
+                let lost = (*pending).min(sent_bare);
+                *pending -= lost;
                 self.transport
                     .observe_unprotected(FlowClass::Bulk, lost, sent_bare);
-
-                // ARQ: for each missing counter reported by the peer,
-                // generate fresh repair symbols if the entry is still in the
-                // retransmit buffer and the class has ARQ enabled.
-                self.retx_scratch.clear();
 
                 // A NACK repeated sooner than a repair could have landed
                 // is the receiver guarding against a lost report.
@@ -3017,6 +3100,9 @@ impl DataPlane {
                 // their time hold a NACK back.
                 self.release_copies(now_ms);
 
+                // Only Bulk yields to TCP under queue pressure. Any other
+                // class that enables ARQ keeps its usual retransmission budget.
+                let pause_bulk = now_ms < self.overflow_until_ms;
                 for &missing_counter in &report.missing {
                     if self
                         .retx
@@ -3035,7 +3121,7 @@ impl DataPlane {
                     else {
                         continue;
                     };
-                    if !cls.params().arq {
+                    if !cls.params().arq || (pause_bulk && cls == FlowClass::Bulk) {
                         continue;
                     }
                     if is_plaintext
@@ -3046,8 +3132,8 @@ impl DataPlane {
                         continue;
                     }
 
-                    // FEC off (#560): the resend is the object alone.
-                    let extra_repair = if self.transport.fec_off() {
+                    // FEC off (#560) or standing queue (#601): the resend is the object alone.
+                    let extra_repair = if self.transport.fec_off() || self.rtt.queue_standing() {
                         0
                     } else if self.retx.was_retransmitted(missing_counter) {
                         RETX_REPAIR_REPEAT
@@ -3320,6 +3406,7 @@ impl DataPlane {
         // on the clock whatever it sends.
         self.step_keys(now_ms);
         self.refresh_egress_df_clear();
+        self.expire_overflow(now_ms);
         // Also before: an interface too narrow for the data must not wait.
         self.check_local_mtu(now_ms);
         if self.tun_drained.len() > DRAINED_SCRATCH_CAP {
@@ -3510,7 +3597,13 @@ impl DataPlane {
         }
         match (self.rtt.srtt_ms(), self.rtt.upper_ms()) {
             (Some(srtt), Some(upper)) => srtt
-                .saturating_add(upper.max(NACK_RETRY_MIN_MS).saturating_mul(2))
+                // While a queue stands, allow the initial repair and one
+                // retry. A jitter spike can also resemble a queue.
+                .saturating_add(
+                    upper
+                        .max(NACK_RETRY_MIN_MS)
+                        .saturating_mul(if self.rtt.queue_standing() { 1 } else { 2 }),
+                )
                 .saturating_add(REPAIR_HOLD_SLACK_MS)
                 .saturating_add(self.detector.excess_grace_ms())
                 .clamp(floor, MAX_REPAIR_HOLD_MS),
@@ -3523,8 +3616,8 @@ impl DataPlane {
     }
 
     /// Hold gaps for a full repair only while something repairable is missing.
-    /// Otherwise the hole was lost before the tunnel (or given up on), no repair
-    /// is coming, and the inner TCP sender should hear about it promptly.
+    /// A standing queue also shortens the wait. Its drops should reach TCP
+    /// even when the detector still has a NACK outstanding.
     fn refresh_reorder_hold(&mut self) {
         let hold = if self.detector.has_outstanding() || self.held_for_previous {
             self.repair_hold_ms()
@@ -4034,8 +4127,8 @@ impl DataPlane {
     /// Take a round-trip sample, then retune the NACK retry timer, the loss
     /// detector's reordering grace and whether to protect bulk traffic ahead
     /// of loss.
-    fn on_feedback_rtt(&mut self, high_counter: u64, now_ms: u64) {
-        self.rtt.on_feedback(high_counter, now_ms);
+    fn on_feedback_rtt(&mut self, high_counter: u64, now_ms: u64) -> bool {
+        let sampled = self.rtt.sample_feedback(high_counter, now_ms);
         if let Some(upper) = self.rtt.upper_ms() {
             self.detector.set_retry_ms(upper.max(NACK_RETRY_MIN_MS));
         }
@@ -4043,12 +4136,48 @@ impl DataPlane {
         // its grace instead of NACKing packets that were only overtaken.
         self.detector
             .set_round_trip(self.rtt.min_ms(), self.rtt.srtt_ms());
-        let long_path = self.rtt.min_ms().is_some_and(|m| m >= PROACTIVE_MIN_RTT_MS);
+        // Startup samples can overestimate the floor. Resume repairs in
+        // this report as soon as the path qualifies for fast recovery.
+        // An absent sample says nothing about the minimum.
+        if self.overflow_until_ms != 0
+            && self
+                .rtt
+                .min_ms()
+                .is_some_and(|ms| ms < PROACTIVE_MIN_RTT_MS)
+        {
+            self.overflow_until_ms = 0;
+        }
+        self.refresh_bulk_protection();
+        sampled
+    }
+
+    // A quiet shard may receive no timing sample when its pause ends.
+    fn expire_overflow(&mut self, now_ms: u64) {
+        if self.overflow_until_ms != 0 && now_ms >= self.overflow_until_ms {
+            self.overflow_until_ms = 0;
+            self.refresh_bulk_protection();
+        }
+    }
+
+    fn bulk_queue_standing(&self) -> bool {
+        self.overflow_until_ms != 0 || self.rtt.queue_standing()
+    }
+
+    fn long_path(&self) -> bool {
+        self.rtt.min_ms().is_some_and(|m| m >= PROACTIVE_MIN_RTT_MS)
+    }
+
+    fn refresh_bulk_protection(&mut self) {
+        let draining = self.overflow_until_ms != 0;
         self.transport
-            .set_proactive(long_path && self.rtt.has_headroom());
-        let too_long = self.too_long_to_repair();
-        self.transport.set_too_long_to_repair(too_long);
-        self.transport.set_queue_standing(self.rtt.queue_standing());
+            .set_proactive(!draining && self.long_path() && self.rtt.has_headroom());
+        self.transport
+            .set_too_long_to_repair(self.too_long_to_repair());
+        let queued = self.bulk_queue_standing();
+        self.transport.set_queue_standing(queued);
+        if !queued {
+            self.queued_bare_lost = 0;
+        }
     }
 
     /// Construct and seal a `ControlFrame::Feedback` packet into `tick_scratch`.
@@ -4481,12 +4610,129 @@ mod tests {
         let (mut other, _) = dataplane_pair(TunnelMode::L3Tun, false);
         old.rtt.on_send(1, 0);
         old.rtt.on_feedback(1, 40);
+        old.overflow_until_ms = 500;
         same.peer_addr = old.peer_addr;
         other.peer_addr = "198.51.100.9:9".parse().unwrap();
         same.adopt_path_state(&mut old);
         assert_eq!(same.rtt.min_ms(), Some(40));
+        assert_eq!(same.overflow_until_ms, 500);
         other.adopt_path_state(&mut old);
         assert_eq!(other.rtt.min_ms(), None);
+        assert_eq!(other.overflow_until_ms, 0);
+        same.set_peer_addr(other.peer_addr);
+        assert_eq!(same.overflow_until_ms, 0);
+    }
+
+    fn bare_feedback_pair() -> (DataPlane, DataPlane) {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.transport.observe_unprotected(FlowClass::Bulk, 0, 10_000);
+        for c in 1..=100 {
+            a.sent_log.insert(c, FlowClass::Bulk, 1000);
+            a.sent_log.mark_bare(c);
+        }
+        a.rtt.on_send(34, 0);
+        feed_report(&mut a, &mut b, 34, vec![], 100);
+        assert!(!a.transport.bulk_proactive());
+        (a, b)
+    }
+
+    #[test]
+    fn delayed_queue_losses_do_not_restart_copies_after_drain() {
+        let (mut a, mut b) = bare_feedback_pair();
+        let clean = a.transport.bulk_raw_loss();
+
+        // Only one new bare packet. The gaps are from the previous window.
+        a.rtt.on_send(35, 101);
+        feed_report(&mut a, &mut b, 35, (2..33).collect(), 231);
+        assert!(a.rtt.queue_standing());
+        assert_eq!(a.queued_bare_lost, 30);
+        // Keep the remaining losses while the same queue stands.
+        a.rtt.on_send(45, 232);
+        feed_report(&mut a, &mut b, 45, vec![], 362);
+        assert_eq!(a.queued_bare_lost, 20);
+
+        a.rtt.on_send(100, 363);
+        feed_report(&mut a, &mut b, 100, vec![], 463);
+        assert!(!a.rtt.queue_standing());
+        assert_eq!(a.queued_bare_lost, 0);
+        assert!(a.transport.bulk_raw_loss() <= clean);
+        assert!(!a.transport.bulk_proactive());
+    }
+
+    #[test]
+    fn delayed_path_losses_wait_for_an_unqueued_window() {
+        let (mut a, mut b) = bare_feedback_pair();
+        let clean = a.transport.bulk_raw_loss();
+        feed_report(&mut a, &mut b, 34, (2..18).collect(), 101);
+
+        a.rtt.on_send(66, 102);
+        feed_report(&mut a, &mut b, 66, vec![], 232);
+        assert!(a.rtt.queue_standing());
+        assert_eq!(a.bare_lost, 16);
+        assert_eq!(a.transport.bulk_raw_loss(), clean);
+
+        a.rtt.on_send(100, 233);
+        feed_report(&mut a, &mut b, 100, vec![], 333);
+        assert!(!a.rtt.queue_standing());
+        assert_eq!(a.bare_lost, 0);
+        assert!(a.transport.bulk_raw_loss() > clean);
+        assert!(a.transport.bulk_proactive());
+    }
+
+    #[test]
+    fn delayed_losses_do_not_follow_a_peer_address_change() {
+        let (mut a, mut b) = bare_feedback_pair();
+        feed_report(&mut a, &mut b, 34, vec![2, 3], 101);
+        a.rtt.on_send(35, 102);
+        feed_report(&mut a, &mut b, 35, vec![4, 5], 232);
+        assert_eq!((a.bare_lost, a.queued_bare_lost), (2, 1));
+        a.set_peer_addr("198.51.100.9:9".parse().unwrap());
+        assert_eq!((a.bare_lost, a.queued_bare_lost), (0, 0));
+    }
+
+    #[test]
+    fn adaptive_reset_keeps_queue_pressure_for_mixed_shard_feedback() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.set_shard(1, 2);
+        for c in (1..=81).step_by(2) {
+            a.sent_log.insert(c, FlowClass::Bulk, 1000);
+            a.sent_log.mark_bare(c);
+        }
+        a.rtt.on_send(69, 0);
+        feed_report(&mut a, &mut b, 69, vec![], 100);
+        feed_report(&mut a, &mut b, 69, vec![1], 101);
+        a.rtt.on_send(71, 102);
+        feed_report(&mut a, &mut b, 71, (3..67).step_by(2).collect(), 207);
+        assert_eq!((a.bare_lost, a.queued_bare_lost), (1, 31));
+        assert_eq!(a.overflow_until_ms, 2_207);
+
+        a.apply_fec_config(&yip_proto::control::FecConfig::default());
+        assert_eq!((a.bare_lost, a.queued_bare_lost), (0, 0));
+        let ratio = a.bulk_repair_ratio();
+        // The timing counter belongs to shard zero. Shard one still owns
+        // the gap and must keep the pause without a new timing sample.
+        feed_report(&mut a, &mut b, 82, vec![73], 208);
+        assert_eq!(a.queued_bare_lost, 1);
+        assert_eq!(a.bulk_repair_ratio(), ratio);
+        assert!(!a.transport.bulk_proactive());
+    }
+
+    #[test]
+    fn delayed_overflow_losses_expire_with_the_pause() {
+        let (mut a, mut b) = bare_feedback_pair();
+        let clean = a.transport.bulk_raw_loss();
+        a.rtt.on_send(35, 101);
+        feed_report(&mut a, &mut b, 35, (2..34).collect(), 206);
+        assert!(!a.rtt.queue_standing());
+        assert_eq!(a.overflow_until_ms, 2_206);
+        assert_eq!(a.queued_bare_lost, 31);
+
+        a.rtt.on_send(100, 2_106);
+        feed_report(&mut a, &mut b, 100, vec![], 2_206);
+        assert_eq!(a.overflow_until_ms, 0);
+        assert_eq!(a.queued_bare_lost, 0);
+        assert!(a.transport.bulk_raw_loss() <= clean);
+        assert!(!a.transport.bulk_proactive());
     }
 
     /// #522: the controller learns from the round trips whether a queue stands,
@@ -5549,6 +5795,452 @@ mod tests {
             a.sent_log.insert(c, FlowClass::Bulk, 1000);
             a.retx
                 .put(c, vec![0xA5; 1000], FlowClass::Bulk, oid, now_ms);
+        }
+    }
+
+    #[test]
+    fn standing_queue_leaves_room_for_one_repair_retry() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        // Leave a receive-side gap open independently of the reports.
+        for c in [100, 102] {
+            a.detector.on_seen(c, 0);
+            a.detector.on_delivered(c);
+        }
+        a.rtt.on_send(1, 0);
+        feed_report(&mut a, &mut b, 1, vec![], 100);
+        assert!(a.transport.bulk_proactive());
+        a.rtt.on_send(3, 101);
+        feed_report(&mut a, &mut b, 3, vec![], 411);
+        assert!(!a.rtt.has_headroom());
+        assert!(a.detector.has_outstanding());
+        a.refresh_reorder_hold();
+        assert_eq!(
+            a.reorder_buffer.deadline_ms(),
+            a.rtt.srtt_ms().unwrap() + a.rtt.upper_ms().unwrap() + REPAIR_HOLD_SLACK_MS
+        );
+
+        a.rtt.on_send(4, 412);
+        feed_report(&mut a, &mut b, 4, vec![], 512);
+        a.refresh_reorder_hold();
+        assert_eq!(
+            a.reorder_buffer.deadline_ms(),
+            a.rtt.srtt_ms().unwrap() + 2 * a.rtt.upper_ms().unwrap() + REPAIR_HOLD_SLACK_MS
+        );
+    }
+
+    #[test]
+    fn queue_pressure_counts_only_this_shards_gaps() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.set_shard(1, 4);
+        // The peer sending feedback can have a different shard count.
+        b.set_shard(0, 2);
+        for c in (5..=141).step_by(4) {
+            a.sent_log.insert(c, FlowClass::Bulk, 1000);
+        }
+        a.retx.put(9, vec![0xA5; 1000], FlowClass::Bulk, 10, 0);
+        a.rtt.on_send(5, 0);
+        feed_report(&mut a, &mut b, 5, vec![], 100);
+        let ratio = a.bulk_repair_ratio();
+        let foreign = (14..142).step_by(4).collect();
+        assert_eq!(feed_report(&mut a, &mut b, 142, foreign, 101), 0);
+        assert_eq!(a.bulk_repair_ratio(), ratio);
+        assert!(a.reported_missing.is_empty());
+        assert_eq!(a.last_loss_seen_ms, Some(101));
+        feed_report(&mut a, &mut b, 146, vec![], 102);
+        assert_eq!(a.bulk_repair_ratio(), ratio);
+
+        // The last counter belongs to another shard, but this page also
+        // asks us to repair counter 9. Its loss must still train our parity.
+        assert_eq!(feed_report(&mut a, &mut b, 146, vec![9, 10], 103), 1);
+        assert_eq!(a.reported_missing, BTreeSet::from([9]));
+        assert!(a.bulk_repair_ratio() > ratio);
+        assert_eq!(a.last_loss_report_high, 5);
+        // Other shards still receive the original, unfiltered report.
+        let (_, payload) = a.take_opened_control().unwrap();
+        assert!(matches!(
+            ControlFrame::decode(&payload),
+            Some(ControlFrame::Feedback(report)) if report.missing == [9, 10]
+        ));
+        assert!(!a.retx_scratch.is_empty());
+        feed_report(&mut a, &mut b, 150, vec![], 105);
+        assert!(a.retx_scratch.is_empty());
+
+        a.rtt.on_send(141, 110);
+        let gaps = (13..141).step_by(4).flat_map(|c| [c, c + 1]).collect();
+        feed_report(&mut a, &mut b, 141, gaps, 215);
+        assert_eq!(a.overflow_until_ms, 2_215);
+        assert_eq!(a.reported_missing.len(), 33);
+    }
+
+    #[test]
+    fn queue_pressure_releases_owed_copies_but_skips_new_retransmissions() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        stock_retx(&mut a, 4, 0);
+        // Zero means no pause, even at the start of the clock.
+        assert_eq!(feed_report(&mut a, &mut b, 1, vec![0], 0), 1);
+        assert!(!a.retx_scratch.is_empty());
+        assert!(a.copy_line.is_pending(0));
+        let budget = a.retx_budget;
+        a.overflow_until_ms = 2_000;
+        assert_eq!(feed_report(&mut a, &mut b, 3, vec![2], ONE_COPY), 0);
+        assert!(a.retx_scratch.is_empty());
+        assert_eq!(a.retx_budget, budget);
+        assert_eq!(a.arq_retx_count, 1);
+        assert_eq!(a.copy_out.len(), 1);
+        assert_eq!(a.copy_out[0].fate, 1);
+        assert!(a.copy_line.is_empty());
+    }
+
+    #[test]
+    fn queue_pressure_keeps_channel_loss_across_classes_on_the_same_shard() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.set_shard(1, 4);
+        b.set_shard(0, 2);
+        a.sent_log.insert(5, FlowClass::Bulk, 1000);
+        a.sent_log.insert(9, FlowClass::Realtime, 200);
+        a.sent_log.insert(13, FlowClass::Default, 600);
+        feed_report(&mut a, &mut b, 5, vec![], 100);
+        let ratio = a.bulk_repair_ratio();
+        // The missing packet is local, and no Bulk packet was sent in this window.
+        feed_report(&mut a, &mut b, 13, vec![9], 110);
+        assert!(a.bulk_repair_ratio() > ratio);
+        assert_eq!(a.overflow_until_ms, 0);
+    }
+
+    #[test]
+    fn queue_pressure_requires_uninterrupted_bulk_gaps() {
+        for other in [FlowClass::Default, FlowClass::Realtime, FlowClass::Ack] {
+            let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+            for c in 1..=35 {
+                let class = if c == 18 { other } else { FlowClass::Bulk };
+                a.sent_log.insert(c, class, 1000);
+            }
+            a.rtt.on_send(1, 0);
+            feed_report(&mut a, &mut b, 1, vec![], 100);
+            a.rtt.on_send(35, 101);
+            feed_report(&mut a, &mut b, 35, (2..35).collect(), 206);
+            assert!(a.rtt.queue_rising());
+            assert_eq!(a.overflow_until_ms, 0);
+        }
+    }
+
+    #[test]
+    fn queue_pressure_retries_survive_a_faster_shards_losses() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.set_shard(1, 4);
+        b.set_shard(0, 4);
+        // Fill an entire loss history on another stream whose counters
+        // are numerically larger than all of ours.
+        for page in 0..SENT_LOG_CAPACITY.div_ceil(MAX_NACK) {
+            let first = 100_002 + 4 * u64::try_from(page * (MAX_NACK + 1)).unwrap();
+            let high = first + 4 * u64::try_from(MAX_NACK).unwrap();
+            feed_report(&mut a, &mut b, high, (first..high).step_by(4).collect(), 1);
+        }
+        for c in (5..=141).step_by(4) {
+            a.sent_log.insert(c, FlowClass::Bulk, 1000);
+        }
+        a.rtt.on_send(5, 10);
+        feed_report(&mut a, &mut b, 5, vec![], 110);
+        a.rtt.on_send(141, 111);
+        let gaps = || (9..137).step_by(4).collect();
+        feed_report(&mut a, &mut b, 141, gaps(), 216);
+        assert_eq!(a.overflow_until_ms, 2_216);
+        feed_report(&mut a, &mut b, 141, gaps(), 226);
+        assert_eq!(a.overflow_until_ms, 2_216);
+    }
+
+    #[test]
+    fn queue_pressure_stops_at_a_new_path() {
+        let (mut old, mut same) = dataplane_pair(TunnelMode::L3Tun, false);
+        let (mut other, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        old.overflow_until_ms = 2_000;
+        old.rtt.on_send(1, 0);
+        old.on_feedback_rtt(1, 100);
+        let ratio = old.bulk_repair_ratio();
+        same.peer_addr = old.peer_addr;
+        same.adopt_path_state(&mut old);
+        same.transport.observe_loss(FlowClass::Bulk, 0.5);
+        assert_eq!(same.bulk_repair_ratio(), ratio);
+        other.peer_addr = "198.51.100.9:9".parse().unwrap();
+        other.adopt_path_state(&mut old);
+        same.set_peer_addr(other.peer_addr);
+        for dp in [&mut same, &mut other] {
+            assert_eq!(dp.overflow_until_ms, 0);
+            assert!(!dp.transport.bulk_proactive());
+            dp.transport.observe_loss(FlowClass::Bulk, 0.5);
+            assert!(dp.bulk_repair_ratio() > ratio);
+        }
+    }
+
+    #[test]
+    fn queue_pressure_expires_without_another_timing_report() {
+        let (mut a, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.overflow_until_ms = 2_000;
+        a.rtt.on_send(1, 0);
+        a.on_feedback_rtt(1, 100);
+        let _ = a.tick(1_999);
+        assert!(!a.transport.bulk_proactive());
+        let _ = a.tick(2_000);
+        assert!(a.transport.bulk_proactive());
+        let baseline = a.transport.bulk_raw_loss();
+        a.transport.observe_unprotected(FlowClass::Bulk, 80, 100);
+        assert!(a.transport.bulk_raw_loss() > baseline);
+    }
+
+    #[test]
+    fn queue_pressure_uses_the_shards_sequence_and_its_own_timing() {
+        for (high, drain) in [(141, true), (142, false)] {
+            let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+            a.set_shard(1, 4);
+            b.set_shard(0, 4);
+            for c in (5..=141).step_by(4) {
+                a.sent_log.insert(c, FlowClass::Bulk, 1000);
+            }
+            a.rtt.on_send(5, 0);
+            feed_report(&mut a, &mut b, 5, vec![], 100);
+            a.rtt.on_send(9, 101);
+            feed_report(&mut a, &mut b, 9, vec![], 208);
+            assert!(a.rtt.queue_rising());
+            let missing = (13..141).step_by(4).collect();
+            feed_report(&mut a, &mut b, high, missing, 210);
+            assert_eq!(a.overflow_until_ms > 210, drain);
+        }
+    }
+
+    #[test]
+    fn queue_pressure_pairs_a_local_burst_with_the_next_local_timing_sample() {
+        // A page can name the highest counter of another shard even when
+        // all 32 gaps belong here. Only the next local sample may confirm it.
+        for (wait, rise, pause) in [(29, 5, true), (30, 5, false), (10, 4, false)] {
+            let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+            a.set_shard(1, 4);
+            b.set_shard(0, 4);
+            for c in (5..=145).step_by(4) {
+                a.sent_log.insert(c, FlowClass::Bulk, 1000);
+            }
+            a.rtt.on_send(5, 0);
+            feed_report(&mut a, &mut b, 5, vec![], 100);
+            let gaps = || (13..141).step_by(4).collect();
+            let at = 200 + wait;
+            a.rtt.on_send(141, at - 100 - rise);
+            feed_report(&mut a, &mut b, 142, gaps(), 200);
+            assert_eq!(a.overflow_until_ms, 0);
+            assert_eq!(a.last_loss_report_high, 5);
+            assert_eq!(a.reported_missing.len(), 32);
+
+            // Repeated NACKs and non-advancing feedback must neither erase
+            // the pending evidence nor extend its deadline.
+            feed_report(&mut a, &mut b, 146, gaps(), 201);
+            feed_report(&mut a, &mut b, 5, vec![], 202);
+            feed_report(&mut a, &mut b, 141, gaps(), at);
+            assert_eq!(a.overflow_until_ms, if pause { at + 2_000 } else { 0 });
+            assert_eq!(a.reported_missing.len(), 32);
+
+            // The first local sample consumes the evidence, even on a
+            // healthy path. A later rise cannot revive the old burst.
+            a.rtt.on_send(145, at - 100);
+            feed_report(&mut a, &mut b, 145, gaps(), at + 6);
+            assert_eq!(a.overflow_until_ms, if pause { at + 2_000 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn queue_pressure_cannot_defer_short_or_already_paused_bursts() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.set_shard(1, 4);
+        b.set_shard(0, 4);
+        for c in (5..=401).step_by(4) {
+            a.sent_log.insert(c, FlowClass::Bulk, 1000);
+        }
+        feed_report(&mut a, &mut b, 130, (5..129).step_by(4).collect(), 190);
+        assert_eq!(a.burst_until_ms, 0, "only 31 gaps");
+        a.overflow_until_ms = 205;
+        feed_report(&mut a, &mut b, 262, (129..257).step_by(4).collect(), 200);
+        assert_eq!(a.burst_until_ms, 0, "cannot prolong the cooldown");
+        feed_report(&mut a, &mut b, 390, (257..385).step_by(4).collect(), 210);
+        assert_eq!(a.burst_until_ms, 240);
+        a.set_peer_addr("198.51.100.9:9".parse().unwrap());
+        assert_eq!(a.burst_until_ms, 0, "burst belongs to the previous path");
+    }
+
+    // A single dropped GSO batch can look like 32 consecutive losses. A
+    // late feedback sample next to it must not turn off ARQ on a fast link.
+    #[test]
+    fn queue_pressure_keeps_short_path_repair_through_feedback_jitter() {
+        for (floor, rise, pause) in [
+            (10, 5, false),
+            (39, 5, false),
+            (40, 5, true),
+            (10, 26, false), // even when a queue stands
+            (39, 80, false), // smoothed RTT can also be above 40 ms
+        ] {
+            let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+            stock_retx(&mut a, 72, 0);
+            a.rtt.on_send(1, 0);
+            feed_report(&mut a, &mut b, 1, vec![], floor);
+            a.rtt.on_send(66, floor + 1);
+            let at = 2 * floor + 1 + rise;
+            let resent = feed_report(&mut a, &mut b, 66, (2..34).collect(), at);
+            assert_eq!(a.rtt.queue_standing(), rise > 25);
+            assert_eq!(a.bulk_queue_standing(), pause || rise > 25);
+            assert_eq!(resent, if pause { 0 } else { 32 }, "{floor}/{rise}");
+            assert_eq!(a.overflow_until_ms, if pause { at + 2_000 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn queue_pressure_resumes_repair_when_a_shorter_path_is_learned() {
+        for (startup, floor, resume) in [
+            (40, 10, true),
+            (100, 39, true),
+            (100, 40, false),
+            (100, 41, false),
+        ] {
+            let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+            stock_retx(&mut a, 72, 0);
+            a.rtt.on_send(1, 0);
+            feed_report(&mut a, &mut b, 1, vec![], startup);
+            a.rtt.on_send(66, startup + 1);
+            let at = 2 * startup + 6;
+            assert_eq!(feed_report(&mut a, &mut b, 66, (2..34).collect(), at), 0);
+            assert_eq!(a.overflow_until_ms, at + 2_000);
+
+            // The smoothed RTT still signals a queue. A fresh gap gets
+            // repaired in this report only if the new floor is below 40 ms.
+            a.rtt.on_send(68, at + 1);
+            let resent = feed_report(&mut a, &mut b, 68, vec![67], at + 1 + floor);
+            assert_eq!(a.rtt.min_ms(), Some(floor));
+            assert!(a.rtt.queue_standing());
+            assert!(a.bulk_queue_standing());
+            assert_eq!(
+                a.overflow_until_ms,
+                if resume { 0 } else { at + 2_000 },
+                "{floor} ms"
+            );
+            assert_eq!(resent, usize::from(resume), "{floor} ms");
+        }
+    }
+
+    #[test]
+    fn queue_pressure_uses_loss_before_the_queue_for_the_repair_pause() {
+        for (lost, pause) in [(0, true), (196, false)] {
+            let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+            stock_retx(&mut a, 86, 0);
+            a.rtt.on_send(1, 0);
+            feed_report(&mut a, &mut b, 1, vec![], 100);
+            // With the initial four losses in 400, the second path has 10% loss.
+            a.transport
+                .observe_unprotected(FlowClass::Bulk, lost, 1_600);
+
+            // Fifty clean bare packets during a standing queue stop proactive
+            // copies on either path. The unqueued loss histories still differ.
+            for c in 2..=51 {
+                a.sent_log.mark_bare(c);
+            }
+            a.rtt.on_send(51, 101);
+            feed_report(&mut a, &mut b, 51, vec![], 231);
+            assert!(a.rtt.queue_standing());
+            assert_eq!(a.transport.bulk_raw_loss(), 0.0);
+
+            a.rtt.on_send(85, 232);
+            let resent = feed_report(&mut a, &mut b, 85, (52..84).collect(), 362);
+            assert!(a.rtt.queue_rising());
+            assert_eq!(a.overflow_until_ms, if pause { 2_362 } else { 0 });
+            assert_eq!(resent, if pause { 0 } else { 32 });
+        }
+    }
+
+    #[test]
+    fn queue_pressure_new_bursts_during_a_pause_do_not_extend_it() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        stock_retx(&mut a, 100, 0);
+        a.rtt.on_send(1, 0);
+        feed_report(&mut a, &mut b, 1, vec![], 100);
+        a.rtt.on_send(40, 101);
+        assert_eq!(feed_report(&mut a, &mut b, 40, (5..37).collect(), 206), 0);
+        assert_eq!(a.overflow_until_ms, 2_206);
+
+        // A fresh burst just before expiry would otherwise double the pause.
+        a.rtt.on_send(80, 2_100);
+        assert_eq!(
+            feed_report(&mut a, &mut b, 80, (41..73).collect(), 2_205),
+            0
+        );
+        assert_eq!(a.overflow_until_ms, 2_206);
+        a.retx.put(81, vec![0xA5; 1000], FlowClass::Bulk, 82, 2_200);
+        assert_eq!(feed_report(&mut a, &mut b, 82, vec![81], 2_206), 1);
+        assert_eq!(a.overflow_until_ms, 0);
+    }
+
+    #[test]
+    fn queue_pressure_requires_fresh_consecutive_loss_and_delay() {
+        // The initial loss estimate includes four losses in 400. A
+        // further 36 in 1,600 brings it to exactly two percent.
+        for (missing, step, delay, lost, pause) in [
+            (32, 1, 5, 1, true),
+            (31, 1, 5, 1, false),
+            (16, 1, 5, 1, false),
+            (32, 2, 5, 1, false),
+            (32, 1, 4, 1, false),
+            (32, 1, 5, 36, false),
+            (32, 1, 5, 35, true),
+            (32, 1, 210, 36, false),
+            (1, 1, 210, 1, false),
+        ] {
+            let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+            stock_retx(&mut a, 72, 0);
+            a.rtt.on_send(1, 0);
+            feed_report(&mut a, &mut b, 1, vec![], 100);
+            a.transport.observe_unprotected(FlowClass::Bulk, lost, 1600);
+            let at = 201 + delay;
+            let old = a.bulk_repair_ratio();
+            a.rtt.on_send(66, 101);
+            let gaps = (0..missing).map(|i| 2 + i * step).collect();
+            let resent = feed_report(&mut a, &mut b, 66, gaps, at);
+            assert_eq!(resent == 0, pause, "{missing}/{step}/{delay}/{lost}");
+            if !pause {
+                assert_eq!(a.overflow_until_ms, 0);
+                continue;
+            }
+            assert_eq!(a.bulk_repair_ratio(), old);
+            assert!(a.copy_line.is_empty());
+            assert_eq!(a.arq_retx_count, 0);
+            assert!(!a.transport.bulk_proactive());
+            assert_eq!(a.overflow_until_ms, at + 2_000);
+            // A retry of the same gaps cannot extend the cooldown.
+            a.rtt.on_send(67, at + 5);
+            assert_eq!(
+                feed_report(&mut a, &mut b, 67, (2..34).collect(), at + 110),
+                0
+            );
+            assert_eq!(a.overflow_until_ms, at + 2_000);
+            a.retx
+                .put(68, vec![0xA5; 1000], FlowClass::Bulk, 69, at + 1_800);
+            a.rtt.on_send(69, at + 1_899);
+            assert_eq!(feed_report(&mut a, &mut b, 69, vec![68], at + 1_999), 0);
+            assert!(!a.transport.bulk_proactive());
+            let baseline = a.transport.bulk_raw_loss();
+            a.transport.observe_unprotected(FlowClass::Bulk, 80, 100);
+            assert_eq!(a.transport.bulk_raw_loss(), baseline);
+            a.rtt.on_send(70, at + 1_900);
+            assert_eq!(feed_report(&mut a, &mut b, 70, vec![68], at + 2_000), 1);
+            assert!(a.transport.bulk_proactive());
+            assert!(a.copy_line.is_pending(68));
+            a.transport.observe_unprotected(FlowClass::Bulk, 80, 100);
+            assert!(a.transport.bulk_raw_loss() > baseline);
+        }
+    }
+
+    #[test]
+    fn proactive_copies_need_both_a_long_path_and_headroom() {
+        for (delay, expected) in [(39, false), (40, true)] {
+            let (mut a, _) = dataplane_pair(TunnelMode::L3Tun, false);
+            a.rtt.on_send(1, 0);
+            a.on_feedback_rtt(1, delay);
+            assert_eq!(a.transport.bulk_proactive(), expected);
+            a.rtt.on_send(2, 50);
+            a.on_feedback_rtt(2, 450);
+            assert!(!a.transport.bulk_proactive());
         }
     }
 
@@ -9567,5 +10259,53 @@ mod tests {
                 "symbol {symbol}: QUIC_YIP_OVERHEAD is larger than needed"
             );
         }
+    }
+
+    #[test]
+    fn standing_queue_suppresses_extra_repair_copies_on_arq_retransmit() {
+        let resent = |standing: bool, len: u16| -> (usize, bool) {
+            let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+            a.rtt.on_send(10_000, 0);
+            a.rtt.on_feedback(10_000, 10);
+            if standing {
+                for step in 0..8u64 {
+                    let t = 50 + step * 50;
+                    a.rtt.on_send(10_001 + step, t);
+                    a.rtt.on_feedback(10_001 + step, t + 50);
+                }
+            }
+            assert_eq!(a.rtt.queue_standing(), standing);
+            let mut p = vec![7u8; usize::from(len)];
+            p[0] = 0x45;
+            p[2..4].copy_from_slice(&len.to_be_bytes());
+            p[9] = 6; // TCP: Bulk, with ARQ
+            let dgs = a.on_tun_packet(&p, 500).to_vec();
+            a.take_copies(540, &mut Vec::new());
+            let c0 = split_wire_counter(data_wire_counter(&dgs[0])).0;
+            let report = yip_transport::LossReport {
+                delivered_count: 0,
+                high_counter: c0 + 1,
+                missing: vec![c0],
+            };
+            let sealed = b
+                .session
+                .seal(&ControlFrame::Feedback(report).encode())
+                .unwrap();
+            let mut fb = vec![PacketType::Control as u8];
+            fb.extend_from_slice(&sealed.counter.to_be_bytes());
+            fb.extend_from_slice(&sealed.ciphertext);
+            a.retx_budget = RETX_BUDGET_MAX;
+            let n = match a.on_udp_datagram(&fb, 551) {
+                Outcome::Send(out) => out.len(),
+                _ => 0,
+            };
+            assert_eq!(a.fec_adaptive_status().retransmits_tx, Some(1));
+            (n, a.next_copy_due_ms().is_some())
+        };
+        assert_eq!(resent(true, 1150), (1, false), "standing: no copy owed");
+        assert_eq!(resent(false, 1150), (1, true), "normal: a copy owed");
+        let ((standing_n, _), (normal_n, _)) = (resent(true, 1200), resent(false, 1200));
+        assert!(standing_n >= 1);
+        assert_eq!(normal_n, standing_n + RETX_REPAIR_FIRST as usize);
     }
 }

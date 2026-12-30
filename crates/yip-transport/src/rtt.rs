@@ -28,6 +28,10 @@ const FLOOR_WINDOW_MS: u64 = 300_000;
 /// the jitter of the peer's feedback timer.
 const HEADROOM_SLACK_MS: u64 = 25;
 
+/// Shallow bottlenecks can overflow well before the standing-queue threshold.
+/// Use this smaller rise only in conjunction with concentrated packet loss.
+const QUEUE_RISE_MS: u64 = 5;
+
 /// The round trip above which a path with this floor counts as loaded.
 fn loaded_above(floor: u64) -> u64 {
     floor.saturating_add(HEADROOM_SLACK_MS.max(floor / 4))
@@ -101,28 +105,33 @@ impl RttEstimator {
     /// Only a report that advances `high_counter` is a sample: one that repeats
     /// it says nothing about when the counter arrived.
     pub fn on_feedback(&mut self, high_counter: u64, now_ms: u64) {
+        self.sample_feedback(high_counter, now_ms);
+    }
+
+    /// As [`Self::on_feedback`], returning whether this report provided a new sample.
+    pub fn sample_feedback(&mut self, high_counter: u64, now_ms: u64) -> bool {
         // A peer that has received nothing yet reports 0 as well, and keeps
         // reporting, as a keepalive. Taken as a sample, a report arriving right
         // after counter 0 left would pass for a round trip of a millisecond or two
         // and stay the minimum for its window. A genuine report of counter 0 is
         // one sample lost.
         if high_counter == 0 {
-            return;
+            return false;
         }
         if self.last_high.is_some_and(|last| high_counter <= last) {
-            return;
+            return false;
         }
         self.last_high = Some(high_counter);
         let idx = self
             .send_times
             .partition_point(|&(counter, _)| counter <= high_counter);
         let Some(&(_, sent_ms)) = idx.checked_sub(1).and_then(|i| self.send_times.get(i)) else {
-            return;
+            return false;
         };
         self.send_times.drain(..idx - 1);
         let sample = now_ms.saturating_sub(sent_ms);
         if sample > MAX_SAMPLE_MS {
-            return;
+            return false;
         }
         if now_ms.saturating_sub(self.window_start_ms) >= MIN_WINDOW_MS {
             self.window_start_ms = now_ms;
@@ -143,6 +152,7 @@ impl RttEstimator {
                 0.75 * var + 0.25 * (srtt - sample).abs(),
             ),
         });
+        true
     }
 
     /// Forget everything, e.g. when the peer's address changes.
@@ -196,6 +206,14 @@ impl RttEstimator {
     pub fn queue_standing(&self) -> bool {
         smaller(self.floor_current, self.floor_previous)
             .is_some_and(|floor| self.srtt_ms().max(self.last_sample) > Some(loaded_above(floor)))
+    }
+
+    /// Whether delay has risen at least five milliseconds above the path floor.
+    /// As in [`Self::queue_standing`], a loaded path can outlast the short minimum.
+    pub fn queue_rising(&self) -> bool {
+        smaller(self.floor_current, self.floor_previous).is_some_and(|floor| {
+            self.srtt_ms().max(self.last_sample) >= Some(floor.saturating_add(QUEUE_RISE_MS))
+        })
     }
 
     /// Time by which a round trip has almost certainly completed:
@@ -421,8 +439,42 @@ mod tests {
         assert!(r.has_headroom(), "a longer route");
     }
 
+    #[test]
+    fn queue_rising_keeps_the_floor_through_a_sustained_shallow_queue() {
+        let mut r = RttEstimator::new();
+        sample(&mut r, 1, 0, 100);
+        sample(&mut r, 2, MIN_WINDOW_MS, 105);
+        sample(&mut r, 3, 2 * MIN_WINDOW_MS, 105);
+        assert_eq!(r.min_ms(), Some(105));
+        assert!(r.queue_rising());
+        assert!(!r.queue_standing());
+
+        let mut r = r.for_new_counters();
+        sample(&mut r, 1, FLOOR_WINDOW_MS, 105);
+        assert!(r.queue_rising());
+        sample(&mut r, 2, 2 * FLOOR_WINDOW_MS, 105);
+        assert!(!r.queue_rising(), "the old path floor has aged out");
+    }
+
+    #[test]
+    fn queue_rising_measures_delay_above_a_known_floor() {
+        let mut r = RttEstimator::new();
+        assert!(!r.queue_rising());
+        sample(&mut r, 1, 1, 100);
+        sample(&mut r, 2, 201, 104);
+        assert!(!r.queue_rising());
+        sample(&mut r, 3, 401, 105);
+        assert!(r.queue_rising());
+        assert!(!r.queue_standing());
+        sample(&mut r, 4, 601, 100);
+        assert!(!r.queue_rising());
+        sample(&mut r, 5, 801, 145);
+        sample(&mut r, 6, 1_001, 100);
+        assert!(r.queue_rising(), "smoothed delay remains over the floor");
+    }
+
     /// A queue stands as soon as one round trip is well over the floor, and
-    /// until the smoothed one is back; a new session of the path knows as much.
+    /// until the smoothed one is back. A new session of the path knows as much.
     #[test]
     fn a_standing_queue_shows_in_the_newest_or_the_smoothed_round_trip() {
         let mut r = RttEstimator::new();
