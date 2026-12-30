@@ -851,6 +851,15 @@ loss fraction, capped at five rows per 16 packets. Without further loss
 reports the fraction decreases by 1/16 every 250 ms. A standing queue
 stops this extra protection.
 
+A repair can only include packets up to its own size. To keep shorter
+packets from spending the entire budget, the sender reserves credit for
+the longest unpaid target. Short repairs can spend surplus bytes. After
+16 shorter packets in a row the reservation expires. A same-path rekey
+keeps the loss estimate on its original decay clock, including reports
+received while the new epoch negotiates. The new epoch starts with fresh
+packet history and earns its own repair and retry credit. An address
+change also clears the estimate.
+
 The receiver can also report gaps through the existing authenticated
 feedback channel. A fast Default stream can borrow up to 8,192 spare
 slots from the 32,768-entry retransmission history. Ordinary entries

@@ -1570,6 +1570,39 @@ fn hybrid_adaptive_default_shares_limited_repairs_across_a_burst() {
 }
 
 #[test]
+fn hybrid_adaptive_default_recovers_long_and_short_sources_in_the_same_burst() {
+    let (mut a, mut b) = pair_offers(FecCodec::Hybrid, FecCodec::Hybrid);
+    a.transport.clear_fec_repair_floor();
+    a.transport.set_sliding_default(true);
+    a.transport.observe_loss_at(FlowClass::Default, 0.125, 100);
+    // Include the 16-byte seal in the 1,200- and 400-byte target costs.
+    let source = |id| adaptive_packet(id, if id % 2 == 0 { 1_184 } else { 384 });
+    let mut received = BTreeSet::new();
+    let mut deliver = |dg: &yip_io::poll::EgressDatagram| {
+        for p in delivered(b.on_udp_datagram(&dg.bytes, 110)) {
+            let id = packet_id(&p);
+            assert_eq!(p, source(id));
+            assert!(received.insert(id));
+        }
+    };
+    // Both losses are well past the 50 starting tokens and any window
+    // those tokens can have covered. The receiver sends no feedback.
+    for id in 0..160 {
+        for (i, dg) in a.on_tun_packet(&source(id), 100).iter().enumerate() {
+            if i != 0 || !matches!(id, 96 | 129) {
+                deliver(dg);
+            }
+        }
+    }
+    let mut rest = Vec::new();
+    a.take_copies(110, &mut rest);
+    for dg in &rest {
+        deliver(dg);
+    }
+    assert_eq!(received, (0..160).collect());
+}
+
+#[test]
 fn hybrid_adaptive_default_respects_off_floor_mtu_steering_and_clean_path() {
     for scenario in [
         "clean",

@@ -221,6 +221,8 @@ pub struct Transport {
     fec_codec: FecCodec,
     /// Shared-window budget for a peer that announced RLC and can steer repairs.
     sliding: Option<control::SlidingCredit>,
+    /// Loss observed while waiting for this epoch's codec confirmation.
+    pending_sliding_rate: control::SlidingRate,
     /// RLNC repairs sent in place of copies, for [`Self::total_symbols_tx`].
     rlnc_repairs_built: u64,
     /// Members of RLNC repairs recovered and opened, for
@@ -266,6 +268,7 @@ impl Transport {
             copies_built: 0,
             fec_codec: FecCodec::Rs,
             sliding: None,
+            pending_sliding_rate: control::SlidingRate::default(),
             rlnc_repairs_built: 0,
             rlnc_recovered: 0,
             rlc_repairs_built: 0,
@@ -279,7 +282,7 @@ impl Transport {
     pub fn set_fec_codec(&mut self, codec: FecCodec) {
         self.fec_codec = codec;
         if codec != FecCodec::Hybrid {
-            self.sliding = None;
+            self.reset_sliding_path();
         }
     }
 
@@ -295,11 +298,18 @@ impl Transport {
             // The RLC announcement may arrive after a queue has formed.
             // Enabling windows must not clear the path's existing backoff.
             let bulk = &self.controllers[class_index(FlowClass::Bulk)];
-            self.sliding
-                .get_or_insert_with(|| control::SlidingCredit::for_path(bulk));
-        } else {
-            self.sliding = None;
+            self.sliding.get_or_insert_with(|| {
+                control::SlidingCredit::for_path(bulk, self.pending_sliding_rate)
+            });
+        } else if let Some(old) = self.sliding.take() {
+            self.pending_sliding_rate = old.estimate;
         }
+    }
+
+    /// A new path or policy must earn its own repair and retry budgets.
+    pub fn reset_sliding_path(&mut self) {
+        self.sliding = None;
+        self.pending_sliding_rate = control::SlidingRate::default();
     }
 
     /// A one-symbol Default packet with no individual copy must be kept
@@ -831,6 +841,9 @@ impl Transport {
         {
             if let Some(sliding) = &mut self.sliding {
                 sliding.observe(loss, now_ms);
+            } else {
+                let queued = self.controllers[class_index(FlowClass::Bulk)].queue_standing();
+                self.pending_sliding_rate.observe(loss, now_ms, queued);
             }
         }
     }
@@ -839,6 +852,11 @@ impl Transport {
     /// (`rekey`) so the new epoch keeps the measured path loss and ratio.
     pub fn adopt_controllers_from(&mut self, old: &Self) {
         self.controllers = old.controllers.clone();
+        self.sliding = None;
+        self.pending_sliding_rate = old
+            .sliding
+            .as_ref()
+            .map_or(old.pending_sliding_rate, |s| s.estimate);
         // The session's FEC counters carry on across the rekey (#522).
         self.source_symbols_planned = old.source_symbols_planned;
         self.repair_symbols_planned = old.repair_symbols_planned;
@@ -887,7 +905,7 @@ impl Transport {
 
     /// Dynamically override the repair ratio across all flow class controllers.
     pub fn set_fec_repair_ratio(&mut self, ratio: f32) {
-        self.sliding = None;
+        self.reset_sliding_path();
         for c in &mut self.controllers {
             c.set_max_ratio(1.0);
             c.set_ratio(ratio);
@@ -899,7 +917,7 @@ impl Transport {
     /// any loss, until [`Self::set_fec_repair_ratio`] or
     /// [`Self::clear_fec_repair_floor`] (#560).
     pub fn set_fec_off(&mut self) {
-        self.sliding = None;
+        self.reset_sliding_path();
         for c in &mut self.controllers {
             c.set_max_ratio(0.0);
         }
@@ -915,7 +933,7 @@ impl Transport {
     /// Remove any parity floor set by [`Self::set_fec_repair_ratio`], returning
     /// every class to its own adaptive controller defaults.
     pub fn clear_fec_repair_floor(&mut self) {
-        self.sliding = None;
+        self.reset_sliding_path();
         self.controllers = Self::default_controllers();
     }
 

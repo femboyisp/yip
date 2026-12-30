@@ -1490,7 +1490,7 @@ impl DataPlane {
                 // A new path: back to DF set; the check finds out again.
                 self.set_df_clear(false);
                 self.df_raise = DfClearRaise::default();
-                self.transport.set_sliding_default(false);
+                self.transport.reset_sliding_path();
                 self.retx.clear_sliding_default();
                 self.rtt.reset();
                 self.bare_lost = 0;
@@ -1657,6 +1657,9 @@ impl DataPlane {
             self.refresh_nack_interval();
         }
         self.transport.adopt_controllers_from(&old.transport);
+        if old.peer_addr != self.peer_addr {
+            self.transport.reset_sliding_path();
+        }
         // The cloned controllers may describe a different path.
         self.refresh_bulk_protection();
         // The loss runs carry over; copies owed under the old keys do not.
@@ -1696,7 +1699,7 @@ impl DataPlane {
         }
         self.gap_feedback_interval_ms = old.gap_feedback_interval_ms;
         self.last_loss_seen_ms = old.last_loss_seen_ms;
-        old.transport.set_sliding_default(false);
+        old.transport.reset_sliding_path();
         old.retx.clear_sliding_default();
         old.reorder_passthrough = true;
         self.held_for_previous = false;
@@ -5547,6 +5550,66 @@ mod tests {
         }
         assert_eq!(a.transport.fast_sliding_default(), expected);
         assert_eq!(a.transport.can_slide_retry(500, 1), expected);
+    }
+
+    #[test]
+    fn hybrid_rekey_keeps_only_recent_same_path_loss() {
+        for case in ["same", "new", "roam", "stale", "pending", "queued"] {
+            let (mut old, mut next) = dataplane_pair(TunnelMode::L3Tun, false);
+            old.transport.set_fec_codec(FecCodec::Hybrid);
+            old.transport.set_sliding_default(true);
+            next.peer_addr = old.peer_addr;
+            let changed = "198.51.100.9:9".parse().unwrap();
+            if case == "new" {
+                next.peer_addr = changed;
+            }
+            let class = FlowClass::Default;
+            if case != "pending" && case != "queued" {
+                old.transport.observe_loss_at(class, 0.125, 100);
+            }
+            // Leave both a partial repair and whole retries on the old path.
+            old.transport
+                .restore_packet_protection(Default::default(), 100);
+            for _ in 0..63 {
+                old.transport.plan_encode_with_class(500, class);
+            }
+            assert!(old.transport.can_slide_retry(500, 100));
+            next.adopt_path_state(&mut old);
+            assert!(!old.transport.can_slide_retry(1, 100));
+            if case == "roam" {
+                next.set_peer_addr(changed);
+            }
+            // The fresh epoch has yet to negotiate. Ordinary sends while
+            // waiting for the peer must leave the estimate intact.
+            if case == "pending" || case == "queued" {
+                next.transport.set_queue_standing(case == "queued");
+                next.transport.observe_loss_at(class, 0.125, 110);
+                next.transport.set_queue_standing(false);
+            }
+            next.transport.set_sliding_default(false);
+            assert!(!next.transport.default_sliding_source());
+            next.transport.set_fec_codec(FecCodec::Hybrid);
+            next.transport.set_sliding_default(true);
+            assert!(!next.transport.can_slide_retry(1, 120));
+            let now = if case == "stale" { 1_100 } else { 120 };
+            for _ in 0..50 {
+                next.transport
+                    .restore_packet_protection(Default::default(), now);
+                next.transport.plan_encode_with_class(500, class);
+                assert!(!next.transport.fast_sliding_default());
+            }
+            let expected = case == "same" || case == "pending";
+            for i in 1..=16 {
+                next.transport.plan_encode_with_class(500, class);
+                assert!(next.transport.fast_sliding_default());
+                assert_eq!(next.transport.default_sliding_source(), expected, "{case}");
+                assert_eq!(
+                    next.transport.take_deferred_copies(),
+                    u32::from(expected && i % 4 == 0),
+                    "{case} packet {i}"
+                );
+            }
+        }
     }
 
     #[test]

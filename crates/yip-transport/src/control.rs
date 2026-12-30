@@ -257,6 +257,10 @@ impl AdaptiveController {
         self.queue_standing = standing;
     }
 
+    pub(crate) fn queue_standing(&self) -> bool {
+        self.queue_standing
+    }
+
     /// The current minimum ratio floor.
     pub fn min_ratio(&self) -> f32 {
         self.min_ratio
@@ -534,6 +538,44 @@ impl AdaptiveController {
     }
 }
 
+/// Only the estimated rate and its original decay deadline belong to the
+/// path. Window contents, retry credit and partial repairs are per epoch.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SlidingRate {
+    rate: f64,
+    decay_ms: u64,
+}
+
+impl SlidingRate {
+    const DECAY_MS: u64 = 250;
+    const STEP: f64 = 1.0 / 16.0;
+
+    /// Returns true when any unspent credit has also expired.
+    fn decay(&mut self, now_ms: u64) -> bool {
+        if self.rate > 0.0 && now_ms >= self.decay_ms {
+            let elapsed = (now_ms - self.decay_ms) / Self::DECAY_MS;
+            let steps = u32::try_from(elapsed.min(4)).unwrap_or(4) + 1;
+            self.rate = (self.rate - f64::from(steps) * Self::STEP).max(0.0);
+            self.decay_ms = now_ms.saturating_add(Self::DECAY_MS);
+            return self.rate == 0.0;
+        }
+        false
+    }
+
+    pub(crate) fn observe(&mut self, loss: f32, now_ms: u64, queued: bool) -> bool {
+        let expired = self.decay(now_ms);
+        if !queued && loss >= 0.001 {
+            // One spare row per window, plus headroom for lost repairs.
+            // NACKs reflect residual loss. Keep working protection briefly,
+            // then probe downward one row at a time.
+            let requested = (Self::STEP + 1.5 * f64::from(loss)).min(5.0 * Self::STEP);
+            self.rate = self.rate.max(requested);
+            self.decay_ms = now_ms.saturating_add(Self::DECAY_MS);
+        }
+        expired
+    }
+}
+
 /// Shared rate budget for one-symbol Default packets in a negotiated
 /// hybrid session. A faster stream exhausts the ordinary duplicate budget.
 /// At that point charge coded windows and selective repeats in bytes.
@@ -543,10 +585,13 @@ pub(crate) struct SlidingCredit {
     startup_left: u8,
     fast_until_ms: u64,
     warm_until_ms: u64,
-    rate: f64,
+    pub(crate) estimate: SlidingRate,
     bytes: f64,
+    // Short copies cannot cover a longer symbol. Save enough credit to
+    // pay for the next long target while it remains in the window.
+    reserve_len: u16,
+    shorter: usize,
     retry_bytes: u32,
-    decay_ms: u64,
     queued: bool,
     pub(crate) fast: bool,
     pub(crate) member: bool,
@@ -560,10 +605,11 @@ impl Default for SlidingCredit {
             startup_left: 50,
             fast_until_ms: 0,
             warm_until_ms: 0,
-            rate: 0.0,
+            estimate: SlidingRate::default(),
             bytes: 0.0,
+            reserve_len: 0,
+            shorter: 0,
             retry_bytes: 0,
-            decay_ms: 0,
             queued: false,
             fast: false,
             member: false,
@@ -573,16 +619,15 @@ impl Default for SlidingCredit {
 }
 
 impl SlidingCredit {
-    pub(crate) fn for_path(bulk: &AdaptiveController) -> Self {
+    pub(crate) fn for_path(bulk: &AdaptiveController, estimate: SlidingRate) -> Self {
         Self {
             queued: bulk.queue_standing,
+            estimate,
             ..Self::default()
         }
     }
 
-    const DECAY_MS: u64 = 250;
     const FAST_MS: u64 = 100;
-    const STEP: f64 = 1.0 / 16.0;
     // One eighth of the eligible source bytes with a 32 KiB burst. The
     // session's existing total retransmit budget is still enforced.
     const RETRY_COST: u32 = 8;
@@ -593,42 +638,31 @@ impl SlidingCredit {
         if standing {
             // Feedback can both detect and clear a queue between two
             // sends. Invalidate old credit even if no plan runs between.
-            self.bytes = 0.0;
+            self.clear_repair_credit();
             self.retry_bytes = 0;
         }
     }
 
-    fn decay(&mut self, now_ms: u64) {
-        if self.rate > 0.0 && now_ms >= self.decay_ms {
-            let elapsed = (now_ms - self.decay_ms) / Self::DECAY_MS;
-            let steps = u32::try_from(elapsed.min(4)).unwrap_or(4) + 1;
-            self.rate = (self.rate - f64::from(steps) * Self::STEP).max(0.0);
-            self.decay_ms = now_ms.saturating_add(Self::DECAY_MS);
-            if self.rate == 0.0 {
-                self.bytes = 0.0;
-            }
-        }
+    fn clear_repair_credit(&mut self) {
+        self.bytes = 0.0;
+        self.reserve_len = 0;
     }
 
     pub(crate) fn observe(&mut self, loss: f32, now_ms: u64) {
-        self.decay(now_ms);
-        if !self.queued && loss >= 0.001 {
-            // One spare row per window, plus headroom for lost repairs.
-            // NACKs reflect residual loss. Keep working protection briefly,
-            // then probe downward one row at a time.
-            let requested = (Self::STEP + 1.5 * f64::from(loss)).min(5.0 * Self::STEP);
-            self.rate = self.rate.max(requested);
-            self.decay_ms = now_ms.saturating_add(Self::DECAY_MS);
+        if self.estimate.observe(loss, now_ms, self.queued) {
+            self.clear_repair_credit();
         }
     }
 
     pub(crate) fn plan(&mut self, ordinary: u32, len: usize, now_ms: u64) -> u32 {
-        self.decay(now_ms);
+        if self.estimate.decay(now_ms) {
+            self.clear_repair_credit();
+        }
         let last_ms = self.pace.refilled_ms;
         let low_rate = self.pace.take(1, now_ms);
         if now_ms >= self.fast_until_ms {
             self.retry_bytes = 0;
-            self.bytes = 0.0;
+            self.clear_repair_credit();
             if low_rate {
                 // Cover the first 50 tokens even on a slow start. After
                 // an idle gap, watch one burst interval for a fresh drain.
@@ -656,7 +690,7 @@ impl SlidingCredit {
             self.fast_until_ms = now_ms.saturating_add(Self::FAST_MS);
         }
         if self.queued {
-            self.bytes = 0.0;
+            self.clear_repair_credit();
             self.retry_bytes = 0;
             // Feedback may clear a standing queue while these sources
             // are still timely. Keep startup packets in spare
@@ -665,7 +699,7 @@ impl SlidingCredit {
             return u32::from(low_rate && ordinary > 0);
         }
         self.fast = true;
-        self.member = self.rate > 0.0;
+        self.member = self.estimate.rate > 0.0;
         self.retain = self.member || now_ms < self.warm_until_ms;
         if !self.retain {
             self.retry_bytes = 0;
@@ -676,12 +710,30 @@ impl SlidingCredit {
         if !self.member {
             return 0;
         }
-        let cost = f64::from(cost);
-        self.bytes += cost * self.rate;
-        if self.bytes < cost {
+        self.plan_repair(cost)
+    }
+
+    fn plan_repair(&mut self, cost: u16) -> u32 {
+        self.bytes += f64::from(cost) * self.estimate.rate;
+        // A short repair can spend the surplus only. If the stream
+        // changes size, release the reservation within one window.
+        self.shorter += 1;
+        if cost >= self.reserve_len || self.shorter == crate::rlnc_window::MAX_WINDOW {
+            self.shorter = 0;
+            self.reserve_len = cost;
+        }
+        let reserve = if cost < self.reserve_len {
+            f64::from(self.reserve_len)
+        } else {
+            0.0
+        };
+        if self.bytes < f64::from(cost) + reserve {
             return 0;
         }
-        self.bytes -= cost;
+        self.bytes -= f64::from(cost);
+        if cost == self.reserve_len {
+            self.reserve_len = 0;
+        }
         1
     }
 
@@ -1573,22 +1625,22 @@ mod tests {
     fn sliding_decay_preserves_partial_repairs_only_while_active() {
         let mut credit = SlidingCredit::default();
         credit.observe(0.0, 10);
-        assert_eq!(credit.decay_ms, 0);
+        assert_eq!(credit.estimate.decay_ms, 0);
         credit.observe(0.125, 100);
         for _ in 0..53 {
             credit.plan(0, 1_000, 100);
         }
         assert_eq!(credit.bytes, 750.0);
         credit.observe(0.0, 350);
-        assert_eq!(credit.rate, 0.1875);
+        assert_eq!(credit.estimate.rate, 0.1875);
         assert_eq!(credit.bytes, 750.0);
         credit.observe(0.0, 1_100);
-        assert_eq!(credit.rate, 0.0);
+        assert_eq!(credit.estimate.rate, 0.0);
         assert_eq!(credit.bytes, 0.0);
         // Clean traffic must not keep rescheduling an inactive timer.
-        let stopped = credit.decay_ms;
+        let stopped = credit.estimate.decay_ms;
         credit.observe(0.0, 2_000);
-        assert_eq!(credit.decay_ms, stopped);
+        assert_eq!(credit.estimate.decay_ms, stopped);
     }
 
     #[test]
@@ -1649,6 +1701,53 @@ mod tests {
     }
 
     #[test]
+    fn sliding_mixed_lengths_protect_long_targets_within_the_byte_budget() {
+        let mut credit = SlidingCredit::default();
+        credit.observe(0.125, 100);
+        for _ in 0..50 {
+            assert_eq!(credit.plan(0, 1_200, 100), 0);
+        }
+        let mut large = 0;
+        let mut small = 0;
+        let mut spent = 0;
+        for i in 1..=32 {
+            let long = credit.plan(0, 1_200, 100);
+            large += long;
+            spent += 1_200 * long;
+            assert!(spent <= 400 * i - 100);
+            let short = credit.plan(0, 400, 100);
+            small += short;
+            spent += 400 * short;
+            assert!(spent <= 400 * i);
+        }
+        assert_eq!((large, small), (8, 8));
+    }
+
+    #[test]
+    fn sliding_reservation_expires_after_one_window_or_on_queue_backoff() {
+        for queue in [false, true] {
+            let mut credit = SlidingCredit::default();
+            credit.observe(0.125, 100);
+            for _ in 0..51 {
+                assert_eq!(credit.plan(0, 1_200, 100), 0);
+            }
+            if queue {
+                credit.set_queue_standing(true);
+                credit.set_queue_standing(false);
+            }
+            let first_repair = if queue {
+                4
+            } else {
+                crate::rlnc_window::MAX_WINDOW
+            };
+            for _ in 1..first_repair {
+                assert_eq!(credit.plan(0, 100, 100), 0);
+            }
+            assert_eq!(credit.plan(0, 100, 100), 1);
+        }
+    }
+
+    #[test]
     fn sliding_default_rate_and_retries_are_bounded() {
         let mut credit = SlidingCredit::default();
         credit.observe(0.5, 100);
@@ -1688,18 +1787,18 @@ mod tests {
         let mut credit = SlidingCredit::default();
         credit.observe(0.5, 100);
         credit.observe(0.0, 349);
-        assert_eq!(credit.rate, 0.3125);
+        assert_eq!(credit.estimate.rate, 0.3125);
         credit.observe(0.0, 350);
-        assert_eq!(credit.rate, 0.25);
+        assert_eq!(credit.estimate.rate, 0.25);
         credit.observe(0.0, 1_349);
-        assert_eq!(credit.rate, 0.0625);
+        assert_eq!(credit.estimate.rate, 0.0625);
         credit.observe(0.0, 1_599);
-        assert_eq!(credit.rate, 0.0);
+        assert_eq!(credit.estimate.rate, 0.0);
         credit.observe(0.1, 8_000);
         credit.observe(0.01, 8_001);
-        assert!(credit.rate > 0.2);
+        assert!(credit.estimate.rate > 0.2);
         credit.observe(0.0, u64::MAX);
-        assert_eq!(credit.rate, 0.0);
+        assert_eq!(credit.estimate.rate, 0.0);
     }
 
     #[test]
