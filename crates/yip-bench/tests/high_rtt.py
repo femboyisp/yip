@@ -41,11 +41,15 @@ def sender_interval(sample):
         value = sample.get(field)
         return None if value is None else number(value, field)
 
+    retransmits = sample.get("retransmits")
+    if retransmits is not None and (type(retransmits) is not int or retransmits < 0):
+        raise ValueError("invalid sender interval retransmits")
+
     return dict(start_s=number(sample["start"], "sender start"),
                 seconds=number(sample["seconds"], "sender interval duration"),
                 mbit_s=number(sample["bits_per_second"], "sender interval rate") / 1e6,
                 cwnd_bytes=optional("snd_cwnd"), window_bytes=optional("snd_wnd"),
-                rtt_us=optional("rtt"), retransmits=optional("retransmits"))
+                rtt_us=optional("rtt"), retransmits=retransmits)
 
 
 def rounded(value, scale=1):
@@ -94,8 +98,11 @@ def summarize(report, row, args):
                    wire_per_sent=rounded(args.wire / sent["bytes"], 100),
                    srtt_ms=math.floor(srtt / 1000 + 0.5), stalled_s=longest)
     if args.trace:
+        sender_intervals = report["intervals"]
+        if not sender_intervals:
+            raise ValueError("missing sender intervals")
         metrics["sender_intervals"] = [
-            sender_interval(i["streams"][0]) for i in report["intervals"]
+            sender_interval(i["streams"][0]) for i in sender_intervals
         ]
     return metrics
 
