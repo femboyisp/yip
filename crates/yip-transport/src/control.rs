@@ -1952,4 +1952,22 @@ mod tests {
         assert!(credit.take_retry(1024, 100));
         assert!(!credit.take_retry(1, 100));
     }
+
+    #[test]
+    fn queue_standing_getter_and_sliding_credit_for_path_preserve_state() {
+        let mut bulk = AdaptiveController::new(FlowClass::Bulk.params());
+        assert!(!bulk.queue_standing());
+        bulk.set_queue_standing(true);
+        assert!(bulk.queue_standing());
+        bulk.set_queue_standing(false);
+        assert!(!bulk.queue_standing());
+
+        let estimate = SlidingRate {
+            rate: 0.25,
+            decay_ms: 500,
+        };
+        let credit = SlidingCredit::for_path(&bulk, estimate);
+        assert_eq!(credit.estimate.rate, 0.25);
+        assert_eq!(credit.estimate.decay_ms, 500);
+    }
 }
