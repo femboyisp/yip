@@ -241,6 +241,8 @@ jobs:
     name: build (x86_64-pc-windows-msvc)
     needs: [resolve]
     runs-on: windows-2025
+    outputs:
+      sums-x86_64-pc-windows-msvc: ${{ steps.sums.outputs.sums }}
     env:
       CARGO_INCREMENTAL: "0"
       RUSTFLAGS: "-D warnings -C target-feature=+crt-static"
@@ -251,7 +253,7 @@ jobs:
           ref: ${{ needs.resolve.outputs.sha }}
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: x86_64-pc-windows-msvc
 
@@ -294,6 +296,20 @@ jobs:
           Copy-Item example.config "$stage\example.config"
           Compress-Archive -Path "$stage\*" -DestinationPath "dist\yip-v$ver-x86_64-pc-windows-msvc.zip" -Force
           Remove-Item -Recurse -Force $stage
+
+      - name: Record the release hashes
+        id: sums
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Path dist -File | Sort-Object Name
+          $lines = foreach ($f in $files) {
+            $h = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower()
+            "$h  $($f.Name)"
+          }
+          $text = ($lines -join "`n") + "`n"
+          Write-Host $text
+          $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($text))
+          "sums=$b64" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Upload Windows release artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -891,7 +907,7 @@ jobs:
   # it.
   publish-release:
     name: publish
-    needs: [resolve, build-release, install-sh, test-packages, openwrt, void, oci]
+    needs: [resolve, build-release, build-windows, install-sh, test-packages, openwrt, void, oci]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -915,7 +931,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           names=()
-          for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf; do
+          for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf x86_64-pc-windows-msvc; do
             names+=(-n "release-$t")
           done
           for sdk in x86-64 armsr-armv8 mediatek-filogic bcm27xx-bcm2711 ipq40xx-generic mvebu-cortexa9; do
@@ -936,13 +952,14 @@ jobs:
       - name: Check the files against the build's hashes
         env:
           OUTS: ${{ toJSON(needs.build-release.outputs) }}
+          OUTS_WINDOWS: ${{ toJSON(needs.build-windows.outputs) }}
           OUTS_OPENWRT: ${{ toJSON(needs.openwrt.outputs) }}
         run: |
           python3 - <<'PY' > build-sums
           import base64, json, os, sys
-          want = ["sums-" + t for t in ("x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "armv7-unknown-linux-musleabihf")]
+          want = ["sums-" + t for t in ("x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "armv7-unknown-linux-musleabihf", "x86_64-pc-windows-msvc")]
           want += [f"sums-{sdk}-{rel}" for sdk in ("x86-64", "armsr-armv8", "mediatek-filogic", "bcm27xx-bcm2711", "ipq40xx-generic", "mvebu-cortexa9") for rel in ("24_10_5", "25_12_0")]
-          outs = {**json.loads(os.environ["OUTS"]), **json.loads(os.environ["OUTS_OPENWRT"])}
+          outs = {**json.loads(os.environ["OUTS"]), **json.loads(os.environ["OUTS_WINDOWS"]), **json.loads(os.environ["OUTS_OPENWRT"])}
           for k in want:
               if not outs.get(k):
                   sys.exit(f"no hashes recorded as {k}")
@@ -1032,6 +1049,7 @@ jobs:
           make_latest: ${{ steps.channel.outputs.latest == 'true' && 'true' || 'false' }}
           files: |
             dist/yip-*.tar.gz
+            dist/yip-*.zip
             dist/*.deb
             dist/*.rpm
             dist/*.apk
