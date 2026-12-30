@@ -10452,4 +10452,24 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn capabilities_tick_sets_seen_for_rs_offer_and_hybrid_with_shards() {
+        for (offer, shards) in [(FecCodec::Rs, None), (FecCodec::Hybrid, Some(1))] {
+            let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+            a.fec_offer = offer;
+            a.caps.ratchets = true;
+            a.caps.codec = FecCodec::Rs;
+            a.caps.shards = shards;
+            a.caps_reply_due = true;
+            let dgs = a.tick(1_000).expect("capabilities reply emitted");
+            assert!(!dgs.is_empty());
+            assert!(!b.peer_acked());
+            let _ = b.on_udp_datagram(&dgs[0].bytes, 1_000);
+            assert!(
+                b.peer_acked(),
+                "offer={offer:?} shards={shards:?} must set seen=true"
+            );
+        }
+    }
 }
