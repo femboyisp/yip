@@ -44,13 +44,13 @@ three and four source shards, recovering each object with the corresponding
 number of Cauchy parity shards.
 
 ```bash
-cargo test -p yip-transport -p yipd --lib -- hybrid realtime_looks_back blocked_gfni
+cargo test -p yip-transport -p yipd --lib -- hybrid realtime_looks_back
 ```
 
 ## K=16 parity timing
 
 The [raw samples](gfni.tsv) compare `rs::encode_repair_into` with a
-test-only prototype in [rs_simd.rs](../../../yip-transport/src/rs_simd.rs).
+[test-only prototype at the archived revision](https://github.com/femboyisp/yip/blob/6f0bb5bba2fe1fec46f0bdf7423df733b773da1c/crates/yip-transport/src/rs_simd.rs#L1093).
 The prototype shares each source vector across two to four accumulators
 and uses a masked final GFNI vector in place of the production scalar tail.
 Both paths generate their own Cauchy rows. The test checks equal output
@@ -80,6 +80,8 @@ can be confirmed on more hosts and representative K=16 traffic.
 | 1536 | 4 | 5159.0 | 1776.5 | 2.90× |
 
 ```bash
+git worktree add --detach ../yip-gfni-491 6f0bb5bba2fe1fec46f0bdf7423df733b773da1c
+cd ../yip-gfni-491
 cargo test --release -p yip-transport --lib blocked_gfni -- --include-ignored --nocapture --test-threads=1
 ```
 
