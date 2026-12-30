@@ -216,6 +216,27 @@ mod tests {
     }
 
     #[test]
+    fn wildcard_refuses_zero_destination_ports_but_allows_icmp() {
+        let f = IngressFilter::compile(&[rule(1, "0.0.0.0/0", "*"), rule(1, "::/0", "*")]);
+        let mut v4 = udp();
+        v4[23] = 0;
+        assert!(!f.allows(&[1; 32], &v4));
+        v4[9] = 1;
+        assert!(f.allows(&[1; 32], &v4));
+
+        let mut v6 = [0u8; 60];
+        v6[0] = 0x60;
+        v6[5] = 20;
+        v6[6] = 6;
+        v6[52] = 0x50;
+        assert!(!f.allows(&[1; 32], &v6));
+        v6[43] = 1;
+        assert!(f.allows(&[1; 32], &v6));
+        v6[6] = 58;
+        assert!(f.allows(&[1; 32], &v6));
+    }
+
+    #[test]
     fn short_transport_headers_and_wrong_icmp_families_are_refused() {
         let f = IngressFilter::compile(&[rule(1, "0.0.0.0/0", "*"), rule(1, "::/0", "*")]);
         for protocol in [1, 6, 17, 58] {

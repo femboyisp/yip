@@ -1002,6 +1002,7 @@ impl NetmapCache {
             if i > 0 && trust.pin.is_some() {
                 follows(m.rev, f).map_err(NetmapReject::Refused)?;
             }
+            m.check_ingress(&f.delta).map_err(NetmapReject::Refused)?;
             m.push(cf);
         }
         Ok(m)
@@ -3032,6 +3033,25 @@ mod tests {
             Some(vec![relay("r1", "198.51.100.1:7000")]),
         );
         assert_eq!((m.relays, m.relay_addrs), (None, None));
+    }
+
+    #[test]
+    fn replay_rejects_a_signed_replacement_that_drops_managed_ingress() {
+        let frame = |seq, base, delta| CachedFrame {
+            nonce: "s1".into(),
+            frame: signed(&key(1), ("m1", "n1", "s1"), seq, base, delta),
+        };
+        let mut managed = d(1, true, &[], &[]);
+        managed.ingress = Some(vec![]);
+        let first = frame(0, 0, managed);
+        let replacement = frame(1, 1, d(2, true, &[], &[]));
+        assert_eq!(
+            NetmapCache::replay(vec![first.clone(), replacement], &pinned(1)),
+            Err(NetmapReject::Refused(Refusal::MissingIngress))
+        );
+        let presence = frame(1, 1, d(1, false, &[], &[]));
+        let replayed = NetmapCache::replay(vec![first, presence], &pinned(1)).unwrap();
+        assert_eq!(replayed.ingress, Some(vec![]));
     }
 
     #[test]

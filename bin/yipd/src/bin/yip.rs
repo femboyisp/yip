@@ -73,11 +73,8 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("usage:"));
-        let empty =
-            std::env::temp_dir().join(format!("yip-empty-policy-{}.json", std::process::id()));
-        std::fs::write(&empty, r#"{"grants":[]}"#).unwrap();
+        let empty = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/empty-policy.json");
         let err = invoke("test", &empty).unwrap_err();
-        std::fs::remove_file(empty).unwrap();
         assert!(err.to_string().contains("no assertions"));
     }
 

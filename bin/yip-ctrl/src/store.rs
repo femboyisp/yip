@@ -3219,7 +3219,7 @@ mod tests {
             br#"{
             "identities":{"a":{"user":"alice"},"b":{"tags":["web"]}},
             "grants":[{"src":["user:alice"],"dst":["tag:web"],"ip":["tcp:443"],"oidc":true},
-                      {"src":["node:a"],"dst":["172.16.1.0/24"],"ip":["udp:53"],"route_via":true}]
+                      {"src":["node:a"],"dst":["172.16.1.5/24","172.16.1.0/24"],"ip":["udp:53"],"route_via":true}]
         }"#,
         )
         .unwrap();

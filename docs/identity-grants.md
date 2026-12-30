@@ -35,8 +35,8 @@ a missing or empty test list. Installation also checks any supplied tests.
 | --- | --- |
 | `identities` | Map node IDs to administrative `user`, `groups` and `tags` values. All three are optional. |
 | `src` | List of `user:name`, `group:name`, `tag:name`, `node:id` or `*` selectors. |
-| `dst` | List of `node:id`, `tag:name`, IPv4 or IPv6 CIDRs, `subnet:CIDR` or `*` selectors. |
-| `ip` | List of `tcp:443`, `udp:53`, inclusive ranges such as `tcp:8000-8010`, `tcp:*`, `udp:*`, `icmp`, `icmp6` or `*` for every supported protocol. |
+| `dst` | List of `node:id`, `tag:name`, IPv4 or IPv6 CIDRs, `subnet:CIDR` or `*` selectors. CIDRs are normalized to the network address before routes are advertised. |
+| `ip` | List of `tcp:443`, `udp:53`, inclusive ranges such as `tcp:8000-8010`, `tcp:*`, `udp:*`, `icmp`, `icmp6` or `*` for every supported protocol. TCP and UDP destination ports are always in the range 1–65535. |
 | `ssh` | Add TCP destination port 22. SSH account and login checks still apply. |
 | `route_via` | Allow the matching service on approved routes. A subnet selector restricts each route to its intersection with the grant. Nodes must still accept the route locally. |
 | `oidc` | Require OIDC for a matching edge-to-origin TCP route. An edge integration must separately authorize the exact domain and route. A matching OIDC requirement always wins. |

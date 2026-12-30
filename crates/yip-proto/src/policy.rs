@@ -81,9 +81,20 @@ impl FromStr for Network {
         let (ip, bits) = s.split_once('/').ok_or_else(invalid)?;
         let address = ip.parse().map_err(|_| invalid())?;
         let bits = bits.parse().map_err(|_| invalid())?;
-        if bits > Self::host(address).bits {
-            return Err(invalid());
-        }
+        let host_bits = Self::host(address)
+            .bits
+            .checked_sub(bits)
+            .ok_or_else(invalid)?;
+        // A /0 consumes the entire width, so its mask is zero.
+        let shift = u32::from(host_bits);
+        let address = match address {
+            IpAddr::V4(ip) => {
+                IpAddr::V4((ip.to_bits() & u32::MAX.checked_shl(shift).unwrap_or(0)).into())
+            }
+            IpAddr::V6(ip) => {
+                IpAddr::V6((ip.to_bits() & u128::MAX.checked_shl(shift).unwrap_or(0)).into())
+            }
+        };
         Ok(Self { address, bits })
     }
 }
@@ -107,12 +118,11 @@ impl Network {
     }
 
     fn intersect(self, other: Self) -> Option<Self> {
-        let (wide, narrow) = if self.bits < other.bits {
-            (self, other)
-        } else {
-            (other, self)
-        };
-        wide.contains(narrow.address).then_some(narrow)
+        use std::cmp::Ordering;
+        match self.bits.cmp(&other.bits) {
+            Ordering::Less => self.contains(other.address).then_some(other),
+            Ordering::Equal | Ordering::Greater => other.contains(self.address).then_some(self),
+        }
     }
 }
 
@@ -185,6 +195,11 @@ impl Service {
 
     #[inline]
     pub fn includes(self, protocol: Protocol, port: u16) -> bool {
+        // Zero represents a portless ICMP message, never a destination
+        // allowed by the TCP or UDP wildcard.
+        if port == 0 && matches!(protocol, Protocol::Tcp | Protocol::Udp) {
+            return false;
+        }
         (self.protocol == Protocol::Any || self.protocol == protocol)
             && (self.first..=self.last).contains(&port)
     }
@@ -683,15 +698,42 @@ mod tests {
         )
         .unwrap();
         assert_eq!(p.edge_access("x", "a", 0), None);
+        assert_eq!(p.edge_access("w", "c", 0), None);
+        assert_eq!(p.edge_access("w", "c", 1), Some(false));
         assert_eq!(p.edge_access("f", "b", 22), Some(false));
         assert_eq!(p.edge_access("f", "b", 23), None);
+    }
+
+    #[test]
+    fn cidrs_clear_only_host_bits_in_both_address_families() {
+        for (cidr, expected) in [
+            ("192.0.2.255/0", "0.0.0.0"),
+            ("192.0.2.255/25", "192.0.2.128"),
+            ("192.0.2.255/32", "192.0.2.255"),
+            ("ffff::1/0", "::"),
+            (
+                "fd00:1234:5678:9abc:ffff::1/65",
+                "fd00:1234:5678:9abc:8000::",
+            ),
+            ("fd00::1/128", "fd00::1"),
+        ] {
+            let network = cidr.parse::<Network>().unwrap();
+            assert_eq!(
+                network.address,
+                expected.parse::<IpAddr>().unwrap(),
+                "{cidr}"
+            );
+        }
     }
 
     #[test]
     fn subnet_intersections_never_span_address_families_or_change_equal_prefixes() {
         let a: Network = "10.0.0.0/24".parse().unwrap();
         let b: Network = "10.0.0.12/24".parse().unwrap();
+        assert_eq!(a, b);
         assert_eq!(a.intersect(b), Some(a));
+        assert_eq!(b.intersect(a), Some(a));
+        assert_eq!(a.intersect("10.0.1.0/24".parse().unwrap()), None);
         assert!(a.contains("10.0.0.128".parse().unwrap()));
         assert!(!a.contains("10.0.1.0".parse().unwrap()));
         let v6: Network = "fd00::/8".parse().unwrap();
