@@ -127,9 +127,12 @@ fn json_len(value: &impl serde::Serialize) -> Result<usize, StoreError> {
 /// rotation, sequence and address fields, and either relay assignment. DNS
 /// is rechecked in its own transaction. Relay URIs may require JSON escaping.
 fn frame_overhead(conn: &Connection, mesh: &str) -> Result<usize, StoreError> {
+    use yip_membership::revocation::{MAX_REVOCATIONS, NOTICE_LEN};
+
     let frame = NetmapFrame {
         delta: NetmapDelta {
             rev: u64::MAX,
+            revocations: Vec::new(),
             full_snapshot: true,
             self_ipv4: Some("255.255.255.255/32".into()),
             self_ipv6: Some("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128".into()),
@@ -155,8 +158,14 @@ fn frame_overhead(conn: &Connection, mesh: &str) -> Result<usize, StoreError> {
             sig: "0".repeat(128),
         }),
     };
+    // The signer can add notices after projection, including on a
+    // reconnect. Bound a full journal without allocating it here. Each
+    // notice is hex inside JSON quotes, with commas between notices.
+    let notices = r#","revocations":[]"#.len()
+        + MAX_REVOCATIONS * (2 * NOTICE_LEN + 2)
+        + MAX_REVOCATIONS.saturating_sub(1);
     // upsert_peers is skipped when empty. Include the final newline.
-    Ok(json_len(&frame)? + r#","upsert_peers":[]"#.len() + 1)
+    Ok(json_len(&frame)? + notices + r#","upsert_peers":[]"#.len() + 1)
 }
 
 pub(super) fn viewer(

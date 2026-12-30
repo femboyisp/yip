@@ -577,7 +577,7 @@ async fn send_frame<W: tokio::io::AsyncWrite + Unpin>(
     signer: &mut StreamSigner<'_>,
     delta: NetmapDelta,
 ) -> std::io::Result<()> {
-    let frame = signer.frame(delta);
+    let frame = signer.frame(delta).await?;
     write_ndjson_chunk(stream, &frame).await?;
     if let Some(line) = signer.sent(&frame) {
         eprintln!("{line}");
@@ -589,6 +589,7 @@ async fn send_frame<W: tokio::io::AsyncWrite + Unpin>(
 fn keepalive_delta(rev: u64) -> NetmapDelta {
     NetmapDelta {
         rev,
+        revocations: Vec::new(),
         full_snapshot: false,
         self_ipv4: None,
         self_ipv6: None,
@@ -764,13 +765,9 @@ async fn handle_connection(
             stream.write_all(hdr.as_bytes()).await?;
             stream.flush().await?;
 
-            // While a key rotation is served, its hand-over goes out at
-            // once, on a keepalive when there is nothing new (#478).
-            let rotating = state
-                .netmap_key
-                .as_deref()
-                .is_some_and(NetmapSigner::is_rotating);
-            let initial = if initial.is_empty() && rotating {
+            // A rotation or a refreshed delegation can change without a
+            // mesh revision. Send them immediately even on a current resume.
+            let initial = if initial.is_empty() && signer.announce_on_resume() {
                 vec![keepalive_delta(last_rev)]
             } else {
                 initial
@@ -907,6 +904,34 @@ async fn handle_connection(
                     let body = serde_json::to_string(&nodes).unwrap_or_default();
                     write_json(&mut stream, 200, &body).await
                 }
+                Err(e) => {
+                    let (st, m) = map_store_error(e);
+                    write_error(&mut stream, st, &m).await
+                }
+            }
+        }
+
+        ("POST", ["v1", "admin", "meshes", mesh_id, "nodes", node_id, "revoke"]) => {
+            if let Err((st, m)) = check_admin_auth(&req.headers, &state.admin_token) {
+                return write_error(&mut stream, st, &m).await;
+            }
+            let Some(authority) = state
+                .netmap_key
+                .as_ref()
+                .and_then(|signer| signer.revocations.clone())
+            else {
+                return write_error(&mut stream, 404, "revocations not configured").await;
+            };
+            match state
+                .store
+                .remove_node(
+                    (*mesh_id).to_string(),
+                    (*node_id).to_string(),
+                    Some(authority),
+                )
+                .await
+            {
+                Ok(rev) => write_json(&mut stream, 200, &format!(r#"{{"revision":{rev}}}"#)).await,
                 Err(e) => {
                     let (st, m) = map_store_error(e);
                     write_error(&mut stream, st, &m).await

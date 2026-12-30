@@ -18,6 +18,8 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
+use tokio::sync::watch;
+use yip_membership::Cert;
 use yip_proto::ctrl::{
     ctrl_request_signing_bytes, format_yip_sig_header, CtrlEnrollRequest, CtrlEnrollResponse,
     CtrlHeartbeat, CtrlUploadCertRequest, NetmapDelta, NetmapFrame, MAX_CTRL_BODY_BYTES,
@@ -371,6 +373,8 @@ pub struct NetmapPin {
 
 /// Handle to the background resumable sync thread (`yipd-ctrl-sync`).
 pub struct CtrlSyncClient {
+    // Only the latest certificate matters, even across long outages.
+    certificate: watch::Sender<Option<Cert>>,
     rx: mpsc::Receiver<NetmapDelta>,
     last_rev: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
@@ -459,8 +463,9 @@ impl CtrlSyncClient {
             .as_ref()
             .map(|f| crate::ctrl_state::NetmapCache::load(&f.path, &f.seal, &trust))
             .unwrap_or_default();
-        // A verified snapshot can carry only policy (including deny-all),
-        // addresses or DNS. Resuming at cache.rev need not yield another one.
+        // Even an empty peer list can carry an explicit deny-all policy,
+        // revocations, addresses or DNS. Resuming at cache.rev need not
+        // deliver the same signed snapshot again.
         if !cache.frames.is_empty() {
             // The relay list as last resolved, with no DNS lookup here
             // (#455): a slow or failing resolver must not hold up startup
@@ -472,6 +477,7 @@ impl CtrlSyncClient {
             snapshot.relays = cached_relays(&cache, own, &local_ips);
             let _ = tx.send(snapshot);
         }
+        let (certificate, current_cert) = watch::channel(None);
         let last_rev = Arc::new(AtomicU64::new(cache.rev));
         let stop = Arc::new(AtomicBool::new(false));
         let shown: SharedPin = Arc::new(std::sync::Mutex::new(pin.key));
@@ -487,6 +493,7 @@ impl CtrlSyncClient {
                 let own = advertise.own_addr();
                 let mut saver = CacheSaver::new(cache_file, cache, resolve, own);
                 let mut sync = SyncState {
+                    certificate: current_cert,
                     trust,
                     state: pin.state,
                     resync: false,
@@ -500,12 +507,23 @@ impl CtrlSyncClient {
             .map_err(|e| format!("spawn yipd-ctrl-sync thread: {e}"))?;
 
         Ok(Self {
+            certificate,
             rx,
             last_rev,
             stop,
             pin: shown,
             require: pin_require,
         })
+    }
+
+    /// Publish to the sync thread without doing network I/O on the packet loop.
+    pub(crate) fn set_certificate(&self, cert: &Cert) {
+        self.certificate.send_replace(Some(cert.clone()));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn certificate_for_test(&self) -> Option<Cert> {
+        self.certificate.borrow().clone()
     }
 
     /// The controller key the map is verified against (#464): pinned at
@@ -752,6 +770,7 @@ fn unverified_warning(trust: &NetmapTrust) -> Option<&'static str> {
 
 /// What the sync thread checks frames against, and what it learnt.
 struct SyncState {
+    certificate: watch::Receiver<Option<Cert>>,
     trust: NetmapTrust,
     /// The enrolment, to save a rotated key in.
     state: Option<std::path::PathBuf>,
@@ -763,6 +782,31 @@ struct SyncState {
 }
 
 impl SyncState {
+    /// Reconcile after a restart or controller restore, and on the next
+    /// heartbeat after renewal. Keep a refused upload pending for retry.
+    fn upload_if_due(&mut self, ep: &CtrlEndpoint, key: &SigningKey) {
+        if !self.certificate.has_changed().unwrap_or(false) {
+            return;
+        }
+        // Release the watch lock before encoding or waiting for HTTP.
+        let current = self.certificate.borrow_and_update().clone();
+        let Some(cert) = current else {
+            return;
+        };
+        // A manually configured mesh certificate may belong to another
+        // identity entirely. Only sync this enrolment's certificate.
+        if cert.member_sign_pubkey != key.verifying_key().to_bytes() || cert.not_after <= now_unix()
+        {
+            return;
+        }
+        let mut bytes = Vec::new();
+        cert.encode(&mut bytes);
+        if let Err(e) = upload_cert(ep, &self.trust.mesh_id, &self.trust.node_id, key, &bytes) {
+            eprintln!("yipd: syncing membership certificate (will retry): {e}");
+            self.certificate.mark_changed();
+        }
+    }
+
     /// Pins `key`, which the pinned key handed over to, and saves it in
     /// the enrolment (a failure to save is logged; the node pins it again
     /// from the controller's next stream).
@@ -828,6 +872,8 @@ fn sync_loop(
         saver.refresh_relays(&tx);
         // Best-effort heartbeat before opening the sync stream.
         send_heartbeat(&ep, &mesh_id, &node_id, &sign_key, &advertise);
+        sync.certificate.mark_changed();
+        sync.upload_if_due(&ep, &sign_key);
 
         let since = if sync.resync {
             0
@@ -1041,6 +1087,7 @@ fn stream_sync_once(
             // Refresh controller presence lease on every 25 s server keepalive
             // (well inside the 90 s presence TTL).
             send_heartbeat(ep, &mesh_id, node_id, sign_key, advertise);
+            sync.upload_if_due(ep, sign_key);
             saver.refresh_relays(tx);
             saver.flush();
             return !sync.resync;
@@ -1134,6 +1181,7 @@ fn vet_relays_with(
 fn relays_only(rev: u64, relays: Vec<yip_proto::ctrl::RelayEndpoint>) -> NetmapDelta {
     NetmapDelta {
         rev,
+        revocations: Vec::new(),
         full_snapshot: false,
         self_ipv4: None,
         self_ipv6: None,
@@ -1306,6 +1354,7 @@ mod tests {
         let mut cache = NetmapCache::default();
         let mut d = NetmapDelta {
             rev: 41,
+            revocations: Vec::new(),
             full_snapshot: true,
             self_ipv4: None,
             self_ipv6: None,
@@ -1430,6 +1479,7 @@ mod tests {
     fn delta(rev: u64, full: bool) -> NetmapDelta {
         NetmapDelta {
             rev,
+            revocations: Vec::new(),
             full_snapshot: full,
             self_ipv4: None,
             self_ipv6: None,
@@ -1490,6 +1540,66 @@ mod tests {
         assert!(req.contains("Authorization: YipSig"), "{req}");
         assert!(req.contains(r#""listen_port":41000"#), "{req}");
         assert!(req.contains(r#""endpoint":"198.51.100.1:443""#), "{req}");
+    }
+
+    #[test]
+    fn renewed_certificates_coalesce_retry_and_reconcile_after_reconnect() {
+        let key = SigningKey::from_bytes(&[4; 32]);
+        let now = now_unix();
+        let mut cert = Cert {
+            version: 1,
+            member_pubkey: [5; 32],
+            member_sign_pubkey: key.verifying_key().to_bytes(),
+            network_id: [6; 16],
+            not_before: now - 60,
+            not_after: now + 60,
+            tags: Vec::new(),
+            ca_sig: [0; 64],
+        };
+        let (tx, certificate) = watch::channel(None);
+        let mut sync = SyncState {
+            certificate,
+            trust: unpinned(),
+            state: None,
+            resync: false,
+            shown: Default::default(),
+        };
+        tx.send_replace(Some(cert.clone()));
+        let (url, h) =
+            one_shot_http(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n".to_vec());
+        sync.upload_if_due(&endpoint(&url), &key);
+        let req = String::from_utf8(h.join().unwrap()).unwrap();
+        assert!(req.starts_with("POST /v1/meshes/m/cert "));
+        assert!(sync.certificate.has_changed().unwrap());
+
+        cert.not_before += 1;
+        cert.not_after += 100;
+        tx.send_replace(Some(cert.clone()));
+        let mut encoded = Vec::new();
+        cert.encode(&mut encoded);
+        for reconnect in [false, true] {
+            if reconnect {
+                sync.certificate.mark_changed();
+            }
+            let (url, h) = one_shot_http(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec());
+            sync.upload_if_due(&endpoint(&url), &key);
+            let req = String::from_utf8(h.join().unwrap()).unwrap();
+            assert!(req.contains(&crate::config::hex_encode(&encoded)));
+            assert!(!sync.certificate.has_changed().unwrap());
+            // A normal heartbeat has nothing to send. The listener is gone.
+            sync.upload_if_due(&endpoint(&url), &key);
+            assert!(!sync.certificate.has_changed().unwrap());
+        }
+        let offline = endpoint("http://127.0.0.1:1");
+        cert.not_after = now;
+        tx.send_replace(Some(cert.clone()));
+        sync.upload_if_due(&offline, &key);
+        assert!(!sync.certificate.has_changed().unwrap());
+        cert.not_after = now + 60;
+        cert.member_sign_pubkey = [1; 32];
+        tx.send_replace(Some(cert));
+        sync.upload_if_due(&offline, &key);
+        assert!(!sync.certificate.has_changed().unwrap());
     }
 
     #[test]
@@ -1759,6 +1869,7 @@ mod tests {
     fn chunked_ndjson_handles_proxy_split_and_coalesced_chunks() {
         let d1 = NetmapDelta {
             rev: 1,
+            revocations: Vec::new(),
             full_snapshot: true,
             self_ipv4: None,
             self_ipv6: None,
@@ -1771,6 +1882,7 @@ mod tests {
         };
         let d2 = NetmapDelta {
             rev: 2,
+            revocations: Vec::new(),
             full_snapshot: false,
             self_ipv4: None,
             self_ipv6: None,
@@ -1945,6 +2057,23 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         got
+    }
+
+    #[test]
+    fn ctrl_an_offline_start_restores_notices_even_without_peers_or_relays() {
+        let dir = crate::ctrl_state::test_dir("ctrl-only-notices");
+        let path = dir.join("n.netmap");
+        let mut cache = crate::ctrl_state::NetmapCache::default();
+        let mut snapshot = delta(7, true);
+        snapshot
+            .revocations
+            .push("ab".repeat(yip_membership::revocation::NOTICE_LEN));
+        cache.record("x", unsigned(snapshot.clone()));
+        cache.save(&path, &offline_seal()).unwrap();
+        let mut client = start_offline(&path, no_resolver());
+        assert_eq!(client.poll_deltas(), [snapshot]);
+        drop(client);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2577,6 +2706,7 @@ mod tests {
         let last_rev = Arc::new(AtomicU64::new(rev));
         let mut saver = CacheSaver::new(None, Default::default(), no_resolver(), None);
         let mut sync = SyncState {
+            certificate: watch::channel(None).1,
             trust: NetmapTrust {
                 pin: pin.map(|n| key(n).verifying_key()),
                 require_signed: require,
@@ -2966,6 +3096,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let mut saver = CacheSaver::new(None, Default::default(), no_resolver(), None);
         let mut sync = SyncState {
+            certificate: watch::channel(None).1,
             trust: unpinned(),
             state: None,
             resync: true,

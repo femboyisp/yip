@@ -5,6 +5,9 @@ All notable changes to this project are documented here, following
 
 ## [Unreleased]
 
+### Added
+- **[Delegated member revocation](docs/delegated-revocation.md) (#372).** A CA-backed mesh can opt into signed revocations through controller updates and membership gossip. The CA refuses renewal, and a new administrator-issued token can readmit a member after the cutoff.
+
 ### Changed
 - **Faster `yipctl status` on large meshes (`bin/yipd`, #621).** The daemon counts peers directly without collecting statistics for each one.
 - **Faster sync in restricted meshes (`bin/yip-ctrl`, #622).** Full snapshots read only visible peers. A presence update checks visibility for the affected peer alone.

@@ -2082,6 +2082,7 @@ yip-ctrl — self-hosted yip coordination service
 Usage:
   yip-ctrl serve --listen <ip:port> --db <sqlite-path> --admin-token-file <path> [--trusted-proxy <ip,...>]
       [--netmap-signing-key <path> (default <db>.netmap-key)] [--netmap-previous-key <path>] [--netmap-new-key]
+      [--revocations <dir> --revocation-key <path> --revocation-mesh <id> --revocation-ca <hex64>]
       [--relay-signing-key <path> [--relay-dwell-secs 50] [--relay-hydrate-timeout-secs 60]
       [--relay-max-moves 50] [--relay-unhealthy-hold-secs 600]]
   yip-ctrl mesh create --db <sqlite-path> --name <name> [--ipv4-cidr 10.42.0.0/16] [--ipv6-cidr <cidr>] [--ca-addr <ip:port>] [--ca-public <hex64>]

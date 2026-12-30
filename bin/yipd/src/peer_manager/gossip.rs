@@ -189,14 +189,7 @@ impl PeerManager {
             return DispatchOut::None;
         };
 
-        let (replies, changed) = match self.membership.as_mut() {
-            Some(m) => m.on_gossip_at(msg, now_secs(), now_ms),
-            None => return DispatchOut::None,
-        };
-        if changed {
-            self.reconcile_v4_owners();
-            self.refresh_names();
-        }
+        let replies = self.apply_gossip(msg, now_ms);
         if replies.is_empty() {
             return DispatchOut::None;
         }
@@ -288,14 +281,7 @@ impl PeerManager {
         let Some(msg) = GossipMsg::decode(&dg[1..]) else {
             return DispatchOut::None;
         };
-        let (replies, changed) = match self.membership.as_mut() {
-            Some(m) => m.on_gossip_at(msg, now_secs(), now_ms),
-            None => return DispatchOut::None,
-        };
-        if changed {
-            self.reconcile_v4_owners();
-            self.refresh_names();
-        }
+        let replies = self.apply_gossip(msg, now_ms);
         if replies.is_empty() {
             return DispatchOut::None;
         }
@@ -358,6 +344,34 @@ impl PeerManager {
         out
     }
 
+    /// Apply the same membership changes before replying on every path,
+    /// including when a relayed notice revokes the sender's own session.
+    pub(super) fn apply_gossip(&mut self, msg: GossipMsg, now_ms: u64) -> Vec<GossipMsg> {
+        let Some(membership) = self.membership.as_mut() else {
+            return Vec::new();
+        };
+        let (replies, changed) = membership.on_gossip_at(msg, now_secs(), now_ms);
+        if changed {
+            self.drop_revoked_peers(now_ms);
+            self.reconcile_v4_owners();
+            self.refresh_names();
+        }
+        replies
+    }
+
+    pub(super) fn drop_revoked_peers(&mut self, now_ms: u64) {
+        let Some(m) = self.membership.as_mut() else {
+            return;
+        };
+        for key in m.take_revoked_peers() {
+            if !self.is_root(key) {
+                if let Some(idx) = self.index_of_pubkey(&key) {
+                    self.revoke_session(idx, now_ms);
+                }
+            }
+        }
+    }
+
     /// Periodic gossip from `tick` (membership only): emit a debounced digest to
     /// a bounded set of partners (a sample of Established peers) and, if
     /// no live session exists yet, bootstrap by handshaking to a root so gossip
@@ -373,7 +387,7 @@ impl PeerManager {
         // directory exceeds `MAX_GOSSIP_DIGEST_ENTRIES` — send each chunk to
         // every gossip target exactly as a single digest was sent before.
         let obf_on = self.obf_key.is_some();
-        let digests: Vec<GossipMsg> = self
+        let mut digests: Vec<GossipMsg> = self
             .membership
             .as_mut()
             .map(|m| m.tick_digest(now_ms, obf_on))
@@ -386,6 +400,9 @@ impl PeerManager {
                 m.sweep(now_secs());
             }
             self.reconcile_v4_owners();
+        }
+        if let Some(m) = self.membership.as_mut() {
+            m.push_revocations(now_ms, &mut digests);
         }
         let target_bucket = self.control_bucket();
         let targets = self.gossip_targets();

@@ -34,6 +34,7 @@ fn ctrl_peer(pk: [u8; 32], ipv4: Option<&str>, routes_v4: &[&str]) -> CtrlPeer {
 fn delta(full: bool, upsert: Vec<CtrlPeer>, remove: Vec<String>) -> NetmapDelta {
     NetmapDelta {
         rev: 1,
+        revocations: Vec::new(),
         full_snapshot: full,
         self_ipv4: None,
         self_ipv6: None,
@@ -335,6 +336,81 @@ fn ca_pm(ca: &SigningKey) -> PeerManager {
     );
     pm.set_local_ipv4(Some(v4("10.55.0.1/24")));
     pm
+}
+
+#[test]
+fn ctrl_sync_gets_the_saved_certificate_then_only_verified_renewals() {
+    let ca = test_ca();
+    let mut pm = ca_pm(&ca);
+    let now = now_secs();
+    let mut current = pm.membership().unwrap().own_cert().clone();
+    current.not_before = now - 300;
+    current.not_after = now + 100;
+    current.ca_sig = ca.sign(&cert_signing_body(&current)).to_bytes();
+    pm.membership
+        .as_mut()
+        .unwrap()
+        .update_own_cert(current.clone());
+    pm.set_ctrl_sync(Some(offline_client(None)));
+    let queued = |pm: &PeerManager| {
+        pm.ctrl_sync
+            .as_ref()
+            .unwrap()
+            .certificate_for_test()
+            .unwrap()
+    };
+    assert_eq!(queued(&pm), current);
+
+    let mut renewal = current.clone();
+    renewal.not_before = now - 30;
+    renewal.not_after = now + 400;
+    assert!(pm.install_renewed_cert(renewal.clone()).is_err());
+    assert_eq!(queued(&pm), current);
+    renewal.ca_sig = ca.sign(&cert_signing_body(&renewal)).to_bytes();
+    pm.install_renewed_cert(renewal.clone()).unwrap();
+    assert_eq!(queued(&pm), renewal);
+}
+
+#[test]
+fn delegated_cutoff_stops_the_established_session_before_vetting_upserts() {
+    use yip_membership::revocation::{Delegation, Revocation};
+
+    let ca = SigningKey::from_bytes(&[42; 32]);
+    let delegate = SigningKey::from_bytes(&[43; 32]);
+    let now = now_secs();
+    let mut grant = Delegation {
+        network: TEST_NET,
+        delegate: delegate.verifying_key().to_bytes(),
+        valid_from: now - 10,
+        valid_until: now + 600,
+        signature: [0; 64],
+    };
+    grant.signature = ca.sign(&grant.signing_bytes()).to_bytes();
+    let local = generate_keypair().public;
+    let member = generate_keypair().public;
+    let (mut pm, _, _) = pm_with_established_peer(local, member, 1000);
+    pm.membership = Some(membership_for(&ca, local));
+    let cert = mk_cert(&ca, member, [9; 32]);
+    pm.install_cert_routes(member, &cert);
+    let mut peer = ctrl_peer(member, None, &[]);
+    peer.cert_hex = Some(signed_cert(&ca, member, None, &[]));
+    let mut update = delta(false, vec![peer], vec![]);
+    update.revocations.push("invalid".into());
+    pm.apply_netmap_delta(&update);
+    assert!(established_tag(&pm, 0).is_some());
+    let notice = Revocation::issue(grant, &delegate, member, [9; 32], now, now).unwrap();
+    update.revocations = vec![hex(&notice.encode())];
+    let mut cache = crate::ctrl_state::NetmapCache::default();
+    cache.merge(&update);
+    cache.merge(&delta(false, vec![], vec![]));
+    let mut replay = cache.as_snapshot();
+    assert_eq!(replay.revocations, update.revocations);
+    replay.full_snapshot = false;
+    let vetted = pm.apply_netmap_delta(&replay);
+    assert!(vetted.upsert_peers.is_empty());
+    assert!(established_tag(&pm, 0).is_none());
+    assert!(!pm.membership().unwrap().verify_cert(&cert, &member, now));
+    assert_eq!(vetted.revocations, update.revocations);
 }
 
 #[test]

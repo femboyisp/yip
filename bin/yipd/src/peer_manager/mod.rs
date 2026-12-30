@@ -110,7 +110,7 @@ pub struct ScheduledDatagram {
 mod bert;
 mod cert_renewal;
 mod cookie_limit;
-pub(crate) use cert_renewal::{save_cert, write_private_atomic};
+pub(crate) use cert_renewal::{save_cert, write_private_atomic, write_private_journal};
 mod gossip;
 mod handshake;
 mod nat;
@@ -4057,6 +4057,9 @@ impl PeerManager {
         }
         let not_after = cert.not_after;
         let _record = membership.update_own_cert(cert.clone());
+        if let Some(client) = &self.ctrl_sync {
+            client.set_certificate(&cert);
+        }
         if let Some(pinned) = cert.device_name() {
             self.local_device_name = Some(pinned.to_owned());
         }
@@ -4069,6 +4072,9 @@ impl PeerManager {
 
     /// Attach the background `yip-ctrl` resumable netmap sync client (#370).
     pub fn set_ctrl_sync(&mut self, client: Option<crate::ctrl_client::CtrlSyncClient>) {
+        if let (Some(client), Some(membership)) = (&client, &self.membership) {
+            client.set_certificate(membership.own_cert());
+        }
         self.ctrl_sync = client;
     }
 
@@ -4235,6 +4241,16 @@ impl PeerManager {
         &mut self,
         delta: &yip_proto::ctrl::NetmapDelta,
     ) -> yip_proto::ctrl::NetmapDelta {
+        if !delta.revocations.is_empty() {
+            if let Some(m) = self.membership.as_mut() {
+                let notices = delta.revocations.iter().filter_map(|hex| {
+                    let bytes = crate::ctrl_client::decode_hex(hex).ok()?;
+                    yip_membership::revocation::Revocation::decode(&bytes)
+                });
+                m.accept_revocations(notices, now_secs());
+                self.drop_revoked_peers(self.last_tick_ms);
+            }
+        }
         self.release_ctrl_roots();
         let mut cut = HashMap::new();
         let vetted = self.vet(delta, &mut cut);
@@ -4341,6 +4357,7 @@ impl PeerManager {
         use crate::ctrl_policy::{cert_grants_v4, filter_v4, filter_v6, RouteLimits};
         let mut out = yip_proto::ctrl::NetmapDelta {
             rev: delta.rev,
+            revocations: delta.revocations.clone(),
             full_snapshot: delta.full_snapshot,
             self_ipv4: delta.self_ipv4.clone(),
             self_ipv6: delta.self_ipv6.clone(),
