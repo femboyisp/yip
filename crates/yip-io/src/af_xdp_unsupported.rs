@@ -13,7 +13,7 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::RawFd;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use crate::batch::ReceivedDatagram;
@@ -25,6 +25,83 @@ pub const UMEM_CHUNK_SIZE: usize = 2048;
 
 /// Headroom left before each received frame, as on Linux.
 pub const XSK_FRAME_HEADROOM: usize = 256;
+
+/// [`XdpCounters::program_state`]: not checked yet.
+pub const PROGRAM_UNKNOWN: u8 = 0;
+/// [`XdpCounters::program_state`]: the open program is attached.
+pub const PROGRAM_ATTACHED: u8 = 1;
+/// [`XdpCounters::program_state`]: the open program is not attached any more.
+pub const PROGRAM_GONE: u8 = 2;
+
+/// Maximum time spent retrying busy queue binds at daemon startup.
+pub const STARTUP_BIND_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Retry parameters for busy AF_XDP queue binds.
+#[derive(Debug, Clone, Copy)]
+pub struct BusyRetry {
+    /// Calls in all, the first included.
+    pub tries: u32,
+    /// Wait between calls.
+    pub pause: std::time::Duration,
+    /// No call starts after this, whatever `tries` is left.
+    pub deadline: Option<std::time::Instant>,
+}
+
+/// Why a TX ring stalled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TxStallCause {
+    /// A hard error from the TX kick.
+    KickError(String),
+    /// The kernel held a chunk past the stall threshold.
+    NoProgress,
+}
+
+/// A TX ring state transition reported by [`XdpPath::drain_tx_notes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TxRingNote {
+    /// New datagrams go on the kernel socket for a while.
+    Stalled {
+        /// Queue id.
+        queue: u32,
+        /// Why it stalled.
+        cause: TxStallCause,
+        /// Datagrams left with the kernel.
+        stranded: u64,
+    },
+    /// The ring completed frames again after a noted stall.
+    Draining {
+        /// Queue id.
+        queue: u32,
+    },
+    /// All TX chunks were written off.
+    ChunksLost {
+        /// Queue id.
+        queue: u32,
+        /// Chunks lost.
+        chunks: u64,
+    },
+}
+
+/// Linux netlink / ethtool next-hop helpers (unsupported off Linux).
+pub mod nexthop {
+    use std::io;
+
+    /// Driver name of `ifname` (Linux-only).
+    pub fn driver_name(_ifname: &str) -> io::Result<String> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "AF_XDP is only supported on Linux",
+        ))
+    }
+
+    /// Attached XDP program ids on interface `idx` (Linux-only).
+    pub fn xdp_prog_ids(_idx: u32) -> io::Result<Vec<u32>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "AF_XDP is only supported on Linux",
+        ))
+    }
+}
 
 /// Nothing: what an [`XdpPath`] would need to exist.
 #[derive(Debug, Clone, Copy)]
@@ -110,16 +187,28 @@ pub struct XdpCounters {
     pub tx_kernel: AtomicU64,
     /// Frames that did not parse.
     pub rx_malformed: AtomicU64,
+    /// Frames with a bad UDP checksum.
+    pub rx_bad_checksum: AtomicU64,
+    /// Frames with a martian source/destination address.
+    pub rx_martian: AtomicU64,
+    /// Multi-buffer frames received.
+    pub rx_multi_buffer: AtomicU64,
+    /// Multi-buffer frames sent.
+    pub tx_multi_buffer: AtomicU64,
     /// Frames not addressed to this host.
     pub rx_not_local: AtomicU64,
     /// Datagrams that found the TX ring full.
     pub tx_ring_full: AtomicU64,
+    /// Datagrams sent on the kernel socket while the TX ring was stalled.
+    pub tx_stalled: AtomicU64,
     /// Frames that could not be built.
     pub tx_build_errors: AtomicU64,
     /// Send errors.
     pub tx_errors: AtomicU64,
     /// Per shard, the kernel's [`XdpStatistics`] in field order.
     pub kernel: Vec<[AtomicU64; 6]>,
+    /// Whether the open XDP program is still attached.
+    program: AtomicU8,
 }
 
 impl XdpCounters {
@@ -129,6 +218,21 @@ impl XdpCounters {
             kernel: (0..shards).map(|_| Default::default()).collect(),
             ..Default::default()
         }
+    }
+
+    /// Whether the open program is still attached (`PROGRAM_*`).
+    pub fn program_state(&self) -> u8 {
+        self.program.load(Ordering::Relaxed)
+    }
+
+    /// Record whether the open program is still attached (`PROGRAM_*`).
+    pub fn set_program_state(&self, state: u8) {
+        self.program.store(state, Ordering::Relaxed);
+    }
+
+    /// Total free UMEM chunks across shards (`None` off Linux).
+    pub fn free_chunks_total(&self) -> Option<u64> {
+        None
     }
 
     /// The kernel counters summed over every shard.
@@ -242,6 +346,21 @@ impl XdpPath {
     pub fn service(&mut self) {
         match self.never {}
     }
+
+    /// Stop submitting new TX frames while draining in-flight chunks.
+    pub fn drain(&mut self) {
+        match self.never {}
+    }
+
+    /// Whether any sent frame is still awaiting completion.
+    pub fn tx_in_flight(&mut self) -> bool {
+        match self.never {}
+    }
+
+    /// Pending TX ring stall/recovery notes since the last call.
+    pub fn drain_tx_notes(&mut self) -> Vec<TxRingNote> {
+        match self.never {}
+    }
 }
 
 /// The next-hop monitor of an [`XdpDataPath`].
@@ -258,12 +377,22 @@ pub struct XdpDataPath {
     pub filter: crate::bpf::XdpRedirectFilter,
     /// The next-hop monitor thread.
     pub monitor: XdpMonitor,
+    /// The interface's index when it was opened.
+    pub ifindex: u32,
     /// The bind mode the queues came up in.
     pub bound_mode: XskBindMode,
+    /// Queues bound in zero-copy mode.
+    pub zero_copy_queues: Vec<u32>,
     /// Frames sent per kick.
     pub tx_budget: u32,
     /// Queues bound.
     pub queues: u32,
+    /// Every socket was bound with `XDP_USE_SG`.
+    pub multi_buffer: bool,
+    /// The sockets were bound with `XDP_USE_NEED_WAKEUP`.
+    pub need_wakeup: bool,
+    /// Why zero-copy was refused, if it was tried.
+    pub zero_copy_refused: Option<String>,
     /// The shared counters.
     pub counters: Arc<XdpCounters>,
     /// Queue sizes.
@@ -299,6 +428,29 @@ pub fn open_xdp_data_path(
     _listen: SocketAddr,
     _v6only: bool,
     _cfg: XskQueueConfig,
+) -> io::Result<XdpDataPath> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "AF_XDP is only supported on Linux",
+    ))
+}
+
+/// AF_XDP is Linux-only: always `Unsupported`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors the Linux open_xdp_data_path_counting signature"
+)]
+pub fn open_xdp_data_path_counting(
+    _ifname: &str,
+    _shards: usize,
+    _mode: Option<&str>,
+    _attach_flags: u32,
+    _listen: SocketAddr,
+    _v6only: bool,
+    _cfg: XskQueueConfig,
+    _counters: Arc<XdpCounters>,
+    _retry: &BusyRetry,
+    _stop: &dyn Fn() -> bool,
 ) -> io::Result<XdpDataPath> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,

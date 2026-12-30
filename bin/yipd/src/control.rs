@@ -2167,7 +2167,7 @@ fn check_server(
     me: u32,
     server_user: Option<u32>,
 ) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
     {
         let cred = yip_io::get_unix_peer_cred(stream).map_err(|e| {
             format!(
@@ -2188,8 +2188,8 @@ fn check_server(
         Ok(())
     }
     // Without peer credentials there is no telling who serves the socket,
-    // so yipctl does not use it (#549 adds them for other platforms).
-    #[cfg(not(target_os = "linux"))]
+    // so yipctl does not use it.
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")))]
     {
         let _ = (stream, me, server_user);
         Err(format!(

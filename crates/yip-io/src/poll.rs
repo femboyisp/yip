@@ -2215,8 +2215,11 @@ mod tests {
         let made = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK) };
         assert_eq!(made, 0);
         let (tun_rd, tun_wr) = (fds[0], fds[1]);
+        #[cfg(target_os = "linux")]
         // SAFETY: `tun_wr` is an open pipe fd.
-        unsafe { libc::fcntl(tun_wr, libc::F_SETPIPE_SZ, 1 << 20) };
+        unsafe {
+            libc::fcntl(tun_wr, libc::F_SETPIPE_SZ, 1 << 20)
+        };
         let chunk = [0u8; MAX_WIRE_DATAGRAM];
         let mut queued = 0;
         while queued < 300 * MAX_WIRE_DATAGRAM {
