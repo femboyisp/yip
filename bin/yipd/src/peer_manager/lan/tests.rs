@@ -495,3 +495,20 @@ fn primary_observation_expiry_rearms_even_if_the_address_is_unchanged() {
     assert!(lan.take_send(expired));
     assert_eq!(lan.sends, 1);
 }
+
+#[test]
+fn set_lan_discovery_clears_pending_only_when_disabled() {
+    let (mut a, b, now) = pair();
+    a.nat
+        .peers
+        .get_mut(&b.local_pub)
+        .expect("peer nat entry")
+        .lan
+        .pending = Some((vec![1, 2, 3], now));
+
+    a.set_lan_discovery(true);
+    assert!(a.nat.peers[&b.local_pub].lan.pending.is_some());
+
+    a.set_lan_discovery(false);
+    assert!(a.nat.peers[&b.local_pub].lan.pending.is_none());
+}
