@@ -664,6 +664,14 @@ exclude_re = [
     #     - `schedule` `self.next_id += 1` -> `*=`: every copy gets the same id,
     #       and taking due copies off the line spins until the 120 s timeout.
     "bin/yipd/src/copy_line\\.rs:171:.*replace \\+= with \\*= in CopyLine::schedule",
+    # 78. #563:
+    #     - `SplitRuntime::apply` `delete !`: passes `!rules.is_empty()` to
+    #       `check_platform(..., std::env::consts::OS)`, which always returns
+    #       `Ok(())` on Linux; `check_platform` is tested directly for other OSes.
+    #     - `DomainSweeper::drop` -> `()`: only joins the background expiry
+    #       worker thread after dropping `tx` (which Rust still drops).
+    "bin/yipd/src/split/mod\\.rs:.*delete ! in SplitRuntime::apply",
+    "bin/yipd/src/split/mod\\.rs:.*replace <impl Drop for DomainSweeper>::drop with \\(\\)",
 ]
 
 skip_calls = ["reserve"]

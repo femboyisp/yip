@@ -2146,4 +2146,63 @@ mod linux_tests {
         assert_eq!(run("echo", &["ok"], None).unwrap(), "ok\n");
         assert!(run("false", &[], None).unwrap_err().contains("failed"));
     }
+
+    #[test]
+    fn route_key_extracts_from_tos_and_metric() {
+        assert_eq!(
+            route_key("default from 10.0.0.1 tos 0x10 via 10.0.0.254 dev eth0 metric 100"),
+            ("default", "10.0.0.1", "0x10", "100")
+        );
+    }
+
+    #[test]
+    fn set_table_tolerates_vanished_routes_and_set_rule_writes_valid_mark_only_for_unreachable() {
+        let dir = Fixture::new();
+        for (err, expect_ok) in [
+            ("RTNETLINK answers: No such process", true),
+            ("Cannot find device \"eth0\"", true),
+            ("Operation not permitted", false),
+        ] {
+            let mut ops = dir.ops(Box::new(move |_, args, _| {
+                if args.contains(&"del") {
+                    Err(err.to_owned())
+                } else {
+                    Ok(String::new())
+                }
+            }));
+            let mut installed = vec!["198.51.100.0/24 dev eth0".to_string()];
+            assert_eq!(
+                ops.set_table(false, &mut installed, &[]).is_ok(),
+                expect_ok,
+                "del error: {err}"
+            );
+        }
+
+        let mut ops = dir.ops(Box::new(|_, _, _| Ok(String::new())));
+        std::fs::write(&ops.valid_mark, "0").unwrap();
+        ops.set_rule(false, PolicyRule::Lookup, true).unwrap();
+        assert_eq!(std::fs::read_to_string(&ops.valid_mark).unwrap(), "0");
+        ops.set_rule(false, PolicyRule::Unreachable, true).unwrap();
+        assert_eq!(std::fs::read_to_string(&ops.valid_mark).unwrap(), "1");
+    }
+
+    #[test]
+    fn converge_reloads_nft_when_only_mesh_changes() {
+        let mut ops = fake::FakeOps::default();
+        let mut kernel = AppKernel::new("yip0");
+        let mut policy = AppPolicy {
+            mode: SplitMode::Exclude,
+            apps: vec![],
+            mesh: vec![("10.0.0.1".parse().unwrap(), 32)],
+            hosts: BTreeSet::new(),
+        };
+        kernel.apply(&mut ops, Some(&policy)).unwrap();
+        assert!(ops.0.lock().unwrap().nft_text.contains("10.0.0.1/32"));
+
+        policy.mesh = vec![("10.0.0.2".parse().unwrap(), 32)];
+        kernel.apply(&mut ops, Some(&policy)).unwrap();
+        let nft = ops.0.lock().unwrap().nft_text.clone();
+        assert!(nft.contains("10.0.0.2/32"), "{nft}");
+        assert!(!nft.contains("10.0.0.1/32"), "{nft}");
+    }
 }

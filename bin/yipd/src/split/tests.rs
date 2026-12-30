@@ -452,6 +452,10 @@ fn domains_without_the_dns_stub_and_apps_off_linux_are_refused() {
     if cfg!(target_os = "linux") {
         // The fake has no a.service cgroup yet: in, and waiting.
         r.unwrap();
+        assert!(
+            rt.sweeper.is_none(),
+            "app-only split policy must not spawn the domain expiry sweeper"
+        );
         assert_eq!(rt.waiting_apps(), vec!["a.service".to_string()]);
         {
             let mut k = ops.0.lock().unwrap();
