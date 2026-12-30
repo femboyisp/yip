@@ -151,8 +151,8 @@ static RLNC_RECOVERED: AtomicU64 = AtomicU64::new(0);
 static RLC_REPAIRS_SENT: AtomicU64 = AtomicU64::new(0);
 static RLC_RECOVERED: AtomicU64 = AtomicU64::new(0);
 
-// Count selected decisions on authenticated Default NACKs. These are
-// requests, including repeats, not distinct packets or final losses.
+// Process-wide decisions on authenticated Default NACKs across all peers
+// and epochs. Each repeated request counts again.
 static DEFAULT_NO_HISTORY: AtomicU64 = AtomicU64::new(0);
 static DEFAULT_PATH: AtomicU64 = AtomicU64::new(0);
 static DEFAULT_WINDOW: AtomicU64 = AtomicU64::new(0);
@@ -2868,6 +2868,9 @@ impl DataPlane {
         let Some(ref mut pool) = self.outbound_pool else {
             return;
         };
+        // Steering can expire between dispatch and finish_tun. Plan from
+        // the same state that decides whether the ring can keep a source.
+        self.transport.set_sliding_default(self.caps.rlc && rlnc_on);
         let mut fast = 0u32;
         let transport = &mut self.transport;
         let sent_log = &mut self.sent_log;

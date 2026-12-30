@@ -873,6 +873,11 @@ history. Once those packets expire, new high-rate earnings that would
 overflow the full budget can replace up to 256 symbols of stale credit.
 The total budget stays capped at 16,384 symbols.
 
+`yip_default_retry_total` counts selected decisions on authenticated
+Default NACKs across all peers and epochs in the daemon. Repeated
+requests count again. Compare deltas by decision over the same interval.
+A scheduled retry gives no guarantee of delivery.
+
 The sender retains packets during rate detection, including the first
 50 tokens and refills consumed during the first 10 ms of a burst. A
 scheduled copy can itself be lost or coded with other missing packets,
@@ -885,6 +890,8 @@ loss. A standing queue blocks retries and erases accumulated byte credit.
 Only fresh earnings after the queue clears can recover a packet that
 still meets the deadline. Completed worker batches earn credit exactly
 once, even when the last packets finish after the TUN read loop ends.
+If shard steering expires during sealing, the worker's completed packets
+use ordinary copy planning when framed.
 
 A lost final packet becomes visible when the receiver sees a higher
 counter. After a fast, lossy Default stream goes quiet, the sender can

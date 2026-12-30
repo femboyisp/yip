@@ -696,7 +696,7 @@ impl SlidingCredit {
             // are still timely. Keep startup packets in spare
             // history. Only fresh unqueued traffic can pay for a retry.
             self.retain = now_ms < self.warm_until_ms;
-            return u32::from(low_rate && ordinary > 0);
+            return if low_rate { ordinary } else { 0 };
         }
         self.fast = true;
         self.member = self.estimate.rate > 0.0;
@@ -1697,6 +1697,7 @@ mod tests {
         assert_eq!(credit.plan(1, 1_000, 100), 0);
         assert_eq!(credit.plan(0, 1_000, 101), 0);
         assert_eq!(credit.plan(1, 1_000, 101), 1);
+        assert_eq!(credit.plan(2, 1_000, 101), 2);
         assert!(credit.retain && !credit.can_retry(1, 101));
     }
 

@@ -1055,7 +1055,7 @@ as the FEC encoder is set per peer\n",
         out.push_str("# TYPE yip_rlc_recovered_total counter\n");
         let _ = writeln!(out, "yip_rlc_recovered_total {rlc_recovered}");
 
-        out.push_str("# HELP yip_default_retry_total Selected hybrid Default NACK decisions, including repeat requests\n");
+        out.push_str("# HELP yip_default_retry_total Selected hybrid Default NACK decisions across all peers in this process, including repeat requests\n");
         out.push_str("# TYPE yip_default_retry_total counter\n");
         for (decision, count) in crate::dataplane::default_retry_totals() {
             let _ = writeln!(

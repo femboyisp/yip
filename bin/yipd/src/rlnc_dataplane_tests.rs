@@ -2311,6 +2311,51 @@ fn hybrid_requires_both_rlc_and_a_steerable_peer() {
 }
 
 #[test]
+fn hybrid_worker_rechecks_steering_before_planning_a_copy() {
+    let (mut a, mut b) = test_dataplane_pair(TunnelMode::L3Tun, false);
+    a.set_shard(0, 2);
+    a.fec_offer = FecCodec::Hybrid;
+    a.caps.codec = FecCodec::Hybrid;
+    a.transport.set_fec_codec(FecCodec::Hybrid);
+    a.caps.rlc = true;
+    a.peer_shards = Some((2, 100));
+    let expiry = 100 + PEER_SHARDS_TTL_MS;
+    assert!(a.rlnc_send_ok(expiry - 1));
+    assert!(!a.rlnc_send_ok(expiry));
+
+    // Leave no spare slot for sliding history. A scheduled copy must
+    // have ordinary storage if the source ring cannot keep the packet.
+    a.retx = RetxBuffer::new(1, RETX_BUFFER_TTL_MS);
+    let mut bulk = adaptive_packet(0, 300);
+    bulk[1] = 8 << 2;
+    a.on_tun_packet(&bulk, expiry - 1);
+    assert!(a.retx.has_arq_history());
+    a.transport
+        .observe_loss_at(FlowClass::Default, 0.5, expiry - 1);
+
+    a.set_crypto_workers(1);
+    a.outbound_pool.as_mut().unwrap().hold_completions = true;
+    let packet = adaptive_packet(1, 300);
+    let counter = a.session.send_counter();
+    let mut out = Vec::new();
+    a.on_tun_into(&packet, expiry - 1, &mut out);
+    assert!(out.is_empty());
+    a.outbound_pool.as_mut().unwrap().hold_completions = false;
+    a.finish_tun(expiry, &mut out);
+    assert_eq!(out.len(), 1);
+    assert!(a.copy_line.is_pending(counter));
+    assert!(a.rlnc_tx.get(counter).is_none());
+    assert!(!a.transport.retain_sliding_default());
+
+    let mut copies = Vec::new();
+    a.take_copies(expiry + ONE_COPY, &mut copies);
+    assert_eq!(copies.len(), 1);
+    assert_eq!(copies[0].fate, out[0].fate);
+    let recovered = delivered(b.on_udp_datagram(&copies[0].bytes, expiry + ONE_COPY));
+    assert_eq!(recovered, [packet]);
+}
+
+#[test]
 fn hybrid_adaptive_default_credits_worker_completions_once() {
     let (mut a, _) = pair_offers(FecCodec::Hybrid, FecCodec::Hybrid);
     a.transport.clear_fec_repair_floor();
