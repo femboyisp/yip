@@ -226,11 +226,13 @@ fn test_mmsg_batch_arena_steady_state_zero_alloc() {
             fate: 0,
             dst: rx_addr,
             bytes: vec![1, 2, 3, 4, 5],
+            df_clear: false,
         },
         EgressDatagram {
             fate: 1,
             dst: rx_addr,
             bytes: vec![6, 7, 8, 9, 10],
+            df_clear: false,
         },
     ];
 

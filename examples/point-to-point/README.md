@@ -44,7 +44,7 @@ This example demonstrates deploying a direct, point-to-point overlay tunnel betw
 ## 3. Quickstart Deployment
 
 > [!IMPORTANT]
-> **Static `[peer]` entries require `pq_public_key`**: Because `kem=mlkem768` is enabled by default, `yipd --genkey` prints three values (`private=`, `public=`, and `pq_public=`). When replacing the example keys with your own, copy each host's `pq_public=` output into the remote peer's `[peer]` block as `pq_public_key=...` (only CA-signed mesh certificates distribute ML-KEM keys automatically).
+> **Static `[peer]` entries require `pq_public_key` and `local_pq_seed`**: Because `kem=mlkem768` is enabled by default, `yipd --genkey` prints four values (`private=`, `public=`, `local_pq_seed=`, and `pq_public=`). When replacing the example keys with your own, put each host's `private=`, `public=`, and `local_pq_seed=` in its own `yipd.conf`, and copy each host's `pq_public=` output into the remote peer's `[peer]` block as `pq_public_key=...` (only CA-signed mesh certificates distribute ML-KEM keys automatically).
 
 ### Step 1: Install Configuration
 
@@ -71,15 +71,15 @@ sudo systemctl restart yipd
 
 ### Step 3: Configure Overlay IP Addresses
 
+`yipd` brings `yip0` up and gives it the host's self-certifying address (`yipd --addr <public key>`) itself. The `fc00::` addresses below are extra ones.
+
 On Host A:
 ```sh
-sudo ip link set yip0 up
 sudo ip -6 addr add fc00::1/64 dev yip0
 ```
 
 On Host B:
 ```sh
-sudo ip link set yip0 up
 sudo ip -6 addr add fc00::2/64 dev yip0
 ```
 

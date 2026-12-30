@@ -1,0 +1,61 @@
+================================================================================
+    Live WireGuard vs yip Parity Netns Benchmark Harness
+================================================================================
+[init] Using yipd: target/release/yipd (130a951)
+[init] Scratch directory: (temporary)
+[setup] Creating network namespaces (wg_ns_a, wg_ns_b) and veth pair...
+[setup] Veth transport link verified (10.44.0.1 <-> 10.44.0.2).
+[setup] Configuring Linux kernel WireGuard tunnel (wg0)...
+[setup] WireGuard tunnel active and responsive (10.88.0.1 <-> 10.88.0.2).
+[setup] Configuring yip daemon tunnel (yip0)...
+[setup] yip tunnel active and responsive (10.99.0.1 <-> 10.99.0.2).
+
+================================================================================
+    Executing Comparative Benchmarks Across Channel Conditions
+================================================================================
+
+>>> [Condition] 0% loss (baseline unconstrained channel)
+  [WireGuard] Measuring ICMP latency (50 packets @ 0.05s)...
+  [WireGuard] Measuring TCP throughput (4 streams, 3s)...
+  [yip]       Measuring ICMP latency (50 packets @ 0.05s)...
+  [yip]       Measuring TCP throughput (4 streams, 3s)...
+
+>>> [Condition] 1% packet loss (simulated via netem)
+  [WireGuard] Measuring ICMP latency (50 packets @ 0.05s)...
+  [WireGuard] Measuring TCP throughput (4 streams, 3s)...
+  [yip]       Measuring ICMP latency (50 packets @ 0.05s)...
+  [yip]       Measuring TCP throughput (4 streams, 3s)...
+
+>>> [Condition] 5% packet loss (simulated via netem)
+  [WireGuard] Measuring ICMP latency (50 packets @ 0.05s)...
+  [WireGuard] Measuring TCP throughput (4 streams, 3s)...
+  [yip]       Measuring ICMP latency (50 packets @ 0.05s)...
+  [yip]       Measuring TCP throughput (4 streams, 3s)...
+
+================================================================================
+    Benchmark Results & WireGuard Parity Summary
+================================================================================
+
+### Head-to-Head Performance Comparison: WireGuard (`wg0`) vs `yip` (`yip0`)
+
+| Channel Condition | Protocol | TCP Throughput (Gbps) | Packet Loss (%) | RTT p50 (ms) | RTT p90 (ms) | RTT p99 (ms) |
+|:------------------|:---------|----------------------:|----------------:|-------------:|-------------:|-------------:|
+| 0% loss (baseline) | Linux WireGuard (`wg0`) | 2.38 Gbps | 0.0% | 0.163 ms | 0.244 ms | 3.000 ms |
+| 0% loss (baseline) | `yip` Daemon (`yip0`) | 3.66 Gbps | 0.0% | 0.566 ms | 0.702 ms | 1.420 ms |
+| 1% netem loss | Linux WireGuard (`wg0`) | 2.68 Gbps | 4.0% | 0.239 ms | 1.060 ms | 3.070 ms |
+| 1% netem loss | `yip` Daemon (`yip0`) | 4.09 Gbps | 0.0% | 0.669 ms | 0.786 ms | 0.910 ms |
+| 5% netem loss | Linux WireGuard (`wg0`) | 0.17 Gbps | 8.0% | 0.181 ms | 0.375 ms | 4.100 ms |
+| 5% netem loss | `yip` Daemon (`yip0`) | 1.90 Gbps | 0.0% | 0.633 ms | 0.680 ms | 1.160 ms |
+
+### Executive Parity & Loss Resilience Summary
+
+| Simulated Loss | WireGuard TCP Goodput | `yip` TCP Goodput | WireGuard RTT p99 | `yip` RTT p99 | Goodput Retention |
+|:---------------|----------------------:|------------------:|------------------:|--------------:|-------------------:|
+| 0% (Baseline) | 2.38 Gbps | 3.66 Gbps | 3.000 ms | 1.420 ms | 100.0% |
+| 1% | 2.68 Gbps | 4.09 Gbps | 3.070 ms | 0.910 ms | 111.9% |
+| 5% | 0.17 Gbps | 1.90 Gbps | 4.100 ms | 1.160 ms | 52.1% |
+
+[success] Live WireGuard parity benchmark complete.
+
+[cleanup] Tearing down processes, interfaces, and namespaces...
+[cleanup] Complete.

@@ -3,6 +3,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use ed25519_dalek::{Signature, VerifyingKey};
 
+use crate::names::{validate_label, NameError};
+
 /// A CA-issued certificate binding a member's data-plane key
 /// (`member_pubkey`) and record-signing key (`member_sign_pubkey`) to a
 /// network for a validity window.
@@ -25,6 +27,8 @@ pub enum CertError {
     NotYetValid,
     WrongNetwork,
     WrongMember,
+    MalformedTag,
+    NameMismatch,
 }
 
 /// Canonical bytes the CA signs: every `Cert` field except `ca_sig`, in
@@ -60,6 +64,20 @@ pub const TAG_NODE_IPV4: u8 = 2;
 /// (`[count(1), (ipv4_octets(4), prefix_len(1)) * count]`).
 pub const TAG_ADVERTISED_ROUTES_V4: u8 = 3;
 
+/// Tag ID for when the CA leased the member its `node_ipv4`: Unix seconds,
+/// 8 bytes big-endian. A bootstrap-token enrolment sets it to the token's
+/// issue time (so enrolling again with the same token leases nothing new),
+/// `yip-ca sign-cert` to the cert's `not_before` or `--leased-at`; a renewal
+/// keeps every tag, so it carries the original lease time on and cannot make
+/// an old holder's claim look newer.
+pub const TAG_V4_LEASED_AT: u8 = 4;
+
+/// Certificate tag carrying a member's CA-pinned canonical lowercase DNS device label (`1..=63` ASCII bytes).
+pub const TAG_DEVICE_NAME: u8 = 5;
+
+/// Certificate tag carrying the 8-byte big-endian `u64` Unix timestamp of initial certificate issuance.
+pub const TAG_FIRST_ISSUED: u8 = 6;
+
 impl Cert {
     /// Retrieve the member's post-quantum encapsulation key from `tags` if present.
     pub fn pq_encaps_key(&self) -> Option<&[u8]> {
@@ -85,6 +103,33 @@ impl Cert {
             let o = addr.octets();
             self.tags
                 .push((TAG_NODE_IPV4, vec![o[0], o[1], o[2], o[3], prefix]));
+        }
+    }
+
+    /// When the CA leased this cert's `node_ipv4` ([`TAG_V4_LEASED_AT`]),
+    /// if the cert says (a malformed value counts as absent).
+    pub fn v4_leased_at(&self) -> Option<u64> {
+        let (_, val) = self.tags.iter().find(|(tag, _)| *tag == TAG_V4_LEASED_AT)?;
+        Some(u64::from_be_bytes(val.as_slice().try_into().ok()?))
+    }
+
+    /// Set (or replace) [`TAG_V4_LEASED_AT`].
+    pub fn set_v4_leased_at(&mut self, at: u64) {
+        self.tags.retain(|(tag, _)| *tag != TAG_V4_LEASED_AT);
+        self.tags
+            .push((TAG_V4_LEASED_AT, at.to_be_bytes().to_vec()));
+    }
+
+    /// Who wins a mesh IPv4 that several valid certs claim: the larger key.
+    /// A cert with a lease time beats one without (a holder from before
+    /// lease times, whose renewals cannot add one); between two, the later
+    /// lease wins; between two without, the later `not_before`. A lease
+    /// after the cert's own start is not one the CA signs and counts as
+    /// none, so no cert can rank above the moment it was issued.
+    pub fn v4_claim_rank(&self) -> (bool, u64) {
+        match self.v4_leased_at() {
+            Some(at) if at <= self.not_before => (true, at),
+            _ => (false, self.not_before),
         }
     }
 
@@ -137,6 +182,55 @@ impl Cert {
             buf.push(prefix);
         }
         self.tags.push((TAG_ADVERTISED_ROUTES_V4, buf));
+    }
+
+    /// Retrieve the member's CA-pinned device name if a single canonical lowercase `TAG_DEVICE_NAME` tag is present.
+    pub fn device_name(&self) -> Option<&str> {
+        let mut matches = self.tags.iter().filter(|(tag, _)| *tag == TAG_DEVICE_NAME);
+        let (_, val) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        let s = std::str::from_utf8(val).ok()?;
+        match validate_label(s) {
+            Ok(normalized) if normalized == s => Some(s),
+            _ => None,
+        }
+    }
+
+    /// Validate `name` as a non-reserved DNS label and set (or replace) `TAG_DEVICE_NAME`.
+    pub fn set_device_name(&mut self, name: &str) -> Result<(), NameError> {
+        let label = validate_label(name)?;
+        self.tags.retain(|(tag, _)| *tag != TAG_DEVICE_NAME);
+        self.tags.push((TAG_DEVICE_NAME, label.into_bytes()));
+        Ok(())
+    }
+
+    /// Retrieve the initial issuance Unix timestamp if a single 8-byte `TAG_FIRST_ISSUED` tag is present.
+    pub fn first_issued(&self) -> Option<u64> {
+        let mut matches = self.tags.iter().filter(|(tag, _)| *tag == TAG_FIRST_ISSUED);
+        let (_, val) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        let bytes: [u8; 8] = val.as_slice().try_into().ok()?;
+        Some(u64::from_be_bytes(bytes))
+    }
+
+    /// This cert's rank for a contested device name: the smaller wins. The
+    /// first issue time, which an online renewal keeps and an offline
+    /// re-issue keeps only with `yip-ca sign-cert --first-issued`;
+    /// `u64::MAX` for a cert without one, since its `not_before` moves with
+    /// every renewal and would hand its name to another node.
+    pub fn name_seniority(&self) -> u64 {
+        self.first_issued().unwrap_or(u64::MAX)
+    }
+
+    /// Set (or replace) `TAG_FIRST_ISSUED` with the 8-byte big-endian Unix timestamp.
+    pub fn set_first_issued(&mut self, ts: u64) {
+        self.tags.retain(|(tag, _)| *tag != TAG_FIRST_ISSUED);
+        self.tags
+            .push((TAG_FIRST_ISSUED, ts.to_be_bytes().to_vec()));
     }
 
     /// Serialize `self` onto `out` (appends; caller clears if reusing):
@@ -253,6 +347,34 @@ pub fn check_cert_fields(
     if now >= c.not_after.saturating_add(skew) {
         return Err(CertError::Expired);
     }
+
+    let mut device_name_count = 0usize;
+    let mut first_issued_count = 0usize;
+    for (tag, val) in &c.tags {
+        match *tag {
+            TAG_DEVICE_NAME => {
+                device_name_count += 1;
+                if device_name_count > 1 {
+                    return Err(CertError::MalformedTag);
+                }
+                let Ok(s) = std::str::from_utf8(val) else {
+                    return Err(CertError::MalformedTag);
+                };
+                match validate_label(s) {
+                    Ok(normalized) if normalized == s => {}
+                    _ => return Err(CertError::MalformedTag),
+                }
+            }
+            TAG_FIRST_ISSUED => {
+                first_issued_count += 1;
+                if first_issued_count > 1 || val.len() != 8 {
+                    return Err(CertError::MalformedTag);
+                }
+            }
+            _ => {}
+        }
+    }
+
     Ok(())
 }
 
@@ -453,6 +575,45 @@ impl RootSet {
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+
+    /// The lease time round-trips; a malformed value counts as none; and a
+    /// claim with a lease time outranks one without, whatever the dates.
+    #[test]
+    fn a_lease_time_ranks_a_mesh_ipv4_claim() {
+        let mut c = Cert {
+            version: 1,
+            member_pubkey: [1; 32],
+            member_sign_pubkey: [2; 32],
+            network_id: [3; 16],
+            not_before: 500,
+            not_after: 900,
+            tags: vec![],
+            ca_sig: [0; 64],
+        };
+        assert_eq!(c.v4_leased_at(), None);
+        assert_eq!(c.v4_claim_rank(), (false, 500));
+        c.set_v4_leased_at(100);
+        c.set_v4_leased_at(120);
+        assert_eq!(c.v4_leased_at(), Some(120), "replaced, not added");
+        assert_eq!(
+            c.tags
+                .iter()
+                .filter(|(t, _)| *t == TAG_V4_LEASED_AT)
+                .count(),
+            1
+        );
+        assert_eq!(c.v4_claim_rank(), (true, 120));
+        let mut buf = Vec::new();
+        c.encode(&mut buf);
+        assert_eq!(Cert::decode(&buf).unwrap().v4_leased_at(), Some(120));
+        assert!((true, 1) > (false, u64::MAX), "a lease beats none");
+        c.set_v4_leased_at(500);
+        assert_eq!(c.v4_claim_rank(), (true, 500), "leased at the start");
+        c.set_v4_leased_at(501);
+        assert_eq!(c.v4_claim_rank(), (false, 500), "leased after it: ignored");
+        c.tags = vec![(TAG_V4_LEASED_AT, vec![0; 7])];
+        assert_eq!(c.v4_leased_at(), None, "malformed");
+    }
     use getrandom::SysRng;
     use rand_core::UnwrapErr;
 
@@ -979,5 +1140,120 @@ mod tests {
         bad.tags
             .push((TAG_ADVERTISED_ROUTES_V4, vec![1, 10, 0, 0, 2, 33]));
         assert!(bad.advertised_routes_v4().is_empty());
+    }
+
+    #[test]
+    fn device_name_and_first_issued_roundtrip_and_verify() {
+        let ca_key = ca();
+        let ca_pub = ca_key.verifying_key().to_bytes();
+        let member = [1u8; 32];
+        let net = [2u8; 16];
+        let mut cert = make_cert(&ca_key, member, net, 100, 500);
+        assert_eq!(cert.device_name(), None);
+        assert_eq!(cert.first_issued(), None);
+        assert_eq!(cert.name_seniority(), u64::MAX);
+
+        cert.set_device_name("Web-01").unwrap();
+        cert.set_first_issued(1_700_000_123);
+        // Replacing existing tags preserves singletons.
+        cert.set_device_name("Core-GW").unwrap();
+        cert.set_first_issued(1_700_000_456);
+        // Failed set_device_name leaves existing tag intact.
+        assert_eq!(cert.set_device_name("wpad"), Err(NameError::ReservedLabel));
+        assert_eq!(cert.device_name(), Some("core-gw"));
+
+        cert.ca_sig = ca_key.sign(&cert_signing_body(&cert)).to_bytes();
+
+        let mut encoded = Vec::new();
+        cert.encode(&mut encoded);
+        let decoded = Cert::decode(&encoded).expect("decodes cert with naming tags");
+        assert_eq!(decoded, cert);
+        assert_eq!(decoded.device_name(), Some("core-gw"));
+        assert_eq!(decoded.first_issued(), Some(1_700_000_456));
+        assert_eq!(decoded.name_seniority(), 1_700_000_456);
+        assert!(verify_cert(&decoded, &[ca_pub], &net, &member, 200, 0).is_ok());
+
+        // Unknown tag IDs remain forward-compatible.
+        let mut with_unknown = decoded;
+        with_unknown.tags.push((99, vec![1, 2, 3, 4]));
+        with_unknown.ca_sig = ca_key.sign(&cert_signing_body(&with_unknown)).to_bytes();
+        assert!(verify_cert(&with_unknown, &[ca_pub], &net, &member, 200, 0).is_ok());
+    }
+
+    #[test]
+    fn check_cert_fields_rejects_malformed_device_name_and_first_issued_tags() {
+        let ca_key = ca();
+        let ca_pub = ca_key.verifying_key().to_bytes();
+        let member = [1u8; 32];
+        let net = [2u8; 16];
+
+        let sign = |tags: Vec<(u8, Vec<u8>)>| {
+            let mut c = make_cert(&ca_key, member, net, 100, 500);
+            c.tags = tags;
+            c.ca_sig = ca_key.sign(&cert_signing_body(&c)).to_bytes();
+            c
+        };
+
+        // Non-canonical uppercase on wire
+        let upper = sign(vec![(TAG_DEVICE_NAME, b"Web01".to_vec())]);
+        assert_eq!(upper.device_name(), None);
+        assert_eq!(
+            verify_cert(&upper, &[ca_pub], &net, &member, 200, 0),
+            Err(CertError::MalformedTag)
+        );
+
+        // Invalid label syntax & non-UTF8
+        for bad in [
+            b"bad_name".to_vec(),
+            b"-leading".to_vec(),
+            b"".to_vec(),
+            vec![b'a'; 64],
+            vec![0xff, 0xfe],
+        ] {
+            let cert = sign(vec![(TAG_DEVICE_NAME, bad)]);
+            assert_eq!(cert.device_name(), None);
+            assert_eq!(
+                verify_cert(&cert, &[ca_pub], &net, &member, 200, 0),
+                Err(CertError::MalformedTag)
+            );
+        }
+
+        // Reserved label
+        let reserved = sign(vec![(TAG_DEVICE_NAME, b"wpad".to_vec())]);
+        assert_eq!(reserved.device_name(), None);
+        assert_eq!(
+            verify_cert(&reserved, &[ca_pub], &net, &member, 200, 0),
+            Err(CertError::MalformedTag)
+        );
+
+        // Duplicate TAG_DEVICE_NAME
+        let dup_name = sign(vec![
+            (TAG_DEVICE_NAME, b"node1".to_vec()),
+            (TAG_DEVICE_NAME, b"node2".to_vec()),
+        ]);
+        assert_eq!(dup_name.device_name(), None);
+        assert_eq!(
+            verify_cert(&dup_name, &[ca_pub], &net, &member, 200, 0),
+            Err(CertError::MalformedTag)
+        );
+
+        // TAG_FIRST_ISSUED wrong lengths (0, 7, 9)
+        for bad_len in [0usize, 7, 9] {
+            let cert = sign(vec![(TAG_FIRST_ISSUED, vec![0u8; bad_len])]);
+            assert_eq!(cert.first_issued(), None);
+            assert_eq!(
+                verify_cert(&cert, &[ca_pub], &net, &member, 200, 0),
+                Err(CertError::MalformedTag)
+            );
+        }
+
+        // Duplicate TAG_FIRST_ISSUED
+        let ts = 123u64.to_be_bytes().to_vec();
+        let dup_ts = sign(vec![(TAG_FIRST_ISSUED, ts.clone()), (TAG_FIRST_ISSUED, ts)]);
+        assert_eq!(dup_ts.first_issued(), None);
+        assert_eq!(
+            verify_cert(&dup_ts, &[ca_pub], &net, &member, 200, 0),
+            Err(CertError::MalformedTag)
+        );
     }
 }

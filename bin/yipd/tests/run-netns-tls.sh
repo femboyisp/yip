@@ -9,8 +9,8 @@
 #
 # Like the QUIC test (run-netns-quic.sh) this is a TWO-layer bring-up, but over
 # TCP: a real TLS 1.3 handshake (client/server role decided by static-key order
-# — see tls.rs::connection_role, smaller key = TCP client, NOT the legacy
-# `initiate=` key, which is parsed but ignored) must complete before the inner
+# — see tls.rs::connection_role, smaller key = TCP client; the old
+# `initiate=` key is gone and now refused) must complete before the inner
 # yip Noise-IK handshake even starts, since the inner handshake rides the TLS
 # byte-stream (length-prefix framed). The TLS client reconnects with backoff if
 # the server isn't listening yet, so the ping step below is deliberately as
@@ -57,9 +57,11 @@ GENKEY_A="$("$YIPD" --genkey)"
 GENKEY_B="$("$YIPD" --genkey)"
 
 PRIV_A="$(echo "$GENKEY_A" | grep '^private=' | cut -d= -f2)"
+PQ_SEED_A="$(echo "$GENKEY_A" | grep '^local_pq_seed=' | cut -d= -f2)"
 PUB_A="$(echo "$GENKEY_A" | grep '^public=' | cut -d= -f2)"
 PQ_PUB_A="$(echo "$GENKEY_A" | grep '^pq_public=' | cut -d= -f2)"
 PRIV_B="$(echo "$GENKEY_B" | grep '^private=' | cut -d= -f2)"
+PQ_SEED_B="$(echo "$GENKEY_B" | grep '^local_pq_seed=' | cut -d= -f2)"
 PUB_B="$(echo "$GENKEY_B" | grep '^public=' | cut -d= -f2)"
 PQ_PUB_B="$(echo "$GENKEY_B" | grep '^pq_public=' | cut -d= -f2)"
 
@@ -74,13 +76,13 @@ CFG_B="$TMPDIR_TEST/yipB.conf"
 cat > "$CFG_A" <<EOF
 # yipA — TLS transport
 local_private=${PRIV_A}
+local_pq_seed=${PQ_SEED_A}
 local_public=${PUB_A}
 peer_public=${PUB_B}
 pq_public_key=${PQ_PUB_B}
 listen=${VETH_A_IP}:${PORT_A}
 peer_endpoint=${VETH_B_IP}:${PORT_B}
 device=${TUN_DEV}
-initiate=false
 transport=tls
 tls_sni=www.apple.com
 EOF
@@ -88,13 +90,13 @@ EOF
 cat > "$CFG_B" <<EOF
 # yipB — TLS transport
 local_private=${PRIV_B}
+local_pq_seed=${PQ_SEED_B}
 local_public=${PUB_B}
 peer_public=${PUB_A}
 pq_public_key=${PQ_PUB_A}
 listen=${VETH_B_IP}:${PORT_B}
 peer_endpoint=${VETH_A_IP}:${PORT_A}
 device=${TUN_DEV}
-initiate=true
 transport=tls
 tls_sni=www.apple.com
 EOF

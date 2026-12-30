@@ -13,10 +13,23 @@ if ! command -v "$ANNEAL_BIN" >/dev/null 2>&1; then
     exit 1
 fi
 
-UNITS=(
-    "gf256-add"
-    "pmtu-max-mss"
-)
+# Every directory with a request.json is a unit: a new unit cannot be left out
+# of the run by forgetting to list it here.
+shopt -s nullglob
+UNITS=()
+for req in "$SCRIPT_DIR"/*/request.json; do
+    UNITS+=("$(basename "$(dirname "$req")")")
+done
+shopt -u nullglob
+if [ "${#UNITS[@]}" -eq 0 ]; then
+    echo "error: no proof units (*/request.json) under $SCRIPT_DIR" >&2
+    exit 1
+fi
+
+# The elaboration sandbox the receipts must report. CI (GitHub's ubuntu-24.04
+# runners) gets linux_landlock_seccomp; override for a machine whose kernel
+# gives cargo-anneal a different one.
+EXPECTED_SANDBOX="${ANNEAL_EXPECTED_SANDBOX:-linux_landlock_seccomp}"
 
 for unit in "${UNITS[@]}"; do
     req="$SCRIPT_DIR/$unit/request.json"
@@ -25,9 +38,9 @@ for unit in "${UNITS[@]}"; do
     "$ANNEAL_BIN" verify \
         --request "$req" \
         --receipt-out "$receipt"
-    python3 - "$unit" "$receipt" <<'PY'
+    python3 - "$unit" "$receipt" "$EXPECTED_SANDBOX" <<'PY'
 import json, sys
-unit, path = sys.argv[1], sys.argv[2]
+unit, path, expected_sandbox = sys.argv[1], sys.argv[2], sys.argv[3]
 with open(path) as f:
     r = json.load(f)
 status = r.get("status")
@@ -38,6 +51,8 @@ if status != "selected_unit_verified":
     sys.exit(f"FAIL: {unit} status={status!r}, expected 'selected_unit_verified'")
 if taint != []:
     sys.exit(f"FAIL: {unit} expected taint_reasons == [], got {taint!r}")
+if sandbox != expected_sandbox:
+    sys.exit(f"FAIL: {unit} elaboration_sandbox={sandbox!r}, expected {expected_sandbox!r}")
 PY
 done
 

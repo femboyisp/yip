@@ -16,6 +16,8 @@ struct Entry {
     inserted_ms: u64,
     last_retx_ms: Option<u64>,
     is_plaintext: bool,
+    /// Symbol size the object was cut at when sent; 0 if not recorded.
+    symbol_size: u16,
 }
 
 impl Drop for Entry {
@@ -125,6 +127,7 @@ impl RetxBuffer {
             existing.inserted_ms = now_ms;
             existing.last_retx_ms = None;
             existing.is_plaintext = is_plaintext;
+            existing.symbol_size = 0;
             return Some(old);
         }
 
@@ -158,6 +161,7 @@ impl RetxBuffer {
                 inserted_ms: now_ms,
                 last_retx_ms: None,
                 is_plaintext,
+                symbol_size: 0,
             },
         );
         self.order.push_back(counter);
@@ -195,6 +199,23 @@ impl RetxBuffer {
 
     /// Whether `counter` was retransmitted less than `min_gap_ms` ago, so a
     /// repeated NACK for it must predate that repair's arrival.
+    /// Record the symbol size `counter`'s object was cut at when sent. A
+    /// repair must be cut the same way: the receiver may already hold some of
+    /// the object's symbols, and symbols of another size fit no layout (#538).
+    pub fn set_symbol_size(&mut self, counter: u64, symbol_size: u16) {
+        if let Some(entry) = self.map.get_mut(&counter) {
+            entry.symbol_size = symbol_size;
+        }
+    }
+
+    /// The symbol size recorded for `counter` with [`Self::set_symbol_size`].
+    pub fn symbol_size(&self, counter: u64) -> Option<u16> {
+        self.map
+            .get(&counter)
+            .map(|e| e.symbol_size)
+            .filter(|&s| s > 0)
+    }
+
     pub fn recently_retransmitted(&self, counter: u64, now_ms: u64, min_gap_ms: u64) -> bool {
         self.map
             .get(&counter)
@@ -442,5 +463,21 @@ mod tests {
         // Overwriting back to ciphertext drops plaintext_count to 0.
         b.put(7, vec![7, 8], FlowClass::Default, 1, 30);
         assert!(!b.has_plaintext());
+    }
+
+    /// The symbol size an object was sent at is kept with it; none recorded
+    /// (or 0) reads as none.
+    #[test]
+    fn retx_keeps_the_symbol_size_an_object_was_sent_at() {
+        let mut b = RetxBuffer::new(16, 2000);
+        b.put(7, vec![1, 2, 3], FlowClass::Bulk, 99, 0);
+        b.put(8, vec![4], FlowClass::Bulk, 100, 0);
+        assert_eq!(b.symbol_size(7), None);
+        b.set_symbol_size(7, 1120);
+        b.set_symbol_size(8, 0);
+        b.set_symbol_size(9, 1448);
+        assert_eq!(b.symbol_size(7), Some(1120));
+        assert_eq!(b.symbol_size(8), None);
+        assert_eq!(b.symbol_size(9), None, "no entry");
     }
 }

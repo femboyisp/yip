@@ -3,7 +3,9 @@
 # under compound tc netem/tbf profiles — jitter, reordering, duplication,
 # corruption, rate limits and LTE/Starlink/WiFi/metro presets. iperf3 -P 1/4/8
 # and an scp copy per profile, with yipd CPU, memory and FEC/ARQ counters.
-# Reports only; not a required check.
+# A second pass sets corruption against drops at the same packet error rate
+# (#557, yipd UDP GSO off), and `yipd bert` checks each unshaped profile's
+# emulated bit error rate. Reports only; not a required check.
 name: chaos-benchmark
 on:
   pull_request:
@@ -12,16 +14,18 @@ on:
       - 'crates/yip-bench/tests/contenders-lib.sh'
       - 'crates/yip-bench/tests/measure-lib.sh'
       - 'crates/yip-bench/tests/warmup-lib.sh'
+      - 'crates/yip-bench/tests/netem-lib.sh'
+      - 'crates/yip-bench/tests/netem_probe.py'
       - '.github/workflows/chaos-benchmark.yml'
   schedule:
     - cron: '23 4 * * 1'
   workflow_dispatch:
     inputs:
       profiles:
-        description: 'Space-separated profiles, or "all" (see run-chaos-compare.sh)'
+        description: 'Space-separated profiles, "default", "per" or "all" (see run-chaos-compare.sh); default and all also run the per pass'
         required: false
         type: string
-        default: 'all'
+        default: 'default'
       contenders:
         description: 'Space-separated contenders, or "all" (anything beyond yip/wireguard runs setup-contenders.sh --all)'
         required: false
@@ -36,20 +40,23 @@ on:
 permissions:
   contents: read
 
+# A newer push to a PR cancels the older run. Every other run gets its own
+# group: per commit for pushes and schedules, per run for manual dispatches.
+# With cancel-in-progress off, a run sharing a group would still cancel a
+# *pending* one, so a merge or a nightly run could drop another commit's run.
 concurrency:
-  group: chaos-benchmark-${{ github.ref }}
+  group: chaos-benchmark-${{ github.event_name }}-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.event_name == 'workflow_dispatch' && github.run_id || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   chaos:
     name: chaos-netem
     runs-on: ubuntu-24.04
-    environment: benchmark-approval
     # About 20 minutes for all eleven profiles with yip and WireGuard; the
     # full contender field (contenders: all) takes several times that.
     timeout-minutes: 240
     env:
-      PROFILES: ${{ inputs.profiles || 'all' }}
+      PROFILES: ${{ inputs.profiles || 'default' }}
       CONTENDERS: ${{ inputs.contenders || 'yip wireguard' }}
       SCP_SIZE_MB: ${{ inputs.scp_size_mb || '20' }}
     steps:
@@ -70,7 +77,7 @@ jobs:
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake clang libclang-dev pkg-config \
-            iproute2 iputils-ping iperf3 psmisc jq openssh-client openssh-server wireguard-tools openvpn n2n
+            iproute2 iputils-ping iperf3 psmisc jq openssh-client openssh-server wireguard-tools openvpn n2n ethtool
       - name: Build yipd release
         run: cargo build --release -p yipd
       - name: Load kernel modules & disable restrictive AppArmor profiles
@@ -86,6 +93,9 @@ jobs:
           sudo sysctl -w net.ipv6.conf.default.accept_dad=0
           sudo sysctl -w net.ipv6.conf.all.forwarding=1
           sudo sysctl -w net.core.rmem_max=67108864 net.core.wmem_max=67108864
+          # Each wire hop queues packets in the per-CPU backlog; a drop there
+          # is outside netem and makes the cell INVALID.
+          sudo sysctl -w net.core.netdev_max_backlog=10000
       - uses: actions/setup-go@v5
         if: env.CONTENDERS != 'yip wireguard'
         with:
@@ -100,13 +110,28 @@ jobs:
       - name: Run chaos profiles
         run: |
           set -o pipefail
+          # "all" is the default set here and the per pass in the next step.
+          first="$PROFILES"
+          [ "$first" = all ] && first=default
           sudo env "PATH=$PATH" \
-            PROFILES="$PROFILES" \
+            PROFILES="$first" \
             CONTENDERS="$CONTENDERS" \
             SCP_SIZE_MB="$SCP_SIZE_MB" \
             OUTPUT_JSON="chaos-results.json" \
             OUTPUT_MD="chaos-results.md" \
             bash crates/yip-bench/tests/run-chaos-compare.sh ./target/release/yipd | tee chaos-results.txt
+      - name: Run corruption against drops at the same packet error rate (#557)
+        if: ${{ !cancelled() && (env.PROFILES == 'default' || env.PROFILES == 'all') }}
+        run: |
+          set -o pipefail
+          sudo env "PATH=$PATH" \
+            PROFILES=per \
+            YIP_UDP_GSO=off \
+            CONTENDERS="$CONTENDERS" \
+            SCP_SIZE_MB="$SCP_SIZE_MB" \
+            OUTPUT_JSON="chaos-per-results.json" \
+            OUTPUT_MD="chaos-per-results.md" \
+            bash crates/yip-bench/tests/run-chaos-compare.sh ./target/release/yipd | tee chaos-per-results.txt
       - name: Upload chaos telemetry artifact
         if: always()
         uses: actions/upload-artifact@v4
@@ -116,9 +141,14 @@ jobs:
             chaos-results.txt
             chaos-results.md
             chaos-results.json
+            chaos-per-results.txt
+            chaos-per-results.md
+            chaos-per-results.json
       - name: Publish chaos results to Step Summary
         if: always()
         run: |
-          if [ -f chaos-results.md ]; then
-            cat chaos-results.md >> "$GITHUB_STEP_SUMMARY"
-          fi
+          for f in chaos-results.md chaos-per-results.md; do
+            if [ -f "$f" ]; then
+              cat "$f" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done

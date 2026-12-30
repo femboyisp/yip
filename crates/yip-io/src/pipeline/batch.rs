@@ -140,6 +140,7 @@ mod tests {
             fate: 0,
             dst: SRC,
             bytes: buf,
+            df_clear: false,
         });
         b.clear();
         assert!(b.egress.is_empty());
@@ -153,6 +154,7 @@ mod tests {
             fate: 0,
             dst: SRC,
             bytes: again,
+            df_clear: false,
         });
         b.clear();
         let taken = b.take_spare();

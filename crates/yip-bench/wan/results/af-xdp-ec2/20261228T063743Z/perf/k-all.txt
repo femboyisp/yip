@@ -1,0 +1,45 @@
+    21.96%  [.] ring_core_0_17_14__chacha20_poly1305_seal_avx2
+    10.08%  [.] <siphasher::sip::Hasher<siphasher::sip::Sip13Rounds> as core::hash::Hasher>::write
+             --9.70%--0x61fa94859cc21ed0
+     6.00%  [k] rep_movs_alternative
+            |--4.12%--simple_copy_to_iter
+            |          |--2.39%--0x4d0a1451ca500000
+            |           --0.93%--0x4d0a1451ca4e0000
+            |--1.01%--ip_generic_getfrag
+             --0.74%--skb_do_copy_data_nocache
+     4.62%  [k] intel_idle_xstate
+             --4.60%--cpuidle_enter_state
+                        --4.60%--start_secondary
+     4.04%  [k] kernel_init_pages
+             --4.00%--post_alloc_hook
+                       |--2.79%--tcp_sendmsg_locked
+                        --1.21%--__ip_append_data
+     3.24%  [k] __iowrite64_copy
+             --3.23%--ena_com_sq_update_tail
+     3.22%  [.] yip_io::tun_offload::split_gro
+     3.00%  [.] <yip_transport::retxbuf::RetxBuffer>::put_inner
+     2.43%  [.] <yipd::dataplane::SentLog>::insert
+     1.96%  [k] intel_idle
+             --1.95%--cpuidle_enter_state
+     1.40%  [k] ena_start_xmit
+     1.33%  [.] <yipd::peer_manager::PeerManager>::on_tun_dispatch_into
+     1.08%  [k] ena_io_poll
+             --1.07%--__napi_poll
+     0.94%  [k] __alloc_skb
+             --0.79%--skb_segment
+                        --0.78%--__dev_xmit_skb
+     0.84%  [k] __raw_spin_lock_irqsave
+             --0.72%--_raw_spin_lock_irqsave
+     0.76%  [k] memset_orig
+             --0.60%--kmalloc_reserve
+                        --0.54%--skb_segment
+     0.74%  [k] skb_segment
+     0.70%  [k] memcpy_orig
+     0.62%  [.] 0x00000000001bccc4
+     0.59%  [k] skb_attempt_defer_free
+             --0.51%--napi_consume_skb
+                        --0.51%--common_interrupt
+     0.59%  [.] <yip_wire::Codec>::frame_in_place
+     0.58%  [.] yipd::dataplane::frame_symbols_with_class_into
+     0.58%  [k] __irqentry_text_start
+     0.55%  [.] <hashbrown::map::HashMap<yip_transport::classify::FlowKey, yip_transport::flow::FlowStat, rustc_hash::FxBuildHasher>>::get_mut::<yip_transport::classify::FlowKey>

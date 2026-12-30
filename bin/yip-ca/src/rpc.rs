@@ -170,11 +170,15 @@ pub struct SignCertResponsePayload {
 /// Coordinator <-> Signer internal quorum RPC protocol.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum QuorumRpcMessage {
-    /// Signer -> Coordinator: Registers a batch of preprocessed Round 1 commitments.
+    /// Signer -> Coordinator: Registers a batch of preprocessed Round 1 commitments,
+    /// in answer to a [`QuorumRpcMessage::SignerChallenge`].
     PublishCommitments {
         signer_id: frost::Identifier,
         boot_epoch_id: u128,
         commitments: Vec<(NonceSlotId, frost::round1::SigningCommitments)>,
+        /// Shows the sender holds `signer_id`'s key share ([`crate::signer_auth`]).
+        #[serde(with = "serde_bytes_64")]
+        proof: [u8; 64],
     },
     /// Coordinator -> Signer: Single-round signing request using a pre-cached commitment.
     SignCertRequest(Box<SignCertRequestPayload>),
@@ -192,6 +196,12 @@ pub enum QuorumRpcMessage {
     },
     /// Coordinator -> Signer: Single-round signing request for a cached `SignedPolicy`.
     SignPolicyRequest(Box<SignPolicyRequestPayload>),
+    /// Signer -> Coordinator: the first message, asking for a challenge.
+    SignerHello,
+    /// Coordinator -> Signer: a fresh nonce to prove the key share against.
+    SignerChallenge { nonce: [u8; 32] },
+    /// Coordinator -> Signer: the proof failed; the connection closes.
+    SignerRefused { reason: String },
 }
 
 /// Unified wire message envelope for all yip-ca TCP connections.

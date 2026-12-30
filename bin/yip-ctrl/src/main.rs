@@ -115,6 +115,27 @@ fn print_usage() {
     );
 }
 
+/// Resolves on Ctrl-C (SIGINT) or, on Unix, SIGTERM: what service managers
+/// and `docker stop` send. Without the SIGTERM arm the process would die by
+/// the signal (or wait for SIGKILL) instead of shutting down cleanly.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+                return;
+            }
+            Err(e) => eprintln!("warning: cannot handle SIGTERM: {e}"),
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -225,8 +246,10 @@ async fn main() {
             );
 
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            // Ctrl-C, or SIGTERM from a service manager (systemd, OpenRC,
+            // runit, `docker stop`), shuts down cleanly.
             tokio::spawn(async move {
-                let _ = tokio::signal::ctrl_c().await;
+                shutdown_signal().await;
                 let _ = shutdown_tx.send(true);
             });
             let relay_nudge = Arc::new(tokio::sync::Notify::new());

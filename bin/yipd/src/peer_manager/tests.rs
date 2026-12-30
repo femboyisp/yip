@@ -1,3 +1,4 @@
+use super::obf::is_session_type;
 use super::testutil::*;
 use super::*;
 use crate::handshake::Established;
@@ -6,27 +7,31 @@ use crate::wire_glue::derive_wire_keys;
 use yip_crypto::{generate_keypair, Handshake};
 
 #[test]
-fn test_peer_manager_transport_helpers() {
+fn a_per_peer_transport_is_refused_and_the_peer_not_added() {
+    // #560: the transport only ever changed a label in `peers`; nothing
+    // switched the peer's wire transport. Refuse it instead.
     let mut pm = test_peer_manager();
     let cfg = peer_cfg(42, "10.0.0.42:51820");
-    pm.add_peer_with_transport(cfg.clone(), Some("Holepunched UDP".into()))
-        .unwrap();
+    assert_eq!(
+        pm.add_peer_with_transport(cfg.clone(), Some("tls".into())),
+        Err(PER_PEER_TRANSPORT_UNSUPPORTED)
+    );
+    assert!(pm
+        .peer_stats()
+        .iter()
+        .all(|s| s.public_key != cfg.public_key));
+
+    pm.add_peer_with_transport(cfg.clone(), None).unwrap();
     let stats = pm.peer_stats();
     let found = stats
         .iter()
         .find(|s| s.public_key == cfg.public_key)
         .unwrap();
-    assert_eq!(found.transport, "Holepunched UDP");
-
-    pm.set_peer_transport(&cfg.public_key, "TLS (REALITY)".into());
-    let stats2 = pm.peer_stats();
-    let found2 = stats2
-        .iter()
-        .find(|s| s.public_key == cfg.public_key)
-        .unwrap();
-    assert_eq!(found2.transport, "TLS (REALITY)");
+    // No session: no path (#558), and no label set: per-peer transports
+    // are refused (#560).
+    assert_eq!(found.transport, "None");
     assert_eq!(
-        found2.cert_status, "static key",
+        found.cert_status, "static key",
         "no membership directory: no certificate to show"
     );
 }
@@ -146,10 +151,12 @@ fn stale_replayed_init_is_rejected_and_endpoint_unchanged() {
     )
     .unwrap();
     let spoofed: SocketAddr = "203.0.113.66:6".parse().unwrap();
-    match pm_r.on_udp(spoofed, &init_pkt_2, 100) {
-        DispatchOut::None => {}
-        _ => panic!("a stale-ts new-ephemeral Init must be silently dropped"),
-    }
+    let out = pm_r.on_udp(spoofed, &init_pkt_2, 100);
+    assert_cookie_reply_only(
+        &out,
+        spoofed,
+        "a stale-ts new-ephemeral Init gets at most a cookie (#566)",
+    );
     assert_eq!(
         established_tag(&pm_r, 0),
         Some(tag1),
@@ -279,11 +286,13 @@ fn duplicate_init_after_established_does_not_tear_down_session() {
 #[test]
 fn initiator_retransmits_same_init_within_total_window_then_gives_up() {
     // Regression for the loss-induced wedge: the initiator must keep
-    // retransmitting the SAME init (holding one ephemeral) well past the
-    // old 5-retry cap, so a responder's cached reply stays valid and
-    // ordinary handshake-packet loss is overcome by retransmission — never
-    // resetting to a fresh ephemeral mid-attempt. Only after the whole
-    // HANDSHAKE_TOTAL_MS window does it give up.
+    // retransmitting the init (holding one ephemeral) well past the old
+    // 5-retry cap, so a responder's cached reply stays valid and ordinary
+    // handshake-packet loss is overcome by retransmission — never resetting
+    // to a fresh ephemeral mid-attempt. The Init is rebuilt with a new
+    // timestamp at 4 and 12 s (#568) with the same ephemeral; between
+    // rebuilds each retransmit repeats it byte for byte. Only after the
+    // whole HANDSHAKE_TOTAL_MS window does it give up.
     let kp_local = generate_keypair();
     let peer = PeerConfig {
         public_key: [7u8; 32],
@@ -313,16 +322,31 @@ fn initiator_retransmits_same_init_within_total_window_then_gives_up() {
     ));
 
     // Drive tick ~20 retry intervals — 4x the old MAX_RETRIES=5 cap. Each
-    // interval must retransmit the identical init and keep it Handshaking.
+    // interval must retransmit the current init and keep it Handshaking.
+    let eph = crate::handshake::init_ephemeral(&init_bytes).expect("ephemeral");
+    let mut current = init_bytes.clone();
     let mut t = 0u64;
     for _ in 0..20 {
         t += HANDSHAKE_RETRY_MS;
         let out = pm.tick(t).map(<[_]>::to_vec).unwrap_or_default();
         assert_eq!(out.len(), 1, "a retransmit is emitted every retry interval");
         assert_eq!(
-            out[0].bytes, init_bytes,
-            "retransmit reuses the same init (same ephemeral)"
+            crate::handshake::init_ephemeral(&out[0].bytes),
+            Some(eph),
+            "every retransmit keeps the attempt's ephemeral"
         );
+        if t == 4_000 || t == 12_000 {
+            assert_ne!(
+                out[0].bytes, current,
+                "rebuilt with a new timestamp at {t} ms"
+            );
+            current = out[0].bytes.clone();
+        } else {
+            assert_eq!(
+                out[0].bytes, current,
+                "retransmit at {t} ms repeats the init"
+            );
+        }
         assert!(
             matches!(pm.peers[0].state, PeerSessionState::Handshaking(_)),
             "peer keeps handshaking within the total window (past the old 5-retry cap)"
@@ -689,6 +713,7 @@ fn rendezvous_only_peer_emits_lookup_on_tun_traffic() {
         pq_public_key: None,
     };
     let (mut pm, sent) = pm_with_mock_rdv(&local, &[peer]);
+    pm.relays.registered(0, 0);
 
     let out = pm.on_tun(&dummy_tun_pkt(), 0).to_vec();
     assert_eq!(out.len(), 1, "one lookup datagram is emitted");
@@ -1518,6 +1543,7 @@ fn on_tun_unknown_member_ipv4_resolves_admits_and_handshakes() {
         cert,
         endpoints: vec![peer_ep],
         seq: 1,
+        tags: Vec::new(),
         sig: [0u8; 64],
     };
     rec.sig = record_sign(&record_signing_body(&rec), &sign_key.to_bytes());
@@ -2100,6 +2126,7 @@ fn obf_on_egress_to_server_is_wrapped_under_rdv_type() {
         pq_public_key: None,
     };
     let (mut pm, _sent) = pm_with_mock_rdv(&local, &[peer]);
+    pm.relays.registered(0, 0);
     let psk = [0x55u8; 32];
     pm.set_obf_psk(Some(psk));
     let obf_key = yip_obf::derive_key(&psk);
@@ -2149,7 +2176,7 @@ fn obf_on_ingress_from_server_is_unwrapped_before_on_rdv() {
         kem: None,
         pq_public_key: None,
     };
-    let (mut pm, _sent) = pm_with_mock_rdv(&local, &[peer]);
+    let (mut pm, _sent) = pm_with_mock_rdv(&local, std::slice::from_ref(&peer));
     let psk = [0x66u8; 32];
     pm.set_obf_psk(Some(psk));
     let obf_key = yip_obf::derive_key(&psk);
@@ -2185,6 +2212,12 @@ fn obf_on_ingress_from_server_is_unwrapped_before_on_rdv() {
     ));
     assert_eq!(pm.peers[0].path.candidate(), None);
 
+    // Under the right key, but no message: it proves nothing.
+    let junk = yip_obf::obfuscate(&obf_key, yip_obf::RDV_TYPE, &[0xff; 3], 0)
+        .expect("small test body fits u16");
+    pm.on_udp(mock_server(), &junk, 0);
+    assert!(pm.confirmed_relays.is_empty());
+
     // Right key, right type: recovers the PeerInfo and sets the candidate.
     let wrapped = yip_obf::obfuscate(&obf_key, yip_obf::RDV_TYPE, &plain, 5)
         .expect("small test body fits u16");
@@ -2193,6 +2226,15 @@ fn obf_on_ingress_from_server_is_unwrapped_before_on_rdv() {
         DispatchOut::None
     ));
     assert_eq!(pm.peers[0].path.candidate(), Some(candidate));
+    assert_eq!(pm.confirmed_relays, [mock_server()]);
+    pm.on_udp(mock_server(), &wrapped, 1);
+    assert_eq!(pm.confirmed_relays, [mock_server()], "once");
+
+    // Without the key anybody could have sent it.
+    let (mut pm, _sent) = pm_with_mock_rdv(&local, &[peer]);
+    pm.on_udp(mock_server(), &plain, 0);
+    assert_eq!(pm.peers[0].path.candidate(), Some(candidate));
+    assert!(pm.confirmed_relays.is_empty());
 }
 
 /// (g) With obfuscation OFF, egress to the server and ingress from the
@@ -2210,6 +2252,7 @@ fn obf_off_rendezvous_traffic_stays_plaintext() {
         pq_public_key: None,
     };
     let (mut pm, _sent) = pm_with_mock_rdv(&local, &[peer]);
+    pm.relays.registered(0, 0);
     // No set_obf_psk ⇒ obfuscation disabled.
 
     let out = pm.on_tun(&dummy_tun_pkt(), 0).to_vec();
@@ -2486,6 +2529,7 @@ fn pm_mesh_two_established_one_expired(
         cert: expired_cert,
         endpoints: vec!["10.0.0.2:2000".parse().unwrap()],
         seq: 1,
+        tags: Vec::new(),
         sig: [0u8; 64],
     };
     let body = record_signing_body(&expired_rec);
@@ -2582,82 +2626,6 @@ fn tick_sweep_is_noop_without_membership() {
 }
 
 // ── M2 Task 1: endpoint roaming on authenticated inbound ────────────────
-
-#[test]
-fn authenticated_data_from_new_src_roams_endpoint() {
-    // Two direct peers, established; pm_r.peers[0].endpoint == old_ep.
-    let (mut pm_i, mut pm_r, old_ep) = established_pair_for_roaming();
-
-    // The initiator sends a real Data packet; capture its on-wire bytes.
-    // (Systematic FEC may emit extra parity datagrams alongside the
-    // source symbol at index 0 — the source symbol alone is a complete,
-    // independently-reconstructable frame, exactly like the existing
-    // `rekey_resp_promotes_initiator_and_keeps_previous_for_grace` test's
-    // use of `on_tun(..)[0]`.)
-    let data = pm_i.on_tun(&dummy_tun_pkt(), 0).to_vec();
-    assert_eq!(data[0].bytes[0], PacketType::Data as u8);
-    let dg = data[0].bytes.clone();
-
-    let new_src: SocketAddr = "198.51.100.222:60000".parse().unwrap();
-    assert_ne!(new_src, old_ep);
-
-    // Deliver from the NEW source. For real (masked) traffic `dg[1..9]`
-    // is per-datagram garbage (see the module doc), so `by_tag` misses,
-    // and `new_src != endpoint` so the address match misses too —
-    // `route_data` returns `None` and this is handled by the OTHER
-    // authenticated-decrypt site, the roaming fallback loop in
-    // `handle_data_or_control` (same site `replayed_data_from_spoofed_src_does_not_roam_endpoint`
-    // exercises for the rejection case). The datagram still
-    // authenticates there via `inbound_open`.
-    let out = pm_r.on_udp(new_src, &dg, 1_000);
-    assert!(
-        !matches!(out, DispatchOut::None),
-        "a genuine Data datagram must authenticate"
-    );
-    let expected_ep = SocketAddr::new(new_src.ip(), old_ep.port());
-    assert_eq!(
-        pm_r.peers[0].endpoint,
-        Some(expected_ep),
-        "endpoint must update to new IP while preserving base port",
-    );
-}
-
-#[test]
-fn roam_redirects_egress_to_the_new_source() {
-    // Relearning `endpoint` alone is a half-fix: egress datagrams are
-    // stamped from the `EpochSet`'s `DataPlane::peer_addr`, not `endpoint`.
-    // After an authenticated roam, the responder's OWN outbound data must
-    // target the new IP (with preserved base port), or return traffic keeps
-    // hitting the peer's stale (post-rebind, dead) address.
-    let (mut pm_i, mut pm_r, old_ep) = established_pair_for_roaming();
-
-    // Pre-roam: pm_r's egress targets the original endpoint.
-    let before = pm_r.on_tun(&dummy_tun_pkt(), 500).to_vec();
-    assert_eq!(
-        before[0].dst, old_ep,
-        "egress targets the original endpoint"
-    );
-
-    // pm_i sends an authenticated Data packet from a NEW source; pm_r roams.
-    let data = pm_i.on_tun(&dummy_tun_pkt(), 0).to_vec();
-    let dg = data[0].bytes.clone();
-    let new_src: SocketAddr = "198.51.100.222:60000".parse().unwrap();
-    assert_ne!(new_src, old_ep);
-    assert_ne!(new_src.port(), old_ep.port());
-    let out = pm_r.on_udp(new_src, &dg, 1_000);
-    assert!(
-        !matches!(out, DispatchOut::None),
-        "the roam packet must authenticate"
-    );
-
-    // Post-roam: pm_r's egress now targets the new IP while preserving base port.
-    let after = pm_r.on_tun(&dummy_tun_pkt(), 2_000).to_vec();
-    let expected_dst = SocketAddr::new(new_src.ip(), old_ep.port());
-    assert_eq!(
-        after[0].dst, expected_dst,
-        "egress must follow the roam to the new IP with preserved port, not the stale addr",
-    );
-}
 
 #[test]
 fn replayed_data_from_spoofed_src_does_not_roam_endpoint() {
@@ -2899,6 +2867,7 @@ fn copy_into_reusable_egress_preserves_capacity() {
         fate: 0,
         dst: "127.0.0.1:1000".parse().unwrap(),
         bytes: Vec::with_capacity(2048),
+        df_clear: false,
     };
     dg0.bytes.extend_from_slice(b"first datagram content");
     target.push(dg0);
@@ -2909,6 +2878,7 @@ fn copy_into_reusable_egress_preserves_capacity() {
         fate: 1,
         dst: "127.0.0.1:2000".parse().unwrap(),
         bytes: b"updated datagram content".to_vec(),
+        df_clear: false,
     }];
 
     copy_into_reusable_egress(&mut target, &src);
@@ -3091,6 +3061,97 @@ fn decoy_burst_emits_multiple_bucket_sized_packets() {
             .expect("decoy packet deobfuscates under session key");
         assert_eq!(ptype, yip_obf::JUNK_TYPE);
     }
+}
+
+/// Cover traffic and DAITA padding to a peer held DF-clear go with DF
+/// clear, as its data does (#538): a DF bit of their own would tell padding
+/// from data, and a hop narrower than the floor would drop them.
+#[test]
+fn padding_to_a_df_clear_peer_goes_df_clear() {
+    use std::time::{Duration, Instant};
+    const TAG: u64 = 0x5566_7788_99aa_bbcc;
+    // An address of its own: DF-clear holds are process-wide.
+    let peer_ep: SocketAddr = "10.0.0.77:7077".parse().unwrap();
+    let peer = peer_cfg(77, "10.0.0.77:7077");
+    let mut pm = PeerManager::new(
+        [1u8; 32],
+        [2u8; 32],
+        &[peer],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    pm.set_obf_psk(Some([0xAAu8; 32]));
+    pm.set_cover_traffic_ms(Some(COVER_TEST_NOW_MS));
+    pm.peers[0].state = PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(
+        Box::new(fake_established_dataplane(TAG, peer_ep)),
+        0,
+    )));
+    pm.peers[0].session_obf_key = Some([0xBBu8; 16]);
+    pm.by_tag.insert(TAG, 0);
+    pm.daita_ever = true;
+    pm.peers[0].daita_engine = Some(yip_obf::DaitaEngine::new_test_padding_on_timer(
+        Duration::from_millis(1),
+        Duration::ZERO,
+        Instant::now(),
+    ));
+    std::thread::sleep(Duration::from_millis(5));
+    yip_io::local_mtu::hold_df_clear(peer_ep);
+    let out = pm.tick(COVER_TEST_NOW_MS).map(<[_]>::to_vec);
+    // DAITA padding on a send.
+    let mut sent = Vec::new();
+    pm.peers[0].daita_engine = Some(yip_obf::DaitaEngine::new_test_padding_on_tunnel_sent(
+        Duration::ZERO,
+        Instant::now(),
+    ));
+    pm.on_tun_into(&dummy_tun_pkt(), COVER_TEST_NOW_MS + 1, &mut sent);
+    yip_io::local_mtu::release_df_clear(peer_ep);
+    let out = out.expect("cover padding");
+    assert!(!out.is_empty());
+    assert!(out.iter().all(|d| d.df_clear), "tick's padding is DF-clear");
+    assert!(out.iter().all(|d| d.fate == yip_io::poll::PADDING_FATE));
+    assert!(!sent.is_empty());
+    assert!(
+        sent.iter().all(|d| d.df_clear),
+        "data and its DAITA padding are DF-clear"
+    );
+    // Released: DF set again.
+    pm.peers[0].last_cover_ms = 0;
+    pm.peers[0].last_activity_ms = 0;
+    pm.peers[0].next_cover_interval_ms = None;
+    let out = pm
+        .tick(COVER_TEST_NOW_MS + 2)
+        .expect("cover again once idle");
+    assert!(!out.is_empty());
+    assert!(out.iter().all(|d| !d.df_clear));
+    // And DAITA padding, from its timer (a send arms it) and on a send.
+    pm.peers[0].daita_engine = Some(yip_obf::DaitaEngine::new_test_padding_on_timer(
+        Duration::from_millis(1),
+        Duration::ZERO,
+        Instant::now(),
+    ));
+    let mut sent = Vec::new();
+    pm.on_tun_into(&dummy_tun_pkt(), COVER_TEST_NOW_MS + 3, &mut sent);
+    assert!(sent.iter().all(|d| !d.df_clear));
+    std::thread::sleep(Duration::from_millis(5));
+    let out = pm
+        .tick(COVER_TEST_NOW_MS + 4)
+        .expect("DAITA timer padding")
+        .to_vec();
+    assert!(!out.is_empty());
+    assert!(out.iter().all(|d| !d.df_clear), "timer padding is DF-set");
+    let mut sent = Vec::new();
+    pm.peers[0].daita_engine = Some(yip_obf::DaitaEngine::new_test_padding_on_tunnel_sent(
+        Duration::ZERO,
+        Instant::now(),
+    ));
+    pm.on_tun_into(&dummy_tun_pkt(), COVER_TEST_NOW_MS + 5, &mut sent);
+    assert!(sent.len() > 1, "data and its padding");
+    assert!(
+        sent.iter().all(|d| !d.df_clear),
+        "padding on a send is DF-set"
+    );
 }
 
 #[test]
@@ -3288,6 +3349,7 @@ fn micro_jitter_queue_overrun_flushes_oldest_without_loss() {
             fate: 0,
             dst: ep,
             bytes: vec![i as u8, (i >> 8) as u8],
+            df_clear: false,
         };
         let deliver_after_ms = now_ms + 10;
         if pm.scheduled_egress.len() >= super::MAX_JITTER_QUEUE {
@@ -3370,7 +3432,7 @@ fn split_tunnel_route_bypass_and_telemetry() {
         !out1.is_empty(),
         "routed normally when split tunnel is disabled"
     );
-    assert_eq!(pm.split_tunnel.telemetry.bypassed_packets, 0);
+    assert_eq!(pm.split_tunnel.telemetry.blocked_packets, 0);
     assert_eq!(pm.split_tunnel.telemetry.overlay_packets, 1);
 
     // 2. Enable split-tunnel in Exclude mode for 10.0.0.0/8
@@ -3389,8 +3451,8 @@ fn split_tunnel_route_bypass_and_telemetry() {
         out2.is_empty(),
         "bypassed packet must not be transmitted over overlay"
     );
-    assert_eq!(pm.split_tunnel.telemetry.bypassed_packets, 1);
-    assert_eq!(pm.split_tunnel.telemetry.bypassed_bytes, 40);
+    assert_eq!(pm.split_tunnel.telemetry.blocked_packets, 1);
+    assert_eq!(pm.split_tunnel.telemetry.blocked_bytes, 40);
 
     // 192.168.1.1 is not in exclude CIDRs, so it should be routed into overlay
     let out3 = pm.on_tun(&pkt_routed, 120);
@@ -3399,71 +3461,6 @@ fn split_tunnel_route_bypass_and_telemetry() {
         "non-excluded packet must route over overlay"
     );
     assert_eq!(pm.split_tunnel.telemetry.overlay_packets, 2);
-}
-
-#[test]
-fn trace_path_and_ping_peer_telemetry() {
-    let (mut pm, _tag, ep) = pm_with_established_peer([1u8; 32], [2u8; 32], 100);
-
-    // 1. Direct established peer trace
-    let (reachable, hops, total_rtt) = pm.trace_path("02020202");
-    assert!(reachable, "established peer must be reachable");
-    assert_eq!(hops.len(), 1, "direct peer must have single hop");
-    assert_eq!(hops[0].hop_index, 1);
-    assert_eq!(hops[0].node_id, "0202020202020202");
-    assert_eq!(hops[0].endpoint, Some(ep.to_string()));
-    assert!(hops[0].is_direct);
-    assert_eq!(hops[0].transport, "udp");
-    assert!(total_rtt > 0.0);
-
-    // 2. Direct peer ping with valid timeout
-    let ping_res = pm.ping_peer("02020202", 4, 2000).unwrap();
-    assert_eq!(ping_res.target, "02020202");
-    assert_eq!(ping_res.endpoint, Some(ep.to_string()));
-    assert_eq!(ping_res.sent, 4);
-    assert_eq!(ping_res.received, 4);
-    assert_eq!(ping_res.packet_loss_pct, 0.0);
-    assert_eq!(ping_res.samples.len(), 4);
-    assert!(ping_res.min_rtt_ms.unwrap() > 0.0);
-    assert!(ping_res.max_rtt_ms.unwrap() >= ping_res.min_rtt_ms.unwrap());
-    assert!(ping_res.avg_rtt_ms.is_some());
-    assert!(ping_res.stddev_rtt_ms.is_some());
-
-    // 3. Ping with timeout lower than latency induces packet loss
-    let ping_timeout_res = pm.ping_peer("02020202", 4, 1).unwrap();
-    assert_eq!(ping_timeout_res.sent, 4);
-    assert_eq!(ping_timeout_res.received, 0);
-    assert_eq!(ping_timeout_res.packet_loss_pct, 100.0);
-    assert!(ping_timeout_res.min_rtt_ms.is_none());
-
-    // 4. Trace and ping relayed peer
-    pm.peers[0].relay = true;
-    let (rel_reachable, rel_hops, rel_total_rtt) = pm.trace_path("02020202");
-    assert!(rel_reachable);
-    assert_eq!(
-        rel_hops.len(),
-        2,
-        "relayed peer must have gateway + target hops"
-    );
-    assert_eq!(rel_hops[0].hop_index, 1);
-    assert_eq!(rel_hops[0].node_id, "relay-gateway");
-    assert!(rel_hops[0].is_direct);
-    assert_eq!(rel_hops[0].transport, "tls-relay");
-    assert_eq!(rel_hops[1].hop_index, 2);
-    assert_eq!(rel_hops[1].node_id, "0202020202020202");
-    assert!(!rel_hops[1].is_direct);
-    assert_eq!(rel_hops[1].transport, "relay-mesh");
-    assert!(rel_total_rtt >= rel_hops[0].rtt_ms);
-
-    // 5. Query non-existent peer
-    let bad_ping = pm.ping_peer("ffffffff", 4, 1000);
-    assert!(bad_ping.is_err());
-    assert!(bad_ping.unwrap_err().contains("not found"));
-
-    let (bad_reach, bad_hops, bad_rtt) = pm.trace_path("ffffffff");
-    assert!(!bad_reach);
-    assert!(bad_hops.is_empty());
-    assert_eq!(bad_rtt, 0.0);
 }
 
 #[test]
@@ -3769,23 +3766,12 @@ fn test_peer_manager_xdp_status_and_mode() {
         other => panic!("expected XdpStatus, got: {other:?}"),
     }
 
-    // Set XDP mode to native
-    let set_res = pm.set_xdp_mode("native").expect("set mode ok");
-    assert!(set_res.contains("native"));
-
-    // Verify status updated
-    let resp_after = pm.xdp_status();
-    match resp_after {
-        crate::control::ControlResponse::XdpStatus {
-            mode,
-            attached_mode,
-            ..
-        } => {
-            assert_eq!(mode, "native");
-            assert_eq!(attached_mode, "native");
-        }
-        other => panic!("expected XdpStatus, got: {other:?}"),
-    }
+    // Without a runtime switch (no sharded driver=xdp), a change is refused
+    // and nothing in the status moves (#560, #564).
+    let before = pm.xdp_state.clone();
+    let err = pm.set_xdp_mode("native").unwrap_err();
+    assert!(err.contains("driver=xdp is not in use"), "{err}");
+    assert_eq!(pm.xdp_state, before);
 
     // Set invalid mode fails
     let err = pm.set_xdp_mode("bad_mode").unwrap_err();
@@ -3831,6 +3817,7 @@ fn test_peer_manager_dispatch_trait_methods() {
         fate: 0,
         dst: ep,
         bytes: vec![0x99; 32],
+        df_clear: false,
     };
     pm.queue_scheduled_egress(scheduled_dg, deliver_after, &mut out);
 
@@ -3864,6 +3851,7 @@ fn test_queue_scheduled_overrun_pop() {
         fate: 0,
         dst: ep,
         bytes: vec![1, 2, 3],
+        df_clear: false,
     };
 
     // Fill queue to MAX_JITTER_QUEUE (1024 elements)
@@ -3874,6 +3862,7 @@ fn test_queue_scheduled_overrun_pop() {
                 fate: 0,
                 dst: ep,
                 bytes: vec![(i & 0xFF) as u8],
+                df_clear: false,
             },
         });
     }
@@ -3897,6 +3886,7 @@ fn test_queue_scheduled_overrun_pop() {
                 fate: 0,
                 dst: ep,
                 bytes: vec![i as u8],
+                df_clear: false,
             },
         });
     }
@@ -3904,6 +3894,7 @@ fn test_queue_scheduled_overrun_pop() {
         fate: 0,
         dst: ep,
         bytes: vec![99],
+        df_clear: false,
     };
     // >= condition: 5 >= 1024 is false -> small_out remains empty.
     // Mutated < condition: 5 < 1024 is true -> would pop!
@@ -3919,7 +3910,9 @@ fn test_peer_manager_daita_profile_and_engine_mut() {
     pm.peers[0].state =
         PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(Box::new(dp), 0)));
 
-    // Test set_traffic_defense with Front profile
+    // Test set_traffic_defense with Front profile. Engines run only with
+    // obf_psk (#559).
+    pm.set_obf_psk(Some([0xAAu8; 32]));
     let cfg = TrafficDefenseConfig::default().with_daita_profile(yip_obf::DaitaProfile::Front);
     pm.set_traffic_defense(cfg);
     assert!(pm.peer_daita_engine(0).is_some());
@@ -3946,6 +3939,32 @@ fn test_peer_manager_daita_profile_and_engine_mut() {
     pm.set_peer_daita_profile(0, yip_obf::DaitaProfile::Off);
     assert!(pm.peer_daita_engine(0).is_none());
     assert!(pm.peer_daita_engine_mut(0).is_none());
+}
+
+/// #559: without obf_psk a DAITA engine's padding would leave as a plain
+/// `JUNK_TYPE` byte and random bytes, which nothing obfuscates. So no engine
+/// runs then, whatever the profile, and the tick sends no such decoy.
+#[test]
+fn no_daita_engine_runs_without_obf_psk() {
+    let mut pm = test_peer_manager();
+    let dp = fake_established_dataplane(1234, "10.0.0.1:1000".parse().unwrap());
+    pm.peers[0].state =
+        PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(Box::new(dp), 0)));
+    assert!(pm.obf_key.is_none());
+    for profile in [
+        yip_obf::DaitaProfile::Balanced,
+        yip_obf::DaitaProfile::Paranoid,
+        yip_obf::DaitaProfile::Front,
+    ] {
+        pm.set_traffic_defense(TrafficDefenseConfig::default().with_daita_profile(profile));
+        assert!(pm.peer_daita_engine(0).is_none());
+    }
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let junk = pm.tick(10_000).is_some_and(|dgs| {
+        dgs.iter()
+            .any(|d| d.bytes.first() == Some(&yip_obf::JUNK_TYPE))
+    });
+    assert!(!junk, "no plaintext decoy without obf_psk");
 }
 
 #[test]
@@ -4280,8 +4299,12 @@ impl ShardedPair {
                     for msg in &msgs {
                         match msg {
                             ShardMsg::SessionEpoch(e) => pm.install_shard_epoch(e, now_ms),
-                            ShardMsg::EpochConfirmed { peer_pk, conn_tag } => {
-                                pm.confirm_shard_epoch(peer_pk, *conn_tag, now_ms);
+                            ShardMsg::EpochConfirmed {
+                                peer_pk,
+                                conn_tag,
+                                direct,
+                            } => {
+                                pm.confirm_shard_epoch(peer_pk, *conn_tag, *direct, now_ms);
                             }
                             ShardMsg::SharedControl(c) => {
                                 let _ = pm.on_shared_control(c, now_ms);
@@ -4289,10 +4312,14 @@ impl ShardedPair {
                             ShardMsg::PeerRoamed { peer_pk, addr } => {
                                 pm.follow_roam(peer_pk, *addr)
                             }
+                            ShardMsg::DataFrom { peer_pk, addr } => {
+                                pm.data_from(peer_pk, *addr, now_ms);
+                            }
                             ShardMsg::ForceRekey { peer_pk, conn_tag } => {
                                 pm.force_shard_rekey(peer_pk, *conn_tag, now_ms);
                             }
                             ShardMsg::SessionDropped(pk) => pm.drop_shard_session(pk, now_ms),
+                            other if crate::sharding::apply_shard_config(pm, other) => {}
                             other => panic!("unexpected {other:?}"),
                         }
                     }
@@ -4304,6 +4331,671 @@ impl ShardedPair {
     fn tag(pm: &PeerManager) -> u64 {
         established_tag(pm, 0).expect("established")
     }
+}
+
+/// A TCP SYN from 10.0.0.2 to 10.0.0.1: a handshake segment, which gets
+/// extra repair symbols unless FEC is off.
+fn tcp_syn_v4() -> Vec<u8> {
+    let mut p = vec![0u8; 40];
+    p[0] = 0x45;
+    p[2..4].copy_from_slice(&40u16.to_be_bytes());
+    p[8] = 64;
+    p[9] = 6;
+    p[12..16].copy_from_slice(&[10, 0, 0, 2]);
+    p[16..20].copy_from_slice(&[10, 0, 0, 1]);
+    p[32] = 0x50;
+    p[33] = 0x02;
+    p
+}
+
+/// Datagrams a TCP SYN takes on `pm`'s session with peer 0: 1 with FEC off.
+fn syn_datagrams(pm: &mut PeerManager) -> usize {
+    let PeerSessionState::Established(epochs) = &mut pm.peers[0].state else {
+        panic!("established");
+    };
+    epochs
+        .current_mut()
+        .on_tun_packet(&tcp_syn_v4(), 5_000)
+        .len()
+}
+
+fn fec_off_config() -> crate::control::FecConfig {
+    crate::control::FecPreset::Off.default_config()
+}
+
+/// #560: a session set up through a relay took the node's FEC setting
+/// from nowhere (from #547's review), and on any path the packets queued
+/// during the handshake went out before the setting applied, so under
+/// `fec_preset=off` a queued TCP SYN still got repair symbols (from the
+/// review of #579). Both handshake directions, direct and relayed: the
+/// queued SYN, then one sent on the running session.
+#[test]
+fn fec_off_reaches_queued_packets_and_relayed_sessions() {
+    // Datagrams the completing handshake sends for the queued SYN, and
+    // then for a SYN on the established session.
+    let syn_with = |off: bool, initiator: bool, relayed: bool| -> (usize, usize) {
+        let local = generate_keypair();
+        let peer_kp = generate_keypair();
+        let direct: SocketAddr = "198.51.100.7:4000".parse().unwrap();
+        let peer = PeerConfig {
+            public_key: peer_kp.public,
+            endpoint: (!relayed).then_some(direct),
+            alias: None,
+            kem: None,
+            pq_public_key: None,
+        };
+        let (mut pm, _sent) = pm_with_mock_rdv(&local, &[peer]);
+        if off {
+            pm.set_fec_config(fec_off_config());
+        }
+        let src = if relayed { mock_server() } else { direct };
+        let wrap = |pkt: Vec<u8>| {
+            if relayed {
+                relay_deliver(&peer_kp, pkt)
+            } else {
+                pkt
+            }
+        };
+        let queued = if initiator {
+            let _ = pm
+                .begin_handshake(0, src, relayed, 1_000)
+                .expect("emits an Init");
+            pm.peers[0].pending_tun.push(tcp_syn_v4());
+            let PeerSessionState::Handshaking(h) = &pm.peers[0].state else {
+                panic!("handshaking");
+            };
+            let init_pkt = h.init_pkt.clone();
+            let (_, resp, _, _) = crate::handshake::HandshakeState::start_responder(
+                &peer_kp.private,
+                &init_pkt,
+                &crate::handshake::frame_resp_payload(&[], None),
+            )
+            .unwrap();
+            let out = pm.on_udp(src, &wrap(resp), 1_010);
+            udp_count(&out)
+        } else {
+            pm.peers[0].pending_tun.push(tcp_syn_v4());
+            let (_hs, init) = crate::handshake::HandshakeState::start_initiator(
+                &peer_kp.private,
+                &local.public,
+                &crate::handshake::frame_init_payload(&[]),
+            )
+            .unwrap();
+            let out = pm.on_udp(src, &wrap(init), 1_000);
+            // The first datagram is the handshake reply.
+            udp_count(&out).saturating_sub(1)
+        };
+        let case = format!("initiator: {initiator}, relayed: {relayed}");
+        assert_eq!(pm.peers[0].relay, relayed, "{case}");
+        let PeerSessionState::Established(epochs) = &pm.peers[0].state else {
+            panic!("session up ({case})");
+        };
+        assert_eq!(epochs.current().fec_off(), off, "{case}");
+        assert!(pm.peers[0].pending_tun.is_empty(), "{case}");
+        (queued, syn_datagrams(&mut pm))
+    };
+    for relayed in [false, true] {
+        for initiator in [false, true] {
+            let case = format!("initiator: {initiator}, relayed: {relayed}");
+            let (queued, running) = syn_with(true, initiator, relayed);
+            assert_eq!(queued, 1, "queued SYN, no repair symbol ({case})");
+            assert_eq!(running, 1, "running SYN, no repair symbol ({case})");
+            let (queued, running) = syn_with(false, initiator, relayed);
+            assert!(queued > 1, "a queued SYN gets repairs ({case})");
+            assert!(running > 1, "a SYN gets repairs ({case})");
+        }
+    }
+}
+
+/// UDP datagrams in a dispatch result.
+fn udp_count(out: &DispatchOut<'_>) -> usize {
+    match out {
+        DispatchOut::Udp(e) | DispatchOut::Both(_, e) => e.len(),
+        _ => 0,
+    }
+}
+
+/// #560 (review of #579): a rekey primes its new epoch with the packets
+/// queued meanwhile before it takes the old epoch's FEC controllers, so
+/// under `fec_preset=off` a queued SYN got repair symbols there too.
+#[test]
+fn fec_off_reaches_packets_a_rekey_primes() {
+    let primed = |off: bool| -> usize {
+        let (mut pm_a, mut pm_b, ep_a, ep_b, kp_a, kp_b) = established_pm_pair(100);
+        if off {
+            pm_a.set_fec_config(fec_off_config());
+        }
+        pm_a.peers[0].pending_tun.push(tcp_syn_v4());
+        let (hs, init_pkt) = crate::handshake::HandshakeState::start_initiator(
+            &kp_a.private,
+            &kp_b.public,
+            &crate::handshake::frame_init_payload(&[]),
+        )
+        .unwrap();
+        {
+            let PeerSessionState::Established(epochs) = &mut pm_a.peers[0].state else {
+                panic!("established");
+            };
+            epochs.rekey = Some(crate::epoch::RekeyInFlight {
+                hs,
+                init_pkt: init_pkt.clone(),
+                started_ms: 100,
+                last_sent_ms: 100,
+                sent_us: 0,
+                retry_ms: 1000,
+                target: ep_b,
+                via_relay: false,
+            });
+        }
+        let resp = resp_bytes(&pm_b.on_udp(ep_a, &init_pkt, 100));
+        assert_eq!(resp.len(), 1, "a rekey Init gets a Resp");
+        let n = udp_count(&pm_a.on_udp(ep_b, &resp[0], 100));
+        let PeerSessionState::Established(epochs) = &pm_a.peers[0].state else {
+            panic!("established");
+        };
+        assert_eq!(epochs.current().fec_off(), off);
+        n
+    };
+    assert_eq!(primed(true), 1, "off: the SYN alone");
+    assert!(primed(false) > 1, "a SYN gets repairs");
+}
+
+/// #560: `fec set` on a running relayed session, and a worker shard's
+/// copy of a relayed session (`install_epoch` with `relay`).
+#[test]
+fn fec_off_set_at_run_time_reaches_relayed_and_worker_sessions() {
+    let mut pm = test_peer_manager();
+    let peer_pk = pm.peers[0].pubkey;
+    pm.install_epoch(&peer_pk, established_for_test(3), None, 1_000, true, true);
+    assert!(pm.peers[0].relay);
+    assert!(syn_datagrams(&mut pm) > 1);
+    pm.set_fec_config(fec_off_config());
+    assert_eq!(
+        syn_datagrams(&mut pm),
+        1,
+        "fec set reaches the relayed session"
+    );
+    // A worker that already runs off gets a relayed session from shard 0.
+    let mut worker = test_peer_manager();
+    worker.apply_fec_config(fec_off_config());
+    let pk = worker.peers[0].pubkey;
+    worker.install_epoch(&pk, established_for_test(4), None, 1_000, true, true);
+    assert_eq!(
+        syn_datagrams(&mut worker),
+        1,
+        "the worker's relayed copy is off"
+    );
+}
+
+/// An `Established` for tests that install a session directly.
+fn established_for_test(seed: u8) -> Established {
+    let resp_kp = generate_keypair();
+    let init_kp = generate_keypair();
+    let mut res = Handshake::responder(&resp_kp.private).unwrap();
+    let resp_ek = res.local_pq_ek().unwrap();
+    let mut ini = Handshake::initiator_with_remote_pq_ek(
+        &init_kp.private,
+        &resp_kp.public,
+        resp_ek.as_bytes(),
+    )
+    .unwrap();
+    let m1 = ini.write_message(&[]).unwrap();
+    let _ = res.read_message(&m1).unwrap();
+    let m2 = res.write_message(&[]).unwrap();
+    let _ = ini.read_message(&m2).unwrap();
+    let mut cb = ini.channel_binding();
+    cb[0] ^= seed;
+    let (auth_key, hp_key) = derive_wire_keys(&cb);
+    let (send_k, recv_k) = ini.raw_split_keys();
+    let (init_ctrl, resp_ctrl) = crate::control_codec::derive_control_keys(&auth_key);
+    Established {
+        session: ini.into_session().unwrap(),
+        auth_key,
+        hp_key,
+        raw_send_key: send_k,
+        raw_recv_key: recv_k,
+        ctrl_codec: crate::control_codec::ControlCodec::new(init_ctrl, resp_ctrl),
+        ctrl_send_nonce: 0,
+        ctrl_replay: yip_crypto::ReplayWindow::new(),
+    }
+}
+
+/// #559: with shards, `daita set`, `fec set` and `split set` changed only
+/// shard 0, and their status counted only shard 0's share of the traffic.
+/// Now shard 0 hands each setting to the workers, and the status sums them.
+#[test]
+fn control_settings_reach_every_shard_and_status_sums_them() {
+    use crate::control::{dispatch_cmd, ControlCmd, ControlResponse};
+    let mut pair = ShardedPair::new(2);
+    let metrics = std::sync::Arc::new(crate::metrics::MetricsRegistry::new());
+    for pm in &mut pair.a {
+        pm.set_metrics(std::sync::Arc::clone(&metrics));
+        pm.set_obf_psk(Some([0x33; 32]));
+    }
+    let now = std::time::Instant::now();
+    let cmds = [
+        ControlCmd::SetFecConfig {
+            preset: Some("hostile".into()),
+            redundancy_pct: None,
+            data_shards: None,
+            parity_shards: None,
+        },
+        ControlCmd::SetDaitaConfig {
+            preset: Some("balanced".into()),
+            buckets: None,
+            cover_interval_ms: None,
+            cover_burst_max: None,
+            jitter_max_ms: None,
+        },
+        ControlCmd::SetSplitTunnelConfig {
+            enabled: Some(true),
+            mode: Some("exclude".into()),
+            cidrs: Some(vec!["10.42.0.0/16".into()]),
+            domains: None,
+            apps: None,
+        },
+    ];
+    for cmd in cmds {
+        let daita = matches!(cmd, ControlCmd::SetDaitaConfig { .. });
+        let resp = dispatch_cmd(&mut pair.a[0], cmd, "yip0", now);
+        assert!(
+            matches!(resp, ControlResponse::Ack { ok: true, .. }),
+            "{resp:?}"
+        );
+        // #559 review: DAITA engines and cover traffic run on shard 0
+        // only; the ack and the status say so.
+        if daita {
+            assert!(
+                matches!(&resp, ControlResponse::Ack { message, .. } if message.contains("shard 0 only")),
+                "{resp:?}"
+            );
+        }
+    }
+    let ControlResponse::DaitaStatus { shard_note, .. } =
+        dispatch_cmd(&mut pair.a[0], ControlCmd::GetDaitaStatus, "yip0", now)
+    else {
+        panic!("daita status");
+    };
+    assert!(shard_note.is_some_and(|n| n.contains("2-shard")));
+    assert_ne!(
+        pair.a[1].fec_config(),
+        pair.a[0].fec_config(),
+        "not yet delivered"
+    );
+    pair.sync(10);
+    let (s0, s1) = (&pair.a[0], &pair.a[1]);
+    assert_eq!(s1.fec_config(), s0.fec_config());
+    assert_eq!(s1.fec_config().preset, crate::control::FecPreset::Hostile);
+    // The worker's session sends at the new ratio, not just stores it.
+    for pm in [s0, s1] {
+        let PeerSessionState::Established(epochs) = &pm.peers[0].state else {
+            panic!("established");
+        };
+        assert!(
+            (epochs.bulk_repair_ratio() - 0.30).abs() < 1e-6,
+            "{}",
+            epochs.bulk_repair_ratio()
+        );
+    }
+    assert_eq!(s1.traffic_defense, s0.traffic_defense);
+    assert_eq!(
+        s1.traffic_defense.preset,
+        yip_obf::TrafficDefensePreset::Balanced
+    );
+    assert_eq!(s1.split_tunnel.config(), s0.split_tunnel.config());
+    assert!(s1.split_tunnel.enabled);
+    // A worker applies a setting without passing it on.
+    let mut fec = pair.a[1].fec_config();
+    fec.redundancy_pct = 7;
+    crate::sharding::apply_shard_config(&mut pair.a[1], &crate::sharding::ShardMsg::FecConfig(fec));
+    assert_eq!(pair.a[1].drain_shard_msgs().count(), 0);
+
+    // A packet the worker blocks shows in shard 0's status once the worker
+    // publishes its counters (every tick past the stats interval).
+    let mut pkt = vec![0x45, 0x00, 0x00, 0x28];
+    pkt.extend_from_slice(&[0u8; 12]);
+    pkt.extend_from_slice(&[10, 42, 0, 1]);
+    pkt.resize(40, 0);
+    assert!(pair.a[1].on_tun(&pkt, 20).is_empty(), "blocked");
+    let _ = pair.a[1].tick(1_000_000);
+    let resp = dispatch_cmd(
+        &mut pair.a[0],
+        ControlCmd::GetSplitTunnelStatus,
+        "yip0",
+        now,
+    );
+    let ControlResponse::SplitTunnelStatus {
+        blocked_packets,
+        blocked_bytes,
+        ..
+    } = resp
+    else {
+        panic!("{resp:?}");
+    };
+    assert_eq!((blocked_packets, blocked_bytes), (1, 40));
+}
+
+/// #559: a setting a worker's full queue turns away stays queued, with
+/// everything after it, and reaches the worker in order once there is room.
+#[test]
+fn a_setting_lost_on_a_full_worker_queue_is_sent_again_in_order() {
+    use crate::control::{FecConfig, FecPreset};
+    let mut pair = ShardedPair::new(2);
+    // Worker 1's queue is full; worker 2's is empty.
+    let (full_tx, full_rx) = yip_io::spsc::spsc_channel::<ShardMsg, 4>();
+    let (ok_tx, ok_rx) = yip_io::spsc::spsc_channel::<ShardMsg, 4>();
+    while full_tx.push(ShardMsg::SessionDropped([0; 32])).is_ok() {}
+    let tx = [Some(full_tx), Some(ok_tx)];
+    let hostile = FecPreset::Hostile.default_config();
+    let custom = FecConfig {
+        preset: FecPreset::Custom,
+        redundancy_pct: 40,
+    };
+    pair.a[0].set_fec_config(hostile);
+    // A peer-table message between the two settings keeps its place.
+    pair.a[0].shard_msgs.push(ShardMsg::SessionDropped([7; 32]));
+    pair.a[0].set_fec_config(custom);
+    let want = [
+        ShardMsg::FecConfig(hostile),
+        ShardMsg::SessionDropped([7; 32]),
+        ShardMsg::FecConfig(custom),
+    ];
+    crate::sharding::share_with_shards(&mut pair.a[0], &tx);
+    assert!(pair.a[0].shard_msgs.is_empty());
+    let healthy: Vec<ShardMsg> = std::iter::from_fn(|| ok_rx.pop()).collect();
+    assert_eq!(healthy, want, "the empty queue gets each once, in order");
+    assert_eq!(pair.a[0].worker_backlog[0], want, "owed to the full worker");
+    // The full worker drains; the next round sends what it is owed.
+    while full_rx.pop().is_some() {}
+    crate::sharding::share_with_shards(&mut pair.a[0], &tx);
+    let caught_up: Vec<ShardMsg> = std::iter::from_fn(|| full_rx.pop()).collect();
+    assert_eq!(caught_up, want, "in order, once");
+    assert!(
+        ok_rx.pop().is_none(),
+        "the healthy worker gets nothing twice"
+    );
+    assert!(pair.a[0].worker_backlog.iter().all(|o| o.is_empty()));
+    for msg in &caught_up {
+        crate::sharding::apply_peer_msg(&mut pair.a[1], msg, 0);
+    }
+    assert_eq!(
+        pair.a[1].fec_config(),
+        custom,
+        "the worker ends on the latest"
+    );
+}
+
+/// A single-shard node never queues settings for workers: nothing would
+/// drain them.
+#[test]
+fn settings_are_not_queued_without_workers() {
+    let mut pair = ShardedPair::new(1);
+    pair.a[0].set_fec_config(crate::control::FecPreset::Hostile.default_config());
+    assert!(pair.a[0].shard_msgs.is_empty());
+}
+
+/// A temp dir removed however the test ends.
+struct ReloadDir(std::path::PathBuf);
+impl Drop for ReloadDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A peer manager with `obf_psk` [0x5a; 32], and a reload of its config
+/// file with `extra` lines added.
+fn reloadable(
+    name: &str,
+) -> (
+    PeerManager,
+    ReloadDir,
+    impl Fn(&mut PeerManager, &str) -> ReloadReport,
+) {
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let local = generate_keypair();
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    pm.set_obf_psk(Some([0x5a; 32]));
+    let dir = ReloadDir(std::env::temp_dir().join(format!("yipd-{name}-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&dir.0, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let conf = dir.0.join("yipd.conf");
+    let base = format!(
+        "local_private={}\nlocal_public={}\n\
+         peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
+         peer_endpoint=127.0.0.1:51820\nlisten=127.0.0.1:{}\ndevice=yip0\n",
+        hex(&local.private),
+        hex(&local.public),
+        pm.listen_port
+    );
+    // As `tunnel.rs` starts it from that file: the default device MTU.
+    pm.set_mtu(crate::tunnel::DEFAULT_TUN_MTU);
+    // As started from that file, with the key set above.
+    let started = format!("{base}obf_psk={}\n", "5a".repeat(32));
+    pm.set_running_config(&crate::config::Config::parse(&started).unwrap());
+    let reload = move |pm: &mut PeerManager, extra: &str| {
+        std::fs::write(&conf, format!("{base}{extra}")).unwrap();
+        pm.reload_config(Some(conf.to_str().unwrap())).unwrap()
+    };
+    (pm, dir, reload)
+}
+
+/// #559 review: a node with only the legacy `cover_traffic_ms` failed
+/// every reload, and `daita set -p off` left its decoys running.
+#[test]
+fn legacy_cover_traffic_reloads_and_daita_off_stops_it() {
+    let (mut pm, _dir, reload) = reloadable("reload-cover");
+    let psk = "obf_psk=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\n";
+    let r = reload(&mut pm, &format!("{psk}cover_traffic_ms=250\n"));
+    assert!(r.restart_required.is_empty(), "{r:?}");
+    assert_eq!(pm.traffic_defense.cover_interval_ms, Some(250));
+    let now = std::time::Instant::now();
+    let off = crate::control::ControlCmd::SetDaitaConfig {
+        preset: Some("off".into()),
+        buckets: None,
+        cover_interval_ms: None,
+        cover_burst_max: None,
+        jitter_max_ms: None,
+    };
+    let resp = crate::control::dispatch_cmd(&mut pm, off, "yip0", now);
+    assert!(
+        matches!(resp, crate::control::ControlResponse::Ack { ok: true, .. }),
+        "{resp:?}"
+    );
+    assert_eq!(pm.traffic_defense.cover_interval_ms, None, "no decoys left");
+    // `--cover-interval 0` turns it off too.
+    pm.set_cover_traffic_ms(Some(250));
+    let resp = crate::control::dispatch_cmd(
+        &mut pm,
+        crate::control::ControlCmd::SetDaitaConfig {
+            preset: None,
+            buckets: None,
+            cover_interval_ms: Some(0),
+            cover_burst_max: None,
+            jitter_max_ms: None,
+        },
+        "yip0",
+        now,
+    );
+    assert!(
+        matches!(resp, crate::control::ControlResponse::Ack { ok: true, .. }),
+        "{resp:?}"
+    );
+    assert_eq!(pm.traffic_defense.cover_interval_ms, None);
+}
+
+/// #560 review: a reload took a changed `obf_psk`, `transport` or `mtu`
+/// as done; they are read at start only.
+#[test]
+fn reload_lists_obf_psk_transport_and_mtu_as_restart_required() {
+    let (mut pm, dir, reload) = reloadable("reload-start-values");
+    let psk = "obf_psk=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\n";
+    assert!(reload(&mut pm, psk).restart_required.is_empty());
+    let other = psk.replace("5a5a", "6b6b");
+    let r = reload(&mut pm, &other);
+    assert!(r.restart_required.contains(&"obf_psk"), "{r:?}");
+    let r = reload(&mut pm, &format!("{psk}mtu=1280\n"));
+    assert!(r.restart_required.contains(&"mtu"), "{r:?}");
+    assert_eq!(pm.mtu(), 1400, "the device keeps its MTU");
+    assert!(reload(&mut pm, &format!("{psk}mtu=1400\n"))
+        .restart_required
+        .is_empty());
+    let r = reload(&mut pm, "transport=tls\n");
+    assert!(r.restart_required.contains(&"transport"), "{r:?}");
+    // Review: the listen IP, shards, the primary relay, and removing mtu=.
+    let port = pm.listen_port;
+    for (extra, key) in [
+        (format!("listen=127.0.0.2:{port}\n"), "listen"),
+        ("shards=2\n".to_string(), "shards"),
+        ("rendezvous=203.0.113.1:51821\n".to_string(), "rendezvous"),
+    ] {
+        let r = reload(&mut pm, &format!("{psk}{extra}"));
+        assert_eq!(r.restart_required, [key], "{extra}");
+    }
+    // As if started with mtu=1280: removing it is a change.
+    reload(&mut pm, &format!("{psk}mtu=1280\n"));
+    let started = std::fs::read_to_string(dir.0.join("yipd.conf")).unwrap();
+    pm.set_running_config(&crate::config::Config::parse(&started).unwrap());
+    let r = reload(&mut pm, psk);
+    assert_eq!(r.restart_required, ["mtu"], "mtu= removed");
+}
+
+/// #559/#560 review: a reload that turns on a traffic defence a node
+/// running without `obf_psk` cannot run names it in `skipped`, with the
+/// reason, keeps the running defence and says "partly reloaded".
+#[test]
+fn a_refused_traffic_defence_is_skipped_with_its_reason() {
+    let (mut pm, _dir, reload) = reloadable("reload-td-skipped");
+    // As a node that runs without obf_psk (the key is read only at start).
+    pm.set_obf_psk(None);
+    let before = pm.traffic_defense.clone();
+    let psk = "obf_psk=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\n";
+    let r = reload(&mut pm, &format!("{psk}traffic_defense=balanced\n"));
+    assert!(
+        r.skipped
+            .iter()
+            .any(|s| s.starts_with("traffic_defense") && s.contains("obf_psk")),
+        "{r:?}"
+    );
+    assert!(!r.restart_required.contains(&"traffic_defense"), "{r:?}");
+    assert_eq!(pm.traffic_defense, before, "the running defence is kept");
+    assert!(r.summary().contains("partly reloaded"), "{}", r.summary());
+}
+
+/// #559 review: `split set` read MAC bytes as an IP header on TAP nodes.
+#[test]
+fn split_rules_are_refused_in_l2_mode() {
+    let local = generate_keypair();
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L2Tap,
+        None,
+        None,
+        false,
+    );
+    let e = pm
+        .set_split_tunnel_config(
+            Some(true),
+            None,
+            Some(vec!["10.0.0.0/8".into()]),
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert!(e.contains("L2 (TAP)"), "{e}");
+    assert!(!pm.split_tunnel.enabled);
+}
+
+/// #559 review: include mode cut off the mesh's own addresses.
+#[test]
+fn include_mode_never_blocks_a_peers_mesh_address() {
+    let mut pm = testutil::test_peer_manager();
+    pm.set_local_ipv4(Some((Ipv4Addr::new(100, 64, 0, 1), 10)));
+    let (peer_pk, peer_v6) = (pm.peers[0].pubkey, pm.peers[0].addr);
+    pm.set_peer_allowed_ips(HashMap::from([(
+        peer_pk,
+        vec![(Ipv4Addr::new(100, 64, 0, 2), 32)],
+    )]));
+    pm.set_split_tunnel_config(
+        Some(true),
+        Some(crate::control::SplitMode::Include),
+        Some(vec!["192.0.2.0/24".into()]),
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(pm.split_blocks("198.51.100.1".parse().unwrap()));
+    assert!(!pm.split_blocks("192.0.2.9".parse().unwrap()));
+    assert!(
+        !pm.split_blocks(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 2))),
+        "peer's mesh IPv4"
+    );
+    assert!(!pm.split_blocks(IpAddr::V6(peer_v6)), "peer's mesh IPv6");
+    // Only known peers: not the rest of fd00::/8 or the subnet.
+    assert!(
+        pm.split_blocks("fd00::1234".parse().unwrap()),
+        "unknown ULA"
+    );
+    assert!(
+        pm.split_blocks("100.64.3.4".parse().unwrap()),
+        "no peer there"
+    );
+}
+
+/// #559 review: exclude mode keeps no mesh exemption; naming a mesh range
+/// is refused instead (#562's rule and wording).
+#[test]
+fn excluding_a_mesh_range_is_refused() {
+    let mut pm = testutil::test_peer_manager();
+    pm.set_local_ipv4(Some((Ipv4Addr::new(100, 64, 0, 1), 24)));
+    for bad in ["fd12::/16", "fc00::/7", "100.64.0.128/25", "100.64.0.0/16"] {
+        let e = pm
+            .set_split_tunnel_config(
+                Some(true),
+                Some(crate::control::SplitMode::Exclude),
+                Some(vec![bad.into()]),
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            e.contains("overlaps the mesh's own range")
+                && e.contains("always goes through the tunnel"),
+            "{bad}: {e}"
+        );
+        assert!(!pm.split_tunnel.enabled, "{bad}: unchanged");
+    }
+    pm.set_split_tunnel_config(
+        Some(true),
+        Some(crate::control::SplitMode::Exclude),
+        Some(vec!["10.42.0.0/16".into(), "2001:db8::/32".into()]),
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(pm.split_blocks("10.42.1.1".parse().unwrap()));
+}
+
+/// #560 review: FEC `off` was a floor of 0 that loss raised again.
+#[test]
+fn fec_off_is_off_on_the_session() {
+    let mut pair = ShardedPair::new(1);
+    pair.a[0].set_fec_config(crate::control::FecPreset::Off.default_config());
+    let PeerSessionState::Established(epochs) = &pair.a[0].peers[0].state else {
+        panic!("established");
+    };
+    assert!(epochs.current().fec_off());
+    assert_eq!(epochs.bulk_repair_ratio(), 0.0);
 }
 
 fn delivers(out: &DispatchOut<'_>) -> bool {
@@ -4418,24 +5110,6 @@ fn a_rekey_reaches_every_shard_of_both_peers() {
     }
     for shard in 0..4 {
         assert!(!delivers(&pair.b[shard].on_udp(pair.ep_a, &data, 1_005)));
-    }
-}
-
-/// A NAT rebind seen by one shard moves every shard's traffic to the new address.
-#[test]
-fn a_peer_that_roams_is_followed_by_every_shard() {
-    let mut pair = ShardedPair::new(4);
-    let roamed: SocketAddr = "10.0.0.77:1000".parse().unwrap();
-    let data = pair.a[1].on_tun(&dummy_tun_pkt(), 1)[0].bytes.clone();
-    assert!(delivers(&pair.b[2].on_udp(roamed, &data, 2)));
-    pair.sync(2);
-    for (shard, pm) in pair.b.iter_mut().enumerate() {
-        assert_eq!(pm.peers[0].endpoint, Some(roamed), "shard {shard}");
-        let sent = pm.on_tun(&dummy_tun_pkt(), 3).to_vec();
-        assert!(
-            sent.iter().all(|d| d.dst == roamed),
-            "shard {shard} still sends to the old address"
-        );
     }
 }
 
@@ -4605,7 +5279,7 @@ fn peers_with_pending_work_are_never_treated_as_idle() {
     let base = 100_000;
     type Setup = fn(&mut PeerManager);
     let setups: [(&str, Setup); 4] = [
-        ("cover traffic", |pm| pm.cover_traffic_ms = Some(1_000)),
+        ("cover traffic", |pm| pm.set_cover_traffic_ms(Some(1_000))),
         ("daita engine", |pm| {
             pm.peers[0].daita_engine =
                 yip_obf::DaitaEngine::new(yip_obf::DaitaProfile::Front, std::time::Instant::now())
@@ -4693,6 +5367,7 @@ fn dropped_session_reconnects_on_next_tun_packet() {
         pq_public_key: None,
     };
     let (mut pm, _sent) = pm_with_mock_rdv(&local, &[peer]);
+    pm.relays.registered(0, 0);
     // As after a relayed session came up.
     let ep = mock_server();
     pm.peers[0].state = PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(
@@ -4808,6 +5483,72 @@ fn tick_into(from: &mut PeerManager, to: &mut PeerManager, from_ep: SocketAddr, 
         .unwrap_or_default();
     for dg in &sent {
         let _ = to.on_udp(from_ep, dg, now_ms);
+    }
+}
+
+/// `a` rekeys with `b` at `t`, and `b` switches on `a`'s next packet.
+fn rekey_pair(a: &mut PeerManager, b: &mut PeerManager, ep_a: SocketAddr, t: u64) {
+    let ep_b = a.peers[0].endpoint.expect("endpoint");
+    let old = established_tag(a, 0);
+    let peer_hex: String = a.peers[0]
+        .pubkey
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    a.trigger_rekey(&peer_hex, t).expect("rekey");
+    let mut resp = Vec::new();
+    for init in &a.drain_tick_egress() {
+        resp.extend(resp_bytes(&b.on_udp(ep_a, &init.bytes, t)));
+    }
+    let _ = a.on_udp(ep_b, &resp[0], t);
+    assert_ne!(established_tag(a, 0), old, "a switched epochs");
+    let data = a.on_tun(&dummy_tun_pkt(), t)[0].bytes.clone();
+    let _ = b.on_udp(ep_a, &data, t);
+    assert_eq!(established_tag(b, 0), established_tag(a, 0));
+}
+
+/// With one shard there is nobody to share an epoch with: nothing is queued,
+/// for either role, at the first handshake or at any rekey.
+#[test]
+fn one_shard_queues_no_shard_messages() {
+    let (mut a, mut b, ep_a, ep_b, _, _) = established_pm_pair(u64::MAX);
+    for round in 1..=4 {
+        rekey_pair(&mut a, &mut b, ep_a, round * 20_000);
+        rekey_pair(&mut b, &mut a, ep_b, round * 20_000 + 5_000);
+    }
+    for pm in [&a, &b] {
+        let PeerSessionState::Established(epochs) = &pm.peers[0].state else {
+            panic!("established");
+        };
+        assert_eq!(epochs.epoch(), 9, "every rekey completed");
+        assert_eq!(pm.new_epochs.len(), 0);
+        assert_eq!(pm.shard_msgs.len(), 0);
+    }
+}
+
+/// With more shards, a queue nobody drains still holds at most one confirmed
+/// and one unconfirmed epoch per peer, the newest of each.
+#[test]
+fn the_epoch_queue_is_bounded_per_peer() {
+    let (mut a, mut b, ep_a, _, _, _) = established_pm_pair(u64::MAX);
+    a.set_num_shards(2);
+    b.set_num_shards(2);
+    for round in 1..=4 {
+        rekey_pair(&mut a, &mut b, ep_a, round * 20_000);
+    }
+    for (pm, confirmed) in [(&mut a, true), (&mut b, false)] {
+        let current = established_tag(pm, 0).expect("established");
+        let queued: Vec<_> = pm
+            .drain_shard_msgs()
+            .filter_map(|m| match m {
+                crate::sharding::ShardMsg::SessionEpoch(e) => Some(e),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].confirmed, confirmed);
+        let tag = crate::dataplane::conn_tag_from_keys(&queued[0].auth_key, &queued[0].hp_key);
+        assert_eq!(tag, current, "the newest epoch");
     }
 }
 
@@ -5169,6 +5910,10 @@ const IDLE_RUN_REKEY_MS: u64 = 9 * 60_000;
 /// (path MTU probes and their acks) and keepalives run on a per-epoch clock,
 /// so runs on different schedules do not send the same number of datagrams:
 /// one whose last rekey lands in the final seconds has its burst cut short.
+/// The first keepalives after the data packet are kept an interval apart like
+/// the rest: each comes as long after the last as the session had been idle
+/// then, so a feedback packet a tick earlier or later, a whole second here,
+/// would shift them all (`ratcheting_adds_no_early_keepalives` covers them).
 /// On one schedule, runs that differ only in ratcheting must match exactly.
 fn idle_run(ratchet: bool, minutes: u64) -> IdleRun {
     use std::collections::HashMap;
@@ -5185,15 +5930,17 @@ fn idle_run(ratchet: bool, minutes: u64) -> IdleRun {
     let (mut datagrams, mut handshakes) = (0, 0);
     // The highest step seen per (side, epoch); the epoch's tag names it.
     let mut steps: HashMap<(bool, u64), u64> = HashMap::new();
-    let legacy = |a: &mut PeerManager, b: &mut PeerManager| {
+    let pin = |a: &mut PeerManager, b: &mut PeerManager| {
         // A rekey's new epoch starts as supporting, so pin every one.
         if !ratchet {
             current_dp_mut(a).set_ratchet_supported(false);
             current_dp_mut(b).set_ratchet_supported(false);
         }
+        current_dp_mut(a).pin_early_keepalive(u64::MAX);
+        current_dp_mut(b).pin_early_keepalive(u64::MAX);
     };
     for t in (2..=minutes * 60).map(|s| s * 1_000) {
-        legacy(&mut a, &mut b);
+        pin(&mut a, &mut b);
         for (from_a, d) in std::mem::take(&mut wire) {
             let back = if from_a {
                 udp_of(b.on_udp(ep_a, &d.bytes, t))
@@ -5202,7 +5949,7 @@ fn idle_run(ratchet: bool, minutes: u64) -> IdleRun {
             };
             wire.extend(back.into_iter().map(|e| (!from_a, e)));
         }
-        legacy(&mut a, &mut b);
+        pin(&mut a, &mut b);
         if t % IDLE_RUN_REKEY_MS == 0 {
             match &mut a.peers[0].state {
                 PeerSessionState::Established(epochs) => epochs.trigger_rekey(),
@@ -5216,7 +5963,7 @@ fn idle_run(ratchet: bool, minutes: u64) -> IdleRun {
         if let Some(out) = b.tick(t) {
             wire.extend(out.iter().map(|d| (false, d.clone())));
         }
-        legacy(&mut a, &mut b);
+        pin(&mut a, &mut b);
         for (_, d) in &wire {
             let first = d.bytes.first().copied();
             if first == Some(PacketType::HandshakeInit as u8)
@@ -5320,6 +6067,47 @@ fn ratcheting_adds_no_datagrams_within_an_epoch() {
         assert!(on.max_step >= 3, "it did ratchet: {}", on.max_step);
         assert_eq!(on.datagrams, off.datagrams);
     }
+}
+
+/// Nor does ratcheting add to the first keepalives after traffic stops, which
+/// come sooner: the exchange of `Capabilities` is over by then, or takes the
+/// place of one.
+#[test]
+fn ratcheting_adds_no_early_keepalives() {
+    let keepalives = |ratchet: bool| {
+        let (mut a, mut b, ep_a, ep_b, _, _) = established_pm_pair(u64::MAX);
+        for dg in a.on_tun(&dummy_tun_pkt(), 1).to_vec() {
+            assert!(delivers(&b.on_udp(ep_a, &dg.bytes, 1)));
+        }
+        let mut sent = [0, 0];
+        for t in (10..60_000).step_by(10) {
+            for pm in [&mut a, &mut b] {
+                current_dp_mut(pm).set_ratchet_supported(ratchet);
+                current_dp_mut(pm).pin_early_keepalive(1_000);
+            }
+            for from_a in [true, false] {
+                let (from, to, ep) = if from_a {
+                    (&mut a, &mut b, ep_a)
+                } else {
+                    (&mut b, &mut a, ep_b)
+                };
+                for d in from.tick(t).unwrap_or_default().to_vec() {
+                    // Not the MTU probes, nor what goes out before it is idle.
+                    if t >= 2_100 && d.bytes.len() < 1_000 {
+                        sent[usize::from(from_a)] += 1;
+                    }
+                    for back in udp_of(to.on_udp(ep, &d.bytes, t)) {
+                        let _ = from.on_udp(if from_a { ep_b } else { ep_a }, &back.bytes, t);
+                    }
+                }
+            }
+        }
+        assert_eq!(current_dp(&a).peer_acked(), ratchet);
+        sent
+    };
+    let plain = keepalives(false);
+    assert!(plain.iter().all(|n| (4..=6).contains(n)), "{plain:?}");
+    assert_eq!(keepalives(true), plain);
 }
 
 /// Every shard of both nodes steps together, and a packet sealed on any shard
@@ -5998,16 +6786,19 @@ fn jitter_helpers_schedule_data_and_steered_data_but_not_handshake() {
                 fate: 0,
                 dst: ep,
                 bytes: vec![crate::handshake::PacketType::Data as u8, 1, 2, 3],
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 0,
                 dst: ep,
                 bytes: vec![crate::handshake::PacketType::SteeredData as u8, 1, 2, 3],
+                df_clear: false,
             },
             EgressDatagram {
                 fate: 0,
                 dst: ep,
                 bytes: vec![crate::handshake::PacketType::HandshakeInit as u8, 1, 2, 3],
+                df_clear: false,
             },
         ];
         pm.jitter_unobfuscated_egress(&mut dgs, now);
@@ -6045,6 +6836,7 @@ fn jitter_helpers_schedule_data_and_steered_data_but_not_handshake() {
             fate: 0,
             dst: ep,
             bytes: vec![crate::handshake::PacketType::SteeredData as u8, 1, 2, 3],
+            df_clear: false,
         }];
         pm.obf_egress_with_jitter(&mut dgs, now);
         if dgs.is_empty() && !pm.scheduled_egress.is_empty() {
@@ -6340,6 +7132,7 @@ fn prepare_outbound_batch_guards_and_counters() {
             fate: 0,
             dst: ep,
             bytes: vec![2, 1, 2],
+            df_clear: false,
         },
     });
     Dispatch::prepare_outbound_batch(&mut pm, &mut b1, 206);
@@ -6387,7 +7180,7 @@ fn install_shard_epoch_replicates_cert_routes_v4_to_worker_shard() {
     let (mut shard0, _tag, ep) = pm_with_established_peer([1u8; 32], [2u8; 32], 1_000);
     let peer_pk = shard0.peers[0].pubkey;
     let route = (std::net::Ipv4Addr::new(10, 42, 0, 2), 32);
-    shard0.route_table_v4.set_cert_routes(peer_pk, vec![route]);
+    shard0.install_owned_v4_routes(peer_pk, vec![route]);
     assert_eq!(shard0.route_table_v4.cert_routes_for(&peer_pk), vec![route]);
 
     // Build a SessionEpochMsg carrying cert_routes_v4 and install it on a worker shard.
@@ -6422,10 +7215,12 @@ fn install_shard_epoch_replicates_cert_routes_v4_to_worker_shard() {
         auth_key: [5u8; 16],
         hp_key: [6u8; 16],
         endpoint: Some(ep),
+        confirmed_endpoint: Some(ep),
         confirmed: true,
         replay: yip_crypto::SharedReplay::for_peer_shards(4),
         relay: false,
         cert_routes_v4: shard0.route_table_v4.cert_routes_for(&peer_pk),
+        cert_routes_v4_withheld: false,
     };
     worker.install_shard_epoch(&msg, 1_010);
     assert_eq!(
@@ -6591,9 +7386,448 @@ fn a_renewed_cert_is_installed_only_if_it_is_this_nodes_and_verifies() {
 /// needing a restart (#386).
 #[test]
 fn reload_flags_a_changed_secondary_relay_as_restart_required() {
-    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let flagged = |r: &ReloadReport| r.restart_required.contains(&"rendezvous_secondary");
+    let mut h = ReloadHarness::new("secondary", "rendezvous=203.0.113.1:51821\n");
+    // None configured at start: unchanged is quiet, an added one is flagged,
+    // and stays flagged while the file differs from what runs.
+    assert!(!flagged(&h.reload("").unwrap()));
+    let added = h
+        .reload("rendezvous_secondary=203.0.113.2:51821\n")
+        .unwrap();
+    assert!(flagged(&added), "{added:?}");
+    assert!(
+        added
+            .summary()
+            .contains("NOT applied (restart required): rendezvous_secondary"),
+        "{}",
+        added.summary()
+    );
+    // What will come of an exit (#573) is in the reply, after what else it
+    // says.
+    // The same peer as a [peer] block, which must come last.
+    let ip = crate::ctrl_routes::tests::FakeIp::default();
+    let listen = crate::ctrl_routes::exit::Listen {
+        tcp: false,
+        port: 443,
+    };
+    h.pm.start_route_sync_on(Box::new(ip), "yip0", listen, false);
+    let single_peer_base = h.base.clone();
+    h.base = h
+        .base
+        .lines()
+        .filter(|l| !l.starts_with("peer_public=") && !l.starts_with("peer_endpoint="))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let full = h
+        .reload(&format!(
+            "rendezvous_secondary=203.0.113.2:51821\n[peer]\npublic_key={}\n\
+             endpoint=127.0.0.1:51820\nallowed_ips=0.0.0.0/0,192.168.7.0/24\n",
+            "03".repeat(32)
+        ))
+        .unwrap();
+    h.base = single_peer_base;
+    let text = full.summary();
+    assert!(text.contains("restart required"), "{text}");
+    assert!(
+        text.contains("\nwarning: an exit route is being installed"),
+        "{text}"
+    );
+    assert!(added.warning.is_none());
+    assert!(flagged(
+        &h.reload("rendezvous_secondary=203.0.113.2:51821\n")
+            .unwrap()
+    ));
+    assert!(!flagged(&h.reload("").unwrap()));
+
+    // Configured at start: the same value is quiet, another one or none is flagged.
+    let mut h = ReloadHarness::new(
+        "secondary-set",
+        "rendezvous=203.0.113.1:51821\nrendezvous_secondary=203.0.113.2:51821\n",
+    );
+    assert!(!flagged(&h.reload("").unwrap()));
+    h.base = h.base.replace("203.0.113.2:51821", "203.0.113.3:51821");
+    assert!(flagged(&h.reload("").unwrap()));
+    h.base = h
+        .base
+        .replace("rendezvous_secondary=203.0.113.3:51821\n", "");
+    assert!(flagged(&h.reload("").unwrap()));
+}
+
+/// A reload harness: a manager started from `base`, and `reload(extra)`
+/// rewriting the file as `base` + `extra` and reloading it.
+struct ReloadHarness {
+    pm: PeerManager,
+    base: String,
+    dir: std::path::PathBuf,
+}
+
+impl ReloadHarness {
+    fn new(name: &str, extra_base: &str) -> Self {
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        let local = generate_keypair();
+        let pm = PeerManager::new(
+            local.private,
+            local.public,
+            &[],
+            TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+        let dir = std::env::temp_dir().join(format!("yipd-reload-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        let base = format!(
+            "local_private={}\nlocal_public={}\n\
+             peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
+             peer_endpoint=127.0.0.1:51820\nlisten=127.0.0.1:{}\ndevice=yip0\n{extra_base}",
+            hex(&local.private),
+            hex(&local.public),
+            pm.listen_port
+        );
+        let mut h = Self { pm, base, dir };
+        // Start from the base config, as the daemon would.
+        let cfg = crate::config::Config::parse(&h.base).unwrap();
+        crate::tunnel::configure_manager(&mut h.pm, &cfg, true).unwrap();
+        let same = h.reload("").unwrap();
+        assert!(same.restart_required.is_empty(), "{same:?}");
+        h
+    }
+
+    fn reload(&mut self, extra: &str) -> Result<ReloadReport, String> {
+        let conf = self.dir.join("yipd.conf");
+        std::fs::write(&conf, format!("{}{extra}", self.base)).unwrap();
+        self.pm.reload_config(Some(conf.to_str().unwrap()))
+    }
+}
+
+impl Drop for ReloadHarness {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+const RELOAD_OBF: &str =
+    "obf_psk=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\n";
+
+/// An unknown key fails the reload with its name and line, and nothing
+/// from the file is applied (#567).
+#[test]
+fn reload_refuses_an_unknown_key_and_changes_nothing() {
+    let mut h = ReloadHarness::new("unknown", RELOAD_OBF);
+    let before = h.pm.traffic_defense.clone();
+    let err = h
+        .reload("daita_padding=true\nlog_levle=debug\n")
+        .unwrap_err();
+    assert!(
+        err.contains("line 9: unknown config key 'log_levle'"),
+        "{err}"
+    );
+    assert_eq!(
+        h.pm.traffic_defense, before,
+        "nothing from the refused file applied"
+    );
+    let err = h.reload("log_level=debug\n").unwrap_err();
+    assert!(err.contains("log_level is not supported"), "{err}");
+}
+
+/// The ML-KEM seed is fixed at start, like the other identity keys.
+#[test]
+fn reload_refuses_another_ml_kem_seed() {
+    let mut h = ReloadHarness::new("pq-seed", "");
+    let err = h
+        .reload(&format!("local_pq_seed={}\n", "ab".repeat(64)))
+        .unwrap_err();
+    assert!(err.contains("cannot change local_pq_seed"), "{err}");
+}
+
+/// `daita_padding=true` takes effect on reload, like the other DAITA keys.
+#[test]
+fn reload_applies_daita_padding() {
+    let mut h = ReloadHarness::new("padding", RELOAD_OBF);
+    assert_eq!(
+        h.pm.traffic_defense.preset,
+        yip_obf::TrafficDefensePreset::Off
+    );
+    let report = h.reload("daita_padding=true\n").unwrap();
+    assert!(report.restart_required.is_empty(), "{report:?}");
+    assert_ne!(
+        h.pm.traffic_defense.preset,
+        yip_obf::TrafficDefensePreset::Off
+    );
+    assert_eq!(h.pm.traffic_defense.cover_interval_ms, None);
+    // Refused without obf_psk, as at start.
+    let mut plain = ReloadHarness::new("padding-plain", "");
+    let err = plain.reload("daita_padding=true\n").unwrap_err();
+    assert!(err.contains("requires obf_psk"), "{err}");
+}
+
+/// The keys bound at start (#567's `overlay_ip` and REALITY sugar among
+/// them) are reported as needing a restart, not taken in silence.
+#[test]
+fn reload_flags_start_only_keys_as_restart_required() {
+    let pbk = "a".repeat(64);
+    let reality = format!(
+        "rendezvous=reality://relay.example.test:443?sid=0011223344556677\n\
+         reality_sni=www.microsoft.com\nreality_public_key={pbk}\n"
+    );
+    let mut h = ReloadHarness::new("restart", &format!("{RELOAD_OBF}{reality}"));
+    // Unchanged: quiet.
+    let same = h.reload("").unwrap();
+    assert!(same.restart_required.is_empty(), "{same:?}");
+
+    let v4 = h.reload("overlay_ip=10.99.0.5/24\n").unwrap();
+    assert!(v4.restart_required.contains(&"ipv4"), "{v4:?}");
+    assert_eq!(h.pm.local_ipv4(), None, "the interface keeps its address");
+
+    // The same relay spelt the long way is not a change.
+    let long = format!(
+        "{}rendezvous=reality://relay.example.test:443?pbk={pbk}&sid=0011223344556677&sni=www.microsoft.com\n",
+        RELOAD_OBF
+    );
+    let base_without_rdv = h
+        .base
+        .lines()
+        .filter(|l| {
+            !l.starts_with("rendezvous=")
+                && !l.starts_with("reality_")
+                && !l.starts_with("obf_psk=")
+        })
+        .map(|l| format!("{l}\n"))
+        .collect::<String>();
+    h.base = base_without_rdv;
+    let spelt = h.reload(&long).unwrap();
+    assert!(!spelt.restart_required.contains(&"rendezvous"), "{spelt:?}");
+    let other_sni = long.replace("sni=www.microsoft.com", "sni=www.apple.com");
+    let moved = h.reload(&other_sni).unwrap();
+    assert!(moved.restart_required.contains(&"rendezvous"), "{moved:?}");
+
+    let no_rdv = h.reload(RELOAD_OBF).unwrap();
+    assert!(
+        no_rdv.restart_required.contains(&"rendezvous"),
+        "{no_rdv:?}"
+    );
+    let psk = h.reload(&format!("obf_psk={}\n", "ff".repeat(32))).unwrap();
+    assert!(psk.restart_required.contains(&"obf_psk"), "{psk:?}");
+}
+
+/// The mesh names apply on reload and are not reported; removing
+/// `device_name` keeps the running name, which is reported (#567).
+#[test]
+fn reload_applies_the_names_and_reports_a_removed_device_name() {
+    let mut h = ReloadHarness::new("names", "");
+    let named = h
+        .reload("device_name=laptop\nnetwork_name=office\ndns_suffix=home\n")
+        .unwrap();
+    assert!(named.restart_required.is_empty(), "{named:?}");
+    assert!(named.skipped.is_empty(), "{named:?}");
+    assert!(
+        named.summary().starts_with("configuration reloaded"),
+        "{}",
+        named.summary()
+    );
+    let removed = h.reload("network_name=office\ndns_suffix=home\n").unwrap();
+    assert_eq!(removed.restart_required, ["device_name"], "{removed:?}");
+}
+
+/// Every key a running node cannot apply is reported, security keys
+/// first, and the reply does not claim a full reload (#567 review).
+#[test]
+fn reload_reports_every_key_it_cannot_apply() {
+    let pbk = "aa".repeat(32);
+    let cases: &[(&str, &str)] = &[
+        ("control_allow_exit=true\n", "control_allow_exit"),
+        (
+            "control_accept_routes=192.168.50.0/24\n",
+            "control_accept_routes",
+        ),
+        ("allow_plaintext_gossip=true\n", "allow_plaintext_gossip"),
+        (
+            "ca_public=1111111111111111111111111111111111111111111111111111111111111111\n",
+            "ca_public",
+        ),
+        (
+            "network_id=00112233445566778899aabbccddeeff\n",
+            "network_id",
+        ),
+        ("transport=quic\n", "transport"),
+        ("shards=3\n", "shards"),
+        ("driver=uring\n", "driver"),
+        ("metrics_listen=127.0.0.1:9101\n", "metrics_listen"),
+        ("control_socket=/run/yipd/other.sock\n", "control_socket"),
+        ("mtu=1280\n", "mtu"),
+        ("crypto_workers=3\n", "crypto_workers"),
+        ("pipeline=on\n", "pipeline"),
+        ("advertise=198.51.100.9:443\n", "advertise"),
+        ("dns=on\n", "dns"),
+        // Only while the stub runs (set up below).
+        ("dns=on\ndns_listen=127.0.0.1:5354\n", "dns_listen"),
+        ("advertise_routes=10.50.0.0/24\n", "advertise_routes"),
+        ("device_kind=tap\n", "device_kind"),
+    ];
+    for (extra, key) in cases {
+        let mut h = ReloadHarness::new("each", "");
+        if *key == "dns_listen" {
+            h.pm.configured_dns_enabled = true;
+        }
+        let mtu = h.pm.mtu;
+        let report = h.reload(extra).unwrap();
+        assert!(report.restart_required.contains(key), "{extra}: {report:?}");
+        let summary = report.summary();
+        assert!(
+            summary.starts_with("configuration partly reloaded"),
+            "{summary}"
+        );
+        assert!(summary.contains(key), "{summary}");
+        assert_eq!(h.pm.mtu, mtu, "{extra}: mtu is reported, not half applied");
+    }
+
+    // `dns_listen` is not reported when no stub runs (turning DNS on is
+    // the restart), nor by a worker shard.
+    let mut h = ReloadHarness::new("no-stub", "");
+    let report = h.reload("dns=on\ndns_listen=127.0.0.1:5354\n").unwrap();
+    assert!(report.restart_required.contains(&"dns"), "{report:?}");
+    assert!(
+        !report.restart_required.contains(&"dns_listen"),
+        "{report:?}"
+    );
+    let mut h = ReloadHarness::new("worker-stub", "");
+    h.pm.configured_dns_enabled = true;
+    h.pm.shard_id = 1;
+    let report = h.reload("dns=on\ndns_listen=127.0.0.1:5354\n").unwrap();
+    assert!(
+        !report.restart_required.contains(&"dns_listen"),
+        "{report:?}"
+    );
+
+    // The security keys come first.
+    let mut h = ReloadHarness::new("order", "");
+    let report = h
+        .reload("shards=3\nmtu=1280\ncontrol_allow_exit=true\nallow_plaintext_gossip=true\n")
+        .unwrap();
+    assert_eq!(
+        report.restart_required,
+        [
+            "control_allow_exit",
+            "allow_plaintext_gossip",
+            "shards",
+            "mtu"
+        ]
+    );
+
+    // A peer's post-quantum key is bound to its session.
+    let mut h = ReloadHarness::new("pq", "pq_public_key=00ff\n");
+    h.base = h
+        .base
+        .replace("pq_public_key=00ff", &format!("pq_public_key={pbk}"));
+    let report = h.reload("").unwrap();
+    assert!(
+        report.restart_required.contains(&"pq_public_key"),
+        "{report:?}"
+    );
+    // Still not applied, so still reported.
+    let again = h.reload("").unwrap();
+    assert!(
+        again.restart_required.contains(&"pq_public_key"),
+        "{again:?}"
+    );
+}
+
+/// FEC set in the file applies; removed, the last preset stays, which is
+/// reported.
+#[test]
+fn reload_reports_a_removed_fec_preset() {
+    let mut h = ReloadHarness::new("fec", "");
+    let set = h.reload("fec_preset=hostile\n").unwrap();
+    assert!(set.restart_required.is_empty(), "{set:?}");
+    let removed = h.reload("").unwrap();
+    assert!(
+        removed.restart_required.contains(&"fec_preset"),
+        "{removed:?}"
+    );
+}
+
+/// The command line's flags win at start and again on reload, so an
+/// unchanged file is not reported as needing a restart.
+#[test]
+fn reload_keeps_command_line_overrides_and_reports_nothing_unchanged() {
+    let mut h = ReloadHarness::new("cli", "");
+    let mut cfg = crate::config::Config::parse(&h.base).unwrap();
+    crate::config::CliOverrides {
+        mtu: Some(1300),
+        shards: Some(2),
+        crypto_workers: Some(2),
+        kem: Some(yip_crypto::PqKemAlgorithm::MlKem1024),
+        metrics_listen: Some("127.0.0.1:9109".parse().unwrap()),
+        control_socket: Some("/run/yipd/cli.sock".into()),
+        control_default: None,
+        driver: Some("epoll".into()),
+        xdp: Some(false),
+        xdp_ifname: Some("eth9".into()),
+        xdp_mode: Some("generic".into()),
+    }
+    .apply_to(&mut cfg);
+    crate::tunnel::configure_manager(&mut h.pm, &cfg, true).unwrap();
+    let report = h.reload("").unwrap();
+    assert!(report.restart_required.is_empty(), "{report:?}");
+    assert_eq!(
+        report.summary().split(':').next(),
+        Some(
+            format!(
+                "configuration reloaded from {}",
+                h.dir.join("yipd.conf").display()
+            )
+            .as_str()
+        )
+    );
+    // `--kem` still wins over the file's default.
+    assert_eq!(h.pm.default_kem, yip_crypto::PqKemAlgorithm::MlKem1024);
+}
+
+/// `SIGHUP` sets a flag; the next tick reloads, a burst of signals is one
+/// reload, and a bad file changes nothing and leaves the flag clear.
+#[test]
+fn a_reload_signal_reloads_on_the_next_tick() {
+    static FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let mut h = ReloadHarness::new("signal", "");
+    h.pm.set_reload_signal(Some(&FLAG));
+    let conf = h.dir.join("yipd.conf");
+    h.pm.set_config_path(Some(conf.clone()));
+    std::fs::write(&conf, format!("{}learn_address=false\n", h.base)).unwrap();
+    assert!(h.pm.learn_address);
+    let _ = h.pm.tick(1_000);
+    assert!(h.pm.learn_address, "no signal, no reload");
+    FLAG.store(true, std::sync::atomic::Ordering::Relaxed);
+    FLAG.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = h.pm.tick(1_010);
+    assert!(!h.pm.learn_address, "the signal reloaded the file");
+    assert!(!FLAG.load(std::sync::atomic::Ordering::Relaxed));
+
+    std::fs::write(&conf, format!("{}log_levle=debug\n", h.base)).unwrap();
+    FLAG.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = h.pm.tick(1_020);
+    assert!(!h.pm.learn_address, "a refused file changes nothing");
+    assert!(!FLAG.load(std::sync::atomic::Ordering::Relaxed));
+}
+
+/// Start-up wiring: the manager `configure_manager` sets up for the
+/// control socket owner reloads on `SIGHUP` and knows what it runs; a
+/// worker shard's does not take the signal.
+#[test]
+fn configure_manager_wires_the_reload_signal_and_running_config() {
+    let mut h = ReloadHarness::new("wiring", "rendezvous=203.0.113.1:51821\n");
+    assert!(h.pm.reloads_on_signal());
+    // The running config came from configure_manager, not the test.
+    let moved = h.reload("").unwrap();
+    assert!(moved.restart_required.is_empty(), "{moved:?}");
+    h.base = h.base.replace("203.0.113.1", "203.0.113.9");
+    let moved = h.reload("").unwrap();
+    assert!(moved.restart_required.contains(&"rendezvous"), "{moved:?}");
+
     let local = generate_keypair();
-    let mut pm = PeerManager::new(
+    let mut worker = PeerManager::new(
         local.private,
         local.public,
         &[],
@@ -6602,59 +7836,41 @@ fn reload_flags_a_changed_secondary_relay_as_restart_required() {
         None,
         false,
     );
-    /// Removes the temp dir however the test ends.
-    struct TempDir(std::path::PathBuf);
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let dir =
-        TempDir(std::env::temp_dir().join(format!("yipd-reload-secondary-{}", std::process::id())));
-    std::fs::create_dir_all(&dir.0).unwrap();
-    // Another test may hold a strict umask while this runs (control socket
-    // binds use `yip_io::with_umask`); give the directory its mode outright.
-    #[cfg(unix)]
-    std::fs::set_permissions(&dir.0, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-    let conf = dir.0.join("yipd.conf");
-    let base = format!(
-        "local_private={}\nlocal_public={}\n\
+    let cfg = crate::config::Config::parse(&h.base).unwrap();
+    crate::tunnel::configure_manager(&mut worker, &cfg, false).unwrap();
+    assert!(!worker.reloads_on_signal());
+}
+
+/// `daita_padding=true` pads every obfuscated datagram to a bucket (#567):
+/// the data path checks the preset, so padding alone must set one.
+#[test]
+fn daita_padding_config_quantizes_egress_to_buckets() {
+    let cfg = crate::config::Config::parse(
+        "device=yip0\nlisten=0.0.0.0:443\npeer_endpoint=10.0.0.1:1000\n\
+         local_private=0101010101010101010101010101010101010101010101010101010101010101\n\
+         local_public=0202020202020202020202020202020202020202020202020202020202020202\n\
          peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
-         peer_endpoint=127.0.0.1:51820\nlisten=127.0.0.1:{}\ndevice=yip0\n\
-         rendezvous=203.0.113.1:51821\n",
-        hex(&local.private),
-        hex(&local.public),
-        pm.listen_port
+         obf_psk=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\
+         daita_padding=true\n",
+    )
+    .unwrap();
+    let peer = peer_cfg(1, "10.0.0.1:1000");
+    let mut pm = PeerManager::new(
+        [1u8; 32],
+        [2u8; 32],
+        &[peer],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
     );
-    let reload = |pm: &mut PeerManager, extra: &str| {
-        std::fs::write(&conf, format!("{base}{extra}")).unwrap();
-        pm.reload_config(Some(conf.to_str().unwrap())).unwrap()
-    };
-    let flagged = |r: &ReloadReport| r.restart_required.contains(&"rendezvous_secondary");
-
-    // None configured at start: unchanged is quiet, an added one is flagged.
-    assert!(!flagged(&reload(&mut pm, "")));
-    let added = reload(&mut pm, "rendezvous_secondary=203.0.113.2:51821\n");
-    assert!(flagged(&added), "{added:?}");
-    assert!(
-        added.summary().contains("restart required"),
-        "{}",
-        added.summary()
-    );
-
-    // Configured at start: the same value is quiet, another one or none is flagged.
-    pm.set_configured_secondary(Some(crate::config::Rendezvous::Udp(
-        "203.0.113.2:51821".parse().unwrap(),
-    )));
-    assert!(!flagged(&reload(
-        &mut pm,
-        "rendezvous_secondary=203.0.113.2:51821\n"
-    )));
-    assert!(flagged(&reload(
-        &mut pm,
-        "rendezvous_secondary=203.0.113.3:51821\n"
-    )));
-    assert!(flagged(&reload(&mut pm, "")));
+    crate::tunnel::configure_manager(&mut pm, &cfg, true).unwrap();
+    let buckets = yip_obf::TrafficDefensePreset::Balanced.default_buckets();
+    for (len, expected) in [(50, 256), (100, 256), (300, 512), (600, 1024), (1100, 1420)] {
+        let wire = pm.obf_envelope(vec![PacketType::Data as u8; len], 0);
+        assert!(buckets.contains(&wire.len()), "{len} -> {}", wire.len());
+        assert_eq!(wire.len(), expected);
+    }
 }
 
 /// `cert=` and `threshold_ca_server` are read at start only, so `reload`
@@ -6880,7 +8096,10 @@ fn peer_info(node: NodeId) -> Vec<u8> {
 fn is_register(m: &yip_rendezvous::Message) -> bool {
     matches!(
         m,
-        yip_rendezvous::Message::Register { .. } | yip_rendezvous::Message::RegisterSigned { .. }
+        yip_rendezvous::Message::Register { .. }
+            | yip_rendezvous::Message::RegisterSigned { .. }
+            | yip_rendezvous::Message::RegChallengeReq
+            | yip_rendezvous::Message::RegisterSignedV2 { .. }
     )
 }
 
@@ -7391,6 +8610,10 @@ fn a_relay_via_lost_on_a_full_worker_queue_is_announced_again() {
         .push(ShardMsg::SessionDropped([0; 32]))
         .is_ok()
     {}
+    // A relay list queued during the hold is owed; the re-announced choice
+    // comes after it.
+    pm.shard_msgs
+        .push(ShardMsg::RelayAddrs(vec![mock_server(), mock_server2()]));
     let mut t = 100;
     while pm.relay_wrap(0, vec![0xAA]).map(|d| d.dst) != Some(mock_server2()) {
         assert!(t < 30_000, "the primary is never declared down");
@@ -7424,13 +8647,17 @@ fn a_relay_via_lost_on_a_full_worker_queue_is_announced_again() {
     // The queue drains; the switch reaches the worker on a later tick
     // (well within one registration refresh).
     let mut got = None;
+    let mut list_seen = false;
     for t in (t..t + 16_000).step_by(100) {
         step(&mut pm, t);
         while let Some(m) = rx.pop() {
-            if let ShardMsg::RelayVia { peer_pk, addr } = m {
-                if peer_pk == pk {
+            match m {
+                ShardMsg::RelayAddrs(_) => list_seen = true,
+                ShardMsg::RelayVia { peer_pk, addr } if peer_pk == pk => {
+                    assert!(list_seen, "a relay choice before the list naming it");
                     got = Some(addr);
                 }
+                _ => {}
             }
         }
         if got.is_some() {
@@ -7985,6 +9212,8 @@ fn reload_with_controller_state(explicit_state: bool) {
             node_id: "n1".into(),
             local_public: hex(&local.public),
             local_private: None,
+            local_pq_seed: None,
+            pq_public: None,
             sign_private: hex(&sign.to_bytes()).into(),
             ipv4: None,
             ca_addr: Some(ca_addr.into()),
@@ -8557,7 +9786,15 @@ fn a_new_session_on_a_carrying_relay_is_announced_on_the_next_tick() {
 #[test]
 fn fec_adaptive_status_reads_established_peers() {
     let empty = test_peer_manager().fec_adaptive_status();
-    assert_eq!(empty, yip_proto::control::FecAdaptiveStatus::default());
+    // This daemon reports resends (#560): none yet.
+    assert_eq!(
+        empty,
+        yip_proto::control::FecAdaptiveStatus {
+            retransmits_tx: Some(0),
+            retransmit_symbols_tx: Some(0),
+            ..Default::default()
+        }
+    );
 
     let (mut pm_a, ..) = established_pm_pair(u64::MAX);
     let s = pm_a.fec_adaptive_status();
@@ -8578,11 +9815,230 @@ fn fec_adaptive_status_reads_established_peers() {
         .transport_mut()
         .set_fec_repair_ratio(0.5);
     let _ = epochs.current_mut().on_tun_packet(&[7u8; 1400], 1);
+    epochs
+        .current_mut()
+        .transport_mut()
+        .note_retransmit_symbols(5);
     let own = epochs.fec_adaptive_status();
     assert!(own.source_symbols_tx > 0);
+    assert_eq!(own.retransmit_symbols_tx, Some(5));
     let s = pm_a.fec_adaptive_status();
     assert!(s.bulk_proactive);
     assert_eq!(s, own);
+}
+
+/// #522: a copy owed by the pipeline planner or the inline path leaves at the
+/// end of a later TUN burst or on the tick once due, and the event loop is
+/// told when to wake for it.
+#[test]
+fn owed_copies_leave_at_the_end_of_a_burst_or_on_the_tick() {
+    const ONE_COPY: u64 = crate::copy_line::COPY_GAP_MS + 1;
+    use yip_io::pipeline::Batch;
+    use yip_io::poll::Dispatch;
+
+    let (mut pm, _tag, ep) = pm_with_established_peer([1u8; 32], [2u8; 32], u64::MAX);
+    let PeerSessionState::Established(ref mut epochs) = pm.peers[0].state else {
+        panic!("established");
+    };
+    // Every one-symbol object owes one copy.
+    epochs
+        .current_mut()
+        .transport_mut()
+        .set_fec_repair_ratio(1.0);
+    assert_eq!(Dispatch::next_timeout_ms(&pm, 0), None);
+    let pkt = dummy_tun_pkt();
+
+    // Pipeline: the worker gets no copy to frame; it is owed.
+    let mut batch = Batch::new();
+    batch.push(&pkt, ep);
+    Dispatch::prepare_outbound_batch(&mut pm, &mut batch, 200);
+    let fate = batch
+        .work_state
+        .as_ref()
+        .unwrap()
+        .downcast_ref::<crate::pipeline_work::PipelineBatchWork>()
+        .unwrap()
+        .outbound[0]
+        .object_id;
+    assert!(batch.egress.is_empty());
+    assert!(pm.copies_owed());
+    assert_eq!(Dispatch::next_timeout_ms(&pm, 200), Some(ONE_COPY));
+    assert_eq!(Dispatch::next_timeout_ms(&pm, 200 + ONE_COPY - 1), Some(1));
+    // Not due at the end of the next burst...
+    let mut out = Vec::new();
+    pm.finish_tun(200 + ONE_COPY - 1, &mut out);
+    assert!(out.is_empty());
+    assert!(pm.copies_owed());
+    // ...due on the tick, and counted as sent.
+    let fec_tx = pm.metrics.fec_tx_symbols();
+    let ticked = pm
+        .tick(200 + ONE_COPY)
+        .map(<[_]>::to_vec)
+        .unwrap_or_default();
+    assert_eq!(ticked.iter().filter(|d| d.fate == fate).count(), 1);
+    assert_eq!(pm.metrics.fec_tx_symbols(), fec_tx + 1);
+    assert!(!pm.copies_owed());
+    assert_eq!(Dispatch::next_timeout_ms(&pm, 300), None);
+
+    // Inline: the packet now, its copy at the end of a burst once due.
+    let mut out = Vec::new();
+    pm.on_tun_into(&pkt, 400, &mut out);
+    assert_eq!(out.len(), 1);
+    assert!(pm.copies_owed());
+    pm.finish_tun(400 + ONE_COPY, &mut out);
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0].fate, out[1].fate);
+    assert_ne!(out[0].bytes, out[1].bytes);
+    assert!(!pm.copies_owed());
+    // Nothing owed: the end of a burst adds nothing.
+    pm.finish_tun(500, &mut out);
+    assert_eq!(out.len(), 2);
+
+    // A relayed peer's copy goes through the relay, as its packet did.
+    let relay: SocketAddr = "192.0.2.9:51820".parse().unwrap();
+    pm.rdv_server_addrs = vec![relay];
+    pm.peers[0].relay = true;
+    let mut out = Vec::new();
+    pm.on_tun_into(&pkt, 600, &mut out);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].dst, relay);
+    assert!(pm.copies_owed());
+    pm.finish_tun(600 + ONE_COPY, &mut out);
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[1].dst, relay);
+    assert_eq!(out[1].bytes[0], out[0].bytes[0], "wrapped alike");
+    assert_eq!(out[1].bytes.len(), out[0].bytes.len());
+}
+
+/// A confirmed rekey on a worker shard keeps the loss its controllers
+/// measured, and `fec off` reaches the old epoch, which still answers NACKs.
+#[test]
+fn a_worker_rekey_keeps_the_measured_loss_and_off_reaches_every_epoch() {
+    let peer_pk = [2u8; 32];
+    let (mut pm, _tag, ep) = pm_with_established_peer([1u8; 32], peer_pk, u64::MAX);
+    let loss = |pm: &PeerManager| pm.fec_adaptive_status().bulk_raw_loss_pct;
+    let fresh = loss(&pm);
+    let PeerSessionState::Established(ref mut epochs) = pm.peers[0].state else {
+        panic!("established");
+    };
+    for _ in 0..20 {
+        epochs.current_mut().transport_mut().observe_unprotected(
+            yip_transport::FlowClass::Bulk,
+            20,
+            100,
+        );
+    }
+    let measured = loss(&pm);
+    assert!(measured > fresh + 1.0, "{measured} over {fresh}");
+    pm.install_epoch(
+        &peer_pk,
+        established_for_test(3),
+        Some(ep),
+        1_000,
+        true,
+        false,
+    );
+    assert!((loss(&pm) - measured).abs() < 1e-3, "{}", loss(&pm));
+
+    let off = yip_proto::control::FecConfig {
+        preset: yip_proto::control::FecPreset::Off,
+        redundancy_pct: 0,
+    };
+    let PeerSessionState::Established(ref mut epochs) = pm.peers[0].state else {
+        panic!("established");
+    };
+    epochs.apply_fec_config(&off);
+    assert!(epochs.current().fec_off());
+    assert!(epochs.previous_mut().expect("in its grace").fec_off());
+}
+
+/// Nothing planned in a batch (here its one packet is link-scoped, and
+/// dropped): copies that are due go out at once, not with a worker's packets.
+#[test]
+fn due_copies_do_not_wait_for_a_batch_that_plans_nothing() {
+    use yip_io::pipeline::Batch;
+    use yip_io::poll::Dispatch;
+
+    let (mut pm, _tag, ep) = pm_with_established_peer([1u8; 32], [2u8; 32], u64::MAX);
+    let PeerSessionState::Established(ref mut epochs) = pm.peers[0].state else {
+        panic!("established");
+    };
+    epochs
+        .current_mut()
+        .transport_mut()
+        .set_fec_repair_ratio(1.0);
+    let mut pkt = dummy_tun_pkt();
+    let mut batch = Batch::new();
+    batch.push(&pkt, ep);
+    Dispatch::prepare_outbound_batch(&mut pm, &mut batch, 200);
+    assert!(pm.copies_owed());
+
+    pkt[16..20].copy_from_slice(&[224, 0, 0, 1]);
+    let mut batch = Batch::new();
+    batch.push(&pkt, ep);
+    let due = 200 + 10 * crate::copy_line::COPY_GAP_MS;
+    Dispatch::prepare_outbound_batch(&mut pm, &mut batch, due);
+    assert_eq!(batch.egress.len(), 1, "the copy");
+    assert!(!pm.copies_owed());
+}
+
+/// #547 review: in a pipeline batch the worker frames the batch's packets
+/// after planning, so copies the planning made due must go out behind those
+/// packets, not ahead of them: for batches of 20 and 64 packets, the batch's
+/// originals leave first, in order, and every copy leaves at least the copy
+/// line's depth behind its original.
+#[test]
+fn pipeline_copies_leave_behind_their_originals() {
+    use yip_io::pipeline::{Batch, Direction, StageWork};
+    let depth = usize::try_from(crate::copy_line::MIN_DEPTH).unwrap();
+    use yip_io::poll::Dispatch;
+
+    for n in [20usize, 64] {
+        let (mut pm, _tag, ep) = pm_with_established_peer([1u8; 32], [2u8; 32], u64::MAX);
+        let PeerSessionState::Established(ref mut epochs) = pm.peers[0].state else {
+            panic!("established");
+        };
+        // Every one-symbol object owes one copy.
+        epochs
+            .current_mut()
+            .transport_mut()
+            .set_fec_repair_ratio(1.0);
+        let pkt = dummy_tun_pkt();
+        let mut batch = Batch::new();
+        for _ in 0..n {
+            batch.push(&pkt, ep);
+        }
+        Dispatch::prepare_outbound_batch(&mut pm, &mut batch, 200);
+        let planned: Vec<u16> = batch
+            .work_state
+            .as_ref()
+            .unwrap()
+            .downcast_ref::<crate::pipeline_work::PipelineBatchWork>()
+            .unwrap()
+            .outbound
+            .iter()
+            .map(|item| item.object_id)
+            .collect();
+        assert_eq!(planned.len(), n);
+        crate::pipeline_work::PipelineStageWork.process(Direction::Outbound, &mut batch);
+        let fates: Vec<u16> = batch.egress.iter().map(|d| d.fate).collect();
+        assert!(fates.len() > n, "{n}: copies came due within the batch");
+        assert_eq!(
+            fates[..n],
+            planned[..],
+            "{n}: the originals leave first, in order"
+        );
+        for (at, fate) in fates.iter().enumerate().skip(n) {
+            let original = planned
+                .iter()
+                .position(|f| f == fate)
+                .expect("a copy of this batch");
+            assert!(
+                at >= original + depth,
+                "{n}: copy of packet {original} left at {at}, less than {depth} behind"
+            );
+        }
+    }
 }
 
 #[test]
@@ -8625,6 +10081,214 @@ fn worker_shard_traffic_reaches_the_shared_per_peer_stats() {
     let stats = shared.get_cached_peer_stats();
     assert_eq!(stats.len(), 1);
     assert_eq!((stats[0].tx_bytes, stats[0].rx_bytes), (9_500, 1_000));
+}
+
+/// #522 review: the QUIC, TLS and relay-TLS loops wake for a copy that falls
+/// due before their tick.
+#[test]
+fn quic_and_tls_loops_wake_for_owed_copies() {
+    use crate::tls::TlsDispatch;
+    let (mut pm, _tag, _ep) = pm_with_established_peer([1u8; 32], [2u8; 32], u64::MAX);
+    let start = std::time::Instant::now();
+    assert_eq!(
+        crate::quic::clamp_to_copy(10, &pm, &start),
+        10,
+        "nothing owed"
+    );
+    assert_eq!(TlsDispatch::next_wait_ms(&pm, 0), None);
+    assert_eq!(crate::relay_client::relay_tls_wait_ms(&pm, 0), 10);
+    let PeerSessionState::Established(ref mut epochs) = pm.peers[0].state else {
+        panic!("established");
+    };
+    epochs
+        .current_mut()
+        .transport_mut()
+        .set_fec_repair_ratio(1.0);
+    let mut out = Vec::new();
+    pm.on_tun_into(&dummy_tun_pkt(), 0, &mut out);
+    let waited = crate::quic::clamp_to_copy(10, &pm, &start);
+    let gap = i32::try_from(crate::copy_line::COPY_GAP_MS + 1).unwrap();
+    assert!((0..=gap).contains(&waited), "{waited}");
+    assert!(
+        crate::quic::clamp_to_copy(2, &pm, &start) <= 2,
+        "a shorter wait stays"
+    );
+    assert_eq!(
+        TlsDispatch::next_wait_ms(&pm, 1),
+        Some(crate::copy_line::COPY_GAP_MS)
+    );
+    // The relay-TLS loop too (#547 review).
+    assert_eq!(
+        crate::relay_client::relay_tls_wait_ms(&pm, 1),
+        i32::try_from(crate::copy_line::COPY_GAP_MS).unwrap()
+    );
+    assert_eq!(
+        crate::relay_client::relay_tls_wait_ms(&pm, 1_000),
+        0,
+        "overdue"
+    );
+}
+
+/// #522: the sharded loop sends a copy owed on time alone once it is due,
+/// on any pass, and nothing before.
+#[test]
+fn shard_loop_sends_timed_copies_when_due() {
+    use crate::copy_line::copy_due_ms;
+    let (mut pm, _tag, _ep) = pm_with_established_peer([1u8; 32], [2u8; 32], u64::MAX);
+    let PeerSessionState::Established(ref mut epochs) = pm.peers[0].state else {
+        panic!("established");
+    };
+    epochs
+        .current_mut()
+        .transport_mut()
+        .set_fec_repair_ratio(1.0);
+    let mut batch = Vec::new();
+    // Nothing owed: the clock is not even read.
+    assert!(!crate::sharding::send_due_copies(
+        &mut pm,
+        || panic!("read the clock with no copy owed"),
+        &mut batch
+    ));
+    let mut out = Vec::new();
+    pm.on_tun_into(&dummy_tun_pkt(), 100, &mut out);
+    assert_eq!(out.len(), 1, "the packet; its copy is owed");
+    let due = copy_due_ms(100, 1, 1);
+    assert!(!crate::sharding::send_due_copies(
+        &mut pm,
+        || due - 1,
+        &mut batch
+    ));
+    assert!(batch.is_empty());
+    assert!(crate::sharding::send_due_copies(
+        &mut pm,
+        || due,
+        &mut batch
+    ));
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].fate, out[0].fate, "the packet's copy");
+    assert!(!crate::sharding::send_due_copies(
+        &mut pm,
+        || due + 50,
+        &mut batch
+    ));
+    assert_eq!(pm.next_copy_delay_ms(due + 50), None, "nothing owed");
+}
+
+/// A shard's own FEC counters are its established peers' counters and
+/// adaptive state (#522).
+#[test]
+fn status_counters_are_the_shards_own() {
+    let (mut pm, _tag, _ep) = pm_with_established_peer([1u8; 32], [2u8; 32], u64::MAX);
+    let PeerSessionState::Established(ref mut epochs) = pm.peers[0].state else {
+        panic!("established");
+    };
+    // Every one-symbol object owes a copy, so repair symbols count too.
+    epochs
+        .current_mut()
+        .transport_mut()
+        .set_fec_repair_ratio(1.0);
+    for t in 0..4 {
+        assert!(!pm.on_tun(&dummy_tun_pkt(), t).is_empty());
+    }
+    let report = pm.status_counters();
+    let (total, recovered, drops, _) = pm.fec_status();
+    assert!(total > 0);
+    assert_eq!(report.fec_symbols_tx, total);
+    assert_eq!(report.fec_recovered, recovered);
+    assert_eq!(report.fec_lost, drops);
+    assert_eq!(report.fec_adaptive.source_symbols_tx, 4);
+    assert_eq!(report.fec_adaptive, pm.fec_adaptive_status());
+}
+
+/// #522 review: `yipctl fec status` on a sharded node shows every shard's
+/// FEC traffic, not shard 0's alone: counters summed, the highest raw-loss
+/// estimate, proactive copies on if any shard has them on.
+#[test]
+fn fec_status_sums_every_shards_report() {
+    use crate::control::{ControlCmd, ControlResponse};
+    use crate::metrics::ShardStatus;
+    use yip_proto::control::FecAdaptiveStatus;
+    let mut manager = make_test_peer_manager();
+    let own = manager.status_counters();
+    manager.metrics().update_shard_status(
+        1,
+        ShardStatus {
+            fec_symbols_tx: 1_000,
+            fec_recovered: 30,
+            fec_lost: 10,
+            fec_adaptive: FecAdaptiveStatus {
+                source_symbols_tx: 900,
+                repair_symbols_tx: 90,
+                bulk_raw_loss_pct: 55.0,
+                bulk_proactive: true,
+                retransmit_symbols_tx: Some(9),
+                retransmits_tx: Some(4),
+            },
+            ..ShardStatus::default()
+        },
+    );
+    // A stale report of this shard's own is replaced by its fresh one.
+    manager.metrics().update_shard_status(
+        0,
+        ShardStatus {
+            fec_symbols_tx: 77_777,
+            ..ShardStatus::default()
+        },
+    );
+    match manager.handle_control_cmd(ControlCmd::GetFecStatus) {
+        ControlResponse::FecStatus {
+            total_symbols_tx,
+            recovered_symbols_rx,
+            unrecoverable_burst_drops,
+            loss_recovery_rate_pct,
+            adaptive: Some(a),
+            ..
+        } => {
+            assert_eq!(total_symbols_tx, own.fec_symbols_tx + 1_000);
+            assert_eq!(recovered_symbols_rx, own.fec_recovered + 30);
+            assert_eq!(unrecoverable_burst_drops, own.fec_lost + 10);
+            assert!((loss_recovery_rate_pct.expect("a loss was seen") - 75.0).abs() < 1e-3);
+            assert_eq!(
+                a.source_symbols_tx,
+                own.fec_adaptive.source_symbols_tx + 900
+            );
+            assert_eq!(a.repair_symbols_tx, own.fec_adaptive.repair_symbols_tx + 90);
+            assert_eq!(
+                a.retransmit_symbols_tx,
+                own.fec_adaptive.retransmit_symbols_tx.map(|n| n + 9)
+            );
+            assert!((a.bulk_raw_loss_pct - 55.0).abs() < 1e-6);
+            assert!(a.bulk_proactive);
+        }
+        other => panic!("expected FecStatus, got: {other:?}"),
+    }
+}
+
+/// #522 review: two shards ticking publish their FEC reports into the one
+/// registry, and either reads the sum.
+#[test]
+fn shards_publish_fec_reports_through_the_registry() {
+    let shared = std::sync::Arc::new(crate::metrics::MetricsRegistry::new());
+    let mut shards: Vec<PeerManager> = (0..2)
+        .map(|i| {
+            let mut pm = make_test_peer_manager();
+            pm.set_shard_id(i);
+            pm.num_shards = 2;
+            pm.set_metrics(std::sync::Arc::clone(&shared));
+            pm
+        })
+        .collect();
+    for pm in &mut shards {
+        let _ = pm.tick(1_000);
+    }
+    let one = shards[0].status_counters();
+    let merged = shards[0].merged_status_counters();
+    assert_eq!(merged.fec_symbols_tx, 2 * one.fec_symbols_tx);
+    assert_eq!(
+        merged.fec_adaptive.source_symbols_tx,
+        one.fec_adaptive.source_symbols_tx
+            + shards[1].status_counters().fec_adaptive.source_symbols_tx
+    );
 }
 
 /// #514 review: `yipctl metrics` per-peer rows add worker shards' traffic,
@@ -8767,4 +10431,4073 @@ fn peer_stats_cert_status_comes_from_membership() {
         "CA invalid",
         "no certificate on record"
     );
+}
+
+/// The current session of peer 0.
+fn dp0(pm: &mut PeerManager) -> &mut crate::dataplane::DataPlane {
+    match &mut pm.peers[0].state {
+        PeerSessionState::Established(e) => e.current_mut(),
+        _ => panic!("established"),
+    }
+}
+
+/// Each tick tells a session which MTU checks its path takes (#536, #538):
+/// both on a direct path; only the local one, toward the relay server and
+/// counting the wrap, through a relay; neither once turned off (QUIC). A
+/// fallback the session noted is taken (and logged) on the tick.
+#[test]
+fn tick_sets_each_sessions_mtu_checks() {
+    use crate::dataplane::BlackholeFallback;
+    let (mut pm, _tag, ep) = pm_with_established_peer([1; 32], [2; 32], u64::MAX);
+    dp0(&mut pm).set_blackhole_note(BlackholeFallback {
+        peer: ep,
+        from: 1448,
+        to: 1120,
+        lost_len: 1452,
+        passed_len: 1156,
+        local_mtu: None,
+        df_clear: false,
+    });
+    let _ = pm.tick(1_000_000);
+    assert_eq!(dp0(&mut pm).mtu_checks(), (true, true, None));
+    assert!(dp0(&mut pm).take_blackhole_note().is_none(), "taken");
+    pm.set_blackhole_check(false);
+    let _ = pm.tick(2_000_000);
+    assert_eq!(dp0(&mut pm).mtu_checks(), (false, false, None));
+
+    let (mut pm, _local, _peer, _tag) = established_relay_pm(u64::MAX);
+    let _ = pm.tick(1_000_000);
+    let (bh, local, via) = dp0(&mut pm).mtu_checks();
+    assert!(!bh && local, "relay: the local check only");
+    assert_eq!(via, Some((mock_server(), relay::RELAY_SEND_OVERHEAD)));
+}
+
+/// #547: after a rekey the old epoch, in its grace, still answers NACKs and
+/// owes those retransmissions' copies on its own line: the flush and the
+/// wake-up deadline cover it too, so they go out on time and the manager
+/// stops owing them.
+#[test]
+fn the_previous_epochs_copies_still_go_after_a_rekey() {
+    const ONE_COPY: u64 = crate::copy_line::COPY_GAP_MS + 1;
+    use yip_io::poll::Dispatch;
+
+    let (mut pm, _tag, ep) = pm_with_established_peer([1u8; 32], [2u8; 32], u64::MAX);
+    let hint = pm.copy_hint.clone();
+    let PeerSessionState::Established(ref mut epochs) = pm.peers[0].state else {
+        panic!("established");
+    };
+    // The epoch about to be superseded sends a packet (kept for repair).
+    let old = epochs.current_mut();
+    old.transport_mut().set_fec_repair_ratio(1.0);
+    let mut out = Vec::new();
+    old.on_tun_into(&dummy_tun_pkt(), 200, &mut out);
+    let fate = out[0].fate;
+    // Rekey: it becomes `previous` (copies it owed stay behind, by design).
+    let mut new = fake_established_dataplane(0x0bad_cafe_0000_0001, ep);
+    new.share_copy_hint(hint);
+    epochs.promote_from_rekey(Box::new(new), 201);
+    let _ = pm.tick(201);
+    assert!(!pm.copies_owed());
+    // A NACK the old epoch answers in its grace owes a copy there.
+    let PeerSessionState::Established(ref mut epochs) = pm.peers[0].state else {
+        panic!("established");
+    };
+    epochs
+        .previous_mut()
+        .expect("in its grace")
+        .owe_copies(0, 1, 210);
+    assert!(pm.copies_owed());
+    assert_eq!(Dispatch::next_timeout_ms(&pm, 210), Some(ONE_COPY));
+    let ticked = pm
+        .tick(210 + ONE_COPY)
+        .map(<[_]>::to_vec)
+        .unwrap_or_default();
+    assert_eq!(
+        ticked.iter().filter(|d| d.fate == fate).count(),
+        1,
+        "the old epoch's copy went"
+    );
+    assert!(!pm.copies_owed());
+    assert_eq!(Dispatch::next_timeout_ms(&pm, 300), None);
+}
+
+/// #547: the pipelined loop sends owed copies through `flush_due` on the
+/// deadline `next_flush_ms` gives, apart from the tick.
+#[test]
+fn pipeline_flush_hooks_send_owed_copies_on_their_deadline() {
+    use crate::copy_line::copy_due_ms;
+    use yip_io::poll::Dispatch;
+    let (mut pm, _tag, _ep) = pm_with_established_peer([1u8; 32], [2u8; 32], u64::MAX);
+    let PeerSessionState::Established(ref mut epochs) = pm.peers[0].state else {
+        panic!("established");
+    };
+    epochs
+        .current_mut()
+        .transport_mut()
+        .set_fec_repair_ratio(1.0);
+    assert_eq!(Dispatch::next_flush_ms(&pm, 100), None, "nothing owed");
+    let mut out = Vec::new();
+    pm.on_tun_into(&dummy_tun_pkt(), 100, &mut out);
+    let due = copy_due_ms(100, 1, 1);
+    assert_eq!(Dispatch::next_flush_ms(&pm, 100), Some(due - 100));
+    assert_eq!(Dispatch::next_flush_ms(&pm, due - 1), Some(1));
+    let mut flushed = Vec::new();
+    Dispatch::flush_due(&mut pm, due - 1, &mut flushed);
+    assert!(flushed.is_empty(), "not due yet");
+    assert_eq!(Dispatch::next_flush_ms(&pm, due), Some(0));
+    Dispatch::flush_due(&mut pm, due, &mut flushed);
+    assert_eq!(flushed.len(), 1);
+    assert_eq!(flushed[0].fate, out[0].fate, "the packet's copy");
+    assert_eq!(Dispatch::next_flush_ms(&pm, due + 1), None);
+}
+
+/// #547: the shared copy deadline is a lower bound. While it is ahead it is
+/// answered without a scan (at worst a loop wakes early); once it has
+/// passed, a scan answers, and finds nothing when the copy went away
+/// (here, dropped with the old keys at a rekey).
+#[test]
+fn a_stale_copy_deadline_is_put_right_once_it_passes() {
+    use crate::copy_line::copy_due_ms;
+    let (mut pm, _tag, ep) = pm_with_established_peer([1u8; 32], [2u8; 32], u64::MAX);
+    let hint = pm.copy_hint.clone();
+    let PeerSessionState::Established(ref mut epochs) = pm.peers[0].state else {
+        panic!("established");
+    };
+    epochs
+        .current_mut()
+        .transport_mut()
+        .set_fec_repair_ratio(1.0);
+    let mut out = Vec::new();
+    epochs
+        .current_mut()
+        .on_tun_into(&dummy_tun_pkt(), 100, &mut out);
+    let due = copy_due_ms(100, 1, 1);
+    let mut new = fake_established_dataplane(0x0bad_cafe_0000_0002, ep);
+    new.share_copy_hint(hint);
+    epochs.promote_from_rekey(Box::new(new), 101);
+    // The copy is gone; the bound still stands, unscanned, while ahead.
+    assert!(pm.copies_owed());
+    assert_eq!(pm.next_copy_delay_ms(101), Some(due - 101));
+    assert_eq!(pm.next_copy_delay_ms(due - 1), Some(1));
+    // Once reached, the scan finds nothing owed and clears it.
+    assert_eq!(pm.next_copy_delay_ms(due), None);
+    assert!(!pm.copies_owed());
+    assert_eq!(pm.next_copy_delay_ms(due + 10), None);
+}
+
+/// What a roam must leave alone: the path state, the relay flag, the epoch
+/// and its tag.
+fn roam_invariants(pm: &PeerManager) -> impl PartialEq + std::fmt::Debug {
+    let p = &pm.peers[0];
+    let PeerSessionState::Established(epochs) = &p.state else {
+        panic!("the session must survive a roam");
+    };
+    (
+        p.path.stage(),
+        p.path_kind,
+        p.relay,
+        epochs.epoch(),
+        epochs.conn_tag(),
+    )
+}
+
+/// `pm`'s peer 0 is at `new`, and the endpoint index says so.
+fn assert_roamed(pm: &PeerManager, old: SocketAddr, new: SocketAddr) {
+    assert_eq!(pm.peers[0].endpoint, Some(new));
+    assert_eq!(pm.endpoint_index.get(&new), Some(&vec![0]));
+    assert!(!pm.endpoint_index.contains_key(&old), "stale index entry");
+    assert_eq!(pm.established_at(new), Some(0));
+}
+
+const HERE: &str = "10.0.0.2:2000";
+
+/// A roam moves the endpoint index; the session carries on both ways. The address is taken as it is, so the port
+/// alone may change (#576).
+#[test]
+fn a_roam_moves_the_endpoint_index_and_keeps_the_session() {
+    for new in ["198.51.100.7:40001", "198.51.100.7:1000", "10.0.0.1:40001"] {
+        let (mut pm_i, mut pm_r, old) = established_pair_for_roaming();
+        let new: SocketAddr = new.parse().unwrap();
+        let before = roam_invariants(&pm_r);
+        roam(&mut pm_i, &mut pm_r, HERE.parse().unwrap(), new, 1);
+        assert_roamed(&pm_r, old, new);
+        assert_eq!(roam_invariants(&pm_r), before);
+
+        let data = pm_i.on_tun(&dummy_tun_pkt(), 103)[0].bytes.clone();
+        assert!(delivers(&pm_r.on_udp(new, &data, 104)));
+        let back = pm_r.on_tun(&dummy_tun_pkt(), 105).to_vec();
+        assert!(back.iter().all(|d| d.dst == new), "egress follows the roam");
+        assert!(delivers(&pm_i.on_udp(
+            HERE.parse().unwrap(),
+            &back[0].bytes,
+            106
+        )));
+    }
+}
+
+/// Who proved to have sent one datagram has nothing to do with the next.
+#[test]
+fn a_proven_sender_is_only_that_of_the_last_datagram() {
+    let (mut pm_i, mut pm_r, old) = established_pair_for_roaming();
+    let peer = pm_r.peers[0].pubkey;
+    let data = pm_i.on_tun(&dummy_tun_pkt(), 1)[0].bytes.clone();
+    assert!(delivers(&pm_r.on_udp(old, &data, 2)));
+    assert_eq!(pm_r.take_proven_sender(), Some(peer));
+
+    let data = pm_i.on_tun(&dummy_tun_pkt(), 3)[0].bytes.clone();
+    assert!(delivers(&pm_r.on_udp(old, &data, 4)));
+    // Nobody asked after that one. Neither junk nor a repeat is the peer's.
+    let elsewhere: SocketAddr = "203.0.113.66:5555".parse().unwrap();
+    for dg in [vec![PacketType::Data as u8; 80], data] {
+        let _ = pm_r.on_udp(elsewhere, &dg, 5);
+        assert_eq!(pm_r.take_proven_sender(), None);
+    }
+}
+
+/// Data on a connection nobody has proven names the peer whose session it is
+/// of, and looking changes nothing.
+#[test]
+fn data_on_an_unproven_connection_names_its_peer() {
+    let (mut pm_i, mut pm_r, _) = established_pair_for_roaming();
+    let peer = pm_r.peers[0].pubkey;
+    let elsewhere: SocketAddr = "203.0.113.66:5555".parse().unwrap();
+    let data = pm_i.on_tun(&dummy_tun_pkt(), 1)[0].bytes.clone();
+    assert_eq!(
+        pm_r.peek_provisional_sender(elsewhere, &data, 2),
+        Some(peer)
+    );
+    let junk = vec![PacketType::Data as u8; 80];
+    assert_eq!(pm_r.peek_provisional_sender(elsewhere, &junk, 2), None);
+    // Control names nobody, whoever sent it.
+    let control = vec![PacketType::Control as u8; 80];
+    assert_eq!(pm_r.peek_provisional_sender(elsewhere, &control, 2), None);
+    assert!(delivers(&pm_r.on_udp(elsewhere, &data, 3)));
+}
+
+/// The other end of a new stream hears from us at once.
+#[test]
+fn a_new_stream_carries_a_keepalive_at_once() {
+    let (mut pm_i, mut pm_r, old) = established_pair_for_roaming();
+    let peer = pm_i.peers[0].pubkey;
+    let mut now = 1;
+    while now < 120_000 {
+        let _ = pm_i.tick(now);
+        now += 500;
+    }
+    // Right after a keepalive the next one is far off.
+    while pm_i.tick(now).is_none_or(<[_]>::is_empty) {
+        now += 10;
+    }
+    assert!(pm_i.tick(now + 10).is_none_or(<[_]>::is_empty));
+    pm_i.stream_up(&peer);
+    let sent = pm_i.tick(now + 20).map(<[_]>::to_vec).unwrap_or_default();
+    assert_eq!(sent.len(), 1, "one keepalive");
+    let _ = pm_r.on_udp(old, &sent[0].bytes, now + 30);
+    assert!(pm_r.take_proven_sender().is_some(), "it proves the stream");
+    assert!(pm_i.tick(now + 40).is_none_or(<[_]>::is_empty), "only one");
+}
+
+/// Data may leave from an egress pool nobody reads: its source is asked, once
+/// in a while, and as nobody answers there nothing moves.
+#[test]
+fn data_from_a_new_address_moves_nothing_by_itself() {
+    let (mut pm_i, mut pm_r, old) = established_pair_for_roaming();
+    let new: SocketAddr = "198.51.100.7:40001".parse().unwrap();
+    let mut asked = 0;
+    for now in (1..50_000).step_by(100) {
+        let data = pm_i.on_tun(&dummy_tun_pkt(), now)[0].bytes.clone();
+        assert!(delivers(&pm_r.on_udp(new, &data, now)));
+        asked += tick_to(&mut pm_r, new, now + 1).len();
+        let back = pm_r.on_tun(&dummy_tun_pkt(), now + 2).to_vec();
+        assert!(back.iter().all(|d| d.dst == old));
+    }
+    assert_eq!(asked, 4);
+}
+
+/// Data alone gets the new address asked, whichever shard it reaches.
+#[test]
+fn data_from_a_new_address_is_enough_to_be_followed() {
+    let new: SocketAddr = "198.51.100.7:40001".parse().unwrap();
+    for (shards, at) in [(1, 0), (4, 0), (4, 2)] {
+        let mut pair = ShardedPair::new(shards);
+        let data = pair.a[at].on_tun(&dummy_tun_pkt(), 1)[0].bytes.clone();
+        assert!(delivers(&pair.b[at].on_udp(new, &data, 2)));
+        pair.sync(2);
+        let challenge = tick_to(&mut pair.b[0], new, 3);
+        let answer = deliver(&mut pair.a[0], pair.ep_b, &challenge, 4);
+        deliver(&mut pair.b[at], new, &answer, 5);
+        pair.sync(5);
+        pair.sync(5);
+        for pm in &pair.b {
+            assert_eq!(pm.peers[0].endpoint, Some(new), "{shards} shards, at {at}");
+        }
+    }
+}
+
+/// How long after a peer is back on the network, at a new IP and port, its
+/// traffic goes there. It was away for `outage` ms. One of the two sends a
+/// packet every 20 ms throughout: the peer if `sends`, else the other side.
+/// 20 ms each way; both tick every 50 ms, as a busy shard does.
+fn followed_after(psk: Option<[u8; 32]>, sends: bool, outage: u64) -> u64 {
+    let (mut a, mut b, home, here) = match psk {
+        Some(psk) => {
+            let (a, b, home, here, ..) = established_pm_pair_with_obf(u64::MAX, psk);
+            (a, b, home, here)
+        }
+        None => {
+            let (a, b, home, here, ..) = established_pm_pair(u64::MAX);
+            (a, b, home, here)
+        }
+    };
+    let new: SocketAddr = "198.51.100.7:40001".parse().unwrap();
+    const GONE: u64 = 3_000;
+    let back = GONE + outage;
+    let at = |t: u64| match t {
+        t if t < GONE => Some(home),
+        t if t < back => None,
+        _ => Some(new),
+    };
+    // When it arrives, where from, where to, what.
+    let mut wire: Vec<(u64, SocketAddr, SocketAddr, Vec<u8>)> = Vec::new();
+    for t in (0..back + 60_000).step_by(5) {
+        let (now, later): (Vec<_>, Vec<_>) = wire.into_iter().partition(|p| p.0 <= t);
+        wire = later;
+        let mut from_a = Vec::new();
+        let mut from_b = Vec::new();
+        for (_, src, dst, dg) in now {
+            if dst == here {
+                from_b.extend(own_dispatch(b.on_udp(src, &dg, t)).2);
+            } else if Some(dst) == at(t) {
+                from_a.extend(own_dispatch(a.on_udp(src, &dg, t)).2);
+            }
+        }
+        if b.peers[0].endpoint == Some(new) {
+            return t - back;
+        }
+        if t % 20 == 0 && sends {
+            from_a.extend_from_slice(a.on_tun(&dummy_tun_pkt(), t));
+        } else if t % 20 == 0 {
+            from_b.extend_from_slice(b.on_tun(&dummy_tun_pkt(), t));
+        }
+        if t % 50 == 15 {
+            from_a.extend_from_slice(a.tick(t).unwrap_or_default());
+        }
+        if t % 50 == 35 {
+            from_b.extend_from_slice(b.tick(t).unwrap_or_default());
+        }
+        if let Some(src) = at(t) {
+            wire.extend(from_a.into_iter().map(|d| (t + 20, src, d.dst, d.bytes)));
+        }
+        wire.extend(from_b.into_iter().map(|d| (t + 20, here, d.dst, d.bytes)));
+    }
+    panic!("never followed (sends: {sends}, outage: {outage})");
+}
+
+/// A peer that only sends, or only receives, is followed within a round trip
+/// plus the wait for its next packet and for a tick on each side. If it was
+/// away for longer than its feedback goes on, a receiver is heard again
+/// within about as long as it was away, and never later than a keepalive.
+#[test]
+fn a_peer_that_only_sends_or_only_receives_is_followed_soon() {
+    for psk in [None, Some([7; 32])] {
+        for outage in [0, 1_000, 5_000, 40_000] {
+            let ms = followed_after(psk, true, outage);
+            assert!(ms <= 60 + 20 + 50, "sender away {outage}: {ms} ms");
+        }
+        for outage in [0, 1_000] {
+            let ms = followed_after(psk, false, outage);
+            assert!(ms <= 60 + 100 + 50, "receiver away {outage}: {ms} ms");
+        }
+        for outage in [5_000, 10_000, 40_000] {
+            let ms = followed_after(psk, false, outage);
+            let most = outage.min(25_000) + 1_000 + 200;
+            assert!(ms <= most, "receiver away {outage}: {ms} ms");
+        }
+    }
+}
+
+/// Nothing a relayed peer sends has an address challenged, nor does anything
+/// that comes from a relay: neither says where the peer is.
+#[test]
+fn relayed_peers_and_relays_are_not_challenged() {
+    let (_a, mut b, home) = established_pair_for_roaming();
+    let new: SocketAddr = "198.51.100.7:40001".parse().unwrap();
+    b.peers[0].relay = true;
+    b.heard_from(0, new, None, 1);
+    b.heard_data(0, new, 1);
+    assert!(!b.peers[0].roam.pending());
+    b.peers[0].relay = false;
+    let relay = MockRdv {
+        server: new,
+        sent: SentLog::default(),
+    };
+    b.add_relay("r".into(), Box::new(relay));
+    b.heard_from(0, new, None, 2);
+    b.heard_data(0, new, 2);
+    assert!(!b.peers[0].roam.pending());
+    b.heard_data(0, home, 3);
+    assert!(!b.peers[0].roam.pending(), "its own address");
+    b.heard_data(0, "198.51.100.8:1".parse().unwrap(), 4);
+    assert!(b.peers[0].roam.pending());
+}
+
+/// An address is where a peer's traffic goes only if its endpoint and its
+/// session agree.
+#[test]
+fn an_address_only_the_endpoint_or_the_session_has_is_asked() {
+    let (_a, mut b, home) = established_pair_for_roaming();
+    let new: SocketAddr = "198.51.100.7:40001".parse().unwrap();
+    assert!(!b.peers[0].roam.pending());
+    b.write_endpoint(0, Some(new));
+    b.heard_from(0, new, None, 1);
+    assert!(b.peers[0].roam.pending(), "the session still sends home");
+    b.peers[0].roam = Default::default();
+    b.heard_from(0, home, None, 2);
+    assert!(b.peers[0].roam.pending(), "the endpoint is elsewhere");
+}
+
+/// A worker says where data came from at most every 50 ms per peer, and an
+/// unsharded node, which has nobody to tell, says nothing about roams.
+#[test]
+fn workers_report_data_from_elsewhere_sparingly() {
+    let mut pair = ShardedPair::new(2);
+    let new: SocketAddr = "198.51.100.7:40001".parse().unwrap();
+    let _ = pair.b[1].drain_shard_msgs().count();
+    let mut told = Vec::new();
+    for now in [100, 149, 150, 199, 200, 250] {
+        pair.b[1].heard_data(0, new, now);
+        told.push(pair.b[1].drain_shard_msgs().count());
+    }
+    assert_eq!(told, [1, 0, 1, 0, 0, 1], "the same one more rarely");
+    pair.b[1].heard_data(0, "198.51.100.7:40002".parse().unwrap(), 300);
+    assert_eq!(pair.b[1].drain_shard_msgs().count(), 1, "another one");
+    pair.b[1].heard_data(0, new, 350);
+    assert_eq!(pair.b[1].drain_shard_msgs().count(), 0, "not before 450");
+    // The peer moved: what was told before no longer counts.
+    let pk = pair.b[1].peers[0].pubkey;
+    pair.b[1].follow_roam(&pk, "198.51.100.7:40003".parse().unwrap());
+    pair.b[1].heard_data(0, new, 350);
+    assert_eq!(pair.b[1].drain_shard_msgs().count(), 1);
+
+    let (mut a, mut b, _) = established_pair_for_roaming();
+    let _ = b.drain_shard_msgs().count();
+    roam(&mut a, &mut b, HERE.parse().unwrap(), new, 1);
+    assert_eq!(b.peers[0].endpoint, Some(new));
+    assert_eq!(b.drain_shard_msgs().count(), 0);
+}
+
+/// An idle peer is visited when its keepalive is due rather than up to a
+/// second late, and on every pass while an address of its is being asked.
+#[test]
+fn an_idle_peer_is_visited_for_its_keepalive_and_its_challenges() {
+    let (mut pm, _, _) = pm_with_established_peer([1u8; 32], [2u8; 32], u64::MAX);
+    let due = current_dp(&pm).keepalive_at();
+    assert_eq!(due, crate::dataplane::IDLE_KEEPALIVE_MS);
+    assert!(pm.peer_tick_due(0, due - 400));
+    assert_eq!(pm.idle_until_ms[0], due);
+    assert!(pm.peer_tick_due(0, due));
+    assert_eq!(pm.idle_until_ms[0], due + IDLE_PEER_TICK_MS);
+    pm.heard_from(0, "198.51.100.7:40001".parse().unwrap(), None, due + 1);
+    assert!(pm.peer_tick_due(0, due + 2));
+    assert_eq!(pm.idle_until_ms[0], 0);
+}
+
+/// Data with a real header and tag but another payload names a session and
+/// fails to authenticate there. It changes nothing, from the peer's address or
+/// another, and leaves the real packet good.
+#[test]
+fn forged_data_with_a_real_header_changes_no_peer_state() {
+    let home: SocketAddr = "10.0.0.1:1000".parse().unwrap();
+    let new: SocketAddr = "198.51.100.7:40001".parse().unwrap();
+    for psk in [None, Some([7; 32])] {
+        for src in [home, new] {
+            let mut net = HubAndSpokes::new(["10.0.0.1:1000", "10.0.0.2:1000"], psk);
+            let mut pkt = vec![0u8; 40];
+            pkt[0] = 0x60;
+            pkt[8..24].copy_from_slice(&net.hub.peers[0].addr.octets());
+            pkt[24..40].copy_from_slice(&net.hub_addr.octets());
+            // The plain datagram, and what goes on the wire.
+            let PeerSessionState::Established(est) = &mut net.spokes[0].peers[0].state else {
+                panic!("established");
+            };
+            let real = est.current_mut().on_tun_packet(&pkt, 5)[0].clone();
+            assert_eq!(real.bytes[0], PacketType::Data as u8);
+            let mut forged = real.clone();
+            let body = 1 + yip_wire::HEADER_LEN;
+            forged.bytes[body + 8] ^= 1;
+            let mut wire = vec![real, forged];
+            if psk.is_some() {
+                net.spokes[0].obf_egress(&mut wire);
+            } else {
+                let PeerSessionState::Established(est) = &net.hub.peers[0].state else {
+                    panic!("established");
+                };
+                assert!(est.may_open(&wire[1].bytes), "it names the session");
+            }
+            let state = |pm: &PeerManager| {
+                let p = &pm.peers[0];
+                let PeerSessionState::Established(est) = &p.state else {
+                    panic!("established");
+                };
+                (
+                    (p.endpoint, p.confirmed_endpoint, p.last_activity_ms),
+                    (pm.idle_until_ms[0], p.roam.pending(), pm.trial_hint(src)),
+                    (p.rx_packets, p.rx_bytes, est.epoch(), est.is_rekey_forced()),
+                    est.current().is_active(9_999),
+                )
+            };
+            net.hub.idle_until_ms[0] = 1_000_000;
+            let before = state(&net.hub);
+            for now in 10_000..10_050 {
+                let out = net.hub.on_udp(src, &wire[1].bytes, now);
+                assert!(matches!(out, DispatchOut::None));
+            }
+            assert_eq!(state(&net.hub), before, "from {src}");
+            assert!(!net.hub.drain_shard_msgs().any(|_| true));
+            assert!(
+                delivers(&net.hub.on_udp(src, &wire[0].bytes, 10_050)),
+                "the replay window is untouched"
+            );
+            assert_eq!(net.hub.peers[0].last_activity_ms, 10_050);
+            assert_eq!(net.hub.peers[0].roam.pending(), src == new);
+        }
+    }
+}
+
+/// With `obf_psk`, the keepalives after traffic stops are padded like any
+/// control packet, and leave cover traffic to its own schedule.
+#[test]
+fn keepalives_are_padded_and_do_not_disturb_cover_traffic() {
+    let nat: SocketAddr = NAT.parse().unwrap();
+    let run = |cover: Option<u64>| {
+        let mut net = HubAndSpokes::new([NAT, "10.0.0.2:1000"], Some([7; 32]));
+        net.hub.set_cover_traffic_ms(cover);
+        assert!(net.data_reaches(0, nat, 1_000));
+        let PeerSessionState::Established(est) = &net.hub.peers[0].state else {
+            panic!("established");
+        };
+        let key = est.current_obf_key().unwrap();
+        let (mut control, mut covers) = (Vec::new(), Vec::new());
+        for now in (1_010..60_000).step_by(10) {
+            for dg in tick_to(&mut net.hub, nat, now) {
+                match yip_obf::peek_strict(&key, &dg) {
+                    Some((yip_obf::JUNK_TYPE, ..)) => covers.push(now),
+                    // Not the MTU probes.
+                    Some((t, body, pad))
+                        if t == PacketType::Control as u8 && now >= 3_100 && dg.len() < 1_000 =>
+                    {
+                        control.push((body, pad));
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(net.hub.peers[0].last_activity_ms, 1_000);
+        }
+        (control, covers)
+    };
+    let pads: std::collections::HashSet<_> = (0..4)
+        .flat_map(|_| run(None).0)
+        .map(|(_, pad)| pad)
+        .collect();
+    assert!(pads.len() > 4, "random padding: {pads:?}");
+    let (_, covers) = run(Some(1_000));
+    assert!(covers.len() > 40, "{} covers", covers.len());
+    for pair in covers.windows(2) {
+        let gap = pair[1] - pair[0];
+        assert!((750..=1_270).contains(&gap), "cover gap {gap}");
+    }
+}
+
+/// A flood of datagrams that fit no session, from any address, costs a
+/// bounded number of tries, and a peer that moves meanwhile is still found:
+/// from an address outside the flood at once, and from then on at that
+/// address however much is spent.
+#[test]
+fn a_flood_neither_costs_much_nor_hides_a_roaming_peer() {
+    let flood: SocketAddr = "203.0.113.66:5555".parse().unwrap();
+    for ptype in [PacketType::Data, PacketType::Control] {
+        let mut net = HubAndSpokes::new(["10.0.0.1:1000", "10.0.0.2:1000"], None);
+        let mut junk = vec![0x5a; 1_200];
+        junk[0] = ptype as u8;
+        let mut last = 0;
+        let sent = (0..40_000).take_while(|_| {
+            assert!(!delivers(&net.hub.on_udp(flood, &junk, 10)));
+            let spent = net.hub.trials.spent_by(flood.ip());
+            let more = spent > last;
+            last = spent;
+            more
+        });
+        assert!(sent.count() < 40_000, "the budget runs out");
+        assert!(last <= 32_000 + 2 * trial::cost(&junk), "{last} spent");
+
+        // An address that draws on another share.
+        let share = net.hub.trials.share_of(flood.ip());
+        let new = (1..=250)
+            .map(|i| SocketAddr::from(([198, 51, 100, i], 40_001)))
+            .find(|a| net.hub.trials.share_of(a.ip()) != share)
+            .unwrap();
+        assert!(net.data_arrives(0, new, 11));
+        // The flood takes that share as well.
+        let new_share = net.hub.trials.share_of(new.ip());
+        net.hub.trials.charge(new_share, 1_000_000);
+        assert!(net.data_arrives(0, new, 12), "found there before");
+        net.roam(0, new, 13);
+        assert!(net.data_arrives(0, new, 200));
+        assert!(!net.data_arrives(1, flood, 210), "its share is spent");
+        assert!(net.data_arrives(1, flood, 1_300), "until the next second");
+    }
+}
+
+/// An attacker resends a captured control packet from its own address, and it
+/// arrives first. Nothing but small challenges goes there, and passing them on
+/// does not help: the peer answers from where it is.
+#[test]
+fn a_captured_control_packet_moves_no_traffic() {
+    for psk in [None, Some([7; 32])] {
+        let (mut a, mut b, home, here) = match psk {
+            Some(psk) => {
+                let (a, b, home, here, ..) = established_pm_pair_with_obf(u64::MAX, psk);
+                (a, b, home, here)
+            }
+            None => {
+                let (a, b, home, here, ..) = established_pm_pair(u64::MAX);
+                (a, b, home, here)
+            }
+        };
+        let thief: SocketAddr = "203.0.113.66:5555".parse().unwrap();
+        let control = control_from(&mut a, 1);
+        deliver(&mut b, thief, &control, 60);
+        deliver(&mut b, home, &control, 61);
+        let mut challenges = 0;
+        for now in (70..10_000).step_by(10) {
+            for dg in b.tick(now).unwrap_or_default().to_vec() {
+                if dg.dst == thief {
+                    challenges += 1;
+                    assert!(dg.bytes.len() <= 31 + 128, "{} bytes", dg.bytes.len());
+                    let answer = deliver(&mut a, here, &[dg.bytes], now + 1);
+                    assert!(!answer.is_empty(), "the peer answers");
+                    deliver(&mut b, home, &answer, now + 2);
+                }
+            }
+            let sent = b.on_tun(&dummy_tun_pkt(), now + 3).to_vec();
+            assert!(sent.iter().all(|d| d.dst == home), "traffic moved");
+        }
+        assert_eq!(challenges, 4);
+        assert_eq!(b.peers[0].endpoint, Some(home));
+    }
+}
+
+/// An attacker that also gets the answer to us first does move the traffic,
+/// but only until the old address, asked at once, answers in turn.
+#[test]
+fn traffic_moved_by_a_relayed_answer_comes_back_within_a_round_trip() {
+    let (mut a, mut b, home) = established_pair_for_roaming();
+    let here: SocketAddr = HERE.parse().unwrap();
+    let thief: SocketAddr = "203.0.113.66:5555".parse().unwrap();
+    roam(&mut a, &mut b, here, thief, 1);
+    assert_eq!(b.peers[0].endpoint, Some(thief));
+
+    let challenge = tick_to(&mut b, home, 100);
+    let answer = deliver(&mut a, here, &challenge, 110);
+    deliver(&mut b, home, &answer, 120);
+    assert_eq!(b.peers[0].endpoint, Some(home));
+    let sent = b.on_tun(&dummy_tun_pkt(), 121).to_vec();
+    assert!(sent.iter().all(|d| d.dst == home));
+}
+
+/// The same with every challenge of the second spent on other addresses
+/// before the move, and more begun after it: the old address is asked
+/// regardless, and again if that is lost.
+#[test]
+fn traffic_comes_back_with_all_challenges_spent() {
+    let (mut a, mut b, home) = established_pair_for_roaming();
+    let here: SocketAddr = HERE.parse().unwrap();
+    let thief: SocketAddr = "203.0.113.66:5555".parse().unwrap();
+    let other = |port| SocketAddr::from(([203, 0, 113, 66], port));
+    for port in 1..=7 {
+        b.heard_from(0, other(port), None, 5);
+    }
+    roam(&mut a, &mut b, here, thief, 10);
+    assert_eq!(b.peers[0].endpoint, Some(thief));
+    b.heard_from(0, other(8), None, 105);
+    let asked: Vec<_> = b.tick(106).unwrap().iter().map(|d| d.dst).collect();
+    assert!(!asked.contains(&other(8)), "none left this second");
+    assert!(asked.contains(&home), "but for the old address");
+
+    for port in 10..20 {
+        b.heard_from(0, other(port), None, 1_100);
+    }
+    let challenge = tick_to(&mut b, home, 1_110);
+    let answer = deliver(&mut a, here, &challenge, 1_120);
+    deliver(&mut b, home, &answer, 1_130);
+    assert_eq!(b.peers[0].endpoint, Some(home));
+}
+
+/// The peer answers the attacker's challenge twice, and only the first answer
+/// moves the traffic. The second one, from the old address, does not end the
+/// challenge there.
+#[test]
+fn a_late_answer_does_not_keep_traffic_away() {
+    let (mut a, mut b, home) = established_pair_for_roaming();
+    let here: SocketAddr = HERE.parse().unwrap();
+    let thief: SocketAddr = "203.0.113.66:5555".parse().unwrap();
+    let control = control_from(&mut a, 1);
+    deliver(&mut b, thief, &control, 60);
+    let [first, second] = [70, 400].map(|now| {
+        let challenge = tick_to(&mut b, thief, now);
+        assert!(!challenge.is_empty());
+        deliver(&mut a, here, &challenge, now + 10)
+    });
+    deliver(&mut b, thief, &first, 420);
+    assert_eq!(b.peers[0].endpoint, Some(thief));
+    let challenge = tick_to(&mut b, home, 430);
+    deliver(&mut b, home, &second, 440);
+    let answer = deliver(&mut a, here, &challenge, 450);
+    deliver(&mut b, home, &answer, 460);
+    assert_eq!(b.peers[0].endpoint, Some(home));
+}
+
+/// An answer that came through a relay says nothing about addresses, also not
+/// together with data that later comes directly, under the next epoch.
+#[test]
+fn a_relayed_answer_moves_no_traffic() {
+    let (mut a, mut b, home, here, ..) = established_pm_pair(u64::MAX);
+    let thief: SocketAddr = "203.0.113.66:5555".parse().unwrap();
+    let control = control_from(&mut a, 900);
+    deliver(&mut b, thief, &control, 960);
+    let challenge = tick_to(&mut b, thief, 970);
+    let answer = deliver(&mut a, here, &challenge, 980);
+    assert!(!answer.is_empty());
+    let b_hex = crate::config::hex_encode(&a.peers[0].pubkey);
+    a.trigger_rekey(&b_hex, 1_000).expect("rekey");
+    let init: Vec<Vec<u8>> = a.drain_tick_egress().into_iter().map(|d| d.bytes).collect();
+    let resp = deliver(&mut b, home, &init, 1_001);
+    deliver(&mut a, here, &resp, 1_002);
+    let data = a.on_tun(&dummy_tun_pkt(), 1_003)[0].bytes.clone();
+    assert!(delivers(&b.on_udp(home, &data, 1_004)));
+
+    for dg in &answer {
+        b.relayed_data(0, dg, 1_005);
+    }
+    let data = a.on_tun(&dummy_tun_pkt(), 1_006)[0].bytes.clone();
+    assert!(delivers(&b.on_udp(thief, &data, 1_007)));
+    assert_eq!(b.peers[0].endpoint, Some(home));
+    // From there directly, it would have counted.
+    assert!(b.peers[0].roam.pending());
+}
+
+/// With `traffic_defense`, a challenge and its answer have the size of a
+/// bucket, like everything else.
+#[test]
+fn challenges_are_padded_to_the_buckets() {
+    let (mut a, mut b, _, here, ..) = established_pm_pair_with_obf(u64::MAX, [7; 32]);
+    let new: SocketAddr = "198.51.100.7:40001".parse().unwrap();
+    for pm in [&mut a, &mut b] {
+        pm.set_traffic_defense(crate::config::TrafficDefenseConfig {
+            preset: yip_obf::TrafficDefensePreset::Balanced,
+            buckets: vec![300, 600, 1_420],
+            cover_interval_ms: None,
+            cover_burst_max: 0,
+            jitter_max_ms: 0,
+            daita_profile: yip_obf::DaitaProfile::Off,
+        });
+    }
+    let sizes = |dgs: &[Vec<u8>]| dgs.iter().map(Vec::len).collect::<Vec<_>>();
+    let control = control_from(&mut a, 1);
+    deliver(&mut b, new, &control, 60);
+    let challenge = tick_to(&mut b, new, 70);
+    assert_eq!(sizes(&challenge), [300]);
+    let answer = deliver(&mut a, here, &challenge, 80);
+    assert_eq!(sizes(&answer), [300]);
+    deliver(&mut b, new, &answer, 90);
+    assert_eq!(b.peers[0].endpoint, Some(new));
+}
+
+/// A captured rekey Init that arrives from elsewhere before the original gets
+/// a reply there, but the new session does not send there.
+#[test]
+fn a_captured_rekey_init_does_not_aim_the_new_session() {
+    let (mut a, mut b, home, here, ..) = established_pm_pair(u64::MAX);
+    let thief: SocketAddr = "203.0.113.66:5555".parse().unwrap();
+    let old = established_tag(&b, 0);
+    let b_hex = crate::config::hex_encode(&a.peers[0].pubkey);
+    a.trigger_rekey(&b_hex, 1_000).expect("rekey");
+    let init: Vec<Vec<u8>> = a.drain_tick_egress().into_iter().map(|d| d.bytes).collect();
+    assert!(!deliver(&mut b, thief, &init, 1_001).is_empty());
+    let resp = deliver(&mut b, home, &init, 1_002);
+    assert!(!resp.is_empty(), "the original is answered too");
+    deliver(&mut a, here, &resp, 1_003);
+    let data = a.on_tun(&dummy_tun_pkt(), 1_004)[0].bytes.clone();
+    assert!(delivers(&b.on_udp(home, &data, 1_005)));
+    assert_ne!(established_tag(&b, 0), old, "the new session is in use");
+    for now in (1_010..10_000).step_by(100) {
+        let sent = b.on_tun(&dummy_tun_pkt(), now).to_vec();
+        assert!(sent.iter().all(|d| d.dst == home), "traffic moved");
+        let _ = b.tick(now + 1);
+    }
+}
+
+/// A peer that moved while its old session was unusable (a suspended laptop)
+/// is followed after the rekey it starts from its new address.
+#[test]
+fn a_rekey_from_a_new_address_is_followed_once_answered() {
+    let (mut a, mut b, _home, here, ..) = established_pm_pair(u64::MAX);
+    let new: SocketAddr = "198.51.100.7:40001".parse().unwrap();
+    let b_hex = crate::config::hex_encode(&a.peers[0].pubkey);
+    a.trigger_rekey(&b_hex, 1_000).expect("rekey");
+    let init: Vec<Vec<u8>> = a.drain_tick_egress().into_iter().map(|d| d.bytes).collect();
+    let resp = deliver(&mut b, new, &init, 1_001);
+    let _lost = tick_to(&mut b, new, 1_002);
+    deliver(&mut a, here, &resp, 1_003);
+    let data = a.on_tun(&dummy_tun_pkt(), 1_004)[0].bytes.clone();
+    assert!(delivers(&b.on_udp(new, &data, 1_005)));
+    let challenge = tick_to(&mut b, new, 1_400);
+    let answer = deliver(&mut a, here, &challenge, 1_401);
+    deliver(&mut b, new, &answer, 1_402);
+    assert_eq!(b.peers[0].endpoint, Some(new));
+    let sent = b.on_tun(&dummy_tun_pkt(), 1_403).to_vec();
+    assert!(sent.iter().all(|d| d.dst == new));
+}
+
+impl ShardedPair {
+    /// Node `a` now sends from `new`, which hashes to `b`'s shard `at`: carry
+    /// its control packet, the challenge and the answer. Takes 100 ms.
+    fn roam(&mut self, new: SocketAddr, at: usize, now_ms: u64) {
+        let control = control_from(&mut self.a[1], now_ms);
+        deliver(&mut self.b[at], new, &control, now_ms + 60);
+        self.sync(now_ms + 60);
+        for (shard, pm) in self.b.iter_mut().enumerate().skip(1) {
+            let sent = tick_to(pm, new, now_ms + 70);
+            assert!(sent.is_empty(), "shard {shard} does not ask");
+        }
+        let challenge = tick_to(&mut self.b[0], new, now_ms + 70);
+        assert!(!challenge.is_empty(), "shard 0 asks");
+        let answer = deliver(&mut self.a[3], self.ep_b, &challenge, now_ms + 80);
+        deliver(&mut self.b[at], new, &answer, now_ms + 90);
+        // The answer reaches shard 0, and its decision the shards before it.
+        self.sync(now_ms + 90);
+        self.sync(now_ms + 90);
+    }
+}
+
+/// Whichever shard hears from the new address, shard 0 alone decides, and
+/// every shard sends there, port included. None announces it again.
+#[test]
+fn a_followed_roam_moves_every_shards_endpoint_index() {
+    for (at, new) in [
+        (0, "198.51.100.7:40001"),
+        (2, "198.51.100.7:40001"),
+        (2, "10.0.0.1:40001"),
+    ] {
+        let mut pair = ShardedPair::new(4);
+        let old = pair.ep_a;
+        let new: SocketAddr = new.parse().unwrap();
+        let before: Vec<_> = pair.b.iter().map(roam_invariants).collect();
+        pair.roam(new, at, 1);
+        for (shard, pm) in pair.b.iter_mut().enumerate() {
+            assert_roamed(pm, old, new);
+            assert_eq!(roam_invariants(pm), before[shard]);
+            assert!(!pm
+                .drain_shard_msgs()
+                .any(|m| matches!(m, ShardMsg::PeerRoamed { .. })));
+        }
+        for shard in 0..4 {
+            let data = pair.a[shard].on_tun(&dummy_tun_pkt(), 103)[0].bytes.clone();
+            assert!(delivers(&pair.b[shard].on_udp(new, &data, 104)));
+            let back = pair.b[shard].on_tun(&dummy_tun_pkt(), 105).to_vec();
+            assert!(back.iter().all(|d| d.dst == new));
+        }
+    }
+}
+
+/// With `obf_psk`, a roamed peer's datagrams are matched by address again
+/// instead of by trying every peer's keys out of the shared trial budget.
+#[test]
+fn a_roamed_peers_obfuscated_traffic_costs_no_trial_budget() {
+    let (mut a, mut b, _, here, ..) = established_pm_pair_with_obf(u64::MAX, [7; 32]);
+    let new: SocketAddr = "198.51.100.7:40001".parse().unwrap();
+    roam(&mut a, &mut b, here, new, 1);
+    assert_eq!(b.peers[0].endpoint, Some(new));
+    let tried = b.roam_keys_tried;
+    assert!(tried > 0, "the roam itself is found by trial");
+    let data = a.on_tun(&dummy_tun_pkt(), 103)[0].bytes.clone();
+    assert!(delivers(&b.on_udp(new, &data, 104)));
+    assert_eq!(b.roam_keys_tried, tried);
+}
+
+/// A hub with an established session to each of two spokes, which it knows at
+/// `eps` in that order.
+struct HubAndSpokes {
+    hub: PeerManager,
+    spokes: Vec<PeerManager>,
+    hub_addr: Ipv6Addr,
+}
+
+impl HubAndSpokes {
+    fn new(eps: [&str; 2], psk: Option<[u8; 32]>) -> Self {
+        let hub_kp = generate_keypair();
+        let hub_ep: SocketAddr = "10.0.0.9:2000".parse().unwrap();
+        let cfg = |kp: &yip_crypto::Keypair, ep| {
+            let (ek, _) =
+                yip_crypto::derive_pq_keypair(&kp.private, yip_crypto::PqKemAlgorithm::MlKem768);
+            PeerConfig {
+                public_key: kp.public,
+                endpoint: Some(ep),
+                alias: None,
+                kem: None,
+                pq_public_key: Some(ek.as_bytes().to_vec()),
+            }
+        };
+        let manager = |kp: &yip_crypto::Keypair, peers: &[PeerConfig]| {
+            let mut pm = PeerManager::new(
+                kp.private,
+                kp.public,
+                peers,
+                TunnelMode::L3Tun,
+                None,
+                None,
+                false,
+            );
+            pm.rekey_interval_ms = u64::MAX;
+            pm.set_obf_psk(psk);
+            pm
+        };
+        let kps = [generate_keypair(), generate_keypair()];
+        let eps: [SocketAddr; 2] = eps.map(|e| e.parse().unwrap());
+        let mut hub = manager(&hub_kp, &[cfg(&kps[0], eps[0]), cfg(&kps[1], eps[1])]);
+        let mut spokes = kps
+            .iter()
+            .map(|kp| manager(kp, &[cfg(&hub_kp, hub_ep)]))
+            .collect::<Vec<_>>();
+        for (i, (spoke, ep)) in spokes.iter_mut().zip(eps).enumerate() {
+            // Junk may come before the Init, and the Init in several pieces.
+            let init = spoke.on_tun(&dummy_tun_pkt(), 0).to_vec();
+            for dg in init {
+                let (_, _, resp) = own_dispatch(hub.on_udp(ep, &dg.bytes, 0));
+                for dg in resp {
+                    spoke.on_udp(hub_ep, &dg.bytes, 0);
+                }
+            }
+            assert_eq!(established_tag(spoke, 0), established_tag(&hub, i));
+            assert!(established_tag(spoke, 0).is_some());
+        }
+        Self {
+            hub,
+            spokes,
+            hub_addr: node_addr(&hub_kp.public),
+        }
+    }
+
+    /// Whether data from spoke `i`, arriving from `src`, is delivered.
+    fn data_arrives(&mut self, i: usize, src: SocketAddr, now_ms: u64) -> bool {
+        // The hub takes only packets from the peer's own mesh address.
+        let mut pkt = vec![0u8; 40];
+        pkt[0] = 0x60;
+        pkt[8..24].copy_from_slice(&self.hub.peers[i].addr.octets());
+        pkt[24..40].copy_from_slice(&self.hub_addr.octets());
+        let dg = self.spokes[i].on_tun(&pkt, now_ms)[0].bytes.clone();
+        delivers(&self.hub.on_udp(src, &dg, now_ms))
+    }
+
+    /// Give the hub a directory with one member and return a request for it.
+    fn with_directory(&mut self) -> GossipMsg {
+        let ca = test_ca();
+        let mut m = membership_for(&ca, self.hub.local_pub);
+        let other = generate_keypair();
+        let ep: SocketAddr = "192.0.2.88:6000".parse().unwrap();
+        assert!(m.ingest_record(mk_record(&ca, 201, other.public, vec![ep], 1), now_secs()));
+        self.hub.membership = Some(m);
+        GossipMsg::PullRequest(vec![node_id(&other.public)])
+    }
+
+    /// Whether sealed gossip `msg` from spoke `i`, arriving from `src`, is
+    /// answered.
+    fn gossip_answered(&mut self, i: usize, src: SocketAddr, msg: &GossipMsg) -> bool {
+        let est = self.spokes[i].peers[0].state.as_established_mut().unwrap();
+        let dg = gossip::seal_gossip_reply(est, msg, OBF_MTU_BUDGET).unwrap();
+        matches!(self.hub.on_udp(src, &dg, 1), DispatchOut::Udp(_))
+    }
+}
+
+const NAT: &str = "198.51.100.7:1000";
+
+impl HubAndSpokes {
+    /// Spoke `i` roams to `new`.
+    fn roam(&mut self, i: usize, new: SocketAddr, now_ms: u64) {
+        let here = "10.0.0.9:2000".parse().unwrap();
+        roam(&mut self.spokes[i], &mut self.hub, here, new, now_ms);
+        assert_eq!(self.hub.peers[i].endpoint, Some(new));
+    }
+}
+
+/// Two peers that roam behind one NAT are told apart by their ports: each
+/// one's data, gossip and (with `obf_psk`) envelopes are found by address.
+#[test]
+fn peers_that_roam_behind_one_nat_are_told_apart() {
+    for psk in [None, Some([7; 32])] {
+        let mut net = HubAndSpokes::new(["10.0.0.1:1000", "10.0.0.2:1000"], psk);
+        let nat: [SocketAddr; 2] =
+            ["198.51.100.7:40001", "198.51.100.7:40002"].map(|a| a.parse().unwrap());
+        for (i, addr) in nat.into_iter().enumerate() {
+            net.roam(i, addr, 1);
+        }
+        let tried = net.hub.roam_keys_tried;
+        for (i, addr) in nat.into_iter().enumerate() {
+            assert_eq!(net.hub.established_at(addr), Some(i));
+            assert!(net.data_arrives(i, addr, 200), "peer {i}'s data");
+        }
+        assert_eq!(net.hub.roam_keys_tried, tried);
+        if psk.is_none() {
+            let pull = net.with_directory();
+            for (i, addr) in nat.into_iter().enumerate() {
+                assert!(net.gossip_answered(i, addr, &pull), "peer {i}'s gossip");
+            }
+        }
+    }
+}
+
+/// A NAT gives a peer the mapping another peer had: what comes from there is
+/// the new holder's, though it comes later in the peer table, on every path
+/// that goes by address. The old holder is still heard, there and elsewhere.
+#[test]
+fn a_peer_takes_over_the_address_another_one_left() {
+    let nat: SocketAddr = NAT.parse().unwrap();
+    for psk in [None, Some([7; 32])] {
+        let mut net = HubAndSpokes::new([NAT, "10.0.0.2:1000"], psk);
+        net.roam(1, nat, 1);
+        assert_eq!(net.hub.established_at(nat), Some(1));
+        for now in [200, 210] {
+            for i in 0..2 {
+                assert!(net.data_arrives(i, nat, now), "peer {i}'s data");
+            }
+        }
+        let elsewhere = "198.51.100.7:40009".parse().unwrap();
+        assert!(net.data_arrives(0, elsewhere, 220));
+        net.roam(0, elsewhere, 300);
+        assert_eq!(net.hub.established_at(elsewhere), Some(0));
+        assert_eq!(net.hub.established_at(nat), Some(1));
+    }
+}
+
+/// A peer gets the address of another one that is silent but still known
+/// there, as when a NAT reuses a mapping: its data is heard from the start.
+#[test]
+fn data_from_a_silent_peers_address_is_not_lost() {
+    let nat: SocketAddr = NAT.parse().unwrap();
+    for psk in [None, Some([7; 32])] {
+        let mut net = HubAndSpokes::new([NAT, "10.0.0.2:1000"], psk);
+        for now in [10, 20] {
+            assert!(net.data_arrives(1, nat, now), "at {now} ms");
+        }
+        assert!(net.data_arrives(0, nat, 30), "nor is the other cut off");
+    }
+}
+
+/// A handshake Init that arrives from another peer's address puts its sender
+/// there. Data of the peer that really is there still gets through.
+#[test]
+fn an_init_with_a_forged_source_cuts_nobody_off() {
+    let forged: SocketAddr = NAT.parse().unwrap();
+    for psk in [None, Some([7; 32])] {
+        let mut net = HubAndSpokes::new(["10.0.0.1:1000", "10.0.0.2:1000"], psk);
+        net.hub.drop_session(0, 5);
+        net.spokes[0].drop_session(0, 5);
+        for dg in net.spokes[0].on_tun(&dummy_tun_pkt(), 10).to_vec() {
+            let _ = net.hub.on_udp(forged, &dg.bytes, 10);
+        }
+        assert!(established_tag(&net.hub, 0).is_some());
+        assert_eq!(net.hub.peers[0].endpoint, Some(forged));
+        for now in [20, 30] {
+            assert!(net.data_arrives(1, forged, now), "at {now} ms");
+        }
+    }
+}
+
+/// Data that arrives from another address, again and again, moves no traffic,
+/// feedback included.
+#[test]
+fn data_from_elsewhere_alone_moves_no_traffic() {
+    let (mut a, mut b, home) = established_pair_for_roaming();
+    let thief: SocketAddr = "203.0.113.66:5555".parse().unwrap();
+    let mut big = vec![1u8; 2_000];
+    big[0] = 0x45;
+    big[2..4].copy_from_slice(&2_000u16.to_be_bytes());
+    big[9] = 6;
+    let symbols = a.on_tun(&big, 100).to_vec();
+    assert!(symbols.len() >= 2, "one symbol is not enough");
+    assert!(!delivers(&b.on_udp(home, &symbols[0].bytes, 100)));
+    let mut answered = 0;
+    for now in (1_000..5_000).step_by(500) {
+        let sent = udp_of(b.on_udp(thief, &symbols[0].bytes, now));
+        answered += sent.len();
+        assert!(sent.iter().all(|d| d.dst == home), "at {now} ms");
+        assert_eq!(b.peers[0].endpoint, Some(home));
+        let data = b.on_tun(&dummy_tun_pkt(), now).to_vec();
+        assert!(data.iter().all(|d| d.dst == home), "at {now} ms");
+    }
+    assert!(answered > 0, "loss feedback was due");
+}
+
+/// The hub's session with peer `i`, both ends past the `Capabilities`
+/// exchange, and how far to run the peer's clock ahead from which moment for
+/// nothing the peer sends to open.
+fn settle_and_desync(net: &mut HubAndSpokes, i: usize) -> (u64, u64) {
+    let mut tag = 0;
+    for state in [
+        &mut net.hub.peers[i].state,
+        &mut net.spokes[i].peers[0].state,
+    ] {
+        let PeerSessionState::Established(est) = state else {
+            panic!("not established");
+        };
+        est.current_mut().settle_capabilities();
+        tag = est.conn_tag();
+    }
+    let interval = crate::epoch::rekey_interval_for(crate::dataplane::RATCHET_MS, tag);
+    let ahead = crate::dataplane::PHASE_GRACE_MS + 30_000;
+    let _ = net.spokes[i].tick(interval);
+    (interval - ahead, ahead)
+}
+
+fn hub_rekeys(net: &HubAndSpokes) -> [bool; 2] {
+    [0, 1].map(|i: usize| match &net.hub.peers[i].state {
+        PeerSessionState::Established(est) => est.is_rekey_forced(),
+        _ => panic!("not established"),
+    })
+}
+
+/// A peer that shares its address recovers from step clocks out of line too:
+/// its data names it, so only its own session is rekeyed.
+#[test]
+fn a_desynced_peer_at_a_shared_address_is_rekeyed() {
+    let nat: SocketAddr = NAT.parse().unwrap();
+    for i in [0, 1] {
+        let mut net = HubAndSpokes::new([NAT, NAT], None);
+        settle_and_desync(&mut net, 1 - i);
+        let (from, ahead) = settle_and_desync(&mut net, i);
+        for t in [from, from + 1_000, from + 2_000] {
+            assert_eq!(hub_rekeys(&net), [false, false]);
+            let dg = net.spokes[i].on_tun(&dummy_tun_pkt(), t + ahead)[0].clone();
+            assert!(!delivers(&net.hub.on_udp(nat, &dg.bytes, t)));
+        }
+        assert_eq!(hub_rekeys(&net), [i == 0, i == 1]);
+    }
+}
+
+/// Control packets that do not open count against a peer only if it is the
+/// one peer at their address and they are nobody else's.
+#[test]
+fn other_peers_control_packets_and_junk_rekey_nobody() {
+    let nat: SocketAddr = NAT.parse().unwrap();
+    let junk = |n: u8| {
+        let mut dg = vec![0x5a; 60];
+        dg[..9].copy_from_slice(&[PacketType::Control as u8, 0, 0, 0, 0, 0, 0, 0, n]);
+        dg
+    };
+    for (second, theirs, want) in [
+        ("10.0.0.2:1000", true, [false, false]),
+        ("10.0.0.2:1000", false, [true, false]),
+        (NAT, true, [false, false]),
+        (NAT, false, [false, false]),
+    ] {
+        let mut net = HubAndSpokes::new([NAT, second], None);
+        settle_and_desync(&mut net, 0);
+        let mut sent = 0;
+        for now in [1_000, 2_000, 3_000, 4_000] {
+            if !theirs {
+                let _ = net.hub.on_udp(nat, &junk((now / 1_000) as u8), now);
+                continue;
+            }
+            net.spokes[1].on_tun(&dummy_tun_pkt(), now);
+            for d in net.spokes[1].tick(now + 50).unwrap_or_default().to_vec() {
+                if d.bytes[0] == PacketType::Control as u8 {
+                    let _ = net.hub.on_udp(nat, &d.bytes, now + 50);
+                    sent += 1;
+                }
+            }
+        }
+        assert!(!theirs || sent >= 3, "{sent} control packets");
+        assert_eq!(hub_rekeys(&net), want, "{second}, theirs: {theirs}");
+    }
+}
+
+/// Data that arrives from an address where another peer is known has that
+/// address asked, and the peer is followed there. Junk from there is budgeted.
+/// What is dropped counts once, and what is taken not at all.
+#[test]
+fn a_peer_is_followed_to_a_silent_peers_address_by_its_data() {
+    let nat: SocketAddr = NAT.parse().unwrap();
+    let mut net = HubAndSpokes::new([NAT, "10.0.0.2:1000"], None);
+    let drops = |net: &HubAndSpokes| net.hub.metrics.snapshot(&[]).traffic.dropped_packets;
+    let before = drops(&net);
+    assert!(net.data_arrives(1, nat, 10));
+    assert_eq!(drops(&net), before);
+    assert!(net.hub.peers[1].roam.pending() && !net.hub.peers[0].roam.pending());
+    let hub_ep = "10.0.0.9:2000".parse().unwrap();
+    let asked = tick_to(&mut net.hub, nat, 20);
+    let answer = deliver(&mut net.spokes[1], hub_ep, &asked, 30);
+    deliver(&mut net.hub, nat, &answer, 40);
+    assert_eq!(net.hub.established_at(nat), Some(1));
+
+    let mut net = HubAndSpokes::new([NAT, "10.0.0.2:1000"], None);
+    let before = drops(&net);
+    let mut junk = vec![0x5a; 1_200];
+    for (ptype, cost) in [(PacketType::Data, 1), (PacketType::Control, 28)] {
+        junk[0] = ptype as u8;
+        let spent = net.hub.trials.spent_by(nat.ip());
+        assert!(!delivers(&net.hub.on_udp(nat, &junk, 10)));
+        assert_eq!(net.hub.trials.spent_by(nat.ip()), spent + cost);
+    }
+    assert_eq!(drops(&net), before + 2);
+    let share = net.hub.trials.share_of(nat.ip());
+    net.hub.trials.charge(share, 1_000_000);
+    assert!(!net.data_arrives(1, nat, 20), "over budget");
+    assert!(net.data_arrives(0, nat, 20), "the known peer needs none");
+    assert!(net.data_arrives(1, nat, 1_100));
+}
+
+/// Two peers whose handshakes came from one address, one after the other:
+/// neither is cut off.
+#[test]
+fn peers_confirmed_at_one_address_are_both_heard() {
+    let nat: SocketAddr = NAT.parse().unwrap();
+    for psk in [None, Some([7; 32])] {
+        let mut net = HubAndSpokes::new([NAT, NAT], psk);
+        for p in &net.hub.peers {
+            assert_eq!(p.endpoint, Some(nat));
+            assert!(!p.has_roamed());
+        }
+        let tried = net.hub.roam_keys_tried;
+        for now in [10, 20] {
+            for i in 0..2 {
+                assert!(net.data_arrives(i, nat, now), "peer {i}'s data");
+            }
+        }
+        assert_eq!(net.hub.roam_keys_tried, tried, "found by address");
+        if psk.is_none() {
+            let pull = net.with_directory();
+            for i in 0..2 {
+                assert!(net.gossip_answered(i, nat, &pull), "peer {i}'s gossip");
+            }
+        }
+    }
+}
+
+/// A peer roams away, another shakes hands from the address it left, and the
+/// first comes back there: neither is cut off.
+#[test]
+fn a_peer_back_at_an_address_taken_meanwhile_cuts_nobody_off() {
+    let nat: SocketAddr = NAT.parse().unwrap();
+    for psk in [None, Some([7; 32])] {
+        let mut net = HubAndSpokes::new([NAT, "10.0.0.2:1000"], psk);
+        net.roam(0, "203.0.113.5:1000".parse().unwrap(), 1);
+        // As the handshake does.
+        net.hub.set_endpoint(1, Some(nat));
+        net.roam(0, nat, 200);
+        assert_eq!(net.hub.peers[1].endpoint, Some(nat));
+        let there: Vec<usize> = net.hub.all_established_at(nat).collect();
+        assert_eq!(
+            there,
+            [0, 1],
+            "each once, the one that answered there first"
+        );
+        for now in [400, 410] {
+            for i in 0..2 {
+                assert!(net.data_arrives(i, nat, now), "peer {i}'s data");
+            }
+        }
+    }
+}
+
+/// A peer without a session is not tried, wherever its endpoint is.
+#[test]
+fn a_peer_without_a_session_is_not_tried_at_its_address() {
+    let nat: SocketAddr = NAT.parse().unwrap();
+    let mut net = HubAndSpokes::new([NAT, NAT], None);
+    net.hub.drop_session(0, 5);
+    net.hub.set_endpoint(0, Some(nat));
+    let there: Vec<usize> = net.hub.all_established_at(nat).collect();
+    assert_eq!(there, [1]);
+    assert_eq!(routed_by_address(&net.hub, nat), Some(1), "alone there now");
+    assert!(net.data_arrives(1, nat, 10));
+}
+
+/// Sealed gossip that is the first thing under a rekey's new epoch switches
+/// to that epoch and counts as one rekey; gossip after it does not.
+#[test]
+fn gossip_under_a_new_epoch_counts_one_rekey() {
+    let (mut a, mut b, ep_a, ep_b, _, kp_b) = established_pm_pair(u64::MAX);
+    a.trigger_rekey(&crate::config::hex_encode(&kp_b.public), 5_000)
+        .expect("rekey");
+    let mut resp = Vec::new();
+    for init in a.drain_tick_egress() {
+        resp.extend(resp_bytes(&b.on_udp(ep_a, &init.bytes, 5_001)));
+    }
+    let _ = a.on_udp(ep_b, &resp[0], 5_002);
+    assert_ne!(established_tag(&b, 0), established_tag(&a, 0));
+    // Other shards hear of the switch, once.
+    b.set_num_shards(2);
+    let _ = b.drain_shard_msgs();
+    let mut rekeys = Vec::new();
+    for now in [5_003, 5_004, 5_005] {
+        rekeys.push(b.metrics.snapshot(&[]).crypto.rekeys);
+        let PeerSessionState::Established(est) = &mut a.peers[0].state else {
+            panic!("not established");
+        };
+        let msg = GossipMsg::PullRequest(Vec::new());
+        let dg = gossip::seal_gossip_reply(est.as_mut(), &msg, OBF_MTU_BUDGET).unwrap();
+        let _ = b.on_udp(ep_a, &dg, now);
+        assert_eq!(established_tag(&b, 0), established_tag(&a, 0));
+    }
+    assert_eq!(rekeys[1], rekeys[0] + 1, "the switch");
+    assert_eq!(rekeys[2], rekeys[1], "no switch");
+    let confirmed: Vec<ShardMsg> = b
+        .drain_shard_msgs()
+        .filter(|m| matches!(m, ShardMsg::EpochConfirmed { .. }))
+        .collect();
+    let once = ShardMsg::EpochConfirmed {
+        peer_pk: b.peers[0].pubkey,
+        conn_tag: established_tag(&b, 0).unwrap(),
+        direct: true,
+    };
+    assert_eq!(confirmed, [once]);
+}
+
+/// Data matched by trying sessions counts as activity like any other.
+#[test]
+fn data_from_a_shared_address_keeps_its_peer_awake() {
+    let nat: SocketAddr = NAT.parse().unwrap();
+    let mut net = HubAndSpokes::new([NAT, NAT], None);
+    net.hub.idle_until_ms[1] = 1_000_000;
+    assert!(net.data_arrives(1, nat, 500));
+    assert_eq!(net.hub.idle_until_ms[1], 0);
+    assert_eq!(net.hub.peers[1].last_activity_ms, 500);
+}
+
+impl HubAndSpokes {
+    /// Which of `dgs` spoke `i`'s session keys unmask.
+    fn unmasked_by(&self, i: usize, dgs: &[Vec<u8>]) -> Vec<bool> {
+        let PeerSessionState::Established(est) = &self.spokes[i].peers[0].state else {
+            panic!("spoke {i} has a session");
+        };
+        let key = est.current_obf_key().expect("obfuscated");
+        dgs.iter()
+            .map(|dg| {
+                yip_obf::peek_strict(&key, dg)
+                    .is_some_and(|(t, ..)| t == yip_obf::JUNK_TYPE || is_session_type(t))
+            })
+            .collect()
+    }
+
+    /// Whether data from the hub to spoke `i` goes to `dst`, and the spoke
+    /// takes it.
+    fn data_reaches(&mut self, i: usize, dst: SocketAddr, now_ms: u64) -> bool {
+        let mut pkt = vec![0u8; 40];
+        pkt[0] = 0x60;
+        pkt[8..24].copy_from_slice(&self.hub_addr.octets());
+        pkt[24..40].copy_from_slice(&self.hub.peers[i].addr.octets());
+        let sent = self.hub.on_tun(&pkt, now_ms).to_vec();
+        let hub_ep = "10.0.0.9:2000".parse().unwrap();
+        assert!(sent.iter().all(|d| d.dst == dst));
+        sent.iter()
+            .any(|d| delivers(&self.spokes[i].on_udp(hub_ep, &d.bytes, now_ms)))
+    }
+}
+
+/// With `obf_psk`, what goes to peers that share an address is wrapped under
+/// the keys of the peer it is for: tunnel data, what a tick sends (control
+/// and cover traffic), and replies.
+#[test]
+fn peers_at_one_address_each_get_their_own_keys() {
+    let nat: SocketAddr = NAT.parse().unwrap();
+    let mut net = HubAndSpokes::new([NAT, NAT], Some([7; 32]));
+    for now in [10, 20] {
+        for i in 0..2 {
+            assert!(net.data_reaches(i, nat, now), "data to peer {i}");
+        }
+    }
+    for i in 0..2 {
+        assert!(net.data_arrives(i, nat, 30));
+    }
+    let owned = |net: &HubAndSpokes, dgs: &[Vec<u8>]| {
+        let by: Vec<_> = (0..2).map(|i| net.unmasked_by(i, dgs)).collect();
+        assert!((0..dgs.len()).all(|n| by[0][n] != by[1][n]), "{by:?}");
+        [0, 1].map(|i: usize| by[i].iter().filter(|&&m| m).count())
+    };
+    let control = tick_to(&mut net.hub, nat, 90);
+    let [a, b] = owned(&net, &control);
+    assert!(a > 0 && b > 0, "control for both: {a} and {b}");
+
+    net.hub.set_cover_traffic_ms(Some(1_000));
+    let cover = tick_to(&mut net.hub, nat, 60_000);
+    let [a, b] = owned(&net, &cover);
+    assert!(a > 0 && b > 0, "cover for both: {a} and {b}");
+
+    for i in 0..2 {
+        let PeerSessionState::Established(est) = &mut net.spokes[i].peers[0].state else {
+            panic!("spoke {i} has a session");
+        };
+        let hub_ep = "10.0.0.9:2000".parse().unwrap();
+        let ask = est.current_mut().path_challenge(7, hub_ep, 60_010).unwrap();
+        let mut ask = vec![ask];
+        net.spokes[i].obf_egress(&mut ask);
+        let reply = deliver(&mut net.hub, nat, &[ask.remove(0).bytes], 60_010);
+        assert!(!reply.is_empty());
+        assert!(net.unmasked_by(i, &reply).iter().all(|&m| m), "peer {i}");
+    }
+
+    // Echo requests (`yipctl ping`) and the replies to them: each under the
+    // keys of the peer it is for.
+    net.hub.set_cover_traffic_ms(None);
+    let hex = |pk: &[u8; 32]| pk.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let hub_ep: SocketAddr = "10.0.0.9:2000".parse().unwrap();
+    for i in 0..2 {
+        let now = 61_000 + 1_000 * i as u64;
+        let _ = tick_to(&mut net.hub, nat, now);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let target = hex(&net.hub.peers[i].pubkey);
+        net.hub.start_ping(&target, 1, 1_000, tx);
+        let request = tick_to(&mut net.hub, nat, now + 1);
+        assert!(!request.is_empty(), "a request to peer {i}");
+        assert!(
+            net.unmasked_by(i, &request).iter().all(|&m| m),
+            "the request to peer {i}"
+        );
+
+        let _ = tick_to(&mut net.spokes[i], hub_ep, now + 2);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let target = hex(&net.spokes[i].peers[0].pubkey);
+        net.spokes[i].start_ping(&target, 1, 1_000, tx);
+        let asked = tick_to(&mut net.spokes[i], hub_ep, now + 3);
+        assert!(!asked.is_empty(), "a request from peer {i}");
+        let reply = deliver(&mut net.hub, nat, &asked, now + 3);
+        assert!(!reply.is_empty(), "a reply to peer {i}");
+        assert!(
+            net.unmasked_by(i, &reply).iter().all(|&m| m),
+            "the reply to peer {i}"
+        );
+    }
+}
+
+/// The same for what is queued between ticks (rename gossip and mDNS), on
+/// either kind of shard: it goes out under the keys of the peer it is for,
+/// which takes it.
+#[test]
+fn queued_control_packets_get_the_keys_of_the_peer_they_are_for() {
+    use crate::mdns::MdnsCtrlKind::{Query, Response};
+    for worker in [false, true] {
+        let nat: SocketAddr = NAT.parse().unwrap();
+        let hub_ep: SocketAddr = "10.0.0.9:2000".parse().unwrap();
+        let mut net = HubAndSpokes::new([NAT, NAT], Some([7; 32]));
+        let ca = test_ca();
+        net.hub.membership = Some(membership_for(&ca, net.hub.local_pub));
+        net.hub.set_mdns_config(true, 100);
+        for spoke in &mut net.spokes {
+            spoke.membership = Some(membership_for(&ca, spoke.local_pub));
+            spoke.set_mdns_config(true, 100);
+        }
+        if worker {
+            (net.hub.shard_id, net.hub.num_shards) = (1, 2);
+        }
+        let hub = node_id(&net.hub.local_pub);
+        let nodes = [0, 1].map(|i: usize| net.hub.peers[i].node);
+
+        let (_, renamed) = net.hub.rename_local("hubby", 1_000).unwrap();
+        assert_eq!(renamed.len(), 2);
+        net.hub.enqueue_tick_egress(renamed);
+        assert_eq!(net.hub.broadcast_mdns_query(&[1; 8]), 2);
+        let replies = [[2; 8], [3; 8]];
+        for (node, wire) in std::iter::zip(nodes, &replies).rev() {
+            assert!(net.hub.queue_mdns_frame(node, Response, wire));
+        }
+
+        let sent = tick_to(&mut net.hub, nat, 1_000);
+        let by = [0, 1].map(|i| net.unmasked_by(i, &sent));
+        for n in 0..sent.len() {
+            assert!(by[0][n] != by[1][n], "worker {worker}: {by:?}");
+        }
+        for (i, mine) in by.iter().enumerate() {
+            let own: Vec<Vec<u8>> = std::iter::zip(&sent, mine)
+                .filter(|(_, &m)| m)
+                .map(|(dg, _)| dg.clone())
+                .collect();
+            deliver(&mut net.spokes[i], hub_ep, &own, 1_010);
+            let heard = net.spokes[i].take_mdns_inbox();
+            let query = (hub, Query, vec![1; 8]);
+            let response = (hub, Response, replies[i].to_vec());
+            assert_eq!(heard, [query, response], "worker {worker}, peer {i}");
+            let claims = net.spokes[i].membership.as_ref().unwrap().name_claims();
+            assert!(
+                claims
+                    .iter()
+                    .any(|c| c.node_id == hub && c.base_name == "hubby"),
+                "worker {worker}, peer {i} learns the name"
+            );
+        }
+    }
+}
+
+/// A removal between queueing and sending shifts the peer indices: the packet
+/// still goes out under the right keys, not those of the peer now there.
+#[test]
+fn a_queued_packet_keeps_its_peer_when_another_one_is_removed() {
+    let nat: SocketAddr = NAT.parse().unwrap();
+    let mut net = HubAndSpokes::new([NAT, NAT], Some([7; 32]));
+    net.hub.set_mdns_config(true, 100);
+    let node = net.hub.peers[1].node;
+    let kind = crate::mdns::MdnsCtrlKind::Query;
+    assert!(net.hub.queue_mdns_frame(node, kind, &[1; 8]));
+    let first = net.hub.peers[0].pubkey;
+    net.hub.remove_peer(&first).unwrap();
+    // Takes the index the packet's peer had.
+    net.hub.add_peer(peer_cfg(42, "10.0.0.42:51820")).unwrap();
+    assert_eq!(net.hub.by_node.get(&node), Some(&0));
+
+    let sent = tick_to(&mut net.hub, nat, 1_000);
+    assert!(!sent.is_empty());
+    assert!(net.unmasked_by(1, &sent).iter().all(|&m| m));
+}
+
+/// A peer is removed through the control socket in the middle of a tick, after
+/// the tick has made packets for a later peer: they still get that peer's
+/// keys, and it opens them.
+#[test]
+fn a_removal_during_a_tick_leaves_later_peers_their_keys() {
+    use std::io::Write as _;
+    use std::time::{Duration, Instant};
+    let nat: SocketAddr = NAT.parse().unwrap();
+    let hub_ep: SocketAddr = "10.0.0.9:2000".parse().unwrap();
+    let mut net = HubAndSpokes::new([NAT, NAT], Some([7; 32]));
+    // Takes the index of the peer the packets are for.
+    net.hub.add_peer(peer_cfg(42, "10.0.0.42:51820")).unwrap();
+    let path = std::env::temp_dir().join(format!("yipd-tick-removal-{}.sock", std::process::id()));
+    let control = crate::control::ControlHandle::bind(&path).unwrap();
+    net.hub
+        .set_control(Some(control), "yip0".into(), Instant::now());
+
+    let first = crate::config::hex_encode(&net.hub.peers[0].pubkey);
+    let mut client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+    writeln!(client, r#"{{"cmd":"remove_peer","public_key":"{first}"}}"#).unwrap();
+    let later = ipv6_pkt_to(net.hub.peers[1].addr);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut now = 1_000;
+    // Every tick has something for the later peer, so the one that runs the
+    // command does too.
+    let sent = loop {
+        assert!(Instant::now() < deadline, "the command never ran");
+        net.hub.on_tun(&later, now);
+        let sent = tick_to(&mut net.hub, nat, now + 50);
+        if net.hub.peers.len() == 2 {
+            break sent;
+        }
+        now += 100;
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let own: Vec<_> = std::iter::zip(net.unmasked_by(1, &sent), sent)
+        .filter_map(|(mine, dg)| mine.then_some(dg))
+        .collect();
+    assert!(!own.is_empty(), "nothing got the later peer's keys");
+    net.spokes[1].opened = false;
+    deliver(&mut net.spokes[1], hub_ep, &own, now + 60);
+    assert!(net.spokes[1].opened, "the later peer opens it");
+}
+
+/// What goes to a relay server is wrapped for the server, under the network
+/// key, also when it is sent on behalf of a peer.
+#[test]
+fn packets_to_a_relay_server_never_get_a_peers_keys() {
+    let mut net = HubAndSpokes::new([NAT, NAT], Some([7; 32]));
+    let server: SocketAddr = "192.0.2.1:7000".parse().unwrap();
+    net.hub.rdv_server_addrs = vec![server];
+    let plain = vec![0x42; 40];
+    for owner in [None, Some(0), Some(1)] {
+        let mut dgs = vec![EgressDatagram {
+            fate: 0,
+            dst: server,
+            bytes: plain.clone(),
+            df_clear: false,
+        }];
+        net.hub.obf_egress_by(&mut dgs, |_| owner);
+        let key = net.hub.obf_key.unwrap();
+        let (ptype, body) = yip_obf::deobfuscate(&key, &dgs[0].bytes).expect("network key");
+        assert_eq!((ptype, body), (yip_obf::RDV_TYPE, plain.clone()));
+        for i in 0..2 {
+            assert_eq!(net.unmasked_by(i, &[dgs[0].bytes.clone()]), [false]);
+        }
+    }
+}
+
+/// A peer sends its own packets with another peer's address as the source.
+/// That address is asked, under the sender's keys, and nothing else changes:
+/// both peers keep their addresses, keys and traffic.
+#[test]
+fn a_peer_spoofing_another_ones_address_does_not_affect_it() {
+    let nat: SocketAddr = NAT.parse().unwrap();
+    let own: SocketAddr = "10.0.0.2:1000".parse().unwrap();
+    for psk in [None, Some([7; 32])] {
+        let mut net = HubAndSpokes::new([NAT, "10.0.0.2:1000"], psk);
+        let spoofed = control_from(&mut net.spokes[1], 1);
+        deliver(&mut net.hub, nat, &spoofed, 60);
+        let asked = tick_to(&mut net.hub, nat, 70);
+        assert!(!asked.is_empty(), "the address is asked");
+        // The victim gets the question; nothing it says answers it.
+        let hub_ep = "10.0.0.9:2000".parse().unwrap();
+        let said = deliver(&mut net.spokes[0], hub_ep, &asked, 75);
+        deliver(&mut net.hub, nat, &said, 77);
+        for now in [80, 5_000] {
+            let _ = net.hub.tick(now);
+            assert_eq!(net.hub.peers[0].endpoint, Some(nat));
+            assert_eq!(net.hub.peers[1].endpoint, Some(own));
+            assert!(!net.hub.peers[0].has_roamed());
+            net.hub.roam_keys_tried = 0;
+            for (i, addr) in [(0, nat), (1, own)] {
+                assert!(net.data_reaches(i, addr, now), "data to peer {i}");
+                assert!(net.data_arrives(i, addr, now), "data from peer {i}");
+            }
+            assert_eq!(net.hub.roam_keys_tried, 0, "found by address");
+        }
+    }
+}
+
+/// However many peers roamed to one address, only a few are tried there
+/// without a budget, and the one that answered from there last is first.
+#[test]
+fn peers_tried_at_one_address_are_bounded() {
+    let mut net = HubAndSpokes::new(["10.0.0.1:1000", NAT], None);
+    let nat: SocketAddr = NAT.parse().unwrap();
+    let mut last = 0;
+    for _ in 0..2 * MAX_PEERS_TRIED_AT_ADDR {
+        let kp = generate_keypair();
+        net.hub
+            .add_peer(PeerConfig {
+                public_key: kp.public,
+                endpoint: Some("10.0.0.3:1000".parse().unwrap()),
+                alias: None,
+                kem: None,
+                pq_public_key: None,
+            })
+            .unwrap();
+        let idx = net.hub.index_of_pubkey(&kp.public).unwrap();
+        net.hub.peers[idx].state = PeerSessionState::Established(Box::new(
+            crate::epoch::EpochSet::new(Box::new(fake_established_dataplane(9, nat)), 0),
+        ));
+        net.hub.move_endpoint(idx, nat);
+        last = idx;
+    }
+    let tried: Vec<usize> = net.hub.all_established_at(nat).collect();
+    assert_eq!(tried.len(), MAX_PEERS_TRIED_AT_ADDR);
+    assert_eq!(tried[0], last);
+}
+
+/// Where `pm` sends an untagged datagram from `src` by its address alone.
+fn routed_by_address(pm: &PeerManager, src: SocketAddr) -> Option<usize> {
+    pm.route_data(src, &[PacketType::Control as u8])
+}
+
+/// Once answered from, a new address tells the sender like any other.
+#[test]
+fn a_roamed_peer_is_matched_by_its_new_address() {
+    let (_pm_i, mut pm, home) = established_pair_for_roaming();
+    let away: SocketAddr = NAT.parse().unwrap();
+    for (to, from) in [(away, home), (home, away)] {
+        pm.move_endpoint(0, to);
+        assert_eq!(routed_by_address(&pm, to), Some(0));
+        assert_eq!(routed_by_address(&pm, from), None);
+    }
+}
+
+/// A rekey after a roam leaves every shard sending to the new address.
+#[test]
+fn a_rekey_after_a_roam_leaves_every_shard_agreeing_on_the_address() {
+    let mut pair = ShardedPair::new(4);
+    let new = "198.51.100.7:40001".parse::<SocketAddr>().unwrap();
+    pair.roam(new, 1, 1);
+
+    let old = ShardedPair::tag(&pair.b[0]);
+    let peer_hex = crate::config::hex_encode(&pair.a[0].peers[0].pubkey);
+    pair.a[0].trigger_rekey(&peer_hex, 1_000).expect("rekey");
+    let mut resp = Vec::new();
+    for init in pair.a[0].drain_tick_egress() {
+        resp.extend(resp_bytes(&pair.b[0].on_udp(new, &init.bytes, 1_001)));
+    }
+    pair.sync(1_001);
+    let _ = pair.a[0].on_udp(pair.ep_b, &resp[0], 1_002);
+    pair.sync(1_002);
+    let data = pair.a[2].on_tun(&dummy_tun_pkt(), 1_003)[0].bytes.clone();
+    assert!(delivers(&pair.b[2].on_udp(new, &data, 1_004)));
+    pair.sync(1_004);
+
+    for (shard, pm) in pair.b.iter().enumerate() {
+        assert_ne!(ShardedPair::tag(pm), old, "shard {shard} rekeyed");
+        assert_eq!(pm.peers[0].endpoint, Some(new));
+        assert_eq!(routed_by_address(pm, new), Some(0), "shard {shard}");
+        let PeerSessionState::Established(epochs) = &pm.peers[0].state else {
+            panic!("established");
+        };
+        assert_eq!(epochs.current().peer_addr(), new, "shard {shard}");
+    }
+}
+
+#[test]
+fn name_table_precedence_and_rename_local_snapshot() {
+    use yip_membership::{NameSource, Record, TAG_DEVICE_NAME};
+
+    let ca = test_ca();
+    let local = yip_crypto::generate_keypair();
+    let peer_alias = yip_crypto::generate_keypair();
+    let peer_ca = yip_crypto::generate_keypair();
+    let peer_gossip = yip_crypto::generate_keypair();
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    let make_cert = |member_pub: [u8; 32], sign_pub: [u8; 32], pinned: Option<&str>| {
+        use ed25519_dalek::Signer;
+        let mut tags = Vec::new();
+        if let Some(name) = pinned {
+            tags.push((TAG_DEVICE_NAME, name.as_bytes().to_vec()));
+        }
+        let mut cert = yip_membership::Cert {
+            version: 1,
+            network_id: TEST_NET,
+            member_pubkey: member_pub,
+            member_sign_pubkey: sign_pub,
+            not_before: now - 60,
+            not_after: now + 3600,
+            tags,
+            ca_sig: [0u8; 64],
+        };
+        let body = yip_membership::cert::cert_signing_body(&cert);
+        cert.ca_sig = ca.sign(&body).to_bytes();
+        cert
+    };
+
+    let make_record = |kp: &yip_crypto::Keypair, pinned: Option<&str>, hint: Option<&str>| {
+        let sign_sk = SigningKey::from_bytes(&kp.private);
+        let cert = make_cert(kp.public, sign_sk.verifying_key().to_bytes(), pinned);
+        let nid = node_id(&kp.public);
+        let mut rec = Record {
+            node_id: nid,
+            cert,
+            endpoints: vec!["198.51.100.10:51820".parse().unwrap()],
+            seq: 1,
+            tags: Vec::new(),
+            sig: [0u8; 64],
+        };
+        if let Some(h) = hint {
+            rec.set_device_name(h).unwrap();
+        }
+        let body = yip_membership::record::record_signing_body(&rec);
+        rec.sig = yip_membership::record::sign(&body, &kp.private);
+        rec
+    };
+
+    let mut membership = membership_for(&ca, local.public);
+    // Ingest records for:
+    // - peer_alias: CA-pinned to "db" (but locally overridden by PeerConfig.alias = "local-db")
+    // - peer_ca: CA-pinned to "gateway"
+    // - peer_gossip: uncertified gossip hint "gateway" (collides with peer_ca)
+    let rec_alias = make_record(&peer_alias, Some("db"), None);
+    let rec_ca = make_record(&peer_ca, Some("gateway"), None);
+    let rec_gossip = make_record(&peer_gossip, None, Some("gateway"));
+    let _ = membership.on_gossip(GossipMsg::Records(vec![rec_alias, rec_ca, rec_gossip]), now);
+
+    let cfg_alias = PeerConfig {
+        public_key: peer_alias.public,
+        endpoint: Some("198.51.100.1:51820".parse().unwrap()),
+        alias: Some("local-db".to_string()),
+        kem: None,
+        pq_public_key: None,
+    };
+    let cfg_ca = PeerConfig {
+        public_key: peer_ca.public,
+        endpoint: Some("198.51.100.2:51820".parse().unwrap()),
+        alias: None,
+        kem: None,
+        pq_public_key: None,
+    };
+    let cfg_gossip = PeerConfig {
+        public_key: peer_gossip.public,
+        endpoint: Some("198.51.100.3:51820".parse().unwrap()),
+        alias: None,
+        kem: None,
+        pq_public_key: None,
+    };
+
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[cfg_alias, cfg_ca, cfg_gossip],
+        TunnelMode::L3Tun,
+        None,
+        Some(membership),
+        false,
+    );
+
+    let snap_before = pm.name_table();
+
+    // 1. LocalAlias beats CA-pinned gossip locally.
+    let e_alias = snap_before.by_node(&node_id(&peer_alias.public)).unwrap();
+    assert_eq!(e_alias.name, "local-db");
+    assert_eq!(e_alias.source, NameSource::LocalAlias);
+    assert!(!e_alias.name_collision);
+
+    // 2. CA-pinned gossip beats uncertified gossip hint on collision.
+    let e_ca = snap_before.by_node(&node_id(&peer_ca.public)).unwrap();
+    assert_eq!(e_ca.name, "gateway");
+    assert_eq!(e_ca.source, NameSource::CaPinned);
+    assert!(e_ca.name_collision);
+
+    let e_gossip = snap_before.by_node(&node_id(&peer_gossip.public)).unwrap();
+    assert_eq!(e_gossip.name, "gateway-2");
+    assert_eq!(e_gossip.source, NameSource::GossipHint);
+    assert!(e_gossip.name_collision);
+    assert_eq!(pm.metrics().naming_collisions(), 2);
+
+    // PeerStats reflects resolved names, provenance, and collision flag.
+    let stats = pm.peer_stats();
+    let s_alias = stats
+        .iter()
+        .find(|p| p.public_key == peer_alias.public)
+        .unwrap();
+    assert_eq!(s_alias.name.as_deref(), Some("local-db"));
+    assert_eq!(s_alias.name_source.as_deref(), Some("local_alias"));
+    assert!(!s_alias.name_collision);
+
+    let s_gossip = stats
+        .iter()
+        .find(|p| p.public_key == peer_gossip.public)
+        .unwrap();
+    assert_eq!(s_gossip.name.as_deref(), Some("gateway-2"));
+    assert_eq!(s_gossip.name_source.as_deref(), Some("gossip_hint"));
+    assert!(s_gossip.name_collision);
+
+    // 3. rename_local swaps Arc<NameTable> snapshot without mutating snap_before.
+    assert_eq!(pm.rename_count(), 0);
+    let _ = pm.tick_dispatch(12_345);
+    assert_eq!(pm.last_tick_ms(), 12_345);
+
+    let local_nid = node_id(&local.public);
+    let old_local_name = snap_before.by_node(&local_nid).unwrap().name.clone();
+    assert!(old_local_name.starts_with("node-"));
+
+    let (renamed, _dgs) = pm.rename_local("Workstation", 1_000).unwrap();
+    assert_eq!(renamed, "workstation");
+    assert_eq!(pm.rename_count(), 1);
+    assert_eq!(pm.metrics().name_renames(), 1);
+
+    let snap_after = pm.name_table();
+    assert_eq!(snap_after.by_node(&local_nid).unwrap().name, "workstation");
+    assert_eq!(
+        snap_before.by_node(&local_nid).unwrap().name,
+        old_local_name,
+        "previous Arc<NameTable> snapshot must remain immutable"
+    );
+
+    // A worker shard applies the same reload's rename; the counter, which
+    // the shards share, counts it on shard 0 only.
+    pm.set_shard_id(1);
+    let later = 1_000 + crate::membership::RENAME_COOLDOWN_MS;
+    pm.rename_local("laptop", later).unwrap();
+    assert_eq!(pm.rename_count(), 2);
+    assert_eq!(pm.metrics().name_renames(), 1);
+}
+
+#[test]
+fn name_table_netmap_delta_ignores_unverified_cert_hex_without_membership() {
+    use yip_membership::{NameSource, TAG_DEVICE_NAME};
+    use yip_proto::ctrl::{CtrlPeer, NetmapDelta};
+
+    let local = yip_crypto::generate_keypair();
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        None, // membership.is_none()
+        false,
+    );
+
+    let peer = yip_crypto::generate_keypair();
+    let sign_sk = SigningKey::from_bytes(&peer.private);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let forged_cert = yip_membership::Cert {
+        version: 1,
+        network_id: TEST_NET,
+        member_pubkey: peer.public,
+        member_sign_pubkey: sign_sk.verifying_key().to_bytes(),
+        not_before: now - 60,
+        not_after: now + 3600,
+        tags: vec![(TAG_DEVICE_NAME, b"forged-pinned".to_vec())],
+        ca_sig: [0xAB; 64], // invalid/unverified signature
+    };
+    let mut cert_bytes = Vec::new();
+    forged_cert.encode(&mut cert_bytes);
+
+    let delta = NetmapDelta {
+        rev: 1,
+        full_snapshot: true,
+        self_ipv4: None,
+        self_ipv6: None,
+        upsert_peers: vec![CtrlPeer {
+            node_id: crate::config::hex_encode(&peer.public[..8]),
+            name: Some("ctrl-name".to_string()),
+            public_key: crate::config::hex_encode(&peer.public),
+            sign_pubkey: crate::config::hex_encode(&sign_sk.verifying_key().to_bytes()),
+            pq_public_key: None,
+            cert_hex: Some(crate::config::hex_encode(&cert_bytes)),
+            endpoint: Some("192.0.2.10:443".into()),
+            ipv4: None,
+            ipv6: format!("{}/128", node_addr(&peer.public)),
+            routes_v4: Vec::new(),
+            routes_v6: Vec::new(),
+            online: true,
+        }],
+        remove_peers: Vec::new(),
+        keepalive: false,
+        relays: None,
+        dns: None,
+    };
+
+    pm.apply_vetted_netmap_delta(&delta);
+
+    assert!(
+        !pm.ctrl_cert_names.contains_key(&peer.public),
+        "unverified cert_hex must not populate ctrl_cert_names when membership is None"
+    );
+    let table = pm.name_table();
+    let entry = table
+        .by_node(&node_id(&peer.public))
+        .expect("peer must appear in NameTable");
+    assert_eq!(entry.name, "ctrl-name");
+    assert_eq!(entry.source, NameSource::ControllerName);
+    assert_ne!(entry.source, NameSource::ControllerCert);
+}
+
+#[test]
+fn name_table_on_gossip_updates_snapshot_immediately() {
+    use ed25519_dalek::Signer;
+    use yip_membership::{NameSource, Record};
+
+    let ca = test_ca();
+    let local = yip_crypto::generate_keypair();
+    let peer = yip_crypto::generate_keypair();
+    let peer_ep: SocketAddr = "198.51.100.42:51820".parse().unwrap();
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    let sign_sk = SigningKey::from_bytes(&peer.private);
+    let mut cert = yip_membership::Cert {
+        version: 1,
+        network_id: TEST_NET,
+        member_pubkey: peer.public,
+        member_sign_pubkey: sign_sk.verifying_key().to_bytes(),
+        not_before: now - 60,
+        not_after: now + 3600,
+        tags: Vec::new(),
+        ca_sig: [0u8; 64],
+    };
+    let cert_body = yip_membership::cert::cert_signing_body(&cert);
+    cert.ca_sig = ca.sign(&cert_body).to_bytes();
+
+    let make_signed_rec = |seq: u64, name: &str| {
+        let mut rec = Record {
+            node_id: node_id(&peer.public),
+            cert: cert.clone(),
+            endpoints: vec![peer_ep],
+            seq,
+            tags: Vec::new(),
+            sig: [0u8; 64],
+        };
+        rec.set_device_name(name).unwrap();
+        let body = yip_membership::record::record_signing_body(&rec);
+        rec.sig = yip_membership::record::sign(&body, &peer.private);
+        rec
+    };
+
+    let mut membership = membership_for(&ca, local.public);
+    let _ = membership.on_gossip(GossipMsg::Records(vec![make_signed_rec(1, "old-box")]), now);
+
+    let cfg = PeerConfig {
+        public_key: peer.public,
+        endpoint: Some(peer_ep),
+        alias: None,
+        kem: None,
+        pq_public_key: None,
+    };
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[cfg],
+        TunnelMode::L3Tun,
+        None,
+        Some(membership),
+        false,
+    );
+    // Mark peer as Established so on_gossip accepts datagrams from peer_ep.
+    let mut ini = yip_crypto::Handshake::initiator(&local.private, &peer.public).unwrap();
+    let mut res = yip_crypto::Handshake::responder(&peer.private).unwrap();
+    let init_msg = ini.write_message(&[]).unwrap();
+    res.read_message(&init_msg).unwrap();
+    let resp_msg = res.write_message(&[]).unwrap();
+    ini.read_message(&resp_msg).unwrap();
+    let cb = ini.channel_binding();
+    let (auth_key, hp_key) = crate::wire_glue::derive_wire_keys(&cb);
+    let (ini_send_k, ini_recv_k) = ini.raw_split_keys();
+    let (init_ctrl, resp_ctrl) = crate::control_codec::derive_control_keys(&auth_key);
+
+    let est = Established {
+        session: ini.into_session().unwrap(),
+        auth_key,
+        hp_key,
+        raw_send_key: ini_send_k,
+        raw_recv_key: ini_recv_k,
+        ctrl_codec: crate::control_codec::ControlCodec::new(init_ctrl, resp_ctrl),
+        ctrl_send_nonce: 0,
+        ctrl_replay: yip_crypto::ReplayWindow::new(),
+    };
+    let dp = crate::dataplane::DataPlane::new(
+        est,
+        0x5555_6666_7777_8888,
+        TunnelMode::L3Tun,
+        peer_ep,
+        false,
+        1200,
+    );
+    pm.peers[0].state =
+        PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(Box::new(dp), 0)));
+    pm.by_tag.insert(0x5555_6666_7777_8888, 0);
+
+    let peer_nid = node_id(&peer.public);
+    assert_eq!(pm.name_table().by_node(&peer_nid).unwrap().name, "old-box");
+
+    // Deliver a newer gossip record renaming the peer to "new-box".
+    let renamed_msg = GossipMsg::Records(vec![make_signed_rec(2, "new-box")]);
+    let mut dg = vec![PacketType::Gossip as u8];
+    renamed_msg.encode(&mut dg);
+    let _ = pm.on_gossip(peer_ep, &dg, 1_000);
+
+    let updated = pm.name_table().by_node(&peer_nid).unwrap().clone();
+    assert_eq!(updated.name, "new-box");
+    assert_eq!(updated.source, NameSource::GossipHint);
+}
+
+#[test]
+fn name_table_static_rename_enforces_cooldown_and_control_egress_survives_tick() {
+    use crate::membership::RENAME_COOLDOWN_MS;
+
+    let local = yip_crypto::generate_keypair();
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        None, // membership.is_none()
+        false,
+    );
+
+    let (first, _) = pm.rename_local("alpha", 1_000).unwrap();
+    assert_eq!(first, "alpha");
+
+    // Second rename within RENAME_COOLDOWN_MS must fail with exact remaining ms (8000ms).
+    let err = pm.rename_local("beta", 1_000 + 2_000).unwrap_err();
+    assert!(
+        err.contains("rate-limited") && err.contains("8000"),
+        "expected rate-limit error with 8000ms remaining, got: {err}"
+    );
+    assert_eq!(pm.resolved_local_device_name().as_deref(), Some("alpha"));
+
+    // Once cooldown elapses, rename succeeds.
+    let (second, _) = pm.rename_local("beta", 1_000 + RENAME_COOLDOWN_MS).unwrap();
+    assert_eq!(second, "beta");
+    assert_eq!(pm.resolved_local_device_name().as_deref(), Some("beta"));
+
+    // Control egress enqueued before tick() must NOT be wiped by tick_egress.clear().
+    let dst: SocketAddr = "198.51.100.99:51820".parse().unwrap();
+    let queued = EgressDatagram {
+        fate: 0,
+        dst,
+        bytes: vec![0xAA, 0xBB, 0xCC],
+        df_clear: false,
+    };
+    pm.enqueue_tick_egress(vec![([1; 16], queued)]);
+    let emitted = pm
+        .tick(2_000 + RENAME_COOLDOWN_MS)
+        .expect("tick must emit queued control egress");
+    assert!(
+        emitted
+            .iter()
+            .any(|d| d.dst == dst && d.bytes == [0xAA, 0xBB, 0xCC]),
+        "queued control egress must survive tick_dispatch clear"
+    );
+}
+
+#[test]
+fn name_table_set_metrics_syncs_collisions_and_reload_updates_naming() {
+    let local = yip_crypto::generate_keypair();
+    let peer1 = yip_crypto::generate_keypair();
+    let peer2 = yip_crypto::generate_keypair();
+    let cfg1 = PeerConfig {
+        public_key: peer1.public,
+        endpoint: Some("198.51.100.1:51820".parse().unwrap()),
+        alias: Some("dup".to_string()),
+        kem: None,
+        pq_public_key: None,
+    };
+    let cfg2 = PeerConfig {
+        public_key: peer2.public,
+        endpoint: Some("198.51.100.2:51820".parse().unwrap()),
+        alias: Some("dup".to_string()),
+        kem: None,
+        pq_public_key: None,
+    };
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[cfg1, cfg2],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    assert_eq!(pm.name_table().collision_count(), 2);
+
+    let m1 = std::sync::Arc::new(crate::metrics::MetricsRegistry::new());
+    pm.set_metrics(std::sync::Arc::clone(&m1));
+    assert_eq!(m1.naming_collisions(), 2);
+
+    let m2 = std::sync::Arc::new(crate::metrics::MetricsRegistry::new());
+    let mut pm = pm.with_metrics(std::sync::Arc::clone(&m2));
+    assert_eq!(m2.naming_collisions(), 2);
+
+    // Reload config updates network_name, dns_suffix, and device_name.
+    let tmp_path = std::env::temp_dir().join(format!(
+        "yip-reload-naming-{}-{}.conf",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let cfg_text = format!(
+        "local_private={}\nlocal_public={}\ndevice=yip0\nlisten=127.0.0.1:443\ndevice_name=reloaded-box\nnetwork_name=corp\ndns_suffix=corpnet\n[peer]\npublic_key={}\nendpoint=198.51.100.1:51820\nalias=dup\n",
+        crate::config::hex_encode(&local.private),
+        crate::config::hex_encode(&local.public),
+        crate::config::hex_encode(&peer1.public),
+    );
+    std::fs::write(&tmp_path, cfg_text).unwrap();
+    let res = pm.reload_config(Some(tmp_path.to_str().unwrap()));
+    let _ = std::fs::remove_file(&tmp_path);
+    res.expect("reload_config should succeed");
+
+    assert_eq!(pm.network_name(), "corp");
+    assert_eq!(pm.dns_suffix(), "corpnet");
+    assert_eq!(
+        pm.resolved_local_device_name().as_deref(),
+        Some("reloaded-box")
+    );
+}
+
+#[test]
+fn name_table_ipv4_and_local_fallback_boundaries() {
+    use ed25519_dalek::{Signer, SigningKey};
+    use yip_membership::{node_id, Cert, Record, RootSet};
+
+    let ca = SigningKey::from_bytes(&[71u8; 32]);
+    let ca_pub = ca.verifying_key().to_bytes();
+    let net = [0x55u8; 16];
+
+    let local = yip_crypto::generate_keypair();
+    let local_sk = SigningKey::from_bytes(&[72u8; 32]);
+    let mut local_cert = Cert {
+        version: 1,
+        member_pubkey: local.public,
+        member_sign_pubkey: local_sk.verifying_key().to_bytes(),
+        network_id: net,
+        not_before: 0,
+        not_after: u64::MAX / 2,
+        ca_sig: [0u8; 64],
+        tags: Vec::new(),
+    };
+    let local_body = yip_membership::cert::cert_signing_body(&local_cert);
+    local_cert.ca_sig = ca.sign(&local_body).to_bytes();
+
+    let remote = yip_crypto::generate_keypair();
+    let remote_sk = SigningKey::from_bytes(&[73u8; 32]);
+    let mut remote_cert = Cert {
+        version: 1,
+        member_pubkey: remote.public,
+        member_sign_pubkey: remote_sk.verifying_key().to_bytes(),
+        network_id: net,
+        not_before: 0,
+        not_after: u64::MAX / 2,
+        ca_sig: [0u8; 64],
+        tags: Vec::new(),
+    };
+    let remote_body = yip_membership::cert::cert_signing_body(&remote_cert);
+    remote_cert.ca_sig = ca.sign(&remote_body).to_bytes();
+    let mut remote_rec = Record {
+        node_id: node_id(&remote.public),
+        cert: remote_cert,
+        endpoints: vec![],
+        seq: 1,
+        sig: [0u8; 64],
+        tags: Vec::new(),
+    };
+    remote_rec.set_device_name("remote-box").unwrap();
+    let rec_body = yip_membership::record::record_signing_body(&remote_rec);
+    remote_rec.sig = remote_sk.sign(&rec_body).to_bytes();
+
+    let mut roots = RootSet {
+        version: 1,
+        roots: vec![],
+        pq_keys: Default::default(),
+        ca_sig: [0u8; 64],
+    };
+    let roots_body = yip_membership::cert::rootset_signing_body(&roots);
+    roots.ca_sig = ca.sign(&roots_body).to_bytes();
+
+    let mut membership = crate::membership::Membership::new(
+        vec![ca_pub],
+        net,
+        local_cert,
+        local_sk.to_bytes(),
+        roots,
+        vec![],
+    );
+    assert!(membership.ingest_record(remote_rec, 100));
+
+    let static_peer = yip_crypto::generate_keypair();
+    let peer_cfg = PeerConfig::new(remote.public, None);
+    let static_peer_cfg = PeerConfig::new(static_peer.public, None);
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[peer_cfg, static_peer_cfg],
+        TunnelMode::L3Tun,
+        None,
+        Some(membership),
+        false,
+    );
+    // Non-/32 route must NOT become peer's host IPv4 (kills prefix == 32 -> != 32).
+    let mut allowed = HashMap::new();
+    allowed.insert(
+        static_peer.public,
+        vec![(std::net::Ipv4Addr::new(10, 88, 0, 0), 24)],
+    );
+    pm.set_peer_allowed_ips(allowed);
+    // Local IPv4 must apply ONLY to local_node_id, never to remote peers (kills 2246 ==/&&).
+    pm.set_local_ipv4(Some((std::net::Ipv4Addr::new(10, 77, 0, 1), 24)));
+    // Unpinned cert with no gossip own_device_name uses local_device_name fallback (kills 2251 &&).
+    pm.set_naming_config(
+        Some("local-box".into()),
+        Some("yip".into()),
+        "internal".into(),
+    );
+
+    let nt = pm.name_table();
+    let local_entry = nt.by_node(&node_id(&local.public)).unwrap();
+    assert_eq!(local_entry.name, "local-box");
+    assert_eq!(
+        local_entry.ipv4,
+        Some(std::net::Ipv4Addr::new(10, 77, 0, 1))
+    );
+
+    let remote_entry = nt.by_node(&node_id(&remote.public)).unwrap();
+    assert_eq!(remote_entry.name, "remote-box");
+    assert_eq!(remote_entry.ipv4, None);
+
+    let static_entry = nt.by_node(&node_id(&static_peer.public)).unwrap();
+    assert_eq!(static_entry.ipv4, None);
+
+    // Adding a /32 alongside the /24 selects ONLY the /32 as peer's host IPv4
+    // (kills `prefix == 32` -> `!= 32`).
+    let mut allowed_with_host = HashMap::new();
+    allowed_with_host.insert(
+        static_peer.public,
+        vec![
+            (std::net::Ipv4Addr::new(10, 88, 0, 0), 24),
+            (std::net::Ipv4Addr::new(10, 88, 0, 42), 32),
+        ],
+    );
+    pm.set_peer_allowed_ips(allowed_with_host);
+    pm.rebuild_name_table();
+    let static_entry = pm
+        .name_table()
+        .by_node(&node_id(&static_peer.public))
+        .unwrap()
+        .clone();
+    assert_eq!(
+        static_entry.ipv4,
+        Some(std::net::Ipv4Addr::new(10, 88, 0, 42))
+    );
+
+    // CA-pinned local cert must NOT be overridden by local_device_name fallback.
+    let mut pinned_cert = Cert {
+        version: 1,
+        member_pubkey: local.public,
+        member_sign_pubkey: local_sk.verifying_key().to_bytes(),
+        network_id: net,
+        not_before: 0,
+        not_after: u64::MAX / 2,
+        ca_sig: [0u8; 64],
+        tags: vec![(yip_membership::TAG_DEVICE_NAME, b"pinned".to_vec())],
+    };
+    let pinned_body = yip_membership::cert::cert_signing_body(&pinned_cert);
+    pinned_cert.ca_sig = ca.sign(&pinned_body).to_bytes();
+    let mut pinned_roots = RootSet {
+        version: 1,
+        roots: vec![],
+        pq_keys: Default::default(),
+        ca_sig: [0u8; 64],
+    };
+    let pinned_roots_body = yip_membership::cert::rootset_signing_body(&pinned_roots);
+    pinned_roots.ca_sig = ca.sign(&pinned_roots_body).to_bytes();
+    let pinned_membership = crate::membership::Membership::new(
+        vec![ca_pub],
+        net,
+        pinned_cert,
+        local_sk.to_bytes(),
+        pinned_roots,
+        vec![],
+    );
+    let mut pm_pinned = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        Some(pinned_membership),
+        false,
+    );
+    pm_pinned.set_naming_config(Some("other".into()), Some("yip".into()), "internal".into());
+    let pinned_entry = pm_pinned
+        .name_table()
+        .by_node(&node_id(&local.public))
+        .unwrap()
+        .clone();
+    assert_eq!(pinned_entry.name, "pinned");
+}
+
+/// `--accept-dns` and the other daemon flags both outlive a reload of a
+/// file that names neither (docs/02).
+#[test]
+fn a_reload_keeps_accept_dns_and_the_command_line_overrides() {
+    let local = generate_keypair();
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    let tmp_path = std::env::temp_dir().join(format!(
+        "yip-reload-flags-{}-{}.conf",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let peer = generate_keypair();
+    let base = format!(
+        "local_private={}\nlocal_public={}\ndevice=yip0\nlisten=127.0.0.1:{}\n\
+         [peer]\npublic_key={}\nendpoint=198.51.100.1:51820\n",
+        crate::config::hex_encode(&local.private),
+        crate::config::hex_encode(&local.public),
+        pm.listen_port,
+        crate::config::hex_encode(&peer.public),
+    );
+    std::fs::write(&tmp_path, &base).unwrap();
+    let mut running = crate::config::Config::parse(&base).unwrap();
+    crate::config::CliOverrides {
+        mtu: Some(1300),
+        ..Default::default()
+    }
+    .apply_to(&mut running);
+    running.set_accept_dns().unwrap();
+    pm.set_running_config(&running);
+    pm.set_accept_dns(true);
+
+    let r = pm.reload_config(Some(tmp_path.to_str().unwrap())).unwrap();
+    let _ = std::fs::remove_file(&tmp_path);
+    assert_eq!(pm.dns_mode, crate::config::DnsMode::Auto);
+    assert!(!r.restart_required.contains(&"mtu"), "{r:?}");
+}
+
+#[test]
+fn reload_flags_dns_enabled_changes_as_restart_required() {
+    let local = generate_keypair();
+    let peer1 = generate_keypair();
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "yip-reload-dns-restart-{}-{}.conf",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+
+    let base = format!(
+        "local_private={}\nlocal_public={}\ndevice=yip0\nlisten=127.0.0.1:{}\n\
+         [peer]\npublic_key={}\nendpoint=198.51.100.1:51820\n",
+        crate::config::hex_encode(&local.private),
+        crate::config::hex_encode(&local.public),
+        pm.listen_port,
+        crate::config::hex_encode(&peer1.public),
+    );
+
+    // Baseline reload: dns=off (default for static peer), dns_listen=None -> no restart flags.
+    std::fs::write(&tmp_path, &base).unwrap();
+    let r0 = pm.reload_config(Some(tmp_path.to_str().unwrap())).unwrap();
+    assert!(!r0.restart_required.contains(&"dns"));
+    assert!(!r0.restart_required.contains(&"dns_listen"));
+
+    // A reload refuses what a start does.
+    #[cfg(not(feature = "unstable-mdns"))]
+    {
+        std::fs::write(&tmp_path, format!("{base}mdns=on\n")).unwrap();
+        let err = pm
+            .reload_config(Some(tmp_path.to_str().unwrap()))
+            .unwrap_err();
+        assert!(err.contains(crate::config::MDNS_NOT_READY), "{err}");
+        assert!(!pm.mdns_enabled());
+    }
+
+    // So is a dns_mode that starts the stub, and --accept-dns stays in force
+    // for a config that doesn't mention DNS.
+    std::fs::write(&tmp_path, format!("{base}dns_mode=auto\n")).unwrap();
+    let r = pm.reload_config(Some(tmp_path.to_str().unwrap())).unwrap();
+    assert!(r.restart_required.contains(&"dns"));
+    std::fs::write(&tmp_path, &base).unwrap();
+    pm.reload_config(Some(tmp_path.to_str().unwrap())).unwrap();
+    assert_eq!(pm.dns_mode, crate::config::DnsMode::None);
+    pm.set_accept_dns(true);
+    pm.reload_config(Some(tmp_path.to_str().unwrap())).unwrap();
+    assert_eq!(pm.dns_mode, crate::config::DnsMode::Auto);
+    std::fs::write(&tmp_path, format!("{base}dns=off\n")).unwrap();
+    let err = pm
+        .reload_config(Some(tmp_path.to_str().unwrap()))
+        .unwrap_err();
+    assert!(err.contains("--accept-dns"), "{err}");
+    pm.set_accept_dns(false);
+
+    // With the stub off, a dns_listen is not a restart of its own, on
+    // every reload; turning the stub on is.
+    std::fs::write(
+        &tmp_path,
+        format!("{base}dns=off\ndns_listen=127.0.0.1:5353\n"),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let r = pm.reload_config(Some(tmp_path.to_str().unwrap())).unwrap();
+        assert!(!r.restart_required.contains(&"dns"), "{r:?}");
+        assert!(!r.restart_required.contains(&"dns_listen"), "{r:?}");
+    }
+    std::fs::write(
+        &tmp_path,
+        format!("{base}dns=on\ndns_listen=127.0.0.1:5353\n"),
+    )
+    .unwrap();
+    let r1 = pm.reload_config(Some(tmp_path.to_str().unwrap())).unwrap();
+    let _ = std::fs::remove_file(&tmp_path);
+    assert!(r1.restart_required.contains(&"dns"), "{r1:?}");
+}
+
+/// #510's exit-node DNS warning: a default route counts only on shard 0, which
+/// installs routes; a worker with `dns_mode=none` never warns.
+#[test]
+fn only_an_installed_default_route_draws_the_exit_dns_warning() {
+    use crate::config::DnsMode;
+    use crate::ctrl_routes::Route;
+
+    let peer = generate_keypair();
+    for shard in [0usize, 1] {
+        let local = generate_keypair();
+        let mut pm = PeerManager::new(
+            local.private,
+            local.public,
+            &[],
+            TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+        pm.set_shard_id(shard);
+        pm.dns_mode = DnsMode::None;
+        pm.static_allowed_v4
+            .insert(peer.public, vec![(std::net::Ipv4Addr::UNSPECIFIED, 0)]);
+        pm.sync_kernel_routes();
+        pm.sync_dns_snapshot();
+        if shard == 0 {
+            assert!(
+                pm.ctrl_desired_routes()
+                    .contains(&Route::v4(std::net::Ipv4Addr::UNSPECIFIED, 0)),
+                "shard 0 should want the default route"
+            );
+            assert!(pm.exit_dns_warned, "shard 0 should warn on exit route");
+        } else {
+            assert!(!pm.exit_dns_warned, "worker shard {shard} should not warn");
+            assert!(pm.ctrl_desired_routes().is_empty(), "shard {shard}");
+        }
+    }
+}
+
+#[test]
+fn peer_manager_dns_handle_exit_routes_sync_and_reload_mode() {
+    use crate::config::{DnsMode, IpCidr};
+    use crate::dns::{DnsHandle, DnsSnapshot};
+    use yip_dns::split::{RuleOrigin, SplitDnsRule, SplitDnsTable};
+
+    let local = generate_keypair();
+    let peer1 = generate_keypair();
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+
+    assert!(pm.dns_handle().is_none());
+    assert!(!pm.has_active_exit_route());
+    assert!(!pm.exit_dns_warned);
+
+    // Syncing without an exit route must NOT set `exit_dns_warned`.
+    pm.sync_dns_snapshot();
+    assert!(!pm.exit_dns_warned);
+
+    // Non-default routes (prefix != 0) must NOT count as exit routes.
+    pm.static_allowed_v4.insert(
+        peer1.public,
+        vec![(std::net::Ipv4Addr::new(10, 0, 0, 0), 8)],
+    );
+    pm.static_allowed_v6.insert(
+        peer1.public,
+        vec![("fd00:1::".parse::<Ipv6Addr>().unwrap(), 64)],
+    );
+    pm.sync_kernel_routes();
+    assert!(!pm.has_active_exit_route());
+
+    // A default route yipd installs counts: IPv4 (`0.0.0.0/0`) alone ...
+    pm.static_allowed_v4
+        .insert(peer1.public, vec![(std::net::Ipv4Addr::UNSPECIFIED, 0)]);
+    pm.static_allowed_v6.clear();
+    pm.sync_kernel_routes();
+    assert!(pm.has_active_exit_route());
+
+    // ... or as two halves ...
+    let halves = [0u8, 128].map(|a| (std::net::Ipv4Addr::new(a, 0, 0, 0), 1));
+    pm.static_allowed_v4.insert(peer1.public, halves.to_vec());
+    pm.sync_kernel_routes();
+    assert!(pm.has_active_exit_route());
+
+    // ... and IPv6 (`::/0`) alone.
+    pm.static_allowed_v4.clear();
+    pm.static_allowed_v6
+        .insert(peer1.public, vec![(Ipv6Addr::UNSPECIFIED, 0)]);
+    pm.sync_kernel_routes();
+    assert!(pm.has_active_exit_route());
+
+    // With exit route active and `dns_mode != None`, `sync_dns_snapshot` must NOT warn.
+    pm.dns_mode = DnsMode::ResolvConf;
+    pm.sync_dns_snapshot();
+    assert!(!pm.exit_dns_warned);
+
+    // With exit route active and `dns_mode == None`, `sync_dns_snapshot` sets `exit_dns_warned`.
+    pm.dns_mode = DnsMode::None;
+    pm.sync_dns_snapshot();
+    assert!(pm.exit_dns_warned);
+
+    // `set_dns` attaches the handle and pushes local split-DNS rules into the live snapshot.
+    let initial = DnsSnapshot {
+        names: pm.name_table(),
+        mesh_domain: "yip.internal".to_owned(),
+        mesh_ipv4_cidr: None,
+        split: SplitDnsTable::default(),
+        fallback_upstreams: Vec::new(),
+        own_overlay_ipv6: pm.local_addr(),
+        allow_cidrs: Vec::new(),
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+    };
+    // A host in memory: the test must not touch the real one, also as root.
+    let host = crate::dns::os::fake::FakeHost::new(|_| ());
+    struct RemoveOnDrop(std::path::PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    let handle = std::sync::Arc::new(DnsHandle::start_with_ops(
+        initial,
+        DnsMode::None,
+        "yip0",
+        crate::dns::forward::DnsForwarder::new(),
+        host,
+    ));
+    let local_rules = vec![SplitDnsRule {
+        domain: "corp.example".to_owned(),
+        upstreams: vec!["1.1.1.1:53".parse().unwrap()],
+        origin: RuleOrigin::Local,
+    }];
+    pm.set_dns(
+        std::sync::Arc::clone(&handle),
+        local_rules,
+        DnsMode::None,
+        vec![IpCidr::V4(std::net::Ipv4Addr::new(10, 0, 0, 0), 8)],
+        Some("127.0.0.1:0".parse().unwrap()),
+    );
+    assert!(pm.dns_handle().is_some());
+    assert_eq!(handle.snapshot().split.rules().len(), 1);
+    assert_eq!(handle.snapshot().split.rules()[0].domain, "corp.example");
+
+    // `reload_config`: changing `dns_mode` from None -> ResolvConf updates `pm.dns_mode`
+    // and clears `exit_dns_warned`; changing ResolvConf -> None updates `pm.dns_mode`
+    // while keeping `exit_dns_warned` set if already warned.
+    let tmp_path = std::env::temp_dir().join(format!(
+        "yip-reload-dns-mode-{}-{}.conf",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _tmp_guard = RemoveOnDrop(tmp_path.clone());
+    let base = format!(
+        "local_private={}\nlocal_public={}\ndevice=yip0\nlisten=127.0.0.1:{}\n\
+         [peer]\npublic_key={}\nendpoint=198.51.100.1:51820\n",
+        crate::config::hex_encode(&local.private),
+        crate::config::hex_encode(&local.public),
+        pm.listen_port,
+        crate::config::hex_encode(&peer1.public),
+    );
+
+    pm.exit_dns_warned = true;
+    std::fs::write(&tmp_path, format!("{base}dns_mode=resolv-conf\n")).unwrap();
+    pm.reload_config(Some(tmp_path.to_str().unwrap())).unwrap();
+    assert_eq!(pm.dns_mode, DnsMode::ResolvConf);
+    assert!(!pm.exit_dns_warned);
+
+    pm.exit_dns_warned = true;
+    std::fs::write(&tmp_path, format!("{base}dns_mode=none\n")).unwrap();
+    pm.reload_config(Some(tmp_path.to_str().unwrap())).unwrap();
+    assert_eq!(pm.dns_mode, DnsMode::None);
+    assert!(pm.exit_dns_warned);
+    handle.shutdown();
+}
+
+/// A reload with the same `dns_mode` tries again at once what failed, and
+/// does nothing to a host that has the settings.
+#[test]
+fn a_reload_retries_the_hosts_dns_settings_and_repeats_nothing() {
+    use crate::config::DnsMode;
+
+    let local = generate_keypair();
+    let peer = generate_keypair();
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    let host = crate::dns::os::fake::FakeHost::new(|h| {
+        h.programs.insert("resolvectl");
+        h.failing.insert("resolvectl dnssec");
+    });
+    let handle = std::sync::Arc::new(crate::dns::DnsHandle::start_with_ops(
+        crate::dns::DnsSnapshot {
+            names: pm.name_table(),
+            mesh_domain: "yip.internal".to_owned(),
+            mesh_ipv4_cidr: None,
+            split: yip_dns::split::SplitDnsTable::default(),
+            fallback_upstreams: Vec::new(),
+            own_overlay_ipv6: pm.local_addr(),
+            allow_cidrs: Vec::new(),
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+        },
+        DnsMode::SystemdResolved,
+        "yip0",
+        crate::dns::forward::DnsForwarder::new(),
+        std::sync::Arc::clone(&host) as std::sync::Arc<dyn crate::dns::os::OsDnsOps>,
+    ));
+    pm.set_dns(
+        std::sync::Arc::clone(&handle),
+        Vec::new(),
+        DnsMode::SystemdResolved,
+        Vec::new(),
+        None,
+    );
+    handle.flush_os_reconcile();
+    assert_eq!(handle.os_backend(), "none");
+
+    let dir = std::env::temp_dir().join(format!("yip-reload-dns-retry-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let conf = dir.join("yipd.conf");
+    std::fs::write(
+        &conf,
+        format!(
+            "local_private={}\nlocal_public={}\ndevice=yip0\nlisten=127.0.0.1:{}\n\
+             dns_mode=systemd-resolved\n[peer]\npublic_key={}\nendpoint=198.51.100.1:51820\n",
+            crate::config::hex_encode(&local.private),
+            crate::config::hex_encode(&local.public),
+            pm.listen_port,
+            crate::config::hex_encode(&peer.public),
+        ),
+    )
+    .unwrap();
+
+    // Adds the peer, so that the next reload finds an unchanged file.
+    pm.reload_config(Some(conf.to_str().unwrap())).unwrap();
+    handle.flush_os_reconcile();
+    assert_eq!(handle.os_backend(), "none");
+
+    host.with(|h| h.failing.clear());
+    pm.reload_config(Some(conf.to_str().unwrap())).unwrap();
+    handle.flush_os_reconcile();
+    assert_eq!(handle.os_backend(), "systemd-resolved");
+
+    host.with(|h| h.commands.clear());
+    pm.reload_config(Some(conf.to_str().unwrap())).unwrap();
+    handle.flush_os_reconcile();
+    assert_eq!(handle.os_backend(), "systemd-resolved");
+    host.with(|h| assert!(h.commands.is_empty(), "{:?}", h.commands));
+    handle.shutdown();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn mdns_peer_manager_config_eviction_handle_and_pump() {
+    use yip_dns::mdns::{encode_mdns_packet, MdnsPacket, MdnsRData, MdnsRecord};
+    use yip_dns::wire::QType;
+
+    let local = generate_keypair();
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+
+    // 1. set_mdns_config(true, ...) preserves existing inbox/evicted; set_mdns_config(false, ...) clears them.
+    pm.set_mdns_config(true, 1_000);
+    let peer_a: NodeId = [0xAA; 16];
+    pm.record_mdns_evicted_peer(peer_a);
+    pm.set_mdns_config(true, 1_000);
+    assert_eq!(pm.mdns_evicted_peers.len(), 1);
+    pm.set_mdns_config(false, 1_000);
+    assert!(pm.mdns_evicted_peers.is_empty());
+    assert!(pm.mdns_inbox.is_empty());
+
+    // 2. record_mdns_evicted_peer respects mdns_enabled, dedups, and caps at MAX_MDNS_EVICTED_PEERS.
+    pm.record_mdns_evicted_peer(peer_a);
+    assert!(pm.take_mdns_evicted_peers().is_empty());
+    pm.set_mdns_config(true, 1_000);
+    pm.record_mdns_evicted_peer(peer_a);
+    pm.record_mdns_evicted_peer(peer_a);
+    assert_eq!(pm.take_mdns_evicted_peers().len(), 1);
+    for i in 0..(MAX_MDNS_EVICTED_PEERS + 2) {
+        let mut id = [0u8; 16];
+        id[0..2].copy_from_slice(&(i as u16).to_be_bytes());
+        pm.record_mdns_evicted_peer(id);
+    }
+    assert_eq!(pm.take_mdns_evicted_peers().len(), MAX_MDNS_EVICTED_PEERS);
+
+    // 3. set_mdns_handle, mdns_handle, and pump_mdns.
+    let handle = std::sync::Arc::new(crate::mdns::MdnsHandle::start(
+        crate::mdns::MdnsReflectorConfig {
+            services: vec!["_ssh._tcp".to_owned()],
+            bound_interfaces: Vec::new(),
+            local_host_ips: Vec::new(),
+            own_overlay_ipv6: pm.local_addr(),
+            own_overlay_ipv4: None,
+            resolved_node_name: "local".to_owned(),
+        },
+        pm.name_table(),
+    ));
+    pm.set_mdns_handle(std::sync::Arc::clone(&handle));
+    assert!(pm.mdns_handle().is_some());
+
+    let peer_resp = encode_mdns_packet(
+        &MdnsPacket {
+            id: 0,
+            is_response: true,
+            questions: Vec::new(),
+            answers: vec![MdnsRecord {
+                name: "_ssh._tcp.local".to_owned(),
+                rtype: QType::Ptr.to_u16(),
+                class: 1,
+                cache_flush: false,
+                ttl: 60,
+                rdata: MdnsRData::Ptr("p._ssh._tcp.local".to_owned()),
+            }],
+            additionals: Vec::new(),
+        },
+        false,
+    );
+    pm.mdns_inbox
+        .push_back((peer_a, crate::mdns::MdnsCtrlKind::Response, peer_resp));
+    pm.pump_mdns();
+    for _ in 0..200 {
+        if !handle.catalog().read().unwrap().list_services().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(handle.catalog().read().unwrap().list_services().len(), 1);
+    pm.record_mdns_evicted_peer(peer_a);
+    pm.pump_mdns();
+    for _ in 0..200 {
+        if handle.catalog().read().unwrap().list_services().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(handle.catalog().read().unwrap().list_services().is_empty());
+    handle.shutdown();
+}
+
+/// A reload that adds a peer does not report `shards` and `crypto_workers`;
+/// one that sets them does, `shards` even to what auto means (#567).
+#[test]
+fn reload_compares_shards_as_set_not_as_auto_resolves() {
+    let base = "device=yip0\nlisten=0.0.0.0:443\n\
+                local_private=00000000000000000000000000000000000000000000000000000000000000ff\n\
+                local_public=00000000000000000000000000000000000000000000000000000000000000aa\n\
+                crypto_workers=2\n";
+    let peer1 =
+        "[peer]\npublic_key=00000000000000000000000000000000000000000000000000000000000000bb\n";
+    let peer2 =
+        "[peer]\npublic_key=00000000000000000000000000000000000000000000000000000000000000cc\n";
+    let one = crate::config::Config::parse(&format!("{base}{peer1}")).unwrap();
+    let two = crate::config::Config::parse(&format!("{base}{peer1}{peer2}")).unwrap();
+    assert!(super::reload::not_applied(&one, &two).is_empty());
+    let set = crate::config::Config::parse(&format!("{base}shards=1\n{peer1}{peer2}")).unwrap();
+    assert_eq!(super::reload::not_applied(&one, &set), vec!["shards"]);
+    let workers =
+        crate::config::Config::parse(&format!("{base}{peer1}{peer2}").replace("=2\n", "=3\n"))
+            .unwrap();
+    assert_eq!(
+        super::reload::not_applied(&two, &workers),
+        vec!["crypto_workers"]
+    );
+}
+
+/// A certificate the reload cannot install is reported: an inline one
+/// replaced, new contents behind the same path, or one added to a node
+/// without membership. With membership the file is compared with the
+/// certificate the node runs with, so a renewal it saved is not (#567).
+#[test]
+fn reload_reports_a_certificate_it_does_not_install() {
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let cert_hex = |c: &Cert| {
+        let mut b = Vec::new();
+        c.encode(&mut b);
+        hex(&b)
+    };
+    let ca = SigningKey::from_bytes(&[0x61; 32]);
+    let local = generate_keypair();
+    let own = mk_cert(
+        &ca,
+        local.public,
+        SigningKey::from_bytes(&[0x62; 32])
+            .verifying_key()
+            .to_bytes(),
+    );
+    let other = mk_cert(
+        &ca,
+        local.public,
+        SigningKey::from_bytes(&[0x63; 32])
+            .verifying_key()
+            .to_bytes(),
+    );
+    assert_ne!(own, other);
+
+    // Pure: any change to the certificate's contents, or one added.
+    let base = "device=yip0\nlisten=0.0.0.0:443\n\
+                local_private=00000000000000000000000000000000000000000000000000000000000000ff\n\
+                local_public=00000000000000000000000000000000000000000000000000000000000000aa\n\
+                [peer]\npublic_key=00000000000000000000000000000000000000000000000000000000000000bb\n";
+    let none = crate::config::Config::parse(base).unwrap();
+    let with =
+        |c: &Cert| crate::config::Config::parse(&format!("cert={}\n{base}", cert_hex(c))).unwrap();
+    assert_eq!(super::reload::not_applied(&none, &with(&own)), vec!["cert"]);
+    assert_eq!(
+        super::reload::not_applied(&with(&own), &with(&other)),
+        vec!["cert"]
+    );
+    assert!(super::reload::not_applied(&with(&own), &with(&own)).is_empty());
+
+    // A node whose membership runs on `own`, started from a file that
+    // held `other`: a file holding `own` is what it runs, not a change.
+    let membership = Membership::new(
+        vec![ca.verifying_key().to_bytes()],
+        TEST_NET,
+        own.clone(),
+        [0x62; 32],
+        empty_roots(),
+        vec![],
+    );
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        Some(membership),
+        false,
+    );
+    let dir = std::env::temp_dir().join(format!("yipd-reload-certdiff-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let conf = dir.join("yipd.conf");
+    let port = pm.listen_port;
+    let file = |c: &Cert| {
+        format!(
+            "local_private={}\nlocal_public={}\ncert={}\n\
+             peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
+             peer_endpoint=127.0.0.1:51820\nlisten=127.0.0.1:{}\ndevice=yip0\n",
+            hex(&local.private),
+            hex(&local.public),
+            cert_hex(c),
+            port
+        )
+    };
+    let started = crate::config::Config::parse(&file(&other)).unwrap();
+    pm.set_running_config(&started);
+    let reload = |pm: &mut PeerManager, text: String| {
+        std::fs::write(&conf, text).unwrap();
+        pm.reload_config(Some(conf.to_str().unwrap()))
+    };
+    let renewed = reload(&mut pm, file(&own)).unwrap();
+    let replaced = reload(&mut pm, file(&other)).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(renewed.restart_required.is_empty(), "{renewed:?}");
+    assert_eq!(replaced.restart_required, vec!["cert"], "{replaced:?}");
+    assert!(replaced.summary().contains("partly reloaded"));
+}
+
+/// A worker shard follows shard 0's reload and never says it was
+/// complete: shard 0 reports what needs a restart (#567).
+#[test]
+fn a_worker_shard_does_not_claim_a_complete_reload() {
+    let report = ReloadReport {
+        path: "/etc/yip/yipd.conf".into(),
+        added_peers: 1,
+        removed_peers: 0,
+        updated_peers: 0,
+        preserved_peers: 2,
+        restart_required: Vec::new(),
+        skipped: Vec::new(),
+        warning: None,
+    };
+    let line = report.follower_summary();
+    assert!(!line.contains("configuration reloaded"), "{line}");
+    assert!(
+        line.contains("shard 0 reports what needs a restart"),
+        "{line}"
+    );
+    assert!(line.contains("1 peers added"), "{line}");
+    let skipped = ReloadReport {
+        skipped: vec!["peer aa..: alias taken".into()],
+        ..report
+    };
+    assert!(skipped
+        .follower_summary()
+        .contains("NOT applied: peer aa..: alias taken"));
+}
+
+/// Each part of a combined key is reported on its own: the listen address
+/// or its auto port, and each part of the controller state (#567).
+#[test]
+fn reload_reports_each_part_of_a_combined_key() {
+    let base = crate::config::Config::parse(
+        "device=yip0\nlisten=127.0.0.1:443\n\
+         local_private=00000000000000000000000000000000000000000000000000000000000000ff\n\
+         local_public=00000000000000000000000000000000000000000000000000000000000000aa\n\
+         [peer]\npublic_key=00000000000000000000000000000000000000000000000000000000000000bb\n",
+    )
+    .unwrap();
+    let changed = |edit: &dyn Fn(&mut crate::config::Config)| {
+        let mut new = base.clone();
+        edit(&mut new);
+        super::reload::not_applied(&base, &new)
+    };
+    assert_eq!(
+        changed(&|c| c.listen.set_ip("127.0.0.2".parse().unwrap())),
+        vec!["listen"]
+    );
+    assert_eq!(
+        changed(&|c| c.listen_port_auto = !c.listen_port_auto),
+        vec!["listen"]
+    );
+    assert_eq!(
+        changed(&|c| c.control_state = Some("/var/lib/yip/state".into())),
+        vec!["control_state"]
+    );
+    assert_eq!(
+        changed(&|c| c.control_mesh_id = Some("m".into())),
+        vec!["control_state"]
+    );
+    assert_eq!(
+        changed(&|c| c.control_node_id = Some("n".into())),
+        vec!["control_state"]
+    );
+    assert_eq!(
+        changed(&|c| c.control_sign_private = Some([7; 32])),
+        vec!["control_state"]
+    );
+}
+
+/// A warning (a route the file asks for and does not get) is not a
+/// complete reload either.
+#[test]
+fn reload_with_a_warning_is_a_partial_reload() {
+    let report = ReloadReport {
+        path: "/etc/yip/yipd.conf".into(),
+        added_peers: 0,
+        removed_peers: 0,
+        updated_peers: 0,
+        preserved_peers: 0,
+        restart_required: Vec::new(),
+        skipped: Vec::new(),
+        warning: Some("not routed: 0.0.0.0/0".into()),
+    };
+    let line = report.summary();
+    assert!(line.starts_with("configuration partly reloaded"), "{line}");
+    assert!(line.ends_with("\nwarning: not routed: 0.0.0.0/0"), "{line}");
+}
+
+/// The summary adds a "NOT applied" part only for what was not applied.
+#[test]
+fn reload_summary_names_only_what_was_skipped() {
+    let report = ReloadReport {
+        path: "/etc/yip/yipd.conf".into(),
+        added_peers: 0,
+        removed_peers: 0,
+        updated_peers: 0,
+        preserved_peers: 0,
+        restart_required: vec!["mtu"],
+        skipped: Vec::new(),
+        warning: None,
+    };
+    let line = report.summary();
+    assert!(line.contains("partly reloaded"), "{line}");
+    assert!(
+        line.ends_with("; NOT applied (restart required): mtu"),
+        "{line}"
+    );
+    assert!(!line.contains("; NOT applied: "), "{line}");
+    let skipped = ReloadReport {
+        restart_required: Vec::new(),
+        skipped: vec!["alias x taken".into()],
+        ..report.clone()
+    };
+    assert!(skipped.summary().ends_with("; NOT applied: alias x taken"));
+    let clean = ReloadReport {
+        restart_required: Vec::new(),
+        ..report
+    };
+    assert!(clean.summary().starts_with("configuration reloaded from"));
+    assert!(!clean.summary().contains("NOT applied"));
+}
+
+/// A file holding an older certificate than the one the node runs with is
+/// a renewal that was not saved: the reload says so, and does not ask for
+/// the restart that would load the older one (#567).
+#[test]
+fn reload_says_a_renewal_was_not_saved() {
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let cert_hex = |c: &Cert| {
+        let mut b = Vec::new();
+        c.encode(&mut b);
+        hex(&b)
+    };
+    let ca = SigningKey::from_bytes(&[0x61; 32]);
+    let local = generate_keypair();
+    let sign_pub = SigningKey::from_bytes(&[0x62; 32])
+        .verifying_key()
+        .to_bytes();
+    let saved = mk_cert(&ca, local.public, sign_pub);
+    let mut renewed = saved.clone();
+    renewed.not_before = 100;
+    renewed.ca_sig = ca.sign(&cert_signing_body(&renewed)).to_bytes();
+    let membership = Membership::new(
+        vec![ca.verifying_key().to_bytes()],
+        TEST_NET,
+        renewed,
+        [0x62; 32],
+        empty_roots(),
+        vec![],
+    );
+    let mut pm = PeerManager::new(
+        local.private,
+        local.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        Some(membership),
+        false,
+    );
+    let dir = std::env::temp_dir().join(format!("yipd-reload-unsaved-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let conf = dir.join("yipd.conf");
+    let text = format!(
+        "local_private={}\nlocal_public={}\ncert={}\n\
+         peer_public=0303030303030303030303030303030303030303030303030303030303030303\n\
+         peer_endpoint=127.0.0.1:51820\nlisten=127.0.0.1:{}\ndevice=yip0\n",
+        hex(&local.private),
+        hex(&local.public),
+        cert_hex(&saved),
+        pm.listen_port
+    );
+    pm.set_running_config(&crate::config::Config::parse(&text).unwrap());
+    std::fs::write(&conf, &text).unwrap();
+    let report = pm.reload_config(Some(conf.to_str().unwrap())).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!report.restart_required.contains(&"cert"), "{report:?}");
+    assert!(
+        report
+            .skipped
+            .iter()
+            .any(|s| s.contains("the renewed certificate is not saved")),
+        "{report:?}"
+    );
+    assert!(report.summary().contains("partly reloaded"));
+}
+
+/// Every key `not_applied` reports, changed on its own, is reported under
+/// its name and nothing else: the security keys first (#567).
+#[test]
+fn reload_reports_each_start_only_key_alone() {
+    use crate::config::{Config, PipelineMode, TransportMode};
+    let base = Config::parse(
+        "device=yip0\nlisten=127.0.0.1:443\n\
+         local_private=00000000000000000000000000000000000000000000000000000000000000ff\n\
+         local_public=00000000000000000000000000000000000000000000000000000000000000aa\n\
+         [peer]\npublic_key=00000000000000000000000000000000000000000000000000000000000000bb\n",
+    )
+    .unwrap();
+    type Edit = fn(&mut Config);
+    let cases: &[(Edit, &str)] = &[
+        // What the node accepts, and from whom.
+        (|c| c.roots = Some(empty_roots()), "roots"),
+        (
+            |c| c.member_sign_private = Some([1; 32]),
+            "member_sign_private",
+        ),
+        (|c| c.control_public = Some([2; 32]), "control_public"),
+        (
+            |c| c.control_require_signed_map = !c.control_require_signed_map,
+            "control_require_signed_map",
+        ),
+        (
+            |c| c.control_allow_unsigned_map = !c.control_allow_unsigned_map,
+            "control_allow_unsigned_map",
+        ),
+        (
+            |c| c.control_insecure = !c.control_insecure,
+            "control_insecure",
+        ),
+        (
+            |c| c.control_ca = Some("/etc/yip/ca.pem".into()),
+            "control_ca",
+        ),
+        (
+            |c| c.control_allow_exit = !c.control_allow_exit,
+            "control_allow_exit",
+        ),
+        (
+            |c| c.control_accept_v4 = vec![("192.168.9.0".parse().unwrap(), 24)],
+            "control_accept_routes",
+        ),
+        (
+            |c| c.allow_plaintext_gossip = Some(true),
+            "allow_plaintext_gossip",
+        ),
+        (|c| c.ca_public = vec![[3; 32]], "ca_public"),
+        (|c| c.network_id = Some([4; 16]), "network_id"),
+        (|c| c.obf_psk = Some([5; 32]), "obf_psk"),
+        // The transport and the event loop.
+        (|c| c.transport = TransportMode::Quic, "transport"),
+        (|c| c.tls_sni = "example.org".into(), "tls_sni"),
+        (|c| c.shards_set = Some(3), "shards"),
+        (|c| c.shard_cpu_offset += 1, "shard_cpu_offset"),
+        (|c| c.crypto_workers_set = Some(3), "crypto_workers"),
+        (|c| c.pipeline = PipelineMode::On, "pipeline"),
+        (|c| c.pipeline_workers += 1, "pipeline_workers"),
+        (|c| c.driver = Some("uring".into()), "driver"),
+        (|c| c.xdp = !c.xdp, "xdp"),
+        (|c| c.xdp_ifname = Some("eth9".into()), "xdp_ifname"),
+        (|c| c.xdp_mode = Some("native".into()), "xdp_mode"),
+        (
+            |c| c.metrics_listen = Some("127.0.0.1:9101".parse().unwrap()),
+            "metrics_listen",
+        ),
+        (
+            |c| c.control_socket = Some("/run/yipd/other.sock".into()),
+            "control_socket",
+        ),
+        (|c| c.mtu = Some(1280), "mtu"),
+        // Addresses and names.
+        (
+            |c| c.node_ipv4 = Some(("10.9.0.1".parse().unwrap(), 24)),
+            "ipv4",
+        ),
+        (
+            |c| c.advertise = vec!["198.51.100.9:443".parse().unwrap()],
+            "advertise",
+        ),
+        (
+            |c| c.advertise_routes_v4 = vec![("10.8.0.0".parse().unwrap(), 16)],
+            "advertise_routes",
+        ),
+        (|c| c.device_kind = TunnelMode::L2Tap, "device_kind"),
+        (|c| c.mdns_enabled = !c.mdns_enabled, "mdns"),
+        (|c| c.mdns_services = vec!["_ssh._tcp".into()], "mdns"),
+        (|c| c.mdns_interfaces = vec!["eth9".into()], "mdns"),
+        (|c| c.mdns_rate_limit += 1, "mdns"),
+        (
+            |c| c.threshold_ca_server = Some("127.0.0.1:4443".parse().unwrap()),
+            "threshold_ca_server",
+        ),
+        // The controller connection.
+        (
+            |c| c.control_url = Some("https://ctrl.example".into()),
+            "control_url",
+        ),
+        (
+            |c| c.control_endpoint = Some("ctrl.example:443".into()),
+            "control_endpoint",
+        ),
+    ];
+    for (edit, key) in cases {
+        let mut new = base.clone();
+        edit(&mut new);
+        assert_eq!(super::reload::not_applied(&base, &new), vec![*key], "{key}");
+    }
+    // A removed fec_preset.
+    let mut set = base.clone();
+    set.fec = Some(yip_proto::control::FecPreset::Hostile.default_config());
+    assert_eq!(super::reload::not_applied(&set, &base), vec!["fec_preset"]);
+    // The names and the DNS stub's rules apply; a removed device_name does
+    // not (the node keeps its name).
+    let mut named = base.clone();
+    named.device_name = Some("laptop".into());
+    named.network_name = Some("office".into());
+    named.dns_suffix = "home".into();
+    named.dns_mode = crate::config::DnsMode::Auto;
+    crate::config::parse_split_dns_rules("corp.example:192.0.2.53", &mut named.split_dns).unwrap();
+    named.dns_allow_cidrs = vec![crate::config::IpCidr::V4("192.0.2.0".parse().unwrap(), 24)];
+    assert!(super::reload::not_applied(&base, &named).is_empty());
+    assert_eq!(
+        super::reload::not_applied(&named, &base),
+        vec!["device_name"]
+    );
+    named.control_accept_split_dns = vec!["corp.example".into()];
+    assert!(super::reload::not_applied(&base, &named).is_empty());
+    // With publish_hostname=false a name comes from the node, so taking
+    // device_name away applies, and so does switching it off; switching it
+    // back on without device_name does not.
+    let mut quiet = base.clone();
+    quiet.publish_hostname = false;
+    let mut named_quiet = quiet.clone();
+    named_quiet.device_name = Some("laptop".into());
+    assert!(super::reload::not_applied(&named_quiet, &quiet).is_empty());
+    assert!(super::reload::not_applied(&base, &quiet).is_empty());
+    assert_eq!(
+        super::reload::not_applied(&quiet, &base),
+        vec!["publish_hostname"]
+    );
+    assert!(super::reload::not_applied(&quiet, &named).is_empty());
+    let mut flag = base.clone();
+    flag.accept_dns = true;
+    assert!(super::reload::not_applied(&base, &flag).is_empty());
+}
+
+/// The stop check the event loops call follows the stop flag.
+#[test]
+fn the_event_loops_stop_check_follows_the_stop_flag() {
+    static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let mut pm = test_peer_manager();
+    pm.set_stop_flag(&STOP);
+    assert!(!Dispatch::should_stop(&pm));
+    STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(Dispatch::should_stop(&pm));
+}
+
+/// A manager reports the shard it was given.
+#[test]
+fn a_manager_reports_its_shard() {
+    let mut pm = test_peer_manager();
+    pm.set_shard_id(3);
+    assert_eq!(pm.shard_id(), 3);
+}
+
+/// A blank alias is no alias: two peers added with one both go in,
+/// without a name.
+#[test]
+fn a_blank_peer_alias_is_no_alias() {
+    let mut pm = test_peer_manager();
+    for b in [0x71u8, 0x72] {
+        let cfg = PeerConfig {
+            public_key: [b; 32],
+            endpoint: None,
+            alias: Some("   ".into()),
+            kem: None,
+            pq_public_key: None,
+        };
+        assert_eq!(pm.add_peer_with_transport(cfg, None), Ok(()));
+        let i = pm.index_of_pubkey(&[b; 32]).unwrap();
+        assert_eq!(pm.peers[i].alias, None);
+    }
+}
+
+/// A direct raw-UDP peer has a fixed tunnel overhead, by address family;
+/// obfuscation, a cap on what is sent, or a carrier takes it away.
+#[test]
+fn only_a_plain_direct_path_has_a_wire_margin() {
+    let (mut pm, _b, _ep_a, _ep_b, _ka, _kb) = established_pm_pair(u64::MAX / 4);
+    assert_eq!(PeerManager::path_of(&pm.peers[0]), PeerPath::Direct);
+    pm.peers[0].endpoint = Some("198.51.100.7:443".parse().unwrap());
+    let v4 = u16::try_from(crate::tunnel::IPV4_WIRE_OVERHEAD).unwrap();
+    assert_eq!(pm.wire_margin(&pm.peers[0]), Some(v4));
+    pm.peers[0].endpoint = Some("[2001:db8::7]:443".parse().unwrap());
+    let v6 = u16::try_from(crate::tunnel::IPV6_WIRE_OVERHEAD).unwrap();
+    assert_eq!(pm.wire_margin(&pm.peers[0]), Some(v6));
+
+    pm.obf_key = Some([7; 16]);
+    assert_eq!(pm.wire_margin(&pm.peers[0]), None, "obfuscated");
+    pm.obf_key = None;
+    pm.max_egress_len = Some(1200);
+    assert_eq!(pm.wire_margin(&pm.peers[0]), None, "capped");
+    pm.max_egress_len = None;
+    pm.carrier = Some("quic");
+    assert_eq!(pm.wire_margin(&pm.peers[0]), None, "a carrier");
+}
+
+/// When the configured roles now resolve to other users than the socket
+/// took at the start (a name moved to another uid, say), shard 0 reports
+/// `control_roles` as needing a restart; a worker shard does not.
+#[test]
+fn reload_flags_control_roles_that_resolve_differently_on_shard_zero() {
+    use crate::config::{ControlPrincipal, ControlRolesSpec};
+    let access = crate::control::SocketAccess {
+        group: Some("no such group yip".into()),
+        mode: None,
+    };
+    let configured = ControlRolesSpec {
+        read: Some(vec![ControlPrincipal::Uid(4242)]),
+        ..ControlRolesSpec::default()
+    };
+    let at_start = ControlRolesSpec {
+        read: Some(vec![ControlPrincipal::Uid(4243)]),
+        ..ControlRolesSpec::default()
+    };
+    for shard in [0usize, 1] {
+        let mut h = ReloadHarness::new(&format!("roles-{shard}"), "control_read=uid:4242\n");
+        let sock = h.dir.join("yip.sock");
+        let control = crate::control::ControlHandle::bind_with_roles(&sock, &access, &configured)
+            .unwrap()
+            .resolved_at_start_as(&at_start);
+        h.pm.set_control(Some(control), "yip0".into(), std::time::Instant::now());
+        h.pm.shard_id = shard;
+        let report = h.reload("").unwrap();
+        assert_eq!(
+            report.restart_required.contains(&"control_roles"),
+            shard == 0,
+            "shard {shard}: {report:?}"
+        );
+    }
+}
+
+/// A peer reached through the relay has no fixed tunnel overhead, even
+/// with an address known for it.
+#[test]
+fn a_relayed_peer_has_no_wire_margin() {
+    let (mut pm, _local, _peer, _tag) = established_relay_pm(100);
+    pm.peers[0].endpoint = Some("198.51.100.7:443".parse().unwrap());
+    assert_eq!(PeerManager::path_of(&pm.peers[0]), PeerPath::Relayed);
+    assert_eq!(pm.wire_margin(&pm.peers[0]), None);
+}
+
+/// The controller's ignored split-DNS rules are logged with their domains,
+/// and nothing is logged when none are ignored.
+#[test]
+fn ignored_controller_split_dns_rules_are_named() {
+    assert_eq!(refused_split_dns_notice(&[]), None);
+    let line = refused_split_dns_notice(&["corp.example".into(), "lab.local".into()]).unwrap();
+    assert!(line.contains("corp.example, lab.local"), "{line}");
+    assert!(line.contains("control_accept_split_dns"), "{line}");
+}
+
+/// `yipctl xdp set` (#564): with no XDP switch the request is given back for
+/// the ordinary dispatch to answer; with one it goes to the switch, and a
+/// mode that does not parse is answered at once.
+#[test]
+fn an_xdp_set_goes_to_the_switch_or_back_to_the_dispatch() {
+    let mut pm = test_peer_manager();
+    let (reply, answers) = std::sync::mpsc::channel();
+    let back = pm.forward_xdp_set("native", reply);
+    assert!(back.is_some(), "no switch: given back");
+
+    let (switch_tx, switch_rx) = std::sync::mpsc::channel();
+    pm.set_xdp_switch(Some(switch_tx));
+    let (reply, _answer) = std::sync::mpsc::channel();
+    assert!(pm.forward_xdp_set("native", reply).is_none());
+    let req = switch_rx.try_recv().expect("forwarded to the switch");
+    assert_eq!(req.mode, crate::control::XdpMode::Native);
+
+    let (reply, answer) = std::sync::mpsc::channel();
+    assert!(pm.forward_xdp_set("sideways", reply).is_none());
+    assert!(matches!(
+        answer.try_recv(),
+        Ok(crate::control::ControlResponse::Err { .. })
+    ));
+    assert!(switch_rx.try_recv().is_err(), "a bad mode is not forwarded");
+    drop(answers);
+}
+
+#[test]
+fn follow_next_path_guards_tag_relay_and_on_relay() {
+    let direct_ep: SocketAddr = "198.51.100.42:4000".parse().unwrap();
+    // 1. Mismatched conn_tag: must stay on relay.
+    let (mut pm, _local, _peer, tag) = established_relay_pm(100);
+    pm.peers[0].next_path = Some(super::NextPath {
+        conn_tag: tag ^ 1,
+        relay: false,
+        addr: direct_ep,
+    });
+    pm.follow_next_path(0, true, 200);
+    assert!(pm.peers[0].relay, "wrong conn_tag must not move off relay");
+
+    // 2. next_path.relay == true: must stay on relay.
+    let (mut pm, _local, _peer, tag) = established_relay_pm(100);
+    pm.peers[0].next_path = Some(super::NextPath {
+        conn_tag: tag,
+        relay: true,
+        addr: direct_ep,
+    });
+    pm.follow_next_path(0, true, 200);
+    assert!(pm.peers[0].relay, "relay next_path must not move off relay");
+
+    // 3. Peer not currently on relay: must not alter endpoint or relay state.
+    let (mut pm, _local, _peer, tag) = established_relay_pm(100);
+    let orig_ep: SocketAddr = "198.51.100.1:4000".parse().unwrap();
+    pm.peers[0].relay = false;
+    pm.set_endpoint(0, Some(orig_ep));
+    pm.peers[0].next_path = Some(super::NextPath {
+        conn_tag: tag,
+        relay: false,
+        addr: direct_ep,
+    });
+    pm.follow_next_path(0, true, 200);
+    assert_eq!(pm.peers[0].endpoint, Some(orig_ep));
+}
+
+#[test]
+fn install_epoch_defers_only_unconfirmed_direct_for_established_relayed_peer() {
+    let direct_ep: SocketAddr = "198.51.100.55:4433".parse().unwrap();
+    let make_est = || {
+        let a = generate_keypair();
+        let b = generate_keypair();
+        let mut ini = yip_crypto::Handshake::initiator(&a.private, &b.public).unwrap();
+        let mut rsp = yip_crypto::Handshake::responder(&b.private).unwrap();
+        let msg1 = ini.write_message(&[]).unwrap();
+        rsp.read_message(&msg1).unwrap();
+        let msg2 = rsp.write_message(&[]).unwrap();
+        ini.read_message(&msg2).unwrap();
+        let cb = ini.channel_binding();
+        let (auth_key, hp_key) = crate::wire_glue::derive_wire_keys(&cb);
+        let (raw_send_key, raw_recv_key) = ini.raw_split_keys();
+        let (init_ctrl, resp_ctrl) = crate::control_codec::derive_control_keys(&auth_key);
+        crate::handshake::Established {
+            session: ini.into_session().unwrap(),
+            auth_key,
+            hp_key,
+            raw_send_key,
+            raw_recv_key,
+            ctrl_codec: crate::control_codec::ControlCodec::new(init_ctrl, resp_ctrl),
+            ctrl_send_nonce: 0,
+            ctrl_replay: yip_crypto::ReplayWindow::new(),
+        }
+    };
+
+    // confirmed == true -> must NOT defer (updates endpoint immediately).
+    let (mut pm, _local, peer_kp, _tag) = established_relay_pm(100);
+    pm.install_epoch(
+        &peer_kp.public,
+        make_est(),
+        Some(direct_ep),
+        200,
+        true,
+        false,
+    );
+    assert!(pm.peers[0].next_path.is_none());
+    assert_eq!(pm.peers[0].endpoint, Some(direct_ep));
+
+    // relay == true -> must NOT defer.
+    let (mut pm, _local, peer_kp, _tag) = established_relay_pm(100);
+    pm.install_epoch(
+        &peer_kp.public,
+        make_est(),
+        Some(direct_ep),
+        200,
+        false,
+        true,
+    );
+    assert!(pm.peers[0].next_path.is_none());
+
+    // self.peers[idx].relay == false -> must NOT defer.
+    let (mut pm, _local, peer_kp, _tag) = established_relay_pm(100);
+    pm.peers[0].relay = false;
+    pm.install_epoch(
+        &peer_kp.public,
+        make_est(),
+        Some(direct_ep),
+        200,
+        false,
+        false,
+    );
+    assert!(pm.peers[0].next_path.is_none());
+    assert_eq!(pm.peers[0].endpoint, Some(direct_ep));
+
+    // state != Established -> must NOT defer.
+    let (mut pm, _local, peer_kp, _tag) = established_relay_pm(100);
+    pm.peers[0].state = PeerSessionState::Idle;
+    pm.install_epoch(
+        &peer_kp.public,
+        make_est(),
+        Some(direct_ep),
+        200,
+        false,
+        false,
+    );
+    assert!(pm.peers[0].next_path.is_none());
+    assert_eq!(pm.peers[0].endpoint, Some(direct_ep));
+}
+
+#[test]
+fn remove_peer_shifts_and_clears_tick_owners() {
+    let mut pm = test_peer_manager();
+    let kp0 = generate_keypair();
+    let kp1 = generate_keypair();
+    let kp2 = generate_keypair();
+    for kp in [&kp0, &kp1, &kp2] {
+        pm.add_peer(PeerConfig {
+            public_key: kp.public,
+            endpoint: None,
+            alias: None,
+            kem: None,
+            pq_public_key: None,
+        })
+        .unwrap();
+    }
+    let i0 = pm.index_of_pubkey(&kp0.public).unwrap();
+    let i1 = pm.index_of_pubkey(&kp1.public).unwrap();
+    let i2 = pm.index_of_pubkey(&kp2.public).unwrap();
+    pm.tick_owners = vec![Some(i0), Some(i1), Some(i2), None];
+    pm.remove_peer(&kp1.public).unwrap();
+    assert_eq!(pm.tick_owners, vec![Some(i0), None, Some(i2 - 1), None]);
+}
+
+#[test]
+fn on_udp_routes_primary_rdv_and_nat_probe_sources_cleanly() {
+    let psk = [0x42u8; 32];
+    let key = yip_obf::derive_key(&psk);
+
+    // 1. Kills `&&` -> `||`: when `src` is in BOTH `nat_probe_addrs` and
+    //    `rdv_server_addrs`, `(true && false)` must take the `else if` rdv
+    //    branch (not the NAT-probe-only `if` branch, which would fall through
+    //    to peer dispatch and increment `dropped_packets`).
+    let (mut pm, _local, _peer_kp, _tag) = established_relay_pm(100);
+    pm.set_obf_psk(Some(psk));
+    let rdv = pm.server_addr();
+    pm.set_nat_probe_addrs(vec![rdv]);
+    let drops_before = pm.metrics.snapshot(&[]).traffic.dropped_packets;
+    let mut nf = Vec::new();
+    yip_rendezvous::encode(
+        &yip_rendezvous::Message::NotFound { node: [9; 16] },
+        &mut nf,
+    );
+    let wire = yip_obf::obfuscate(&key, yip_obf::RDV_TYPE, &nf, 0).unwrap();
+    let _ = pm.on_udp(rdv, &wire, 200);
+    assert_eq!(
+        pm.metrics.snapshot(&[]).traffic.dropped_packets,
+        drops_before,
+        "NotFound from primary rdv must hit on_rdv even if rdv is in nat_probe_addrs"
+    );
+
+    // 2. Kills `delete !`: an obfuscated Reflected from an alternate probe
+    //    address (in `nat_probe_addrs`, NOT in `rdv_server_addrs`) must be
+    //    handed to `on_nat_datagram` rather than dropped as unknown peer traffic.
+    let (mut pm, _local, _peer_kp, _tag) = established_relay_pm(100);
+    pm.set_obf_psk(Some(psk));
+    let alt_port: SocketAddr = "198.51.100.61:51821".parse().unwrap();
+    pm.set_nat_probe_addrs(vec![alt_port]);
+    pm.nat.prober.set_server(Some(alt_port), 100);
+    let mut probe_msgs = Vec::new();
+    pm.nat
+        .prober
+        .poll(100, &|_| false, &|_| false, &mut probe_msgs);
+    let probe_txid = probe_msgs
+        .into_iter()
+        .find_map(|(dst, msg)| {
+            (dst == alt_port).then_some(match msg {
+                yip_rendezvous::Message::Reflect { txid, .. } => Some(txid),
+                _ => None,
+            })?
+        })
+        .expect("prober emitted Reflect to alt_port");
+    let drops_before = pm.metrics.snapshot(&[]).traffic.dropped_packets;
+    let mut refl = Vec::new();
+    yip_rendezvous::encode(
+        &yip_rendezvous::Message::Reflected {
+            txid: probe_txid,
+            applied: 0,
+            observed: "203.0.113.1:12345".parse().unwrap(),
+            other_port: None,
+            other_ip: None,
+        },
+        &mut refl,
+    );
+    let wire2 = yip_obf::obfuscate(&key, yip_obf::RDV_TYPE, &refl, 0).unwrap();
+    let _ = pm.on_udp(alt_port, &wire2, 201);
+    assert_eq!(
+        pm.metrics.snapshot(&[]).traffic.dropped_packets,
+        drops_before,
+        "Reflected from alt_port must be consumed by on_nat_datagram, not dropped"
+    );
+}
+
+#[test]
+fn record_next_epoch_install_shard_epoch_and_is_data_of_guards() {
+    let direct_ep: SocketAddr = "198.51.100.88:51820".parse().unwrap();
+    let conf_ep: SocketAddr = "198.51.100.89:51820".parse().unwrap();
+
+    // Helper: install a next epoch on an established peer
+    let make_next = |pm: &mut PeerManager, peer_pk: &[u8; 32], ep: SocketAddr| {
+        let a = generate_keypair();
+        let b = generate_keypair();
+        let mut ini = yip_crypto::Handshake::initiator(&a.private, &b.public).unwrap();
+        let mut rsp = yip_crypto::Handshake::responder(&b.private).unwrap();
+        let m1 = ini.write_message(&[]).unwrap();
+        rsp.read_message(&m1).unwrap();
+        let m2 = rsp.write_message(&[]).unwrap();
+        ini.read_message(&m2).unwrap();
+        let cb = ini.channel_binding();
+        let (auth_key, hp_key) = crate::wire_glue::derive_wire_keys(&cb);
+        let (raw_send_key, raw_recv_key) = ini.raw_split_keys();
+        let (init_ctrl, resp_ctrl) = crate::control_codec::derive_control_keys(&auth_key);
+        let tag = conn_tag_from_keys(&auth_key, &hp_key);
+        let est = crate::handshake::Established {
+            session: ini.into_session().unwrap(),
+            auth_key,
+            hp_key,
+            raw_send_key,
+            raw_recv_key,
+            ctrl_codec: crate::control_codec::ControlCodec::new(init_ctrl, resp_ctrl),
+            ctrl_send_nonce: 0,
+            ctrl_replay: yip_crypto::ReplayWindow::new(),
+        };
+        pm.install_epoch(peer_pk, est, Some(ep), 200, false, false);
+        tag
+    };
+
+    // 1. record_next_epoch with mismatched next_path.conn_tag -> falls back to peer.relay (true)
+    let (mut pm, _local, peer_kp, _old_tag) = established_relay_pm(100);
+    pm.num_shards = 2;
+    let next_tag = make_next(&mut pm, &peer_kp.public, direct_ep);
+    pm.peers[0].next_path = Some(super::NextPath {
+        conn_tag: next_tag ^ 1,
+        relay: false,
+        addr: direct_ep,
+    });
+    pm.shard_msgs.clear();
+    pm.record_next_epoch(0);
+    let msg1 = pm
+        .shard_msgs
+        .iter()
+        .find_map(|m| match m {
+            crate::sharding::ShardMsg::SessionEpoch(e) => Some(e),
+            _ => None,
+        })
+        .expect("SessionEpoch emitted");
+    assert!(
+        msg1.relay,
+        "mismatched next_path tag must keep peer.relay=true"
+    );
+
+    // 2. record_next_epoch with matching tag and np.relay == true on non-relayed peer -> relay == true
+    pm.peers[0].relay = false;
+    pm.peers[0].next_path = Some(super::NextPath {
+        conn_tag: next_tag,
+        relay: true,
+        addr: direct_ep,
+    });
+    pm.shard_msgs.clear();
+    pm.record_next_epoch(0);
+    let msg2 = pm
+        .shard_msgs
+        .iter()
+        .find_map(|m| match m {
+            crate::sharding::ShardMsg::SessionEpoch(e) => Some(e),
+            _ => None,
+        })
+        .expect("SessionEpoch emitted");
+    assert!(
+        msg2.relay,
+        "np.relay=true must emit relay=true even when peer.relay=false"
+    );
+
+    // 3. install_shard_epoch preserves confirmed_endpoint when endpoint matches (kills `==` -> `!=`)
+    let mut worker = test_peer_manager();
+    worker.num_shards = 2;
+    worker.set_shard_id(1);
+    let mut epoch_msg = msg2.clone();
+    epoch_msg.endpoint = Some(direct_ep);
+    epoch_msg.confirmed_endpoint = Some(conf_ep);
+    epoch_msg.confirmed = true;
+    epoch_msg.relay = false;
+    worker.install_shard_epoch(&epoch_msg, 300);
+    let widx = worker.index_of_pubkey(&peer_kp.public).unwrap();
+    assert_eq!(worker.peers[widx].confirmed_endpoint, Some(conf_ep));
+
+    // 4. is_data_of returns false on Control and true on matching Data header
+    let (pm_d, _l, _p, tag_d) = established_relay_pm(100);
+    let mut ctrl_dg = vec![PacketType::Control as u8; 40];
+    ctrl_dg[1..9].copy_from_slice(&tag_d.to_le_bytes());
+    assert!(!pm_d.is_data_of(0, &ctrl_dg));
+    // Data packet sealed by the peer's own DataPlane passes may_open -> is_data_of == true
+    let mut data_dg = vec![PacketType::Data as u8; 40];
+    data_dg[1..9].copy_from_slice(&tag_d.to_le_bytes());
+    if let PeerSessionState::Established(ref epochs) = pm_d.peers[0].state {
+        assert_eq!(pm_d.is_data_of(0, &data_dg), epochs.may_open(&data_dg));
+    }
+}
+
+#[test]
+fn honest_status_helpers_daita_note_fec_status_and_mesh_ranges() {
+    // 1. recovery_rate_pct (0/0 -> None; 3/1 -> Some(75.0))
+    assert_eq!(recovery_rate_pct(0, 0), None);
+    let pct = recovery_rate_pct(3, 1).expect("non-zero total");
+    assert!((pct - 75.0).abs() < 1e-4, "expected 75.0, got {pct}");
+
+    // 2. mesh_ranges masks IPv4 address using `32 - p` (not `32 / p`)
+    let ranges = mesh_ranges(Some((std::net::Ipv4Addr::new(10, 20, 30, 40), 24)));
+    assert_eq!(
+        ranges[1],
+        (
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 20, 30, 0)),
+            24
+        )
+    );
+
+    // 3. daita_shard_note guards
+    let a = generate_keypair();
+    let b = generate_keypair();
+    let ep_a: SocketAddr = "198.51.100.10:51820".parse().unwrap();
+    let ep_b: SocketAddr = "198.51.100.20:51820".parse().unwrap();
+    let mut pm_a = PeerManager::new(
+        a.private,
+        a.public,
+        &[PeerConfig::new(b.public, Some(ep_b))],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    let mut pm_b = PeerManager::new(
+        b.private,
+        b.public,
+        &[PeerConfig::new(a.public, Some(ep_a))],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    pm_a.set_listen_port(0);
+    assert_eq!(pm_a.get_active_config().listen, None);
+
+    pm_a.num_shards = 2;
+    pm_a.set_obf_psk(Some([0x11u8; 32]));
+    pm_a.set_traffic_defense(crate::config::TrafficDefenseConfig {
+        daita_profile: yip_obf::DaitaProfile::Balanced,
+        cover_interval_ms: None,
+        ..Default::default()
+    });
+    assert!(pm_a.daita_shard_note().is_some());
+    pm_a.num_shards = 1;
+    assert!(pm_a.daita_shard_note().is_none());
+    pm_a.num_shards = 2;
+    pm_a.set_obf_psk(None);
+    assert!(pm_a.daita_shard_note().is_none());
+    pm_a.set_obf_psk(Some([0x11u8; 32]));
+    pm_a.set_traffic_defense(crate::config::TrafficDefenseConfig::default());
+    assert!(pm_a.daita_shard_note().is_none());
+    pm_a.num_shards = 1;
+    pm_a.set_obf_psk(None);
+
+    // 4. status_counters (daita + fec_symbols_tx / fec_recovered / fec_lost) and fec_status
+    pm_b.daita_stats.padding_bytes_tx = 77;
+    assert_eq!(pm_b.status_counters().daita.padding_bytes_tx, 77);
+
+    // Establish A <-> B with Hostile FEC (produces K>=2 source + R>=1 repair on 2500B packets).
+    pm_a.set_fec_config(yip_proto::control::FecConfig {
+        preset: yip_proto::control::FecPreset::Hostile,
+        redundancy_pct: 30,
+    });
+    pm_b.set_fec_config(yip_proto::control::FecConfig {
+        preset: yip_proto::control::FecPreset::Hostile,
+        redundancy_pct: 30,
+    });
+    let init = pm_a.begin_handshake(0, ep_b, false, 100).unwrap();
+    let mut resp = Vec::new();
+    for d in &init {
+        resp.extend(udp_of(pm_b.on_udp(ep_a, &d.bytes, 100)));
+    }
+    // B gets what A answers with too: its copy goes out later, with the next
+    // packet, and would count as a recovery if the original never arrived.
+    for d in &resp {
+        for c in udp_of(pm_a.on_udp(ep_b, &d.bytes, 100)) {
+            let _ = pm_b.on_udp(ep_a, &c.bytes, 100);
+        }
+    }
+
+    // Build a valid IPv6 packet (~2500B) to trigger multi-symbol FEC.
+    let mut big_pkt = vec![0u8; 2500];
+    big_pkt[0] = 0x60;
+    let payload_len = (big_pkt.len() - 40) as u16;
+    big_pkt[4..6].copy_from_slice(&payload_len.to_be_bytes());
+    big_pkt[6] = 17;
+    big_pkt[7] = 64;
+    big_pkt[8..24].copy_from_slice(&node_addr(&a.public).octets());
+    big_pkt[24..40].copy_from_slice(&node_addr(&b.public).octets());
+
+    // B sends 2 packets so B has fec_symbols_tx >= 2.
+    let mut b_pkt = big_pkt.clone();
+    b_pkt[8..24].copy_from_slice(&node_addr(&b.public).octets());
+    b_pkt[24..40].copy_from_slice(&node_addr(&a.public).octets());
+    let _ = pm_b.on_tun(&b_pkt, 200);
+    let _ = pm_b.on_tun(&b_pkt, 210);
+
+    // A sends 2 packets; drop first datagram of each so B recovers both via FEC (recovered == 2).
+    for t in [300u64, 310] {
+        let dgs = pm_a.on_tun(&big_pkt, t).to_vec();
+        assert!(
+            dgs.len() >= 3,
+            "expected K+R >= 3 symbols, got {}",
+            dgs.len()
+        );
+        for d in &dgs[1..] {
+            let _ = pm_b.on_udp(ep_a, &d.bytes, t);
+        }
+    }
+    // A sends 2 more packets; deliver only 1 symbol of each so B marks both unrecoverable on timeout (lost == 2).
+    for t in [400u64, 410] {
+        let dgs = pm_a.on_tun(&big_pkt, t).to_vec();
+        let _ = pm_b.on_udp(ep_a, &dgs[0].bytes, t);
+    }
+    // Advance clock past FEC eviction timeout and deliver a newer packet so
+    // ObjectTable evicts both incomplete objects as unrecoverable (lost == 2).
+    let dgs_late = pm_a.on_tun(&big_pkt, 10_000).to_vec();
+    for d in &dgs_late {
+        let _ = pm_b.on_udp(ep_a, &d.bytes, 10_000);
+    }
+
+    let (tx, rec, lost, rate) = pm_b.fec_status();
+    assert!(tx >= 2, "expected fec_symbols_tx >= 2, got {tx}");
+    assert_eq!(rec, 2, "expected fec_recovered == 2, got {rec}");
+    assert_eq!(lost, 2, "expected fec_lost == 2, got {lost}");
+    let rate = rate.expect("recovery rate should be Some");
+    assert!((rate - 50.0).abs() < 1e-3, "expected 50.0%, got {rate}");
+}
+
+/// #618: B restarts and has nothing to send. A, which still has the old
+/// session, notices that its data goes unanswered and starts a new one.
+#[test]
+fn a_silent_restarted_peer_is_reached_again() {
+    let (mut a, old_b, ep_a, ep_b, kp_a, kp_b) = established_pm_pair(1_000_000);
+    drop(old_b);
+    let cfg_a = PeerConfig {
+        public_key: kp_a.public,
+        endpoint: Some(ep_a),
+        alias: None,
+        kem: None,
+        pq_public_key: None,
+    };
+    let mut b = PeerManager::new(
+        kp_b.private,
+        kp_b.public,
+        &[cfg_a],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    let old = established_tag(&a, 0);
+    let (mut reached, mut inits) = (None, 0);
+    for now in (1_000..40_000).step_by(100) {
+        let mut to_b = a.tick(now).map(<[_]>::to_vec).unwrap_or_default();
+        inits += to_b
+            .iter()
+            .filter(|d| d.bytes[0] == PacketType::HandshakeInit as u8)
+            .count();
+        if now % 500 == 0 {
+            to_b.extend(a.on_tun(&dummy_tun_pkt(), now).to_vec());
+        }
+        for d in to_b {
+            for answer in udp_of(b.on_udp(ep_a, &d.bytes, now)) {
+                a.on_udp(ep_b, &answer.bytes, now);
+            }
+        }
+        for d in b.tick(now).map(<[_]>::to_vec).unwrap_or_default() {
+            a.on_udp(ep_b, &d.bytes, now);
+        }
+        if reached.is_none() && established_tag(&b, 0).is_some() {
+            reached = Some(now);
+        }
+    }
+    let at = reached.expect("a new session");
+    assert!((15_000..18_000).contains(&at), "after {at} ms");
+    assert_ne!(established_tag(&a, 0), old);
+    assert_eq!(established_tag(&a, 0), established_tag(&b, 0));
+    assert!(inits < 10, "one handshake, not one every tick: {inits}");
+}
+
+/// #618: a worker shard's data goes unanswered: it asks shard 0, once.
+#[test]
+fn a_worker_shard_tells_of_unanswered_data_once() {
+    let (mut a, _b, ..) = established_pm_pair(1_000_000);
+    (a.num_shards, a.shard_id) = (2, 1);
+    let mut asked = 0;
+    for now in (1_000..30_000).step_by(100) {
+        a.on_tun(&dummy_tun_pkt(), now);
+        a.tick(now);
+        asked += std::mem::take(&mut a.shard_msgs)
+            .iter()
+            .filter(|m| matches!(m, crate::sharding::ShardMsg::ForceRekey { .. }))
+            .count();
+    }
+    assert_eq!(asked, 1);
+}
+
+/// Two established peers rekey at the same moment, asked to or after a silence
+/// of the link, and their Inits cross on the wire. The one with the larger key
+/// gives way, and both end on one epoch and stay there.
+#[test]
+fn crossing_rekeys_end_on_one_epoch() {
+    for silence in [false, true] {
+        let (mut a, mut b, ep_a, ep_b, _, _) = established_pm_pair(1_000_000);
+        let old = established_tag(&a, 0);
+        let epochs = |pm: &mut PeerManager, f: fn(&mut crate::epoch::EpochSet) -> bool| {
+            let PeerSessionState::Established(epochs) = &mut pm.peers[0].state else {
+                panic!("established");
+            };
+            f(epochs)
+        };
+        if !silence {
+            for pm in [&mut a, &mut b] {
+                epochs(pm, |e| {
+                    e.trigger_rekey();
+                    true
+                });
+            }
+        }
+        let link_back = if silence { 20_000 } else { 0 };
+        let is_init = |d: &EgressDatagram| d.bytes[0] == PacketType::HandshakeInit as u8;
+        // What is on its way to each side; a round trip is two steps.
+        let (mut to_a, mut to_b) = (Vec::new(), Vec::new());
+        let (mut a_heard, mut b_heard, mut crossed_at) = (0, 0, None);
+        let has_tun =
+            |out: &DispatchOut<'_>| !matches!(out, DispatchOut::None | DispatchOut::Udp(_));
+        for now in (1_000..60_000).step_by(100) {
+            let (mut in_a, mut in_b) = (std::mem::take(&mut to_a), std::mem::take(&mut to_b));
+            if now < link_back {
+                in_a.clear();
+                in_b.clear();
+            }
+            let crossed = in_a.iter().any(is_init) && in_b.iter().any(is_init);
+            for (pm, from, arrived, out, got) in [
+                (&mut a, ep_b, in_a, &mut to_b, &mut a_heard),
+                (&mut b, ep_a, in_b, &mut to_a, &mut b_heard),
+            ] {
+                for d in arrived {
+                    let d: EgressDatagram = d;
+                    let answer = pm.on_udp(from, &d.bytes, now);
+                    *got += u32::from(now >= 45_000 && has_tun(&answer));
+                    out.extend(udp_of(answer));
+                }
+                out.extend(pm.tick(now).map(<[_]>::to_vec).unwrap_or_default());
+                if now % 500 == 0 {
+                    out.extend(pm.on_tun(&dummy_tun_pkt(), now).to_vec());
+                }
+            }
+            if crossed {
+                assert_eq!(crossed_at.replace(now), None, "they cross once");
+                let a_first = a.local_pub < b.local_pub;
+                assert_eq!(epochs(&mut a, |e| e.rekey.is_some()), a_first);
+                assert_eq!(epochs(&mut b, |e| e.rekey.is_some()), !a_first);
+            }
+        }
+        assert!(crossed_at.is_some(), "silence: {silence}");
+        assert_ne!(established_tag(&a, 0), old, "rekeyed");
+        assert_eq!(established_tag(&a, 0), established_tag(&b, 0));
+        // 30 packets each way in the last 15 s, long after the old epochs went.
+        assert!(a_heard >= 25 && b_heard >= 25, "{a_heard}, {b_heard}");
+    }
+}
+
+/// #568, #618: an unanswered rekey Init gets a new timestamp now and then.
+#[test]
+fn an_unanswered_rekey_init_is_refreshed() {
+    let (mut a, _b, ..) = established_pm_pair(1_000_000);
+    let PeerSessionState::Established(epochs) = &mut a.peers[0].state else {
+        panic!("established");
+    };
+    epochs.trigger_rekey();
+    let mut versions: Vec<(u64, Vec<u8>)> = Vec::new();
+    for now in (1_000..40_000).step_by(100) {
+        for d in a.tick(now).map(<[_]>::to_vec).unwrap_or_default() {
+            let init = d.bytes[0] == PacketType::HandshakeInit as u8;
+            if init && versions.last().is_none_or(|(_, v)| *v != d.bytes) {
+                versions.push((now - 1_000, d.bytes));
+            }
+        }
+    }
+    let at: Vec<u64> = versions.iter().map(|(t, _)| t / 1_000).collect();
+    assert_eq!(at, [0, 4, 12, 28]);
 }

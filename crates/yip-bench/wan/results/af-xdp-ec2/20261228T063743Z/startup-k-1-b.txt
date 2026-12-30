@@ -1,0 +1,1 @@
+yipd: warning: driver=xdp (xdp_mode=generic): AF_XDP setup on yipnone0 failed: interface "yipnone0": No such device (os error 19); no XDP program is attached and tunnel traffic uses the kernel UDP socket

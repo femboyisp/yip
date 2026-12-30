@@ -64,6 +64,12 @@
 #      both before and after the rebind) — proving B's recovery is via
 #      Task 1/2's endpoint-relearn + obf-trial machinery on the still-direct
 #      path, not a fallback escalation to the relay masking the result.
+#   4. full-size continuity (#535): a concurrent `ping -s 1300 -i 0.05 -c 200`
+#      spanning the same rebind loses <=2%. The relearn resets B's PLPMTUD,
+#      and so its symbol size, to the 1120 floor while A keeps its own; each
+#      side must still decode the other's full-size packets, which take more
+#      than one 1120-byte symbol. Small pings fit one symbol at any size and
+#      cannot see this.
 set -euo pipefail
 
 YIPD="${1:?Usage: $0 <yipd-binary> <yip-rendezvous-binary>}"
@@ -138,9 +144,11 @@ GENKEY_A="$("$YIPD" --genkey)"
 GENKEY_B="$("$YIPD" --genkey)"
 
 PRIV_A="$(echo "$GENKEY_A" | grep '^private=' | cut -d= -f2)"
+PQ_SEED_A="$(echo "$GENKEY_A" | grep '^local_pq_seed=' | cut -d= -f2)"
 PUB_A="$(echo "$GENKEY_A" | grep '^public=' | cut -d= -f2)"
 PQ_PUB_A="$(echo "$GENKEY_A" | grep '^pq_public=' | cut -d= -f2)"
 PRIV_B="$(echo "$GENKEY_B" | grep '^private=' | cut -d= -f2)"
+PQ_SEED_B="$(echo "$GENKEY_B" | grep '^local_pq_seed=' | cut -d= -f2)"
 PUB_B="$(echo "$GENKEY_B" | grep '^public=' | cut -d= -f2)"
 PQ_PUB_B="$(echo "$GENKEY_B" | grep '^pq_public=' | cut -d= -f2)"
 
@@ -163,6 +171,7 @@ EXTRA_CONFIG="$(printf '%b' "${YIP_EXTRA_CONFIG:-}")"
 cat > "$CFG_A" <<EOF
 # yipRoamA
 local_private=${PRIV_A}
+local_pq_seed=${PQ_SEED_A}
 local_public=${PUB_A}
 listen=0.0.0.0:${PORT_A}
 device=${TUN_DEV}
@@ -179,6 +188,7 @@ EOF
 cat > "$CFG_B" <<EOF
 # yipRoamB
 local_private=${PRIV_B}
+local_pq_seed=${PQ_SEED_B}
 local_public=${PUB_B}
 listen=${IP_B}:${PORT_B}
 device=${TUN_DEV}
@@ -330,10 +340,14 @@ echo "[PASS] warm-up ping A->B succeeded (session established, obf on)"
 
 # ── 9. measured ping A->B spanning a mid-session rebind of A's source ────────
 PING_LOG="$TMPDIR_TEST/rebind_ping.log"
+BIG_PING_LOG="$TMPDIR_TEST/rebind_ping_full_size.log"
 echo "[test] measured ping ${ADDR_B} from yipRoamA (-i 0.2 -c 100), rebind triggered mid-stream"
+echo "[test] concurrent full-size ping ${ADDR_B} from yipRoamA (-s 1300 -i 0.05 -c 200)"
 set +e
 ip netns exec "$NS_A" ping -6 -i 0.2 -c 100 -W 1 "$ADDR_B" >"$PING_LOG" 2>&1 &
 PING_PID=$!
+ip netns exec "$NS_A" ping -6 -s 1300 -i 0.05 -c 200 -W 1 "$ADDR_B" >"$BIG_PING_LOG" 2>&1 &
+BIG_PING_PID=$!
 set -e
 
 # Let ~20 packets go out on the pre-rebind source before flipping it.
@@ -347,8 +361,10 @@ echo "[rebind] done — yipRoamA's session (keys, conn_tag) is untouched; only i
 set +e
 wait "$PING_PID"
 PING_STATUS=$?
+wait "$BIG_PING_PID"
 set -e
 cat "$PING_LOG"
+tail -3 "$BIG_PING_LOG"
 
 if ! kill -0 "$PID_A" 2>/dev/null; then
     echo "[error] yipRoamA daemon died during the rebind ping"; dump_logs; exit 1
@@ -374,6 +390,22 @@ else
 fi
 if [ "$PING_STATUS" -ne 0 ] && [ "$LOSS_PCT" != "100" ]; then
     echo "[note] ping exited $PING_STATUS despite <=1% loss (non-fatal; proceeding)"
+fi
+
+# ── assertion: full-size continuity across the rebind (#535) ────────────────
+BIG_LOSS_PCT="$(grep -oE '[0-9]+(\.[0-9]+)?% packet loss' "$BIG_PING_LOG" | grep -oE '^[0-9]+(\.[0-9]+)?' || true)"
+if [ -z "$BIG_LOSS_PCT" ]; then
+    echo "[FAIL] full_size_continuity: could not parse packet loss from ping output"
+    dump_logs
+    exit 1
+fi
+echo "[metric] full_size_continuity: packet loss = ${BIG_LOSS_PCT}%"
+if awk "BEGIN {exit ($BIG_LOSS_PCT <= 2.0) ? 0 : 1}"; then
+    echo "[PASS] full_size_continuity: ${BIG_LOSS_PCT}% loss (<=2%) for 1300-byte pings across the rebind"
+else
+    echo "[FAIL] full_size_continuity: ${BIG_LOSS_PCT}% loss (>2%) — a side dropped symbols of its peer's size (#535)"
+    dump_logs
+    exit 1
 fi
 
 # ── assertion: positive witness — B logged that it relearned A's new IP ─────

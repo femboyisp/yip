@@ -194,11 +194,17 @@ fn test_batch_size_64_burst() {
     let mut out = [const { yip_io::batch::ReceivedDatagram::empty() }; BATCH_SIZE_64];
 
     let mut total_recvd = 0;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while total_recvd < BATCH_SIZE_64 {
         let recvd = b2
             .recvmmsg_batch(&mut buffers, &mut out)
             .expect("recvmmsg 64");
         if recvd == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "received {total_recvd} of {} datagrams in 5 s",
+                BATCH_SIZE_64
+            );
             std::thread::sleep(std::time::Duration::from_millis(10));
             continue;
         }
@@ -247,11 +253,17 @@ fn test_batch_size_128_burst() {
     let mut out = [const { yip_io::batch::ReceivedDatagram::empty() }; BATCH_SIZE_128];
 
     let mut total_recvd = 0;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while total_recvd < BATCH_SIZE_128 {
         let recvd = b2
             .recvmmsg_batch(&mut buffers, &mut out)
             .expect("recvmmsg 128");
         if recvd == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "received {total_recvd} of {} datagrams in 5 s",
+                BATCH_SIZE_128
+            );
             std::thread::sleep(std::time::Duration::from_millis(10));
             continue;
         }
@@ -283,6 +295,7 @@ fn test_sendmmsg_datagrams_roundtrip() {
             fate: 0,
             dst: addr2,
             bytes: format!("egress-datagram-payload-{i}").into_bytes(),
+            df_clear: false,
         })
         .collect();
 
@@ -335,6 +348,7 @@ fn test_dual_stack_ipv4_and_ipv6_sendmmsg_bursts() {
             fate: 0,
             dst: addr4_rx,
             bytes: format!("dual-stack-v4-payload-{i}").into_bytes(),
+            df_clear: false,
         })
         .collect();
 
@@ -344,6 +358,7 @@ fn test_dual_stack_ipv4_and_ipv6_sendmmsg_bursts() {
             fate: 0,
             dst: addr6_rx,
             bytes: format!("dual-stack-v6-payload-{i}").into_bytes(),
+            df_clear: false,
         })
         .collect();
 
@@ -395,6 +410,7 @@ fn test_sendmmsg_datagrams_full_batch_saturation_and_fate() {
                 fate: i as u16,
                 dst: addr2,
                 bytes,
+                df_clear: false,
             }
         })
         .collect();

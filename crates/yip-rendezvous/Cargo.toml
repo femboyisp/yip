@@ -10,12 +10,13 @@ documentation.workspace = true
 keywords.workspace = true
 categories.workspace = true
 rust-version.workspace = true
-description = "Blind rendezvous protocol, STUN NAT traversal classification, and relay signaling for yip"
+description = "Blind rendezvous protocol, hole-punch coordination, and relay signaling for yip"
 
 [dependencies]
 blake3 = { workspace = true }
 subtle = "2.6.1"
 ed25519-dalek = { version = "3", default-features = false }
+getrandom = { version = "0.4", features = ["sys_rng"] }
 yip-membership = { workspace = true }
 yip-proto = { workspace = true }
 
@@ -26,9 +27,6 @@ rustdoc-args = ["--cfg", "docsrs"]
 [dev-dependencies]
 ed25519-dalek = { version = "3", features = ["rand_core"] }
 rand_core = "0.10"
-# Test-only OS-CSPRNG key generation: `getrandom::SysRng` (wrapped in
-# `rand_core::UnwrapErr` to satisfy ed25519-dalek 3's `CryptoRng` bound).
-getrandom = { version = "0.4", features = ["sys_rng"] }
 
 [lints]
 workspace = true

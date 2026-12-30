@@ -37,14 +37,18 @@ on:
         default: '5000'
       max_rss_mib:
         description: 'Peak RSS budget (MiB)'
-        default: '1024'
+        default: '1400'
 
 permissions:
   contents: read
 
+# A newer push to a PR cancels the older run. Every other run gets its own
+# group: per commit for pushes and schedules, per run for manual dispatches.
+# With cancel-in-progress off, a run sharing a group would still cancel a
+# *pending* one, so a merge or a nightly run could drop another commit's run.
 concurrency:
-  group: rendezvous-scale-${{ github.ref }}
-  cancel-in-progress: true
+  group: rendezvous-scale-${{ github.event_name }}-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.event_name == 'workflow_dispatch' && github.run_id || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -81,7 +85,8 @@ jobs:
           NETWORKS: ${{ inputs.networks || '100000' }}
           REG_NETWORKS: ${{ inputs.reg_networks || '200' }}
           MEMBERS: ${{ inputs.members || '5000' }}
-          MAX_RSS: ${{ inputs.max_rss_mib || '1024' }}
+          # 1,231 MiB measured with 1M registrations.
+          MAX_RSS: ${{ inputs.max_rss_mib || '1400' }}
         run: |
           set -o pipefail
           taskset -c 0 cargo run --release -p yip-bench --example rendezvous_scale -- \

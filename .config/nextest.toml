@@ -1,0 +1,7 @@
+# The constant-time tests time code paths and compare the timings. nextest
+# runs every test in its own process, in parallel, so the in-binary lock in
+# constant_time_tests.rs serializes nothing there: give each of those tests
+# the whole machine instead (mutants.yml runs the suite under nextest).
+[[profile.default.overrides]]
+filter = 'binary(constant_time_tests)'
+threads-required = 'num-test-threads'

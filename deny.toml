@@ -13,6 +13,10 @@ ignore = [
 [licenses]
 allow = ["AGPL-3.0-or-later", "MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib"]
 confidence-threshold = 0.9
+# libFuzzer's own licence; only the fuzz crate (fuzz/Cargo.lock) uses it.
+exceptions = [
+    { allow = ["NCSA"], crate = "libfuzzer-sys" },
+]
 
 [bans]
 multiple-versions = "warn"

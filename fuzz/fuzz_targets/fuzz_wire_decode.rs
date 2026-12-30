@@ -14,6 +14,16 @@ fuzz_target!(|data: &[u8]| {
     let owned = codec.deframe(data);
     assert_eq!(borrowed.map(|f| f.to_owned()), owned);
 
+    // A frame deframe accepts must re-frame and deframe back to an equal frame
+    // (folded in from the former crates/yip-wire/fuzz `deframe` target).
+    if let Ok(frame) = &owned {
+        let reframed = codec.frame(frame);
+        let again = codec
+            .deframe(&reframed)
+            .expect("re-framed frame must deframe");
+        assert_eq!(*frame, again);
+    }
+
     // 2. If enough bytes exist, exercise frame_in_place + deframe_borrowed roundtrip.
     if data.len() >= HEADER_LEN {
         let conn_tag = u64::from_be_bytes(data[0..8].try_into().unwrap());

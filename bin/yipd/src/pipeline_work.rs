@@ -11,8 +11,33 @@ use yip_io::poll::EgressDatagram;
 use yip_transport::fec::{FecEncoder, FecScratchArena};
 use yip_transport::{FlowClass, FlowParams};
 use yip_wire::Codec;
+use zeroize::Zeroize;
 
 use crate::wire_glue;
+
+/// Length of the AEAD tag a sealed packet ends with.
+const AEAD_TAG_LEN: usize = 16;
+
+/// A copy of `bytes` with room for the AEAD tag already reserved, so
+/// sealing it in place never reallocates (which would free a buffer still
+/// holding plaintext).
+fn copy_with_tag_room(bytes: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(bytes.len() + AEAD_TAG_LEN);
+    v.extend_from_slice(bytes);
+    v
+}
+
+/// Put `bytes` in `scratch`, in place of what it held, with room for the
+/// tag. A buffer that is too small is wiped and replaced.
+fn fill_scratch(scratch: &mut Vec<u8>, bytes: &[u8]) {
+    if scratch.capacity() < bytes.len() + AEAD_TAG_LEN {
+        scratch.zeroize();
+        *scratch = copy_with_tag_room(bytes);
+    } else {
+        scratch.clear();
+        scratch.extend_from_slice(bytes);
+    }
+}
 
 /// Result of worker-side inbound processing for one datagram in a [`Batch`].
 #[derive(Debug, Clone, Copy)]
@@ -39,22 +64,7 @@ pub struct InboundWorkItem {
     pub codec: Codec,
     pub recv_cipher: Arc<ChaCha20Poly1305Cipher>,
     pub recv_phase: bool,
-    pub bulk_symbol_size: u16,
-    pub default_symbol_size: u16,
-    pub realtime_symbol_size: u16,
-    pub ack_symbol_size: u16,
     pub result: InboundResult,
-}
-
-impl InboundWorkItem {
-    fn symbol_size_for(&self, class: FlowClass) -> u16 {
-        match class {
-            FlowClass::Realtime => self.realtime_symbol_size,
-            FlowClass::Ack => self.ack_symbol_size,
-            FlowClass::Default => self.default_symbol_size,
-            FlowClass::Bulk => self.bulk_symbol_size,
-        }
-    }
 }
 
 /// One outbound inner packet scheduled for worker AEAD seal + FEC + framing.
@@ -64,6 +74,8 @@ pub struct OutboundWorkItem {
     pub clamped_syn: Option<Vec<u8>>,
     pub wire_counter: u64,
     pub dst: SocketAddr,
+    /// Send with DF clear: the session's peer is held DF-clear (#538).
+    pub df_clear: bool,
     pub conn_tag: u64,
     pub data_type: u8,
     pub class: FlowClass,
@@ -81,6 +93,9 @@ pub struct PipelineBatchWork {
     /// or `u8::MAX` if that slot has no inbound work item.
     pub inbound_by_slot: [u8; BATCH_PACKETS],
     pub outbound: Vec<OutboundWorkItem>,
+    /// Copies that came due while `outbound` was planned (#522): the worker
+    /// sends them behind the batch's own packets, which it frames only now.
+    pub copies: Vec<EgressDatagram>,
     pub seal_scratch: Vec<u8>,
     pub wire_payload_scratch: Vec<u8>,
 }
@@ -91,6 +106,7 @@ impl PipelineBatchWork {
             inbound: Vec::with_capacity(BATCH_PACKETS),
             inbound_by_slot: [u8::MAX; BATCH_PACKETS],
             outbound: Vec::with_capacity(BATCH_PACKETS),
+            copies: Vec::new(),
             seal_scratch: Vec::with_capacity(2048),
             wire_payload_scratch: Vec::with_capacity(2048),
         }
@@ -157,12 +173,11 @@ fn process_inbound(
         };
         let class = parts.class;
         let wire_counter = parts.counter;
-        let sym_size = u32::from(item.symbol_size_for(class));
-        // Only fast-path single-symbol RS-v1 objects (`K == 1`, `symbol_index == 0`)
-        // under the current receive key phase; multi-symbol FEC or stepped keys
-        // fall back cleanly to `PeerManager::on_udp`.
+        // Only fast-path single-symbol RS-v1 objects (`K == 1`, `symbol_index == 0`:
+        // the symbol is the whole object, whatever symbol size the sender uses,
+        // #535) under the current receive key phase; multi-symbol FEC or stepped
+        // keys fall back cleanly to `PeerManager::on_udp`.
         if parts.object_size == 0
-            || parts.object_size > sym_size
             || parts.payload_id[0] != yip_transport::fec::CODEC_RS_V1
             || parts.payload_id[1] != 0
             || parts.payload_id[2] != 0
@@ -181,8 +196,7 @@ fn process_inbound(
         // Open into scratch first so that on AEAD failure (e.g. previous-epoch
         // or fallback-step packet), `bufs[item.buf_idx]` still holds the intact
         // wire datagram for `PeerManager::on_udp` fallback.
-        work.seal_scratch.clear();
-        work.seal_scratch.extend_from_slice(parts.data);
+        fill_scratch(&mut work.seal_scratch, parts.data);
         if let Ok(pt_len) =
             item.recv_cipher
                 .open_in_place(wire_counter, &mut work.seal_scratch, ct_len)
@@ -204,6 +218,7 @@ fn process_outbound(batch: &mut Batch, work: &mut PipelineBatchWork) {
     let start = batch.egress.len();
     process_outbound_framed(batch, work);
     wire_glue::defer_repeats(&mut batch.egress, start);
+    batch.egress.append(&mut work.copies);
 }
 
 fn process_outbound_framed(batch: &mut Batch, work: &mut PipelineBatchWork) {
@@ -211,7 +226,7 @@ fn process_outbound_framed(batch: &mut Batch, work: &mut PipelineBatchWork) {
         let mut fec_arena = arena_cell.borrow_mut();
         for item in work.outbound.drain(..) {
             let pt_len = item.clamped_syn.as_deref().map_or(item.pt_len, <[u8]>::len);
-            let expected_ct_len = pt_len + 16;
+            let expected_ct_len = pt_len + AEAD_TAG_LEN;
             // Fast path: single-symbol, zero-repair packets bypass FecEncoder
             // and seal directly into the egress datagram buffer at offset 28
             // (`[type:1][masked_header:15][wire_counter:8][ct_len:4][ct][tag:8]`),
@@ -252,6 +267,7 @@ fn process_outbound_framed(batch: &mut Batch, work: &mut PipelineBatchWork) {
                     fate: item.object_id,
                     dst: item.dst,
                     bytes,
+                    df_clear: item.df_clear,
                 });
                 continue;
             }
@@ -259,8 +275,7 @@ fn process_outbound_framed(batch: &mut Batch, work: &mut PipelineBatchWork) {
                 Some(s) => s,
                 None => &batch.bufs[item.buf_idx][..item.pt_len],
             };
-            work.seal_scratch.clear();
-            work.seal_scratch.extend_from_slice(inner);
+            fill_scratch(&mut work.seal_scratch, inner);
             work.seal_scratch.resize(expected_ct_len, 0);
             let Ok(ct_len) =
                 item.cipher
@@ -292,6 +307,7 @@ fn process_outbound_framed(batch: &mut Batch, work: &mut PipelineBatchWork) {
                     fate: sym.object_id,
                     dst: item.dst,
                     bytes,
+                    df_clear: item.df_clear,
                 });
             }
         }
@@ -340,6 +356,7 @@ mod tests {
             clamped_syn: None,
             wire_counter: 42,
             dst,
+            df_clear: false,
             conn_tag: 0xdeadbeef,
             data_type: 2,
             class: FlowClass::Default,
@@ -355,6 +372,7 @@ mod tests {
             clamped_syn: Some(p1.to_vec()),
             wire_counter: 43,
             dst,
+            df_clear: true,
             conn_tag: 0xdeadbeef,
             data_type: 2,
             class: FlowClass::Realtime,
@@ -371,6 +389,9 @@ mod tests {
         assert_eq!(out_batch.egress[0].fate, 7);
         assert_eq!(out_batch.egress[1].fate, 8);
         assert_eq!(out_batch.egress[0].dst, dst);
+        // The session's DF-clear flag rides along (#538).
+        assert!(!out_batch.egress[0].df_clear);
+        assert!(out_batch.egress[1].df_clear);
 
         // Outbound with pt_len == 0 (kills `pt_len + 16` -> `pt_len * 16`).
         let mut empty_batch = Batch::new();
@@ -382,6 +403,7 @@ mod tests {
             clamped_syn: None,
             wire_counter: 44,
             dst,
+            df_clear: false,
             conn_tag: 0xdeadbeef,
             data_type: 2,
             class: FlowClass::Default,
@@ -423,6 +445,7 @@ mod tests {
             clamped_syn: None,
             wire_counter: 45,
             dst,
+            df_clear: false,
             conn_tag: 0xdeadbeef,
             data_type: 2,
             class: FlowClass::Default,
@@ -455,6 +478,7 @@ mod tests {
             clamped_syn: None,
             wire_counter: 46,
             dst,
+            df_clear: false,
             conn_tag: 0xdeadbeef,
             data_type: 2,
             class: FlowClass::Default,
@@ -477,14 +501,14 @@ mod tests {
         in_batch.count = 7;
 
         let mut in_work = PipelineBatchWork::new();
-        for (idx, phase, sym_sz) in [
-            (0, false, 1200u16),
-            (1, false, 1200),
-            (2, true, 1200),
-            (3, false, 1200),
-            (4, false, 1200),
-            (5, false, 32),
-            (6, false, 32),
+        for (idx, phase) in [
+            (0, false),
+            (1, false),
+            (2, true),
+            (3, false),
+            (4, false),
+            (5, false),
+            (6, false),
         ] {
             in_work.inbound.push(InboundWorkItem {
                 buf_idx: idx,
@@ -494,10 +518,6 @@ mod tests {
                 codec,
                 recv_cipher: Arc::clone(&cipher),
                 recv_phase: phase,
-                bulk_symbol_size: sym_sz,
-                default_symbol_size: sym_sz,
-                realtime_symbol_size: sym_sz,
-                ack_symbol_size: sym_sz,
                 result: InboundResult::Fallback,
             });
         }
@@ -577,6 +597,7 @@ mod tests {
             clamped_syn: None,
             wire_counter: 100,
             dst,
+            df_clear: false,
             conn_tag: 0x1234,
             data_type: 2,
             class: FlowClass::Default,
@@ -609,10 +630,6 @@ mod tests {
             codec,
             recv_cipher: wrong_cipher,
             recv_phase: false,
-            bulk_symbol_size: 1200,
-            default_symbol_size: 1200,
-            realtime_symbol_size: 1200,
-            ack_symbol_size: 1200,
             result: InboundResult::Fallback,
         });
         in_batch.work_state = Some(Box::new(in_work));
@@ -657,6 +674,7 @@ mod tests {
             clamped_syn: None,
             wire_counter: 77,
             dst,
+            df_clear: false,
             conn_tag: 0xfeedface,
             data_type: 2,
             class: FlowClass::Default,
@@ -706,7 +724,7 @@ mod tests {
         let ct_len = cipher.seal_in_place(1, &mut ct, pt.len()).unwrap();
         let ct = &ct[..ct_len];
 
-        let run_case = |object_size: u32, payload_id: [u8; 4], data: &[u8], sym_size: u16| {
+        let run_case = |object_size: u32, payload_id: [u8; 4], data: &[u8]| {
             let mut wire_payload = Vec::new();
             wire_payload.extend_from_slice(&1u64.to_be_bytes());
             wire_payload.extend_from_slice(&object_size.to_be_bytes());
@@ -734,10 +752,6 @@ mod tests {
                 codec,
                 recv_cipher: Arc::clone(&cipher),
                 recv_phase: false,
-                realtime_symbol_size: sym_size,
-                ack_symbol_size: sym_size,
-                default_symbol_size: sym_size,
-                bulk_symbol_size: sym_size,
                 result: InboundResult::Fallback,
             });
             batch.work_state = Some(Box::new(work));
@@ -755,40 +769,41 @@ mod tests {
         assert!(run_case(
             ct.len() as u32,
             [yip_transport::fec::CODEC_RS_V1, 0, 0, 0],
-            ct,
-            1200
+            ct
+        ));
+        // A whole-object symbol opens whatever its size: the receiver has no
+        // symbol size of its own to hold it to (#535). This one is larger
+        // than any raw-path symbol size.
+        let big_pt = vec![0x5au8; 1600];
+        let mut big = big_pt.clone();
+        big.resize(big_pt.len() + 16, 0);
+        let big_len = cipher.seal_in_place(1, &mut big, big_pt.len()).unwrap();
+        assert!(run_case(
+            big_len as u32,
+            [yip_transport::fec::CODEC_RS_V1, 0, 0, 0],
+            &big[..big_len]
         ));
         // Each guard condition must independently reject to Fallback (kills || -> && mutants).
         assert!(!run_case(
             0,
             [yip_transport::fec::CODEC_RS_V1, 0, 0, 0],
-            &[],
-            1200
+            &[]
         ));
-        assert!(!run_case(
-            ct.len() as u32,
-            [yip_transport::fec::CODEC_RS_V1, 0, 0, 0],
-            ct,
-            8
-        ));
-        assert!(!run_case(ct.len() as u32, [0x99, 0, 0, 0], ct, 1200));
+        assert!(!run_case(ct.len() as u32, [0x99, 0, 0, 0], ct));
         assert!(!run_case(
             ct.len() as u32,
             [yip_transport::fec::CODEC_RS_V1, 1, 0, 0],
-            ct,
-            1200
+            ct
         ));
         assert!(!run_case(
             ct.len() as u32,
             [yip_transport::fec::CODEC_RS_V1, 0, 1, 0],
-            ct,
-            1200
+            ct
         ));
         assert!(!run_case(
             (ct.len() as u32) + 1,
             [yip_transport::fec::CODEC_RS_V1, 0, 0, 0],
-            ct,
-            1200
+            ct
         ));
     }
 
@@ -815,6 +830,7 @@ mod tests {
             clamped_syn: None,
             wire_counter: 88,
             dst,
+            df_clear: false,
             conn_tag: 0xfeedface,
             data_type: 2,
             class: FlowClass::Bulk,
@@ -854,6 +870,7 @@ mod tests {
                 clamped_syn: None,
                 wire_counter: 90 + i as u64,
                 dst,
+                df_clear: false,
                 conn_tag: 0xfeedface,
                 data_type: 2,
                 class: FlowClass::Bulk,
@@ -875,5 +892,72 @@ mod tests {
         );
         assert_eq!(fates[0], fates[2]);
         assert_eq!(fates[1], fates[3]);
+    }
+}
+
+#[cfg(test)]
+mod scratch_tests {
+    use super::*;
+
+    /// Seal a packet of `len` bytes that takes the FEC path.
+    fn seal(work: &mut PipelineBatchWork, len: usize) {
+        let mut batch = Batch::new();
+        batch.count = 1;
+        work.outbound.push(OutboundWorkItem {
+            buf_idx: 0,
+            pt_len: len,
+            clamped_syn: Some(vec![7; len]),
+            wire_counter: 42,
+            dst: "127.0.0.1:41000".parse().unwrap(),
+            conn_tag: 1,
+            data_type: 2,
+            class: FlowClass::Default,
+            object_id: 7,
+            repair: 1,
+            params: FlowParams {
+                symbol_size: 1200,
+                initial_repair_ratio: 0.0,
+                deadline: std::time::Duration::from_millis(10),
+                arq: false,
+            },
+            codec: Codec::new([1; 16], [2; 16]),
+            cipher: Arc::new(ChaCha20Poly1305Cipher::new([7; 32])),
+            df_clear: false,
+        });
+        process_outbound(&mut batch, work);
+        assert!(!batch.egress.is_empty());
+    }
+
+    /// A packet that fits the scratch buffer only without its tag must not
+    /// make the buffer grow once the packet is in it.
+    #[test]
+    fn the_scratch_buffer_grows_before_the_copy() {
+        let mut work = PipelineBatchWork::new();
+        seal(&mut work, 1000);
+        assert_eq!(work.seal_scratch.capacity(), 2048);
+        seal(&mut work, 2040);
+        assert_eq!(work.seal_scratch.capacity(), 2040 + 16);
+    }
+
+    #[test]
+    fn a_filled_buffer_does_not_move_for_the_tag() {
+        let mut scratch = Vec::with_capacity(2048);
+        for len in [2032, 2033, 2048, 9000, 10] {
+            fill_scratch(&mut scratch, &vec![7; len]);
+            assert_eq!(scratch, vec![7; len]);
+            let at = scratch.as_ptr();
+            scratch.resize(len + AEAD_TAG_LEN, 0);
+            assert_eq!(scratch.as_ptr(), at, "moved at {len}");
+        }
+    }
+
+    #[test]
+    fn a_buffer_that_just_fits_is_kept() {
+        let mut scratch = Vec::with_capacity(100 + AEAD_TAG_LEN);
+        assert_eq!(scratch.capacity(), 100 + AEAD_TAG_LEN);
+        let at = scratch.as_ptr();
+        fill_scratch(&mut scratch, &[7; 100]);
+        assert_eq!(scratch.as_ptr(), at);
+        assert_eq!(scratch, [7; 100]);
     }
 }

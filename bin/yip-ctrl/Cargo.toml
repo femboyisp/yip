@@ -12,6 +12,11 @@ categories.workspace = true
 rust-version.workspace = true
 description = "Self-hosted coordination service with resumable per-node sync and overlay IPAM for yip"
 
+[package.metadata.cargo-binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/yip-v{ version }-{ target }.tar.gz"
+bin-dir = "yip-v{ version }-{ target }/{ bin }"
+pkg-fmt = "tgz"
+
 [lib]
 path = "src/lib.rs"
 
@@ -27,6 +32,7 @@ rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "io-util", "sync", "macros", "signal"] }
+yip-dns = { workspace = true }
 yip-membership = { workspace = true }
 yip-proto = { workspace = true }
 

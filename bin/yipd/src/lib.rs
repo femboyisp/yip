@@ -6,10 +6,14 @@
 //! for now.
 
 pub mod addr;
+#[cfg(unix)]
+pub mod bert;
 pub mod config;
 pub mod control;
 #[cfg(unix)]
 pub mod control_codec;
+#[cfg(unix)]
+mod copy_line;
 #[cfg(unix)]
 pub mod crypto_pool;
 #[cfg(unix)]
@@ -27,18 +31,28 @@ pub mod ctrl_verify;
 #[cfg(unix)]
 pub mod dataplane;
 #[cfg(unix)]
+pub mod dns;
+#[cfg(unix)]
 mod epoch;
 #[cfg(unix)]
 pub mod flow;
 #[cfg(unix)]
 pub mod handshake;
 #[cfg(unix)]
+pub mod known;
+#[cfg(unix)]
 pub mod mac_table;
+#[cfg(unix)]
+pub mod mdns;
 #[cfg(unix)]
 pub mod membership;
 #[cfg(unix)]
 pub mod metrics;
 pub mod mode;
+#[cfg(unix)]
+mod nat;
+#[cfg(unix)]
+mod net_group;
 #[cfg(unix)]
 mod path;
 #[cfg(unix)]
@@ -68,3 +82,4 @@ pub mod tunnel;
 pub mod windows;
 #[cfg(unix)]
 pub mod wire_glue;
+pub mod xdp_switch;

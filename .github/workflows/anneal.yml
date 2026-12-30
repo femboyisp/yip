@@ -1,4 +1,9 @@
 ---
+# Verifies the Lean proof units under verify/anneal/ (Receipt v3, untainted).
+# Only functions whose source file builds with core/std alone can be captured by
+# cargo-anneal 0.2.0-alpha.19 (no --extern support). The #490 targets that are
+# not eligible (yip-wire, yip-obf, yip-io SPSC ring math, the yip-transport FEC
+# bitset) and the reason for each are listed in verify/anneal/README.md.
 name: Anneal Formal Verification
 on:
   push:
@@ -21,8 +26,12 @@ on:
 permissions:
   contents: read
 
+# A newer push to a PR cancels the older run. Every other run gets its own
+# group: per commit for pushes and schedules, per run for manual dispatches.
+# With cancel-in-progress off, a run sharing a group would still cancel a
+# *pending* one, so a merge or a nightly run could drop another commit's run.
 concurrency:
-  group: anneal-${{ github.ref }}
+  group: anneal-${{ github.event_name }}-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.event_name == 'workflow_dispatch' && github.run_id || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:

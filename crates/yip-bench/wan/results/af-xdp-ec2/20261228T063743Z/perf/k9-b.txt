@@ -1,0 +1,45 @@
+    15.39%  [.] ring_core_0_17_14__chacha20_poly1305_open_avx2
+     7.76%  [.] <siphasher::sip::Hasher<siphasher::sip::Sip13Rounds> as core::hash::Hasher>::write
+     7.43%  [k] rep_movs_alternative
+            |--4.37%--udp_recvmsg
+            |           --4.28%--____sys_recvmsg
+            |--2.16%--simple_copy_to_iter
+            |           --2.15%--tcp_recvmsg_locked
+             --0.58%--copy_page_from_iter
+     3.02%  [k] intel_idle_xstate
+             --3.01%--cpuidle_enter_state
+                        --2.86%--start_secondary
+     2.98%  [k] udp_recvmsg
+             --2.96%--inet_recvmsg
+                        --2.94%--____sys_recvmsg
+     2.78%  [k] intel_idle
+             --2.77%--cpuidle_enter_state
+     2.03%  [k] check_heap_object
+             --2.00%--__check_object_size
+                        --1.79%--udp_recvmsg
+                                   --1.76%--____sys_recvmsg
+     1.72%  [k] kernel_init_pages
+             --1.67%--post_alloc_hook
+                        --1.66%--alloc_skb_with_frags
+     1.59%  [k] ena_clean_rx_irq
+             --1.58%--ena_io_poll
+                        --1.46%--__irq_exit_rcu
+                                   --1.46%--cpuidle_enter_state
+     1.10%  [k] skb_release_data
+             --1.09%--napi_consume_skb
+                        --1.00%--__irq_exit_rcu
+                                   --0.85%--common_interrupt
+                                              --0.84%--cpuidle_enter_state
+     0.96%  [k] napi_pp_put_page
+             --0.95%--skb_release_data
+                        --0.95%--napi_consume_skb
+                                   --0.88%--__irq_exit_rcu
+                                              --0.87%--common_interrupt
+                                                         --0.87%--cpuidle_enter_state
+     0.95%  [k] __udp_enqueue_schedule_skb
+             --0.91%--udp_queue_rcv_one_skb
+                        --0.77%--gro_receive_skb
+                                   --0.69%--__irq_exit_rcu
+     0.92%  [k] __raw_spin_lock_irqsave
+             --0.84%--_raw_spin_lock_irqsave
+     0.89%  [.] <yip_crypto::session::Session>::open_phased_in_place

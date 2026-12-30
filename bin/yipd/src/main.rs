@@ -51,6 +51,7 @@ fn write_daemon_usage(out: &mut dyn std::io::Write) -> std::io::Result<()> {
         out,
         "  -c, --control <SOCKET>  UNIX domain control socket path"
     )?;
+    writeln!(out, "      --control-default <SOCKET> Control socket unless the config sets control_socket=; yipd runs without it if it cannot be opened")?;
     writeln!(out, "      --cert <PATH>       Node certificate file, overriding the config's cert= (renewals are saved there)")?;
     writeln!(out, "      --kem <ALGO>        Post-quantum KEM algorithm: mlkem768, mlkem1024, mlkem512 (default: mlkem768)")?;
     writeln!(
@@ -60,7 +61,7 @@ fn write_daemon_usage(out: &mut dyn std::io::Write) -> std::io::Result<()> {
     writeln!(out, "      --metrics-listen <ADDR> Prometheus/OTEL HTTP metrics listen address (e.g. 127.0.0.1:9184)")?;
     writeln!(
         out,
-        "      --shards <N|auto>   Worker shards for multi-core scaling (default: 1)"
+        "      --shards <N|auto>   Worker shards, 1 to 8 (default auto: 1)"
     )?;
     writeln!(
         out,
@@ -81,6 +82,11 @@ fn write_daemon_usage(out: &mut dyn std::io::Write) -> std::io::Result<()> {
     writeln!(
         out,
         "      --xdp-mode <MODE>   XDP driver mode: auto, generic, native, offload"
+    )?;
+    writeln!(
+        out,
+        "      --accept-dns        Resolve mesh names on this host: run the DNS stub and point\n\
+         \x20                         systemd-resolved or openresolv at it (dns_mode=auto)"
     )?;
     writeln!(out)?;
     writeln!(
@@ -129,16 +135,20 @@ fn write_daemon_usage(out: &mut dyn std::io::Write) -> std::io::Result<()> {
     )?;
     writeln!(
         out,
-        "      --allow-exit        Accept default routes (exit nodes) from the controller"
+        "      --allow-exit        Accept default routes (an exit) from the controller"
     )?;
     writeln!(
         out,
         "      --accept-routes <cidrs> Accept these controller routes outside the mesh pool"
     )?;
+    writeln!(
+        out,
+        "      --accept-split-dns <domains> Let the controller choose nameservers for these domains"
+    )?;
     writeln!(out, "      --device <NAME>, --listen <ADDR>, --name <NAME>")?;
     writeln!(
         out,
-        "      --genkey            Generate a fresh X25519 keypair"
+        "      --genkey [--kem <ALGO>] Generate fresh X25519 and ML-KEM keys (default: mlkem768)"
     )?;
     writeln!(
         out,
@@ -174,6 +184,26 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             writeln!(
                 out,
                 "List peers and transport telemetry from the local yipd daemon."
+            )?;
+            writeln!(out)?;
+            writeln!(out, "Options:")?;
+            writeln!(
+                out,
+                "  -c, --control <SOCKET>  Path to yipd UNIX control socket"
+            )?;
+            writeln!(out, "      --json              Output raw JSON")?;
+            writeln!(out, "  -h, --help              Print help")?;
+        }
+        "nat" => {
+            writeln!(out, "Usage: yipctl nat [OPTIONS]")?;
+            writeln!(out)?;
+            writeln!(
+                out,
+                "Display this node's NAT type (RFC 4787 mapping and filtering), found by"
+            )?;
+            writeln!(
+                out,
+                "probing the primary UDP relay, and every probe the classification rests on."
             )?;
             writeln!(out)?;
             writeln!(out, "Options:")?;
@@ -221,7 +251,15 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             writeln!(out)?;
             writeln!(
                 out,
-                "Send latency probes to a mesh peer through the active transport."
+                "Send echo probes to a mesh peer over its encrypted session and time the replies."
+            )?;
+            writeln!(
+                out,
+                "Probes go one every 200 ms; a peer without a session is not probed."
+            )?;
+            writeln!(
+                out,
+                "Exit status: 0 if at least one reply came back; 1 if none did, or on any error."
             )?;
             writeln!(out)?;
             writeln!(out, "Options:")?;
@@ -231,21 +269,90 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             )?;
             writeln!(
                 out,
-                "  -n, --count <COUNT>     Number of probes to transmit [default: 4]"
+                "  -n, --count <COUNT>     Number of probes to transmit, 1 to 20 [default: 4]"
             )?;
             writeln!(
                 out,
-                "  -W, --timeout <MILLIS>  Probe response timeout in milliseconds [default: 2000]"
+                "  -W, --timeout <MILLIS>  Probe response timeout in milliseconds, up to 10000 [default: 2000]"
             )?;
             writeln!(out, "      --json              Output raw JSON")?;
             writeln!(out, "  -h, --help              Print help")?;
+        }
+        "bert" => {
+            writeln!(out, "Usage: yipctl bert <PEER> [OPTIONS]")?;
+            writeln!(out, "       yipctl bert --stop [ID]")?;
+            writeln!(out)?;
+            writeln!(
+                out,
+                "Bit error rate test of the underlay path to a peer: send it a PRBS test"
+            )?;
+            writeln!(
+                out,
+                "stream outside the tunnel and print the errors it counted. The peer must"
+            )?;
+            writeln!(
+                out,
+                "allow it (bert_allow=true) and may lower the rate and duration. The test"
+            )?;
+            writeln!(
+                out,
+                "stream competes with other traffic on the path. Ctrl-C stops it at both ends;"
+            )?;
+            writeln!(
+                out,
+                "if the client is gone (a dropped session, a kill), `--stop` stops it from"
+            )?;
+            writeln!(
+                out,
+                "any client, on either node, or it ends by itself at its duration."
+            )?;
+            writeln!(out)?;
+            writeln!(out, "Options:")?;
+            writeln!(
+                out,
+                "  -c, --control <SOCKET>    Path to yipd UNIX control socket"
+            )?;
+            writeln!(
+                out,
+                "      --pattern <PATTERN>   prbs7, prbs15, prbs23 or prbs31 [default: prbs31]"
+            )?;
+            writeln!(
+                out,
+                "      --rate <KBIT/S>       Test payload bit rate [default: 2000]"
+            )?;
+            writeln!(
+                out,
+                "      --duration <SECS>     How long to send [default: 10]"
+            )?;
+            writeln!(
+                out,
+                "      --size <BYTES>        UDP payload per packet, 64..=1452 [default: 1200]"
+            )?;
+            writeln!(
+                out,
+                "      --transport <MODE>    udp0 (zero UDP checksum) or udplite [default: udp0]"
+            )?;
+            writeln!(
+                out,
+                "      --stop [ID]           Stop test ID, or the one running, on this node"
+            )?;
+            writeln!(out, "      --json                Output raw JSON")?;
+            writeln!(out, "  -h, --help                Print help")?;
         }
         "trace" | "traceroute" => {
             writeln!(out, "Usage: yipctl trace <PEER> [OPTIONS]")?;
             writeln!(out)?;
             writeln!(
                 out,
-                "Trace the multi-hop path and segment latencies across the mesh."
+                "Send one echo probe to a mesh peer and report the hop to it (direct or"
+            )?;
+            writeln!(
+                out,
+                "through its relay) with the measured round trip. No session: not probed."
+            )?;
+            writeln!(
+                out,
+                "Exit status: 0 if the peer answered; 1 if it did not, or on any error."
             )?;
             writeln!(out)?;
             writeln!(out, "Options:")?;
@@ -305,7 +412,7 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             )?;
             writeln!(
                 out,
-                "  -m, --route-mode <MODE>   Routing mode (MeshOnly, ExitNode, SplitTunnel)"
+                "  -m, --route-mode <MODE>   Label in the ticket (MeshOnly, ExitNode, SplitTunnel);\n                            it changes no routes: an exit is allowed_ips = 0.0.0.0/0, ::/0"
             )?;
             writeln!(
                 out,
@@ -333,7 +440,7 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             )?;
             writeln!(
                 out,
-                "  set [--preset P] [--redundancy PCT]  Update redundancy ratio & shards"
+                "  set [--preset P] [--redundancy PCT]  Set the preset & redundancy ratio"
             )?;
             writeln!(out)?;
             writeln!(out, "Options:")?;
@@ -347,13 +454,12 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             )?;
             writeln!(
                 out,
-                "  -r, --redundancy <PCT>    Redundancy percentage (0..100)"
+                "                            off: no parity and no copies; lost packets are still resent"
             )?;
             writeln!(
                 out,
-                "      --k <SHARDS>          Data shards count (K >= 1)"
+                "  -r, --redundancy <PCT>    Redundancy percentage (0..100)"
             )?;
-            writeln!(out, "      --m <SHARDS>          Parity shards count (M)")?;
             writeln!(out, "      --json                Output raw JSON")?;
             writeln!(out, "  -h, --help                Print help")?;
         }
@@ -437,7 +543,7 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             writeln!(out)?;
             writeln!(
                 out,
-                "Inspect or dynamically tune split-tunnel routing and traffic bypass rules."
+                "Inspect or tune split-tunnel rules. Traffic they keep out of the tunnel is dropped."
             )?;
             writeln!(out)?;
             writeln!(out, "Commands:")?;
@@ -447,7 +553,7 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             )?;
             writeln!(
                 out,
-                "  set [--enable|--disable] [--mode M]  Update bypass rules & subnets"
+                "  set [--enable|--disable] [--mode M]  Update the rules & subnets"
             )?;
             writeln!(out)?;
             writeln!(out, "Options:")?;
@@ -473,11 +579,11 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             )?;
             writeln!(
                 out,
-                "      --domains <D1,D2,...>       Comma-separated domain suffixes"
+                "      --domains <D1,D2,...>       Domain rules: not supported, refused"
             )?;
             writeln!(
                 out,
-                "      --apps <A1,A2,...>          Comma-separated application names"
+                "      --apps <A1,A2,...>          Application rules: not supported, refused"
             )?;
             writeln!(out, "      --json                      Output raw JSON")?;
             writeln!(out, "  -h, --help                      Print help")?;
@@ -513,7 +619,7 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             writeln!(out)?;
             writeln!(
                 out,
-                "Inspect eBPF XDP zero-copy telemetry or tune hardware offload driver modes."
+                "Inspect eBPF XDP zero-copy telemetry or change the attach mode."
             )?;
             writeln!(out)?;
             writeln!(out, "Commands:")?;
@@ -521,7 +627,7 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
                 out,
                 "  status                       Query XDP driver mode, ring drops, and telemetry"
             )?;
-            writeln!(out, "  set [--mode <M>] [M]         Set XDP attachment mode (auto, generic, native, offload)")?;
+            writeln!(out, "  set [--mode <M>] [M]         Set XDP attachment mode (auto, generic, native; offload is refused)")?;
             writeln!(out)?;
             writeln!(out, "Options:")?;
             writeln!(
@@ -530,7 +636,7 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             )?;
             writeln!(
                 out,
-                "  -m, --mode <MODE>       XDP attachment mode (auto, generic, native, offload)"
+                "  -m, --mode <MODE>       XDP attachment mode (auto, generic, native; offload is refused)"
             )?;
             writeln!(out, "      --json              Output raw JSON")?;
             writeln!(out, "  -h, --help              Print help")?;
@@ -564,12 +670,85 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             writeln!(out, "      --json              Output raw JSON")?;
             writeln!(out, "  -h, --help              Print help")?;
         }
+        "rename" => {
+            writeln!(out, "Usage: yipctl rename <LABEL> [OPTIONS]")?;
+            writeln!(out)?;
+            writeln!(
+                out,
+                "Rename this node's local device DNS label (requires admin role)."
+            )?;
+            writeln!(out)?;
+            writeln!(out, "Options:")?;
+            writeln!(
+                out,
+                "  -c, --control <SOCKET>  Path to yipd UNIX control socket"
+            )?;
+            writeln!(out, "      --json              Output raw JSON")?;
+            writeln!(out, "  -h, --help              Print help")?;
+        }
+        "dns" => {
+            writeln!(out, "Usage: yipctl dns <status|lookup <NAME>> [OPTIONS]")?;
+            writeln!(out)?;
+            writeln!(
+                out,
+                "Inspect DNS stub resolver status or query the local NameTable."
+            )?;
+            writeln!(out)?;
+            writeln!(out, "Subcommands:")?;
+            writeln!(
+                out,
+                "  status                  Show active OS DNS backend, bind address, and split-DNS rules"
+            )?;
+            writeln!(
+                out,
+                "  lookup <NAME>           Look up a device label or FQDN in the daemon NameTable"
+            )?;
+            writeln!(out)?;
+            writeln!(out, "Options:")?;
+            writeln!(
+                out,
+                "  -c, --control <SOCKET>  Path to yipd UNIX control socket"
+            )?;
+            writeln!(out, "      --json              Output raw JSON")?;
+            writeln!(out, "  -h, --help              Print help")?;
+        }
+        "mdns" => {
+            writeln!(out, "Usage: yipctl mdns <status> [OPTIONS]")?;
+            writeln!(out)?;
+            writeln!(
+                out,
+                "Inspect the mDNS / DNS-SD mesh reflector. It is not ready yet and can't be switched on."
+            )?;
+            writeln!(out)?;
+            writeln!(out, "Subcommands:")?;
+            writeln!(
+                out,
+                "  status                  Show mDNS allowlist, bound LAN interfaces, and reflected services"
+            )?;
+            writeln!(out)?;
+            writeln!(out, "Options:")?;
+            writeln!(
+                out,
+                "  -c, --control <SOCKET>  Path to yipd UNIX control socket"
+            )?;
+            writeln!(out, "      --json              Output raw JSON")?;
+            writeln!(out, "  -h, --help              Print help")?;
+        }
         _ => {
             writeln!(out, "Usage: yipctl <COMMAND> [OPTIONS]")?;
             writeln!(out)?;
             writeln!(out, "Commands:")?;
             writeln!(out, "  status    Display daemon status and summary")?;
             writeln!(out, "  peers     List connected peers and statistics")?;
+            writeln!(out, "  rename    Rename this node's local device DNS label")?;
+            writeln!(
+                out,
+                "  dns       Inspect DNS stub resolver status or query the NameTable"
+            )?;
+            writeln!(
+                out,
+                "  mdns      Inspect the mDNS / DNS-SD reflector (not ready yet)"
+            )?;
             writeln!(
                 out,
                 "  config    Inspect active running daemon configuration"
@@ -584,20 +763,25 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             )?;
             writeln!(
                 out,
-                "  xdp       Inspect eBPF XDP telemetry or configure hardware offload mode"
+                "  xdp       Inspect eBPF XDP telemetry or change the attach mode"
             )?;
             writeln!(out, "  metrics   Display runtime metrics and telemetry")?;
-            writeln!(out, "  routes    Display live mesh overlay routing table")?;
-            writeln!(out, "  topology  Display mesh topology graph projection")?;
             writeln!(
                 out,
-                "  split     Inspect or configure split-tunnel bypass rules"
+                "  nat       Display this node's NAT type and the probes behind it"
             )?;
+            writeln!(out, "  routes    Display live mesh overlay routing table")?;
+            writeln!(out, "  topology  Display mesh topology graph projection")?;
+            writeln!(out, "  split     Inspect or configure split-tunnel rules")?;
             writeln!(out, "  top       Real-time ANSI telemetry dashboard")?;
             writeln!(out, "  ping      Probe round-trip latency to a peer")?;
             writeln!(
                 out,
-                "  trace     Trace multi-hop path and segment latencies across mesh"
+                "  bert      Bit error rate test of the underlay path to a peer"
+            )?;
+            writeln!(
+                out,
+                "  trace     Show the hop to a peer and its measured round trip"
             )?;
             writeln!(out, "  peer      Dynamically add or remove peers")?;
             writeln!(
@@ -618,8 +802,16 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             )?;
             writeln!(out)?;
             writeln!(out, "Options:")?;
-            writeln!(out, "  -V, --version  Print version")?;
-            writeln!(out, "  -h, --help     Print help")?;
+            writeln!(
+                out,
+                "  -c, --control <SOCKET>    yipd's control socket (default /run/yipd/yip.sock)"
+            )?;
+            writeln!(
+                out,
+                "      --server-user <USER>  Also trust a socket this user serves (yipd's own user)"
+            )?;
+            writeln!(out, "  -V, --version             Print version")?;
+            writeln!(out, "  -h, --help                Print help")?;
         }
     }
     Ok(())
@@ -751,17 +943,98 @@ fn cert_renew(
 /// A CLI subcommand against the real control socket, printing to the
 /// terminal.
 fn run_client_subcommand(subcmd: &str, args: impl Iterator<Item = String>) -> std::io::Result<()> {
+    // `yipctl bert`: the first Ctrl-C ends the wait, and the client then
+    // stops the test on the daemon (and so at the peer); a second one
+    // kills the client as usual.
+    if subcmd == "bert" {
+        let _ = yip_io::signal::install();
+    }
+    let (server_user, args) = take_server_user(args)?;
     client_subcommand(
         subcmd,
-        args,
-        &mut control::client_query,
+        args.into_iter(),
+        &mut |path, cmd| control::client_query_as(path, server_user, cmd),
         &mut std::io::stdout(),
         &mut std::io::stderr(),
+        // Wait in 50 ms steps, so Ctrl-C is seen at once (a second one
+        // kills the client before it could stop the test).
         &mut |interval| {
-            std::thread::sleep(interval);
-            true
+            let end = std::time::Instant::now() + interval;
+            loop {
+                if yip_io::signal::stop_requested() {
+                    return false;
+                }
+                let left = end.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return true;
+                }
+                std::thread::sleep(left.min(std::time::Duration::from_millis(50)));
+            }
         },
     )
+}
+
+/// `yipctl --server-user <USER> -c <SOCKET> <COMMAND> …`: the options that
+/// apply to every command may come before it. They are moved after the
+/// command, where its own option parsing takes them.
+fn hoist_leading_options(args: Vec<String>) -> Vec<String> {
+    let mut leading = Vec::new();
+    let mut rest = args.into_iter().peekable();
+    while let Some(arg) =
+        rest.next_if(|a| matches!(a.as_str(), "--server-user" | "-c" | "--control"))
+    {
+        leading.push(arg);
+        if let Some(value) = rest.next() {
+            leading.push(value);
+        }
+    }
+    let mut out: Vec<String> = rest.next().into_iter().collect();
+    out.extend(leading);
+    out.extend(rest);
+    out
+}
+
+/// The line yipd logs when `--control <path>` replaces a different
+/// `control_socket=` from the file. (The packaged service files pass
+/// `--control-default`, which a `control_socket=` in the file overrides.)
+fn control_socket_override_note(
+    from_file: Option<&std::path::Path>,
+    from_flag: Option<&std::path::Path>,
+) -> Option<String> {
+    match (from_file, from_flag) {
+        (Some(file), Some(flag)) if file != flag => Some(format!(
+            "control_socket={} from the config is replaced by --control {}",
+            file.display(),
+            flag.display()
+        )),
+        _ => None,
+    }
+}
+
+/// `yipctl --server-user <name|uid>`, taken out of `args`: the one user
+/// besides root and the caller whose control socket yipctl trusts. It is
+/// only ever given on the command line (#567).
+fn take_server_user(
+    mut args: impl Iterator<Item = String>,
+) -> std::io::Result<(Option<u32>, Vec<String>)> {
+    let mut server_user = None;
+    let mut rest = Vec::new();
+    while let Some(arg) = args.next() {
+        if arg == "--server-user" {
+            let name = args.next().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "--server-user requires a user name or uid",
+                )
+            })?;
+            let uid = control::resolve_server_user(&name)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+            server_user = Some(uid);
+        } else {
+            rest.push(arg);
+        }
+    }
+    Ok((server_user, rest))
 }
 
 /// The daemon behind a socket path: [`control::client_query`] in
@@ -786,8 +1059,6 @@ fn client_subcommand(
     let mut interval_ms = 500u64;
     let mut preset = None;
     let mut redundancy = None;
-    let mut k_shards = None;
-    let mut m_shards = None;
     let mut buckets: Option<Vec<usize>> = None;
     let mut cover_interval: Option<u64> = None;
     let mut cover_burst: Option<u64> = None;
@@ -799,6 +1070,8 @@ fn client_subcommand(
     let mut apps: Option<Vec<String>> = None;
     let mut ping_count = 4u32;
     let mut ping_timeout = 2000u64;
+    let mut bert_req = control::BertRequest::default();
+    let mut bert_stop = false;
     let mut alias: Option<String> = None;
     let mut ticket_name: Option<String> = None;
     let mut ticket_endpoint: Option<String> = None;
@@ -854,35 +1127,14 @@ fn client_subcommand(
                 })?;
                 redundancy = Some(pct);
             }
-            "--k" => {
-                let k = args.next().ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "--k requires data shards count",
-                    )
-                })?;
-                let k_val = k.parse::<usize>().map_err(|e| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!("invalid data shards: {e}"),
-                    )
-                })?;
-                k_shards = Some(k_val);
-            }
-            "--m" => {
-                let m = args.next().ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "--m requires parity shards count",
-                    )
-                })?;
-                let m_val = m.parse::<usize>().map_err(|e| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!("invalid parity shards: {e}"),
-                    )
-                })?;
-                m_shards = Some(m_val);
+            // #560: the codec sizes each block itself; k and m were echoed
+            // back but never applied.
+            "--k" | "--m" => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "--k and --m were removed: FEC block sizes are not configurable \
+                     (the codec sizes each block itself); set the parity share with --redundancy",
+                ));
             }
             "--buckets" => {
                 let s = args.next().ok_or_else(|| {
@@ -1039,6 +1291,41 @@ fn client_subcommand(
                 })?;
                 ping_timeout = t;
             }
+            "--stop" if subcmd == "bert" => bert_stop = true,
+            "--pattern" => {
+                let v = args.next().unwrap_or_default();
+                bert_req.pattern =
+                    Some(yip_proto::bert::BertPattern::parse(&v).ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!("--pattern takes prbs7, prbs15, prbs23 or prbs31, not '{v}'"),
+                        )
+                    })?);
+            }
+            "--transport" => {
+                let v = args.next().unwrap_or_default();
+                bert_req.transport =
+                    Some(yip_proto::bert::BertTransport::parse(&v).ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!("--transport takes udp0 or udplite, not '{v}'"),
+                        )
+                    })?);
+            }
+            "--rate" | "--duration" | "--size" => {
+                let v = args.next().unwrap_or_default();
+                let bad = |e: std::num::ParseIntError| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("invalid {arg} '{v}': {e}"),
+                    )
+                };
+                match arg.as_str() {
+                    "--rate" => bert_req.rate_kbps = Some(v.parse().map_err(bad)?),
+                    "--duration" => bert_req.duration_secs = Some(v.parse().map_err(bad)?),
+                    _ => bert_req.payload_len = Some(v.parse().map_err(bad)?),
+                }
+            }
             "--alias" => {
                 let a = args.next().ok_or_else(|| {
                     std::io::Error::new(
@@ -1108,6 +1395,21 @@ fn client_subcommand(
         "trace" | "traceroute" => {
             let target = positional.first().map(|s| s.as_str()).unwrap_or("");
             control::trace(&mut ask, target, json, out, err).map_err(cli_io)
+        }
+        "bert" => {
+            if bert_stop {
+                return control::bert_stop(
+                    &mut ask,
+                    positional.first().map(String::as_str),
+                    out,
+                    err,
+                )
+                .map_err(cli_io);
+            }
+            let Some(target) = positional.first() else {
+                return write_cli_usage("bert", out);
+            };
+            control::bert(&mut ask, target, &bert_req, json, out, err, pause).map_err(cli_io)
         }
         "peer" => {
             if positional.is_empty() {
@@ -1230,8 +1532,7 @@ fn client_subcommand(
             let action = positional.first().map(|s| s.as_str()).unwrap_or("status");
             match action {
                 "status" => control::fec_status(&mut ask, json, out).map_err(cli_io),
-                "set" => control::fec_set(&mut ask, preset, redundancy, k_shards, m_shards, out)
-                    .map_err(cli_io),
+                "set" => control::fec_set(&mut ask, preset, redundancy, out).map_err(cli_io),
                 other => {
                     writeln!(err, "Unknown fec action: {other}")?;
                     Err(std::io::Error::new(
@@ -1284,6 +1585,7 @@ fn client_subcommand(
             }
         }
         "metrics" => control::show_metrics(&mut ask, json, out).map_err(cli_io),
+        "nat" => control::nat_status(&mut ask, json, out).map_err(cli_io),
         "xdp" => {
             let action = positional.first().map(|s| s.as_str()).unwrap_or("status");
             match action {
@@ -1335,6 +1637,55 @@ fn client_subcommand(
         "reload" => {
             let custom_path = positional.first().map(|s| s.as_str());
             control::reload(&mut ask, custom_path, json, out, err)
+        }
+        "rename" => {
+            let label = positional.first().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "usage: yipctl rename <label> [--control <socket>] [--json]",
+                )
+            })?;
+            control::rename(&mut ask, label, json, out)
+        }
+        "dns" => {
+            let action = positional.first().map(|s| s.as_str()).unwrap_or("status");
+            match action {
+                "status" => control::dns_status(&mut ask, json, out),
+                "lookup" => {
+                    let name = positional.get(1).ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "usage: yipctl dns lookup <name> [--control <socket>] [--json]",
+                        )
+                    })?;
+                    control::dns_lookup(&mut ask, name, json, out)
+                }
+                other => {
+                    writeln!(err, "Unknown dns action: {other}")?;
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("unknown dns action: {other} (valid: status, lookup)"),
+                    ))
+                }
+            }
+        }
+        "mdns" => {
+            let action = positional.first().map(|s| s.as_str()).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "usage: yipctl mdns status [--control <socket>] [--json]",
+                )
+            })?;
+            match action {
+                "status" => control::mdns_status(&mut ask, json, out),
+                other => {
+                    writeln!(err, "Unknown mdns action: {other}")?;
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("unknown mdns action: {other} (valid: status)"),
+                    ))
+                }
+            }
         }
         "config" => control::show_config(&mut ask, json, out),
         _ => Err(std::io::Error::new(
@@ -1419,6 +1770,7 @@ fn print_cert_status(
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct DaemonOverrides {
     pub control: Option<std::path::PathBuf>,
+    pub control_default: Option<std::path::PathBuf>,
     pub cert: Option<std::path::PathBuf>,
     pub kem: Option<yip_crypto::PqKemAlgorithm>,
     pub mtu: Option<u32>,
@@ -1429,6 +1781,7 @@ pub(crate) struct DaemonOverrides {
     pub xdp: Option<bool>,
     pub xdp_ifname: Option<String>,
     pub xdp_mode: Option<String>,
+    pub accept_dns: bool,
 }
 
 pub(crate) fn parse_daemon_flags(
@@ -1444,6 +1797,14 @@ pub(crate) fn parse_daemon_flags(
                 )
             })?;
             overrides.control = Some(std::path::PathBuf::from(cpath));
+        } else if arg == "--control-default" {
+            let cpath = args.next().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "--control-default requires a socket path argument",
+                )
+            })?;
+            overrides.control_default = Some(std::path::PathBuf::from(cpath));
         } else if arg == "--cert" {
             let cpath = args.next().ok_or_else(|| {
                 std::io::Error::new(
@@ -1508,9 +1869,7 @@ pub(crate) fn parse_daemon_flags(
                 )
             })?;
             let n = if sstr.eq_ignore_ascii_case("auto") {
-                std::thread::available_parallelism()
-                    .map(|p| p.get().min(8))
-                    .unwrap_or(1)
+                config::AUTO_SHARDS
             } else {
                 let parsed: usize = sstr.parse().map_err(|_| {
                     std::io::Error::new(
@@ -1585,6 +1944,8 @@ pub(crate) fn parse_daemon_flags(
             overrides.xdp = Some(true);
         } else if arg == "--no-xdp" {
             overrides.xdp = Some(false);
+        } else if arg == "--accept-dns" {
+            overrides.accept_dns = true;
         } else if arg == "--xdp-ifname" {
             let ifname = args.next().ok_or_else(|| {
                 std::io::Error::new(
@@ -1626,14 +1987,65 @@ fn cli_io(e: impl Into<control::CliError>) -> std::io::Error {
     e.into().into()
 }
 
-/// `yipd --genkey`, `yipctl genkey`: a new key pair on `out`.
-fn genkey(out: &mut dyn std::io::Write) -> std::io::Result<()> {
+/// Parses optional `--kem <mlkem512|mlkem768|mlkem1024>` for `genkey`.
+fn parse_genkey_kem(
+    args: &mut impl Iterator<Item = String>,
+) -> std::io::Result<yip_crypto::PqKemAlgorithm> {
+    let mut kem = yip_crypto::PqKemAlgorithm::MlKem768;
+    while let Some(arg) = args.next() {
+        let kstr = if arg == "--kem" {
+            args.next().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "--kem requires an algorithm argument (mlkem768, mlkem1024, mlkem512)",
+                )
+            })?
+        } else if let Some(val) = arg.strip_prefix("--kem=") {
+            val.to_string()
+        } else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("unrecognized option for genkey: {arg}"),
+            ));
+        };
+        kem = kstr.parse().map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid kem '{kstr}': expected mlkem768, mlkem1024, or mlkem512"),
+            )
+        })?;
+    }
+    Ok(kem)
+}
+
+/// `yipd --genkey`, `yipctl genkey`: a new key pair on `out` for `kem`.
+fn genkey_with_kem(
+    kem: yip_crypto::PqKemAlgorithm,
+    out: &mut dyn std::io::Write,
+) -> std::io::Result<()> {
     let kp = yip_crypto::generate_keypair();
-    let (pq_ek, _) =
-        yip_crypto::derive_pq_keypair(&kp.private, yip_crypto::PqKemAlgorithm::MlKem768);
+    let pq_seed = yip_crypto::generate_pq_seed();
+    let (pq_ek, _) = yip_crypto::generate_pq_keypair_from_seed_for_algo(kem, &pq_seed);
     writeln!(out, "private={}", hex_encode(&kp.private))?;
     writeln!(out, "public={}", hex_encode(&kp.public))?;
+    let pq_seed_hex = zeroize::Zeroizing::new(hex_encode(pq_seed.as_slice()));
+    writeln!(out, "local_pq_seed={}", pq_seed_hex.as_str())?;
     writeln!(out, "pq_public={}", hex_encode(pq_ek.as_bytes()))
+}
+
+/// `yipd --genkey [--kem <ALGO>]`, `yipctl genkey [--kem <ALGO>]`.
+fn genkey_cmd(
+    args: &mut impl Iterator<Item = String>,
+    out: &mut dyn std::io::Write,
+) -> std::io::Result<()> {
+    let kem = parse_genkey_kem(args)?;
+    genkey_with_kem(kem, out)
+}
+
+/// `yipd --genkey` with the default ML-KEM-768 parameter set.
+#[cfg(test)]
+fn genkey(out: &mut dyn std::io::Write) -> std::io::Result<()> {
+    genkey_with_kem(yip_crypto::PqKemAlgorithm::MlKem768, out)
 }
 
 /// The public key `name` (`addr`, `--node-id`, ...) was given, decoded.
@@ -1680,6 +2092,8 @@ fn exit_code(result: std::io::Result<()>, err: &mut dyn std::io::Write) -> std::
         // The reader went away (`yipctl status | head`): not an error, as
         // for any other Unix tool.
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        // Already printed (a ping with no reply, an unreachable trace).
+        Err(e) if control::is_result_failure(&e) => ExitCode::FAILURE,
         Err(e) if control::is_write_failure(&e) => {
             let _ = writeln!(err, "yipd: {e}");
             ExitCode::FAILURE
@@ -1688,6 +2102,15 @@ fn exit_code(result: std::io::Result<()>, err: &mut dyn std::io::Write) -> std::
             let _ = writeln!(err, "Error: {e:?}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// `SIGHUP` reloads the config file instead of killing the daemon (#567).
+/// Installed before the file is first read: a `SIGHUP` during start is
+/// held for the first tick.
+fn install_sighup() {
+    if let Err(e) = yipd::peer_manager::install_sighup() {
+        eprintln!("yipd: warning: cannot handle SIGHUP ({e}); a SIGHUP will stop yipd");
     }
 }
 
@@ -1724,6 +2147,7 @@ fn run() -> std::io::Result<()> {
     let is_yipctl = prog_name.as_deref().is_some_and(invoked_as_yipctl);
 
     if is_yipctl {
+        let mut args = hoist_leading_options(args.collect()).into_iter();
         match args.next().as_deref() {
             Some("--version") | Some("-V") => return print_version(&mut out),
             Some("--help") | Some("-h") | None => return write_cli_usage("", &mut out),
@@ -1731,6 +2155,7 @@ fn run() -> std::io::Result<()> {
             Some("peers") => return run_client_subcommand("peers", args),
             Some("top") => return run_client_subcommand("top", args),
             Some("ping") => return run_client_subcommand("ping", args),
+            Some("bert") => return run_client_subcommand("bert", args),
             Some("trace") | Some("traceroute") => return run_client_subcommand("trace", args),
             Some("peer") => return run_client_subcommand("peer", args),
             Some("ticket") => return run_client_subcommand("ticket", args),
@@ -1741,11 +2166,15 @@ fn run() -> std::io::Result<()> {
             Some("topology") => return run_client_subcommand("topology", args),
             Some("split") | Some("split-tunnel") => return run_client_subcommand("split", args),
             Some("metrics") => return run_client_subcommand("metrics", args),
+            Some("nat") => return run_client_subcommand("nat", args),
             Some("crypto") => return run_client_subcommand("crypto", args),
             Some("xdp") => return run_client_subcommand("xdp", args),
             Some("reload") => return run_client_subcommand("reload", args),
+            Some("rename") => return run_client_subcommand("rename", args),
+            Some("dns") => return run_client_subcommand("dns", args),
+            Some("mdns") => return run_client_subcommand("mdns", args),
             Some("config") => return run_client_subcommand("config", args),
-            Some("genkey") | Some("--genkey") => return genkey(&mut out),
+            Some("genkey") | Some("--genkey") => return genkey_cmd(&mut args, &mut out),
             Some(name @ ("addr" | "--addr")) => return print_addr(name, args.next(), &mut out),
             Some(name @ ("node-id" | "--node-id")) => {
                 return print_node_id(name, args.next(), &mut out)
@@ -1766,6 +2195,7 @@ fn run() -> std::io::Result<()> {
         Some("peers") => run_client_subcommand("peers", args),
         Some("top") => run_client_subcommand("top", args),
         Some("ping") => run_client_subcommand("ping", args),
+        Some("bert") => run_client_subcommand("bert", args),
         Some("trace") | Some("traceroute") => run_client_subcommand("trace", args),
         Some("peer") => run_client_subcommand("peer", args),
         Some("ticket") => run_client_subcommand("ticket", args),
@@ -1776,9 +2206,13 @@ fn run() -> std::io::Result<()> {
         Some("topology") => run_client_subcommand("topology", args),
         Some("split") | Some("split-tunnel") => run_client_subcommand("split", args),
         Some("metrics") => run_client_subcommand("metrics", args),
+        Some("nat") => run_client_subcommand("nat", args),
         Some("crypto") => run_client_subcommand("crypto", args),
         Some("xdp") => run_client_subcommand("xdp", args),
         Some("reload") => run_client_subcommand("reload", args),
+        Some("rename") => run_client_subcommand("rename", args),
+        Some("dns") => run_client_subcommand("dns", args),
+        Some("mdns") => run_client_subcommand("mdns", args),
         Some("config") => run_client_subcommand("config", args),
         Some("--version") | Some("-V") => print_version(&mut out),
         Some("--help") | Some("-h") => write_daemon_usage(&mut out),
@@ -1788,6 +2222,7 @@ fn run() -> std::io::Result<()> {
         )),
         #[cfg(unix)]
         Some("--control") => {
+            install_sighup();
             let url = args.next().ok_or_else(|| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
@@ -1795,11 +2230,12 @@ fn run() -> std::io::Result<()> {
                 )
             })?;
             let cli = yipd::ctrl_state::parse_cli_control(url, &mut args)?;
+            yipd::dns::os::recover_at_start();
             let config =
                 yipd::ctrl_state::cli_config(&cli, &yipd::ctrl_client::enroll_with_controller)?;
             yipd::tunnel::run(config)
         }
-        Some("--genkey") => genkey(&mut out),
+        Some("--genkey") => genkey_cmd(&mut args, &mut out),
         Some(name @ "--addr") => print_addr(name, args.next(), &mut out),
         Some(name @ "--node-id") => print_node_id(name, args.next(), &mut out),
         Some(arg) if arg.starts_with('-') => {
@@ -1811,7 +2247,11 @@ fn run() -> std::io::Result<()> {
             ))
         }
         Some(path) => {
+            install_sighup();
             let overrides = parse_daemon_flags(&mut args)?;
+            // Before the config is read: a crashed run may have left the
+            // host without a working resolver, also if DNS is off now.
+            yipd::dns::os::recover_at_start();
 
             let text = std::fs::read_to_string(path)?;
             let mut config =
@@ -1819,35 +2259,28 @@ fn run() -> std::io::Result<()> {
                     eprintln!("yipd: {notice}")
                 })?;
             config.config_path = Some(std::path::PathBuf::from(path));
-            if let Some(sock_path) = overrides.control {
-                config.control_socket = Some(sock_path);
+            if let Some(note) = control_socket_override_note(
+                config.control_socket.as_deref(),
+                overrides.control.as_deref(),
+            ) {
+                eprintln!("yipd: {note}");
             }
-            if let Some(kem) = overrides.kem {
-                config.kem = kem;
+            yipd::config::CliOverrides {
+                control_socket: overrides.control,
+                control_default: overrides.control_default,
+                kem: overrides.kem,
+                mtu: overrides.mtu,
+                metrics_listen: overrides.metrics_listen,
+                shards: overrides.shards,
+                crypto_workers: overrides.crypto_workers,
+                driver: overrides.driver,
+                xdp: overrides.xdp,
+                xdp_ifname: overrides.xdp_ifname,
+                xdp_mode: overrides.xdp_mode,
             }
-            if let Some(mtu) = overrides.mtu {
-                config.mtu = Some(mtu);
-            }
-            if let Some(maddr) = overrides.metrics_listen {
-                config.metrics_listen = Some(maddr);
-            }
-            if let Some(shards) = overrides.shards {
-                config.shards = shards;
-            }
-            if let Some(cw) = overrides.crypto_workers {
-                config.crypto_workers = cw;
-            }
-            if let Some(driver) = overrides.driver {
-                config.driver = Some(driver);
-            }
-            if let Some(xdp) = overrides.xdp {
-                config.xdp = xdp;
-            }
-            if let Some(ifname) = overrides.xdp_ifname {
-                config.xdp_ifname = Some(ifname);
-            }
-            if let Some(mode) = overrides.xdp_mode {
-                config.xdp_mode = Some(mode);
+            .apply_to(&mut config);
+            if overrides.accept_dns {
+                config.set_accept_dns()?;
             }
             #[cfg(windows)]
             let result = yipd::windows::start(config);
@@ -2172,6 +2605,313 @@ mod tests {
     const TICK_DONE: &str = "\x1b[1;32m✓\x1b[0m done it\n";
     const PK: &str = "0404040404040404040404040404040404040404040404040404040404040404";
 
+    /// A `bert_start` / `bert_status` reply in `phase`, with a report when
+    /// done.
+    fn bert_reply(
+        phase: yip_proto::bert::BertPhase,
+        error: Option<&str>,
+    ) -> control::ControlResponse {
+        use yip_proto::bert::*;
+        let params = BertParams {
+            pattern: BertPattern::Prbs15,
+            transport: BertTransport::UdpLite,
+            rate_kbps: 500,
+            duration_ms: 3000,
+            payload_len: 800,
+        };
+        let report = (phase == BertPhase::Done).then(|| BertReport {
+            params,
+            packets_sent: Some(10),
+            packets_received: 9,
+            packets_lost: 1,
+            packets_errored: 2,
+            packets_header_errored: 0,
+            packets_duplicate: 0,
+            packets_reordered: 0,
+            bits_tested: 9 * 752 * 8,
+            bit_errors: 3,
+            ber: 3.0 / (9.0 * 752.0 * 8.0),
+            ber_lower_95: 1e-5,
+            ber_upper_95: 1e-4,
+            errors_per_packet: BertErrorHistogram {
+                one: 1,
+                two_to_seven: 1,
+                ..Default::default()
+            },
+            seconds: 3,
+            errored_seconds: 2,
+            severely_errored_seconds: 0,
+            bursts: 2,
+            max_burst_bits: 2,
+            nic: vec![BertNicDelta {
+                iface: "eth0".into(),
+                rx_crc_errors: 4,
+                rx_frame_errors: 0,
+            }],
+            nic_counters_read: true,
+            sender_elapsed_ms: Some(3000),
+            packets_send_errors: Some(0),
+        });
+        control::ControlResponse::Bert {
+            ok: true,
+            bert: BertStatus {
+                id: "00000000000000ab".into(),
+                peer: PK.into(),
+                phase,
+                params,
+                packets_sent: 10,
+                error: error.map(str::to_string),
+                report,
+            },
+        }
+    }
+
+    #[test]
+    fn bert_sends_its_options_polls_and_prints_the_report() {
+        use yip_proto::bert::{BertPattern, BertPhase, BertTransport};
+        let mut replies = vec![
+            bert_reply(BertPhase::Negotiating, None),
+            bert_reply(BertPhase::Running, None),
+            bert_reply(BertPhase::Done, None),
+        ]
+        .into_iter();
+        let mut asked = Vec::new();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut pauses = 0;
+        let args = [
+            "fd00::2",
+            "-c",
+            SOCK,
+            "--pattern",
+            "PRBS-15",
+            "--transport",
+            "udplite",
+            "--rate",
+            "500",
+            "--duration",
+            "3",
+            "--size",
+            "800",
+        ];
+        client_subcommand(
+            "bert",
+            args.into_iter().map(String::from),
+            &mut |_, cmd| {
+                asked.push(cmd);
+                Ok(replies.next().unwrap())
+            },
+            &mut out,
+            &mut err,
+            &mut |d| {
+                assert_eq!(d, std::time::Duration::from_millis(500));
+                pauses += 1;
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(pauses, 2);
+        assert_eq!(
+            asked,
+            [
+                control::ControlCmd::BertStart {
+                    peer: "fd00::2".into(),
+                    pattern: Some(BertPattern::Prbs15),
+                    transport: Some(BertTransport::UdpLite),
+                    rate_kbps: Some(500),
+                    duration_secs: Some(3),
+                    payload_len: Some(800),
+                },
+                control::ControlCmd::BertStatus {
+                    id: Some("00000000000000ab".into())
+                },
+                control::ControlCmd::BertStatus {
+                    id: Some("00000000000000ab".into())
+                },
+            ]
+        );
+        let out = String::from_utf8(out).unwrap();
+        for line in [
+            "pattern prbs15, udplite, 800-byte packets, 500 kbit/s for 3.0 s\n",
+            "(below, all but \"sent\" was counted by the peer and cannot be verified on this node)\n",
+            "packets: 10 sent, 9 received, 1 lost, 2 errored, 0 header-errored, 0 duplicate, 0 reordered\n",
+            "bits:    54144 tested, 3 errored\n",
+            "sender:  10 packets in 3.0 s (achieved 21.3 kbit/s), 0 send errors\n",
+            "BER:     5.541e-5 (one-sided 95% bounds: lower 1.00e-5, upper 1.00e-4)\n",
+            "errored bits per packet: 1: 1  2-7: 1  8-63: 0  64+: 0\n",
+            "seconds: 3, errored 2 (ES), severely errored 0 (SES)\n",
+            "bursts:  2, longest 2 bits\n",
+            "errors come in bursts, so the Poisson bounds above are too narrow\n",
+            "peer NIC rx errors (interface-wide, any traffic): eth0 crc +4 frame +0\n",
+        ] {
+            assert!(out.contains(line), "missing {line:?} in:\n{out}");
+        }
+        assert_eq!(String::from_utf8(err).unwrap(), "");
+    }
+
+    #[test]
+    fn ctrl_c_stops_the_test_on_the_daemon() {
+        use yip_proto::bert::BertPhase;
+        let mut asked = Vec::new();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let r = client_subcommand(
+            "bert",
+            ["x", "-c", SOCK].into_iter().map(String::from),
+            &mut |_, cmd| {
+                let stop = matches!(cmd, control::ControlCmd::BertStop { .. });
+                asked.push(cmd);
+                Ok(if stop {
+                    control::ControlResponse::Ack {
+                        ok: true,
+                        message: "stopped test 00000000000000ab (sending)".into(),
+                    }
+                } else {
+                    bert_reply(BertPhase::Running, None)
+                })
+            },
+            &mut out,
+            &mut err,
+            // Ctrl-C during the first wait.
+            &mut |_| false,
+        );
+        assert!(r.is_err());
+        assert_eq!(
+            asked.last(),
+            Some(&control::ControlCmd::BertStop {
+                id: Some("00000000000000ab".into())
+            })
+        );
+        assert!(String::from_utf8(err)
+            .unwrap()
+            .contains("BERT test 00000000000000ab: stopped"));
+    }
+
+    #[test]
+    fn ctrl_c_as_the_test_ends_prints_its_report() {
+        use yip_proto::bert::BertPhase;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut started = false;
+        client_subcommand(
+            "bert",
+            ["x", "-c", SOCK].into_iter().map(String::from),
+            &mut |_, cmd| {
+                Ok(match cmd {
+                    control::ControlCmd::BertStop { .. } => {
+                        control::ControlResponse::err("no bit error rate test is running")
+                    }
+                    _ if !started => {
+                        started = true;
+                        bert_reply(BertPhase::Running, None)
+                    }
+                    _ => bert_reply(BertPhase::Done, None),
+                })
+            },
+            &mut out,
+            &mut err,
+            &mut |_| false,
+        )
+        .unwrap();
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .contains("bits:    54144 tested"));
+    }
+
+    #[test]
+    fn bert_stop_stops_a_test_from_any_client() {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut asked = Vec::new();
+        client_subcommand(
+            "bert",
+            ["--stop", "00000000000000ab", "-c", SOCK]
+                .into_iter()
+                .map(String::from),
+            &mut |_, cmd| {
+                asked.push(cmd);
+                Ok(control::ControlResponse::Ack {
+                    ok: true,
+                    message: "stopped test 00000000000000ab (receiving)".into(),
+                })
+            },
+            &mut out,
+            &mut err,
+            &mut |_| panic!("--stop does not wait"),
+        )
+        .unwrap();
+        assert_eq!(
+            asked,
+            [control::ControlCmd::BertStop {
+                id: Some("00000000000000ab".into())
+            }]
+        );
+        assert!(String::from_utf8(std::mem::take(&mut out))
+            .unwrap()
+            .contains("(receiving)"));
+        // No id: whatever runs; nothing running is an error.
+        let mut asked = Vec::new();
+        let r = client_subcommand(
+            "bert",
+            ["--stop", "-c", SOCK].into_iter().map(String::from),
+            &mut |_, cmd| {
+                asked.push(cmd);
+                Ok(control::ControlResponse::err(
+                    "no bit error rate test is running",
+                ))
+            },
+            &mut out,
+            &mut err,
+            &mut |_| panic!("--stop does not wait"),
+        );
+        assert!(r.is_err());
+        assert_eq!(asked, [control::ControlCmd::BertStop { id: None }]);
+    }
+
+    #[test]
+    fn bert_reports_a_refusal_and_bad_options() {
+        use yip_proto::bert::BertPhase;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let r = client_subcommand(
+            "bert",
+            ["x", "-c", SOCK].into_iter().map(String::from),
+            &mut |_, _| {
+                Ok(bert_reply(
+                    BertPhase::Failed,
+                    Some("refused: bert_allow is off"),
+                ))
+            },
+            &mut out,
+            &mut err,
+            &mut |_| panic!("a failed test is not polled"),
+        );
+        assert!(r.unwrap_err().to_string().contains("bert_allow"));
+        assert!(String::from_utf8(err)
+            .unwrap()
+            .contains("BERT failed: refused"));
+        // The daemon's own error.
+        let r = cli_at("bert", &["x"], Some(DAEMON_ERR));
+        assert!(r.err_text().contains("no such peer"), "{}", r.err);
+        assert!(r.err.contains("Error: no such peer"));
+        // No peer: the usage, nothing asked.
+        let r = cli_at("bert", &[], Some(DAEMON_ERR));
+        r.result.as_ref().unwrap();
+        assert!(r.out.starts_with("Usage: yipctl bert <PEER>"));
+        assert!(r.cmds().is_empty());
+        for bad in [
+            &["x", "--pattern", "prbs9"][..],
+            &["x", "--transport", "tcp"],
+            &["x", "--rate", "fast"],
+            &["x", "--size", "99999"],
+        ] {
+            let r = cli_at("bert", bad, Some(DAEMON_ERR));
+            let e = r.result.unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{bad:?}");
+        }
+        // `--stop` is only accepted by `bert` (kills `subcmd == "bert"` -> `true`).
+        let r = cli_at("status", &["--stop"], Some(DAEMON_ERR));
+        assert_eq!(
+            r.result.unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+    }
+
     #[test]
     fn peer_add_sends_every_field_and_prints_the_ack() {
         let r = cli_at(
@@ -2221,7 +2961,7 @@ mod tests {
             "peer",
             &["add", PK],
             Some(
-                r#"{"ok":true,"preset":"x","redundancy_pct":1,"data_shards":1,"parity_shards":1,"total_symbols_tx":0,"recovered_symbols_rx":0,"unrecoverable_burst_drops":0,"loss_recovery_rate_pct":0.0}"#,
+                r#"{"ok":true,"preset":"x","redundancy_pct":1,"total_symbols_tx":0,"recovered_symbols_rx":0,"unrecoverable_burst_drops":0,"loss_recovery_rate_pct":0.0}"#,
             ),
         );
         assert_eq!(r.err_text(), "unexpected response format from daemon");
@@ -2423,11 +3163,14 @@ mod tests {
         );
     }
 
-    const FEC: &str = r#"{"ok":true,"preset":"adaptive","redundancy_pct":25,"data_shards":8,"parity_shards":2,"total_symbols_tx":1000,"recovered_symbols_rx":12,"unrecoverable_burst_drops":3,"loss_recovery_rate_pct":97.5}"#;
+    const K_M_REMOVED: &str = "--k and --m were removed: FEC block sizes are not configurable \
+         (the codec sizes each block itself); set the parity share with --redundancy";
+
+    const FEC: &str = r#"{"ok":true,"preset":"adaptive","redundancy_pct":25,"total_symbols_tx":1000,"recovered_symbols_rx":12,"unrecoverable_burst_drops":3,"loss_recovery_rate_pct":97.5}"#;
 
     fn fec_text(drops: &str) -> String {
         format!(
-            "\x1b[1;38;5;208m●\x1b[0m \x1b[1mReed-Solomon FEC Controller\x1b[0m\n  Preset:              \x1b[1;36madaptive\x1b[0m\n  Redundancy Ratio:    \x1b[1;32m25%\x1b[0m\n  Shards (K/M):        \x1b[1m8\x1b[0m data / \x1b[1m2\x1b[0m parity\n  Symbols Transmitted: 1000\n  Symbols Recovered:   \x1b[1;32m12\x1b[0m\n  Unrecoverable Drops: {drops}\n  Loss Recovery Rate:  \x1b[1;38;5;48m97.5%\x1b[0m\n"
+            "\x1b[1;38;5;208m●\x1b[0m \x1b[1mReed-Solomon FEC Controller\x1b[0m\n  Preset:              \x1b[1;36madaptive\x1b[0m\n  Redundancy Ratio:    \x1b[1;32m25%\x1b[0m\n  Symbols Transmitted: 1000\n  Symbols Recovered:   \x1b[1;32m12\x1b[0m\n  Unrecoverable Drops: {drops}\n  Loss Recovery Rate:  \x1b[1;38;5;48m97.5%\x1b[0m\n"
         )
     }
 
@@ -2446,6 +3189,27 @@ mod tests {
         );
         let r = cli_at("fec", &[], Some(&no_drops));
         assert_eq!(r.out, fec_text("\x1b[1;32m0\x1b[0m"));
+        // #560: no loss measured is n/a, not 100%.
+        let unmeasured = FEC.replace(
+            r#""loss_recovery_rate_pct":97.5"#,
+            r#""loss_recovery_rate_pct":null"#,
+        );
+        let r = cli_at("fec", &[], Some(&unmeasured));
+        assert!(
+            r.out
+                .ends_with("  Loss Recovery Rate:  n/a (no losses yet)\n"),
+            "{}",
+            r.out
+        );
+        // #560: stock adaptive pins no ratio; its nominal 12% is not one.
+        let stock = FEC.replace(r#""redundancy_pct":25"#, r#""redundancy_pct":12"#);
+        let r = cli_at("fec", &[], Some(&stock));
+        assert!(
+            r.out
+                .contains("Redundancy Ratio:    \x1b[1;32madaptive (follows measured loss)"),
+            "{}",
+            r.out
+        );
     }
 
     #[test]
@@ -2477,18 +3241,8 @@ mod tests {
     #[test]
     fn fec_set_sends_every_option_and_prints_the_ack() {
         for args in [
-            &[
-                "set",
-                "--preset",
-                "hostile",
-                "--redundancy",
-                "30",
-                "--k",
-                "10",
-                "--m",
-                "4",
-            ][..],
-            &["set", "-p", "hostile", "-r", "30", "--k", "10", "--m", "4"][..],
+            &["set", "--preset", "hostile", "--redundancy", "30"][..],
+            &["set", "-p", "hostile", "-r", "30"][..],
         ] {
             let r = cli_at("fec", args, Some(ACK));
             r.result.as_ref().unwrap();
@@ -2497,8 +3251,8 @@ mod tests {
                 [control::ControlCmd::SetFecConfig {
                     preset: Some("hostile".into()),
                     redundancy_pct: Some(30),
-                    data_shards: Some(10),
-                    parity_shards: Some(4),
+                    data_shards: None,
+                    parity_shards: None,
                 }]
             );
             assert_eq!(r.out, TICK_DONE);
@@ -2534,6 +3288,84 @@ mod tests {
             ),
             "{e}"
         );
+        // It names the setting that opens a socket, which has no default.
+        assert!(e.to_string().contains("control_socket="), "{e}");
+    }
+
+    #[test]
+    fn a_control_flag_over_a_different_file_socket_is_logged() {
+        use std::path::Path;
+        let note = control_socket_override_note(
+            Some(Path::new("/run/me/ctl.sock")),
+            Some(Path::new("/run/yipd/yip.sock")),
+        )
+        .unwrap();
+        assert_eq!(
+            note,
+            "control_socket=/run/me/ctl.sock from the config is replaced by --control /run/yipd/yip.sock"
+        );
+        let same = Some(Path::new("/run/yipd/yip.sock"));
+        assert_eq!(control_socket_override_note(same, same), None);
+        assert_eq!(control_socket_override_note(None, same), None);
+        assert_eq!(control_socket_override_note(same, None), None);
+    }
+
+    #[test]
+    fn options_before_the_command_are_moved_after_it() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            hoist_leading_options(v(&["--server-user", "yip", "status"])),
+            v(&["status", "--server-user", "yip"])
+        );
+        assert_eq!(
+            hoist_leading_options(v(&["--server-user", "998", "-c", "/s", "peers", "--json"])),
+            v(&["peers", "--server-user", "998", "-c", "/s", "--json"])
+        );
+        assert_eq!(
+            hoist_leading_options(v(&["status", "--json"])),
+            v(&["status", "--json"])
+        );
+        assert_eq!(hoist_leading_options(v(&["--help"])), v(&["--help"]));
+        // A flag with no command after it is left for the command parser.
+        assert_eq!(
+            hoist_leading_options(v(&["--server-user", "yip"])),
+            v(&["--server-user", "yip"])
+        );
+    }
+
+    #[test]
+    fn server_user_is_taken_from_anywhere_in_the_arguments() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (uid, rest) =
+            take_server_user(args(&["-c", "/s", "--server-user", "998", "--json"]).into_iter())
+                .unwrap();
+        assert_eq!(uid, Some(998));
+        assert_eq!(rest, args(&["-c", "/s", "--json"]));
+        let (uid, rest) = take_server_user(args(&["--server-user", "root"]).into_iter()).unwrap();
+        assert_eq!((uid, rest.len()), (Some(0), 0));
+        let (uid, _) = take_server_user(args(&["--json"]).into_iter()).unwrap();
+        assert_eq!(uid, None, "no default: only the flag names one");
+        let e =
+            take_server_user(args(&["--server-user", "no-such-user-567"]).into_iter()).unwrap_err();
+        assert!(
+            e.to_string().contains("no such user 'no-such-user-567'"),
+            "{e}"
+        );
+        let e = take_server_user(args(&["--server-user"]).into_iter()).unwrap_err();
+        assert!(e.to_string().contains("--server-user requires"), "{e}");
+        // An unknown user fails before any socket is tried.
+        let e = run_client_subcommand(
+            "status",
+            args(&[
+                "-c",
+                "/nonexistent/yipd-test.sock",
+                "--server-user",
+                "no-such-user-567",
+            ])
+            .into_iter(),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("no such user"), "{e}");
     }
 
     #[test]
@@ -2556,16 +3388,9 @@ mod tests {
                 &["-r", "300"][..],
                 "invalid redundancy percentage: number too large to fit in target type",
             ),
-            (&["--k"][..], "--k requires data shards count"),
-            (
-                &["--k", "x"][..],
-                "invalid data shards: invalid digit found in string",
-            ),
-            (&["--m"][..], "--m requires parity shards count"),
-            (
-                &["--m", "x"][..],
-                "invalid parity shards: invalid digit found in string",
-            ),
+            // #560: removed, refused before anything is asked.
+            (&["--k", "10"][..], K_M_REMOVED),
+            (&["--m", "4"][..], K_M_REMOVED),
             (&["--alias"][..], "--alias requires a peer nickname/alias"),
             (&["--bogus"][..], "unrecognized option: --bogus"),
         ] {
@@ -2665,12 +3490,29 @@ mod tests {
         genkey(&mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
         let lines: Vec<_> = text.lines().collect();
-        assert_eq!(lines.len(), 3);
-        for (line, key) in lines.iter().zip(["private=", "public=", "pq_public="]) {
+        assert_eq!(lines.len(), 4);
+        for (line, key) in lines
+            .iter()
+            .zip(["private=", "public=", "local_pq_seed=", "pq_public="])
+        {
             assert!(line.starts_with(key), "{line}");
         }
         assert_eq!(lines[0].len(), "private=".len() + 64);
         assert_eq!(lines[1].len(), "public=".len() + 64);
+        assert_eq!(lines[2].len(), "local_pq_seed=".len() + 128);
+        // Verify pq_public matches local_pq_seed and NOT legacy derive_pq_keypair(private).
+        let priv_bytes = config::hex_to_32(lines[0].strip_prefix("private=").unwrap()).unwrap();
+        let seed_bytes =
+            config::hex_to_64(lines[2].strip_prefix("local_pq_seed=").unwrap()).unwrap();
+        let pq_pub_hex = lines[3].strip_prefix("pq_public=").unwrap();
+        let (ek_from_seed, _) = yip_crypto::generate_pq_keypair_from_seed_for_algo(
+            yip_crypto::PqKemAlgorithm::MlKem768,
+            &seed_bytes,
+        );
+        let (ek_legacy, _) =
+            yip_crypto::derive_pq_keypair(&priv_bytes, yip_crypto::PqKemAlgorithm::MlKem768);
+        assert_eq!(pq_pub_hex, hex_encode(ek_from_seed.as_bytes()));
+        assert_ne!(pq_pub_hex, hex_encode(ek_legacy.as_bytes()));
 
         let hex = "01".repeat(32);
         let pubkey = [1u8; 32];
@@ -2689,6 +3531,59 @@ mod tests {
         let mut out = Vec::new();
         print_version(&mut out).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), format!("{}\n", banner()));
+    }
+
+    #[test]
+    fn genkey_cmd_supports_kem_selection() {
+        for (argv, algo, expected_hex_len) in [
+            (vec![], yip_crypto::PqKemAlgorithm::MlKem768, 1184 * 2),
+            (
+                vec!["--kem".to_string(), "mlkem512".to_string()],
+                yip_crypto::PqKemAlgorithm::MlKem512,
+                800 * 2,
+            ),
+            (
+                vec!["--kem=mlkem512".to_string()],
+                yip_crypto::PqKemAlgorithm::MlKem512,
+                800 * 2,
+            ),
+            (
+                vec!["--kem".to_string(), "mlkem1024".to_string()],
+                yip_crypto::PqKemAlgorithm::MlKem1024,
+                1568 * 2,
+            ),
+            (
+                vec!["--kem=mlkem1024".to_string()],
+                yip_crypto::PqKemAlgorithm::MlKem1024,
+                1568 * 2,
+            ),
+        ] {
+            let mut out = Vec::new();
+            let mut iter = argv.into_iter();
+            genkey_cmd(&mut iter, &mut out).unwrap();
+            let text = String::from_utf8(out).unwrap();
+            let lines: Vec<_> = text.lines().collect();
+            assert_eq!(lines.len(), 4);
+            let seed_bytes =
+                config::hex_to_64(lines[2].strip_prefix("local_pq_seed=").unwrap()).unwrap();
+            let pq_pub_hex = lines[3].strip_prefix("pq_public=").unwrap();
+            assert_eq!(pq_pub_hex.len(), expected_hex_len);
+            let (ek, _) = yip_crypto::generate_pq_keypair_from_seed_for_algo(algo, &seed_bytes);
+            assert_eq!(pq_pub_hex, hex_encode(ek.as_bytes()));
+        }
+
+        // Invalid KEM or missing value or unknown flag is rejected.
+        for bad_argv in [
+            vec!["--kem".to_string()],
+            vec!["--kem".to_string(), "bogus".to_string()],
+            vec!["--kem=bogus".to_string()],
+            vec!["--unknown".to_string()],
+        ] {
+            let mut out = Vec::new();
+            let mut iter = bad_argv.into_iter();
+            let err = genkey_cmd(&mut iter, &mut out).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
     }
 
     #[test]
@@ -2796,6 +3691,10 @@ mod tests {
         assert_eq!(overrides.xdp_ifname.as_deref(), Some("eth0"));
         assert_eq!(overrides.xdp_mode.as_deref(), Some("native"));
 
+        let auto = vec!["--shards".to_string(), "auto".to_string()];
+        let auto = parse_daemon_flags(&mut auto.into_iter()).unwrap();
+        assert_eq!(auto.shards, Some(1));
+
         // When --driver epoll follows --xdp, it should reset xdp to false
         let args_reset = vec![
             "--xdp".to_string(),
@@ -2805,6 +3704,14 @@ mod tests {
         let overrides_reset = parse_daemon_flags(&mut args_reset.into_iter()).unwrap();
         assert_eq!(overrides_reset.driver.as_deref(), Some("epoll"));
         assert_eq!(overrides_reset.xdp, Some(false));
+        assert!(!overrides_reset.accept_dns);
+    }
+
+    #[test]
+    fn test_parse_daemon_flags_accept_dns() {
+        let args = vec!["--accept-dns".to_string()];
+        let overrides = parse_daemon_flags(&mut args.into_iter()).unwrap();
+        assert!(overrides.accept_dns);
     }
 
     #[test]
@@ -2859,6 +3766,7 @@ mod tests {
             ("status", "Usage: yipctl status [OPTIONS]"),
             ("peers", "Usage: yipctl peers [OPTIONS]"),
             ("metrics", "Usage: yipctl metrics [OPTIONS]"),
+            ("nat", "Usage: yipctl nat [OPTIONS]"),
             ("top", "Usage: yipctl top [OPTIONS]"),
             ("ping", "Usage: yipctl ping <PEER> [OPTIONS]"),
             ("trace", "Usage: yipctl trace <PEER> [OPTIONS]"),
@@ -2872,6 +3780,7 @@ mod tests {
             ("daita", "Usage: yipctl daita <status|set> [OPTIONS]"),
             ("routes", "Usage: yipctl routes [OPTIONS]"),
             ("topology", "Usage: yipctl topology [OPTIONS]"),
+            ("bert", "Usage: yipctl bert <PEER> [OPTIONS]"),
             ("split", "Usage: yipctl split <status|set> [OPTIONS]"),
             ("split-tunnel", "Usage: yipctl split <status|set> [OPTIONS]"),
             (
@@ -2880,6 +3789,9 @@ mod tests {
             ),
             ("xdp", "Usage: yipctl xdp <status|set> [OPTIONS]"),
             ("reload", "Usage: yipctl reload [CONFIG_FILE] [OPTIONS]"),
+            ("rename", "Usage: yipctl rename <LABEL> [OPTIONS]"),
+            ("dns", "Usage: yipctl dns <status|lookup <NAME>> [OPTIONS]"),
+            ("mdns", "Usage: yipctl mdns <status> [OPTIONS]"),
             ("config", "Usage: yipctl config [get] [OPTIONS]"),
             ("cert", "Usage: yipctl <COMMAND> [OPTIONS]"),
             ("", "Usage: yipctl <COMMAND> [OPTIONS]"),
@@ -2890,7 +3802,7 @@ mod tests {
         }
         let mut full = Vec::new();
         write_cli_usage("", &mut full).unwrap();
-        assert_eq!(String::from_utf8(full).unwrap().lines().count(), 25);
+        assert_eq!(String::from_utf8(full).unwrap().lines().count(), 32);
         let mut out = Vec::new();
         write_daemon_usage(&mut out).unwrap();
         let text = String::from_utf8(out).unwrap();
@@ -3014,7 +3926,7 @@ mod tests {
             r.result.as_ref().unwrap();
             assert!(
                 r.out.contains(&format!(
-                    "2 packets transmitted, 1 received, {line}\x1b[0m\n"
+                    "2 probes transmitted, 1 received, {line}\x1b[0m\n"
                 )),
                 "{loss}: {}",
                 r.out
@@ -3188,6 +4100,41 @@ mod tests {
             &mut |_| false,
         );
         assert_eq!(r.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn client_subcommand_rename_dispatches_and_requires_label() {
+        let mut seen = Vec::new();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        client_subcommand(
+            "rename",
+            ["beta", "-c", SOCK].into_iter().map(String::from),
+            &mut |_, cmd| {
+                seen.push(format!("{cmd:?}"));
+                Ok(serde_json::from_str(ACK).unwrap())
+            },
+            &mut out,
+            &mut err,
+            &mut |_| false,
+        )
+        .unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(
+            seen[0].contains("Rename") && seen[0].contains("beta"),
+            "{seen:?}"
+        );
+
+        let missing = client_subcommand(
+            "rename",
+            ["-c", SOCK].into_iter().map(String::from),
+            &mut |_, _| Ok(serde_json::from_str(ACK).unwrap()),
+            &mut out,
+            &mut err,
+            &mut |_| false,
+        )
+        .unwrap_err();
+        assert_eq!(missing.kind(), std::io::ErrorKind::InvalidInput);
     }
 
     fn ticket_reply(ok: bool, endpoint: bool, qr: &str) -> String {
@@ -3485,12 +4432,12 @@ mod tests {
             daemon: "full",
             sent: &[r#"{"cmd":"ping_peer","count":3,"peer_node_id":"fd00::2","timeout_ms":500}"#],
             fails: None,
-            out: Some("\x1b[1mPING\x1b[0m \x1b[36mfd00::2\x1b[0m (192.0.2.2:51820): 56 data bytes\n\
-             64 bytes from fd00::2: seq=1 time=1.25 ms\n\
-             64 bytes from fd00::2: seq=2 time=3.75 ms\n\
+            out: Some("\x1b[1mPING\x1b[0m \x1b[36mfd00::2\x1b[0m (192.0.2.2:51820): echo probes over the session\n\
+             reply from fd00::2: seq=1 time=1.250 ms\n\
+             reply from fd00::2: seq=2 time=3.750 ms\n\
              \n\
              --- fd00::2 ping statistics ---\n\
-             3 packets transmitted, 2 received, \x1b[31m33.3% packet loss\x1b[0m\n\
+             3 probes transmitted, 2 received, \x1b[31m33.3% packet loss\x1b[0m\n\
              rtt min/avg/max/stddev = 1.25/2.50/3.75/0.50 ms\n"),
             err: "",
         },
@@ -3499,13 +4446,13 @@ mod tests {
             args: &["ping", "fd00::2", "--count", "2", "--timeout", "100"],
             daemon: "bare",
             sent: &[r#"{"cmd":"ping_peer","count":2,"peer_node_id":"fd00::2","timeout_ms":100}"#],
-            fails: None,
-            out: Some("\x1b[1mPING\x1b[0m \x1b[36mfd00::2\x1b[0m (overlay-mesh): 56 data bytes\n\
+            fails: Some((std::io::ErrorKind::Other, "no reply")),
+            out: Some("\x1b[1mPING\x1b[0m \x1b[36mfd00::2\x1b[0m (overlay-mesh): echo probes over the session\n\
              Request timeout for seq 1\n\
              Request timeout for seq 2\n\
              \n\
              --- fd00::2 ping statistics ---\n\
-             2 packets transmitted, 0 received, \x1b[31m100.0% packet loss\x1b[0m\n"),
+             2 probes transmitted, 0 received, \x1b[31m100.0% packet loss\x1b[0m\n"),
             err: "",
         },
         QueryCase {
@@ -3514,12 +4461,12 @@ mod tests {
             daemon: "full",
             sent: &[r#"{"cmd":"ping_peer","count":4,"peer_node_id":"","timeout_ms":2000}"#],
             fails: None,
-            out: Some("\x1b[1mPING\x1b[0m \x1b[36mfd00::2\x1b[0m (192.0.2.2:51820): 56 data bytes\n\
-             64 bytes from fd00::2: seq=1 time=1.25 ms\n\
-             64 bytes from fd00::2: seq=2 time=3.75 ms\n\
+            out: Some("\x1b[1mPING\x1b[0m \x1b[36mfd00::2\x1b[0m (192.0.2.2:51820): echo probes over the session\n\
+             reply from fd00::2: seq=1 time=1.250 ms\n\
+             reply from fd00::2: seq=2 time=3.750 ms\n\
              \n\
              --- fd00::2 ping statistics ---\n\
-             3 packets transmitted, 2 received, \x1b[31m33.3% packet loss\x1b[0m\n\
+             3 probes transmitted, 2 received, \x1b[31m33.3% packet loss\x1b[0m\n\
              rtt min/avg/max/stddev = 1.25/2.50/3.75/0.50 ms\n"),
             err: "",
         },
@@ -3529,6 +4476,26 @@ mod tests {
             daemon: "full",
             sent: &[r#"{"cmd":"ping_peer","count":4,"peer_node_id":"fd00::2","timeout_ms":2000}"#],
             fails: None,
+            out: None,
+            err: "",
+        },
+        QueryCase {
+            // No reply: the JSON is printed and the exit status fails (#558).
+            name: "ping-json-no-reply",
+            args: &["ping", "fd00::2", "--json"],
+            daemon: "bare",
+            sent: &[r#"{"cmd":"ping_peer","count":4,"peer_node_id":"fd00::2","timeout_ms":2000}"#],
+            fails: Some((std::io::ErrorKind::Other, "no reply")),
+            out: None,
+            err: "",
+        },
+        QueryCase {
+            // Not reachable: the same for a trace.
+            name: "trace-json-unreachable",
+            args: &["trace", "fd00::3", "--json"],
+            daemon: "bare",
+            sent: &[r#"{"cmd":"trace_path","peer_node_id":"fd00::3"}"#],
+            fails: Some((std::io::ErrorKind::Other, "unreachable")),
             out: None,
             err: "",
         },
@@ -3567,9 +4534,9 @@ mod tests {
             args: &["trace", "fd00::3"],
             daemon: "bare",
             sent: &[r#"{"cmd":"trace_path","peer_node_id":"fd00::3"}"#],
-            fails: None,
+            fails: Some((std::io::ErrorKind::Other, "unreachable")),
             out: Some("traceroute to fd00::3 (1 hops max):\n\
-             \x20 \x1b[1;31m* * * Destination unreachable (session not established or peer offline)\x1b[0m\n"),
+             \x20 \x1b[1;31m* * * not probed\x1b[0m\n"),
             err: "",
         },
         QueryCase {
@@ -3842,10 +4809,9 @@ mod tests {
             out: Some("\x1b[1;38;5;208m●\x1b[0m \x1b[1mSplit-Tunnel Policy Controller\x1b[0m\n\
              \x20 Status:              \x1b[1;32mENABLED\x1b[0m\n\
              \x20 Policy Mode:         \x1b[1;36mINCLUDE\x1b[0m\n\
-             \x20 Bypass CIDRs (2):     10.0.0.0/8, 192.168.0.0/16\n\
-             \x20 Bypass Domains (1):   example.org\n\
-             \x20 Bypass Apps (2):      firefox, curl\n\
-             \x20 Bypassed Traffic:    11 pkts / 2.0 KiB (2048 B)\n\
+             \x20 CIDRs (2):           10.0.0.0/8, 192.168.0.0/16\n\
+             \x20 Domains/Apps:        example.org / firefox, curl (not matched)\n\
+             \x20 Blocked (dropped):   11 pkts / 2.0 KiB (2048 B)\n\
              \x20 Overlay Traffic:     22 pkts / 3.00 MiB (3145728 B)\n"),
             err: "",
         },
@@ -3858,10 +4824,8 @@ mod tests {
             out: Some("\x1b[1;38;5;208m●\x1b[0m \x1b[1mSplit-Tunnel Policy Controller\x1b[0m\n\
              \x20 Status:              \x1b[1;31mDISABLED\x1b[0m\n\
              \x20 Policy Mode:         \x1b[1;36mEXCLUDE\x1b[0m\n\
-             \x20 Bypass CIDRs (0):     none\n\
-             \x20 Bypass Domains (0):   none\n\
-             \x20 Bypass Apps (0):      none\n\
-             \x20 Bypassed Traffic:    0 pkts / 0 B (0 B)\n\
+             \x20 CIDRs (0):           none\n\
+             \x20 Blocked (dropped):   0 pkts / 0 B (0 B)\n\
              \x20 Overlay Traffic:     0 pkts / 0 B (0 B)\n"),
             err: "",
         },
@@ -4008,8 +4972,8 @@ mod tests {
              \x20   \"current_epoch\": 15\n\
              \x20 },\n\
              \x20 \"split_tunnel\": {\n\
-             \x20   \"bypassed_packets\": 16,\n\
-             \x20   \"bypassed_bytes\": 17,\n\
+             \x20   \"blocked_packets\": 16,\n\
+             \x20   \"blocked_bytes\": 17,\n\
              \x20   \"overlay_packets\": 18,\n\
              \x20   \"overlay_bytes\": 19\n\
              \x20 },\n\
@@ -4088,9 +5052,10 @@ mod tests {
              \x1b[1mTraffic Counters:\x1b[0m\n\
              \x20 RX:                      5 pkts (7 B)\n\
              \x20 TX:                      6 pkts (8 B)\n\
-             \x20 RX Rejected:             0 malformed, 0 not for this host (dropped)\n\
-             \x20 TX via Kernel Socket:    0 (ring full 0, frame build failed 0)\n\
-             \x20 TX Send Errors:          0\n"),
+             \x20 RX Rejected:             0 malformed, 0 not for this host, 0 martian source, 0 bad UDP checksum (dropped)\n\
+             \x20 TX via Kernel Socket:    0 (ring full 0, frame build failed 0, ring stalled 0)\n\
+             \x20 TX Send Errors:          0 (dropped datagrams: yip_udp_send_dropped_total in yipctl metrics)\n\
+             \x20 Multi-buffer Frames:     rx 0 tx 0\n"),
             err: "",
         },
         QueryCase {
@@ -4103,15 +5068,15 @@ mod tests {
              \x20 Interface:               none (unbound)\n\
              \x20 Configured Mode:         auto\n\
              \x20 Bound Mode:              generic\n\
-             \x20 Attached BPF Mode:       skb\n\
-             \x20 Zero-Copy:               \x1b[33munsupported (using skb copy or fallback)\x1b[0m\n\
+             \x20 Attached BPF Mode:       skb (prog id: unknown)\n\
+             \x20 Zero-Copy:               \x1b[33mnot in use (copy mode or fallback)\x1b[0m\n\
              \x20 Queues:                  1 (offloaded queues: none)\n\
              \n\
              \x1b[1mUMEM Shared Memory Pool:\x1b[0m\n\
              \x20 Slabs:                   0\n\
              \x20 Chunk Size:              0 B\n\
              \x20 Total Chunks:            0\n\
-             \x20 Free Chunks:             0 (0.0% available)\n\
+             \x20 Free Chunks:             unknown\n\
              \n\
              \x1b[1mRing Drop Counters:\x1b[0m\n\
              \x20 Fill Ring Drops:         0\n\
@@ -4124,9 +5089,10 @@ mod tests {
              \x1b[1mTraffic Counters:\x1b[0m\n\
              \x20 RX:                      0 pkts (0 B)\n\
              \x20 TX:                      0 pkts (0 B)\n\
-             \x20 RX Rejected:             0 malformed, 0 not for this host (dropped)\n\
-             \x20 TX via Kernel Socket:    0 (ring full 0, frame build failed 0)\n\
-             \x20 TX Send Errors:          0\n"),
+             \x20 RX Rejected:             0 malformed, 0 not for this host, 0 martian source, 0 bad UDP checksum (dropped)\n\
+             \x20 TX via Kernel Socket:    0 (ring full 0, frame build failed 0, ring stalled 0)\n\
+             \x20 TX Send Errors:          0 (dropped datagrams: yip_udp_send_dropped_total in yipctl metrics)\n\
+             \x20 Multi-buffer Frames:     rx 0 tx 0\n"),
             err: "",
         },
         QueryCase {
@@ -4459,7 +5425,7 @@ mod tests {
              \x20 Listen:     0.0.0.0:51820\n\
              \x20 Rendezvous: rdv.example:443\n\
              \x20 Network ID: net-1\n\
-             \x20 FEC:        preset=hostile redundancy=30% shards=10+4\n\
+             \x20 FEC:        preset=hostile redundancy=30%\n\
              \x20 DAITA:      preset=max buckets=[256, 512] burst_max=3 jitter=2ms\n\
              \x20 Split:      enabled=true mode=exclude\n\
              \x20 Peers (2):\n\
@@ -4627,26 +5593,26 @@ mod tests {
                 r#"{"ok":true,"preset":"off","buckets":[],"cover_interval_ms":null,"cover_burst_max":0,"jitter_max_ms":0,"authentic_bytes_tx":0,"padding_bytes_tx":0,"decoy_packets_tx":0,"decoy_bytes_tx":0,"padding_ratio_pct":0.0}"#
             }
             ("full", "get_routes") => {
-                r#"{"ok":true,"routes":[{"prefix":"fd00::2/128","next_hop":"fd00::2","peer_name":"pal","direct":true,"mtu":1400,"margin":80,"metric":1},{"prefix":"10.9.0.0/16","next_hop":"fd00::3","peer_name":"far","direct":false,"mtu":1280,"margin":120,"metric":5}]}"#
+                r#"{"ok":true,"routes":[{"prefix":"fd00::2/128","next_hop":"fd00::2","peer_name":"pal","direct":true,"mtu":1400,"margin":80,"metric":1},{"prefix":"10.9.0.0/16","next_hop":"fd00::3","peer_name":"far","direct":false,"relayed":true,"mtu":1280,"margin":120,"metric":5}]}"#
             }
             ("bare", "get_routes") => r#"{"ok":true,"routes":[]}"#,
             ("full", "get_topology") => {
-                r#"{"ok":true,"topology":{"nodes":[{"id":"a","label":"me","ip":"fd00::1","is_self":true,"is_relay":true,"rtt_ms":0.0,"kem_algo":"mlkem768","rx_bytes":0,"tx_bytes":0},{"id":"b","label":"relay","ip":"fd00::2","is_self":false,"is_relay":true,"rtt_ms":4.25,"kem_algo":"mlkem1024","rx_bytes":1,"tx_bytes":2},{"id":"c","label":"pal","ip":"fd00::3","is_self":false,"is_relay":false,"rtt_ms":30.5,"kem_algo":"none","rx_bytes":1,"tx_bytes":2}],"links":[{"source":"a","target":"b","direct":true,"rtt_ms":4.25,"metric":1,"latency_category":"Optimal"},{"source":"b","target":"c","direct":false,"rtt_ms":26.25,"metric":3,"latency_category":"Normal"},{"source":"a","target":"c","direct":false,"rtt_ms":300.0,"metric":9,"latency_category":"Elevated"}],"total_peers":2,"direct_peers":1,"relay_peers":1,"avg_rtt_ms":17.375}}"#
+                r#"{"ok":true,"topology":{"nodes":[{"id":"a","label":"me","ip":"fd00::1","is_self":true,"is_relay":true,"rtt_ms":0.0,"kem_algo":"mlkem768","rx_bytes":0,"tx_bytes":0},{"id":"b","label":"relay","ip":"fd00::2","is_self":false,"is_relay":true,"rtt_ms":4.25,"kem_algo":"mlkem1024","rx_bytes":1,"tx_bytes":2},{"id":"c","label":"pal","ip":"fd00::3","is_self":false,"is_relay":false,"rtt_ms":30.5,"kem_algo":"none","rx_bytes":1,"tx_bytes":2}],"links":[{"source":"a","target":"b","direct":true,"rtt_ms":4.25,"metric":1,"latency_category":"Optimal"},{"source":"b","target":"c","direct":false,"relayed":true,"rtt_ms":26.25,"metric":3,"latency_category":"Normal"},{"source":"a","target":"c","direct":false,"relayed":true,"rtt_ms":300.0,"metric":9,"latency_category":"Elevated"}],"total_peers":2,"direct_peers":1,"relay_peers":1,"avg_rtt_ms":17.375}}"#
             }
             ("bare", "get_topology") => {
                 r#"{"ok":true,"topology":{"nodes":[{"id":"","label":"me","ip":"fd00::1","is_self":true,"is_relay":false,"rtt_ms":0.0,"kem_algo":"","rx_bytes":0,"tx_bytes":0}],"links":[],"total_peers":0,"direct_peers":0,"relay_peers":0,"avg_rtt_ms":0.0}}"#
             }
             ("full", "get_split_tunnel") => {
-                r#"{"ok":true,"enabled":true,"mode":"include","cidrs":["10.0.0.0/8","192.168.0.0/16"],"domains":["example.org"],"apps":["firefox","curl"],"bypassed_packets":11,"bypassed_bytes":2048,"overlay_packets":22,"overlay_bytes":3145728}"#
+                r#"{"ok":true,"enabled":true,"mode":"include","cidrs":["10.0.0.0/8","192.168.0.0/16"],"domains":["example.org"],"apps":["firefox","curl"],"blocked_packets":11,"blocked_bytes":2048,"overlay_packets":22,"overlay_bytes":3145728}"#
             }
             ("bare", "get_split_tunnel") => {
-                r#"{"ok":true,"enabled":false,"mode":"exclude","cidrs":[],"domains":[],"apps":[],"bypassed_packets":0,"bypassed_bytes":0,"overlay_packets":0,"overlay_bytes":0}"#
+                r#"{"ok":true,"enabled":false,"mode":"exclude","cidrs":[],"domains":[],"apps":[],"blocked_packets":0,"blocked_bytes":0,"overlay_packets":0,"overlay_bytes":0}"#
             }
             ("full", "get_metrics") => {
-                r#"{"ok":true,"metrics":{"uptime_seconds":61,"traffic":{"tx_bytes":1,"rx_bytes":2,"tx_packets":3,"rx_packets":4,"dropped_packets":5},"fec":{"symbols_tx":6,"recovered_symbols":7,"unrecoverable_bursts":8,"recovery_rate_ratio":0.5},"daita":{"padding_bytes":9,"decoy_packets":10,"decoy_bytes":11,"padding_ratio":0.25},"crypto":{"handshakes":12,"handshake_failures":13,"rekeys":14,"current_epoch":15},"split_tunnel":{"bypassed_packets":16,"bypassed_bytes":17,"overlay_packets":18,"overlay_bytes":19},"peers":{"active":1,"total":2,"list":[]}},"prometheus":"yip_up 1\nyip_peers 2\n"}"#
+                r#"{"ok":true,"metrics":{"uptime_seconds":61,"traffic":{"tx_bytes":1,"rx_bytes":2,"tx_packets":3,"rx_packets":4,"dropped_packets":5},"fec":{"symbols_tx":6,"recovered_symbols":7,"unrecoverable_bursts":8,"recovery_rate_ratio":0.5},"daita":{"padding_bytes":9,"decoy_packets":10,"decoy_bytes":11,"padding_ratio":0.25},"crypto":{"handshakes":12,"handshake_failures":13,"rekeys":14,"current_epoch":15},"split_tunnel":{"blocked_packets":16,"blocked_bytes":17,"overlay_packets":18,"overlay_bytes":19},"peers":{"active":1,"total":2,"list":[]}},"prometheus":"yip_up 1\nyip_peers 2\n"}"#
             }
             ("bare", "get_metrics") => {
-                r#"{"ok":true,"metrics":{"uptime_seconds":61,"traffic":{"tx_bytes":1,"rx_bytes":2,"tx_packets":3,"rx_packets":4,"dropped_packets":5},"fec":{"symbols_tx":6,"recovered_symbols":7,"unrecoverable_bursts":8,"recovery_rate_ratio":0.5},"daita":{"padding_bytes":9,"decoy_packets":10,"decoy_bytes":11,"padding_ratio":0.25},"crypto":{"handshakes":12,"handshake_failures":13,"rekeys":14,"current_epoch":15},"split_tunnel":{"bypassed_packets":16,"bypassed_bytes":17,"overlay_packets":18,"overlay_bytes":19},"peers":{"active":1,"total":2,"list":[]}},"prometheus":"yip_up 1"}"#
+                r#"{"ok":true,"metrics":{"uptime_seconds":61,"traffic":{"tx_bytes":1,"rx_bytes":2,"tx_packets":3,"rx_packets":4,"dropped_packets":5},"fec":{"symbols_tx":6,"recovered_symbols":7,"unrecoverable_bursts":8,"recovery_rate_ratio":0.5},"daita":{"padding_bytes":9,"decoy_packets":10,"decoy_bytes":11,"padding_ratio":0.25},"crypto":{"handshakes":12,"handshake_failures":13,"rekeys":14,"current_epoch":15},"split_tunnel":{"blocked_packets":16,"blocked_bytes":17,"overlay_packets":18,"overlay_bytes":19},"peers":{"active":1,"total":2,"list":[]}},"prometheus":"yip_up 1"}"#
             }
             ("full", "get_crypto_status") => {
                 r#"{"ok":true,"sessions":[{"peer":"0123456789abcdef0123","node_addr":"fd00::2","endpoint":null,"session_state":"Established","cipher_suite":"chacha","current_epoch":4,"current_epoch_age_secs":30,"next_epoch":5,"previous_epoch":null,"rekey_in_flight":true,"send_counter":99,"replay_floor":10,"replay_latest":20,"last_accepted_init_tai64n":null},{"peer":"0123456789abcdef","node_addr":"","endpoint":null,"session_state":"Handshaking","cipher_suite":"","current_epoch":1,"current_epoch_age_secs":null,"next_epoch":null,"previous_epoch":null,"rekey_in_flight":false,"send_counter":null,"replay_floor":3,"replay_latest":null,"last_accepted_init_tai64n":null},{"peer":"short","node_addr":"","endpoint":null,"session_state":"Closed","cipher_suite":"","current_epoch":null,"current_epoch_age_secs":null,"next_epoch":null,"previous_epoch":null,"rekey_in_flight":false,"send_counter":null,"replay_floor":null,"replay_latest":null,"last_accepted_init_tai64n":null}]}"#
@@ -4656,10 +5622,10 @@ mod tests {
                 r#"{"ok":true,"interface":"eth0","mode":"native","bound_mode":"native","attached_mode":"drv","zero_copy_supported":true,"prog_id":42,"queues_count":4,"hardware_offload_queues":[0,2],"umem_slabs":2,"umem_chunk_size":2048,"umem_total_chunks":400,"umem_free_chunks":300,"fill_ring_drops":1,"rx_ring_drops":2,"tx_ring_drops":3,"completion_ring_drops":4,"rx_packets":5,"tx_packets":6,"rx_bytes":7,"tx_bytes":8}"#
             }
             ("bare", "get_xdp_status") => {
-                r#"{"ok":true,"interface":null,"mode":"auto","bound_mode":"generic","attached_mode":"skb","zero_copy_supported":false,"prog_id":null,"queues_count":1,"hardware_offload_queues":[],"umem_slabs":0,"umem_chunk_size":0,"umem_total_chunks":0,"umem_free_chunks":0,"fill_ring_drops":0,"rx_ring_drops":0,"tx_ring_drops":0,"completion_ring_drops":0,"rx_packets":0,"tx_packets":0,"rx_bytes":0,"tx_bytes":0}"#
+                r#"{"ok":true,"interface":null,"mode":"auto","bound_mode":"generic","attached_mode":"skb","zero_copy_supported":false,"prog_id":null,"queues_count":1,"hardware_offload_queues":[],"umem_slabs":0,"umem_chunk_size":0,"umem_total_chunks":0,"umem_free_chunks":null,"fill_ring_drops":0,"rx_ring_drops":0,"tx_ring_drops":0,"completion_ring_drops":0,"rx_packets":0,"tx_packets":0,"rx_bytes":0,"tx_bytes":0}"#
             }
             ("full", "get_config") => {
-                r#"{"ok":true,"config":{"device":"yip0","listen":"0.0.0.0:51820","public_key":"abcd","rendezvous":"rdv.example:443","network_id":"net-1","peers":[{"public_key":"k1","endpoint":"192.0.2.1:51820","alias":"pal","transport":"tls"},{"public_key":"k2"}],"fec":{"preset":"hostile","redundancy_pct":30,"data_shards":10,"parity_shards":4},"daita":{"preset":"max","buckets":[256,512],"cover_burst_max":3,"jitter_max_ms":2},"split_tunnel":{"enabled":true,"mode":"exclude","cidrs":[],"domains":[],"apps":[]}}}"#
+                r#"{"ok":true,"config":{"device":"yip0","listen":"0.0.0.0:51820","public_key":"abcd","rendezvous":"rdv.example:443","network_id":"net-1","peers":[{"public_key":"k1","endpoint":"192.0.2.1:51820","alias":"pal","transport":"tls"},{"public_key":"k2"}],"fec":{"preset":"hostile","redundancy_pct":30},"daita":{"preset":"max","buckets":[256,512],"cover_burst_max":3,"jitter_max_ms":2},"split_tunnel":{"enabled":true,"mode":"exclude","cidrs":[],"domains":[],"apps":[]}}}"#
             }
             ("bare", "get_config") => r#"{"ok":true,"config":{"device":"yip0","peers":[]}}"#,
             ("full", "reload") => r#"{"ok":true,"message":"reloaded 2 peers","reloaded":true}"#,
@@ -4696,4 +5662,219 @@ mod tests {
         1/3 peers established  |  Reed-Solomon FEC: \x1b[1;32m6 packets repaired\x1b[0m\n";
 
     const TOP_ODD: &str = "\x1b[?25l\x1b[2J\x1b[HWaiting for daemon telemetry...\n";
+
+    #[test]
+    fn client_subcommand_dns_dispatch_and_validation() {
+        let mut pause = |_| false;
+
+        // 1. `dns status` sends ControlCmd::DnsStatus and renders human output.
+        let mut seen_cmds = Vec::new();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut query = |_sock: &std::path::Path, cmd: control::ControlCmd| {
+            seen_cmds.push(cmd);
+            Ok(control::ControlResponse::DnsStatus {
+                ok: true,
+                enabled: true,
+                listen_addr: Some("[fd12::1]:53".into()),
+                os_backend: "resolv-conf".into(),
+                mesh_domain: "yip.internal".into(),
+                fallback_upstreams: vec!["1.1.1.1:53".into()],
+                split_rules: vec![control::SplitDnsRuleInfo {
+                    domain: "corp.example".into(),
+                    upstreams: vec!["10.0.0.53:53".into()],
+                    origin: "local".into(),
+                }],
+            })
+        };
+        client_subcommand(
+            "dns",
+            ["status".to_owned()].into_iter(),
+            &mut query,
+            &mut out,
+            &mut err,
+            &mut pause,
+        )
+        .unwrap();
+        assert_eq!(seen_cmds, vec![control::ControlCmd::DnsStatus]);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("resolv-conf"), "{text}");
+        assert!(text.contains("corp.example"), "{text}");
+        assert!(text.contains("local"), "{text}");
+
+        // 2. `dns lookup alpha --json` sends ControlCmd::DnsLookup and outputs JSON.
+        let mut seen_cmds = Vec::new();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut query = |_sock: &std::path::Path, cmd: control::ControlCmd| {
+            seen_cmds.push(cmd);
+            Ok(control::ControlResponse::DnsLookup {
+                ok: true,
+                query: "alpha".into(),
+                found: true,
+                canonical_name: Some("alpha".into()),
+                fqdn: Some("alpha.yip.internal".into()),
+                ipv6: Some("fd12::1".into()),
+                ipv4: Some("10.99.0.1".into()),
+                source: Some("ca_pinned".into()),
+            })
+        };
+        client_subcommand(
+            "dns",
+            ["lookup".to_owned(), "alpha".to_owned(), "--json".to_owned()].into_iter(),
+            &mut query,
+            &mut out,
+            &mut err,
+            &mut pause,
+        )
+        .unwrap();
+        assert_eq!(
+            seen_cmds,
+            vec![control::ControlCmd::DnsLookup {
+                name: "alpha".into()
+            }]
+        );
+        let json_out = String::from_utf8(out).unwrap();
+        assert!(
+            json_out.contains("\"fqdn\": \"alpha.yip.internal\""),
+            "{json_out}"
+        );
+
+        // 3. `dns lookup` without `<name>` returns InvalidInput without querying.
+        let mut queried = false;
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut query = |_sock: &std::path::Path, _cmd: control::ControlCmd| {
+            queried = true;
+            Ok(control::ControlResponse::Ack {
+                ok: true,
+                message: String::new(),
+            })
+        };
+        let res = client_subcommand(
+            "dns",
+            ["lookup".to_owned()].into_iter(),
+            &mut query,
+            &mut out,
+            &mut err,
+            &mut pause,
+        );
+        assert!(res.is_err());
+        assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!queried);
+    }
+
+    #[test]
+    fn client_subcommand_mdns_dispatch_and_validation() {
+        let mut pause = |_| false;
+
+        // 1. `mdns status` sends ControlCmd::MdnsStatus and renders human output.
+        let mut seen_cmds = Vec::new();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut query = |_sock: &std::path::Path, cmd: control::ControlCmd| {
+            seen_cmds.push(cmd);
+            Ok(control::ControlResponse::MdnsStatus {
+                ok: true,
+                enabled: true,
+                services: vec!["_ssh._tcp".into()],
+                interfaces: vec!["eth0".into()],
+                reflected_services: vec![control::MdnsServiceInfo {
+                    service_type: "_ssh._tcp".into(),
+                    instance: "host-b._ssh._tcp.local".into(),
+                    host: "desktop-2.local".into(),
+                    port: Some(22),
+                    peer_node_id: "bb".repeat(16),
+                }],
+            })
+        };
+        client_subcommand(
+            "mdns",
+            ["status".to_owned()].into_iter(),
+            &mut query,
+            &mut out,
+            &mut err,
+            &mut pause,
+        )
+        .unwrap();
+        assert_eq!(seen_cmds, vec![control::ControlCmd::MdnsStatus]);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("mDNS Status:"), "{text}");
+        assert!(text.contains("_ssh._tcp"), "{text}");
+        assert!(text.contains("eth0"), "{text}");
+        assert!(text.contains("desktop-2.local:22"), "{text}");
+
+        // 2. `mdns status --json` outputs JSON.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut query = |_sock: &std::path::Path, _cmd: control::ControlCmd| {
+            Ok(control::ControlResponse::MdnsStatus {
+                ok: true,
+                enabled: true,
+                services: vec!["_ssh._tcp".into()],
+                interfaces: vec!["eth0".into()],
+                reflected_services: Vec::new(),
+            })
+        };
+        client_subcommand(
+            "mdns",
+            ["status".to_owned(), "--json".to_owned()].into_iter(),
+            &mut query,
+            &mut out,
+            &mut err,
+            &mut pause,
+        )
+        .unwrap();
+        let json_out = String::from_utf8(out).unwrap();
+        assert!(json_out.contains("\"_ssh._tcp\""), "{json_out}");
+
+        // 3. Missing subcommand (`mdns`) returns InvalidInput without querying.
+        let mut queried = false;
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut query = |_sock: &std::path::Path, _cmd: control::ControlCmd| {
+            queried = true;
+            Ok(control::ControlResponse::Ack {
+                ok: true,
+                message: String::new(),
+            })
+        };
+        let res = client_subcommand(
+            "mdns",
+            std::iter::empty(),
+            &mut query,
+            &mut out,
+            &mut err,
+            &mut pause,
+        );
+        assert!(res.is_err());
+        assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!queried);
+
+        // 4. Unknown subcommand (`mdns bogus`) returns InvalidInput without querying.
+        let mut queried = false;
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut query = |_sock: &std::path::Path, _cmd: control::ControlCmd| {
+            queried = true;
+            Ok(control::ControlResponse::Ack {
+                ok: true,
+                message: String::new(),
+            })
+        };
+        let res = client_subcommand(
+            "mdns",
+            ["bogus".to_owned()].into_iter(),
+            &mut query,
+            &mut out,
+            &mut err,
+            &mut pause,
+        );
+        assert!(res.is_err());
+        assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!queried);
+        assert!(String::from_utf8(err)
+            .unwrap()
+            .contains("Unknown mdns action: bogus"));
+    }
 }
