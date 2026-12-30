@@ -396,9 +396,20 @@ impl<'a> StreamSigner<'a> {
         self.signer?.stream_opened(&self.mesh_id, &self.node_id)
     }
 
+    fn authority(&self) -> Option<&Arc<crate::revocation::Authority>> {
+        self.signer?
+            .revocations
+            .as_ref()
+            .filter(|authority| authority.serves(&self.mesh_id))
+    }
+
+    pub(crate) fn announce_on_resume(&self) -> bool {
+        self.signer.is_some_and(NetmapSigner::is_rotating) || self.authority().is_some()
+    }
+
     /// The next frame: `delta`, numbered, on the revision of the frame
     /// before, signed.
-    pub fn frame(&mut self, delta: NetmapDelta) -> NetmapFrame {
+    pub async fn frame(&mut self, delta: NetmapDelta) -> std::io::Result<NetmapFrame> {
         let mut f = NetmapFrame {
             delta,
             seq: self.seq,
@@ -411,8 +422,11 @@ impl<'a> StreamSigner<'a> {
                 || (!f.delta.keepalive
                     && (f.delta.full_snapshot || !f.delta.remove_peers.is_empty()))
             {
-                if let Some(authority) = &s.revocations {
-                    f.delta.revocations = authority.notices(&self.mesh_id);
+                if let Some(authority) = self.authority() {
+                    f.delta.revocations = (*authority
+                        .notices(self.seq == 0 || f.delta.full_snapshot)
+                        .await?)
+                        .clone();
                     // A current resume starts with a keepalive. Turn it into
                     // a same-revision delta so the node applies and caches
                     // the new attestations. Ordinary heartbeats stay empty.
@@ -429,7 +443,7 @@ impl<'a> StreamSigner<'a> {
         }
         self.seq += 1;
         self.base_rev = f.delta.rev;
-        f
+        Ok(f)
     }
 }
 
@@ -466,8 +480,8 @@ mod tests {
             .is_ok()
     }
 
-    #[test]
-    fn notices_follow_snapshots_removals_and_new_delegations() {
+    #[tokio::test]
+    async fn notices_follow_snapshots_removals_and_new_delegations() {
         use crate::revocation::Authority;
         use crate::store::now_unix;
         use yip_membership::revocation::{Delegation, Revocation, Revocations};
@@ -504,27 +518,55 @@ mod tests {
         load_or_create_signing_key(&wrong, "other").unwrap();
         assert!(Authority::open("mesh".into(), dir.clone(), &wrong, &hex_encode(&pin)).is_err());
         let authority = open("mesh", &pin).unwrap();
-        assert!(authority.notices("other").is_empty());
+        assert!(!authority.serves("other"));
         let expected = vec![hex_encode(&entry.encode())];
         publish(now - 100, now + 300);
-        assert_eq!(authority.notices("mesh"), expected);
         let mut signer = NetmapSigner::new(SigningKey::from_bytes(&[15; 32]), None).unwrap();
         signer.revocations = Some(Arc::new(authority));
         let mut stream = StreamSigner::new(Some(&signer), "mesh", "node", "nonce", 0);
-        assert_eq!(stream.frame(delta(1, false)).delta.revocations, expected);
-        assert!(stream.frame(delta(2, false)).delta.revocations.is_empty());
+        assert_eq!(
+            stream
+                .frame(delta(1, false))
+                .await
+                .unwrap()
+                .delta
+                .revocations,
+            expected
+        );
+        assert!(stream
+            .frame(delta(2, false))
+            .await
+            .unwrap()
+            .delta
+            .revocations
+            .is_empty());
         let mut idle = delta(2, true);
         idle.keepalive = true;
-        assert!(stream.frame(idle).delta.revocations.is_empty());
+        assert!(stream
+            .frame(idle)
+            .await
+            .unwrap()
+            .delta
+            .revocations
+            .is_empty());
         let mut remove = delta(3, false);
         remove.remove_peers.push("peer".into());
-        assert_eq!(stream.frame(remove).delta.revocations, expected);
+        assert_eq!(
+            stream.frame(remove).await.unwrap().delta.revocations,
+            expected
+        );
         let latest = publish(now, now + 600);
-        let fresh = stream.frame(delta(4, true)).delta.revocations;
+        let fresh = stream
+            .frame(delta(4, true))
+            .await
+            .unwrap()
+            .delta
+            .revocations;
         let mut resumed = StreamSigner::new(Some(&signer), "mesh", "node", "resume", 4);
         let mut idle = delta(4, false);
         idle.keepalive = true;
-        let refresh = resumed.frame(idle.clone());
+        assert!(resumed.announce_on_resume());
+        let refresh = resumed.frame(idle.clone()).await.unwrap();
         assert_eq!(
             (refresh.seq, refresh.base_rev, refresh.delta.rev),
             (0, 4, 4)
@@ -536,9 +578,10 @@ mod tests {
             &netmap_signing_bytes("mesh", "node", "resume", &refresh),
             refresh.sig.as_deref().unwrap()
         ));
-        assert_eq!(resumed.frame(idle.clone()).delta, idle);
+        assert_eq!(resumed.frame(idle.clone()).await.unwrap().delta, idle);
         let mut other = StreamSigner::new(Some(&signer), "other", "node", "resume", 4);
-        assert_eq!(other.frame(idle.clone()).delta, idle);
+        assert!(!other.announce_on_resume());
+        assert_eq!(other.frame(idle.clone()).await.unwrap().delta, idle);
         let notice = Revocation::decode(&crate::store::decode_hex(&fresh[0]).unwrap()).unwrap();
         assert!(notice.verify(&[pin], &network, now));
         assert_eq!(notice.grant, latest);
@@ -546,16 +589,16 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[test]
-    fn frames_are_numbered_chained_and_signed_for_their_stream() {
+    #[tokio::test]
+    async fn frames_are_numbered_chained_and_signed_for_their_stream() {
         let key = SigningKey::from_bytes(&[1; 32]);
         let pk = key.verifying_key();
         let signer = NetmapSigner::new(key, None).unwrap();
         assert_eq!(signer.public_hex(), hex_encode(&pk.to_bytes()));
         let mut s = StreamSigner::new(Some(&signer), "m", "n", "nonce", 5);
-        let f0 = s.frame(delta(9, true));
-        let f1 = s.frame(delta(9, false));
-        let f2 = s.frame(delta(12, false));
+        let f0 = s.frame(delta(9, true)).await.unwrap();
+        let f1 = s.frame(delta(9, false)).await.unwrap();
+        let f2 = s.frame(delta(12, false)).await.unwrap();
         assert_eq!((f0.seq, f0.base_rev), (0, 5));
         assert_eq!((f1.seq, f1.base_rev), (1, 9));
         assert_eq!((f2.seq, f2.base_rev), (2, 9));
@@ -580,22 +623,22 @@ mod tests {
         }
     }
 
-    #[test]
-    fn without_a_key_frames_go_out_unsigned_but_numbered() {
+    #[tokio::test]
+    async fn without_a_key_frames_go_out_unsigned_but_numbered() {
         let mut s = StreamSigner::new(None, "m", "n", "x", 3);
-        let f = s.frame(delta(4, false));
+        let f = s.frame(delta(4, false)).await.unwrap();
         assert_eq!((f.seq, f.base_rev, f.sig, f.rotate), (0, 3, None, None));
-        assert_eq!(s.frame(delta(4, false)).seq, 1);
+        assert_eq!(s.frame(delta(4, false)).await.unwrap().seq, 1);
     }
 
-    #[test]
-    fn a_rotation_rides_the_first_frame_signed_by_the_previous_key() {
+    #[tokio::test]
+    async fn a_rotation_rides_the_first_frame_signed_by_the_previous_key() {
         let old = SigningKey::from_bytes(&[1; 32]);
         let new = SigningKey::from_bytes(&[2; 32]);
         let (old_pk, new_pk) = (old.verifying_key(), new.verifying_key());
         let signer = NetmapSigner::new(new, Some(&old)).unwrap();
         let mut s = StreamSigner::new(Some(&signer), "m", "n", "x", 0);
-        let f0 = s.frame(delta(1, true));
+        let f0 = s.frame(delta(1, true)).await.unwrap();
         let r = f0.rotate.clone().unwrap();
         assert_eq!(r.from, hex_encode(&old_pk.to_bytes()));
         assert_eq!(r.to, hex_encode(&new_pk.to_bytes()));
@@ -604,7 +647,7 @@ mod tests {
         // The frame itself is the new key's.
         let msg = netmap_signing_bytes("m", "n", "x", &f0);
         assert!(verifies(&new_pk, &msg, f0.sig.as_deref().unwrap()));
-        assert_eq!(s.frame(delta(1, false)).rotate, None);
+        assert_eq!(s.frame(delta(1, false)).await.unwrap().rotate, None);
     }
 
     #[test]
@@ -983,15 +1026,15 @@ mod tests {
         assert!(s.ends_with("m/n19"), "{s}");
     }
 
-    #[test]
-    fn a_stream_counts_only_once_its_first_frame_is_sent() {
+    #[tokio::test]
+    async fn a_stream_counts_only_once_its_first_frame_is_sent() {
         let old = SigningKey::from_bytes(&[1; 32]);
         let signer = NetmapSigner::new(SigningKey::from_bytes(&[2; 32]), Some(&old)).unwrap();
         assert!(signer.is_rotating());
         signer.set_enrolled(ids(&[("m", "n")]));
         let mut s = StreamSigner::new(Some(&signer), "m", "n", "x", 0);
-        let f0 = s.frame(delta(1, true));
-        let f1 = s.frame(delta(1, false));
+        let f0 = s.frame(delta(1, true)).await.unwrap();
+        let f1 = s.frame(delta(1, false)).await.unwrap();
         // A later frame, or a frame never sent, counts for nothing.
         assert_eq!(s.sent(&f1), None);
         assert!(signer.rotation_summary().unwrap().contains("1 of 1"));
@@ -1002,10 +1045,10 @@ mod tests {
         let plain = NetmapSigner::new(SigningKey::from_bytes(&[2; 32]), None).unwrap();
         assert!(!plain.is_rotating());
         let mut s = StreamSigner::new(Some(&plain), "m", "n", "x", 0);
-        let f0 = s.frame(delta(1, true));
+        let f0 = s.frame(delta(1, true)).await.unwrap();
         assert_eq!(s.sent(&f0), None);
         let mut s = StreamSigner::new(None, "m", "n", "x", 0);
-        let f0 = s.frame(delta(1, true));
+        let f0 = s.frame(delta(1, true)).await.unwrap();
         assert_eq!(s.sent(&f0), None);
     }
 

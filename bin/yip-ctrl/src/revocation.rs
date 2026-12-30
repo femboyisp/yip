@@ -6,7 +6,8 @@ use crate::store::{decode_hex, decode_hex_32, hex_encode, now_unix, StoreError};
 use ed25519_dalek::SigningKey;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use yip_membership::revocation::{Delegation, Revocation, Revocations};
 use yip_membership::Cert;
 
@@ -16,7 +17,32 @@ pub struct Authority {
     ca: [u8; 32],
     key: SigningKey,
     network: [u8; 16],
-    state: Mutex<Revocations>,
+    state: Mutex<State>,
+    // Serialize refreshes before entering the blocking pool. A large fan-out
+    // must not tie up a blocking worker for every subscriber.
+    refresh: tokio::sync::Mutex<()>,
+}
+
+struct State {
+    records: Revocations,
+    cache: Option<NoticeCache>,
+}
+
+struct NoticeCache {
+    grant: Option<Delegation>,
+    checked: Instant,
+    notices: Arc<Vec<String>>,
+}
+
+impl State {
+    fn cached(&self, requested: Instant, check_grant: bool) -> Option<Arc<Vec<String>>> {
+        let cache = self.cache.as_ref()?;
+        // A new connection or snapshot must see an already published grant.
+        // Batch the reads for concurrent requests and removal broadcasts.
+        (cache.checked >= requested
+            || (!check_grant && cache.checked.elapsed() < Duration::from_secs(1)))
+        .then(|| Arc::clone(&cache.notices))
+    }
 }
 
 impl Authority {
@@ -26,6 +52,7 @@ impl Authority {
         let now = now_unix();
         let key = read_signing_key(key, "revocation")?;
         if mesh.is_empty()
+            || now >= grant.valid_until
             || !grant.verify(&[ca], &grant.network, now)
             || grant.delegate != key.verifying_key().to_bytes()
         {
@@ -41,13 +68,23 @@ impl Authority {
             ca,
             key,
             network: grant.network,
-            state: Mutex::new(state),
+            state: Mutex::new(State {
+                records: state,
+                cache: None,
+            }),
+            refresh: tokio::sync::Mutex::new(()),
         })
     }
 
     /// Only called by the single store writer. The administrator names a
     /// registered node, never supplies either public key to revoke.
-    pub(crate) fn revoke(&self, mesh: &str, certificate: &str) -> Result<(), StoreError> {
+    pub(crate) fn revoke(
+        &self,
+        mesh: &str,
+        certificate: &str,
+        member: [u8; 32],
+        signing: [u8; 32],
+    ) -> Result<(), StoreError> {
         if self.mesh != mesh {
             return Err(StoreError::NotFound(
                 "mesh has no revocation delegate".into(),
@@ -56,17 +93,18 @@ impl Authority {
         let cert = Cert::decode(&decode_hex(certificate).map_err(StoreError::Internal)?)
             .ok_or_else(|| StoreError::BadRequest("expected a member certificate".into()))?;
         let now = now_unix();
-        yip_membership::verify_cert(
-            &cert,
-            &[self.ca],
-            &self.network,
-            &cert.member_pubkey,
-            now,
-            0,
-        )
-        .map_err(|_| {
-            StoreError::BadRequest("expected a current certificate from this mesh".into())
-        })?;
+        // Historical proof of the registered identity is enough to revoke
+        // it. Check *all* fields at the last valid second if expired. Neither
+        // a malformed interval nor a future certificate can pass this check.
+        let at = now.min(cert.not_after.saturating_sub(1));
+        if cert.member_sign_pubkey != signing
+            || yip_membership::verify_cert(&cert, &[self.ca], &self.network, &member, at, 0)
+                .is_err()
+        {
+            return Err(StoreError::BadRequest(
+                "expected a certificate for this registered mesh member".into(),
+            ));
+        }
         let grant = read_grant(&self.directory).map_err(StoreError::Internal)?;
         let entry = Revocation::issue(
             grant,
@@ -81,10 +119,13 @@ impl Authority {
             .state
             .lock()
             .map_err(|_| StoreError::Internal("revocation state unavailable".into()))?;
-        let mut next = state.clone();
+        let mut next = state.records.clone();
         next.apply(entry, &[self.ca], &self.network, now)
             .map_err(|e| StoreError::Internal(e.into()))?;
-        publish(&self.directory, &mut state, next, |_directory| {
+        // A directory sync error can leave the rename published. Invalidate
+        // even on that path so no subscriber can miss the new cutoff.
+        state.cache = None;
+        publish(&self.directory, &mut state.records, next, |_directory| {
             #[cfg(unix)]
             std::fs::File::open(_directory)?.sync_all()?;
             Ok(())
@@ -92,36 +133,77 @@ impl Authority {
         .map_err(|e| StoreError::Internal(format!("write revocation journal: {e}")))
     }
 
-    /// Re-attest old cutoffs under the current delegation on reconnect.
-    /// A new grant never advances the time of a revocation.
-    pub(crate) fn notices(&self, mesh: &str) -> Vec<String> {
-        if self.mesh != mesh {
-            return Vec::new();
+    pub(crate) fn serves(&self, mesh: &str) -> bool {
+        self.mesh == mesh
+    }
+
+    /// Load the shared notices without waiting on the journal or signing
+    /// refreshed notices on a Tokio runtime thread.
+    pub(crate) async fn notices(
+        self: &Arc<Self>,
+        check_grant: bool,
+    ) -> std::io::Result<Arc<Vec<String>>> {
+        let requested = Instant::now();
+        let _refresh = self.refresh.lock().await;
+        if let Ok(state) = self.state.try_lock() {
+            if let Some(notices) = state.cached(requested, check_grant) {
+                return Ok(notices);
+            }
         }
-        let state = self.state.lock().expect("revocation journal");
+        let authority = Arc::clone(self);
+        tokio::task::spawn_blocking(move || authority.refresh_notices())
+            .await
+            .map_err(std::io::Error::other)?
+    }
+
+    /// Re-attest old cutoffs once per grant and journal version. A new
+    /// grant never advances the time of a revocation.
+    fn refresh_notices(&self) -> std::io::Result<Arc<Vec<String>>> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| std::io::Error::other("revocation state unavailable"))?;
+        let checked = Instant::now();
         let now = now_unix();
-        let grant = read_grant(&self.directory)
-            .ok()
-            .filter(|g| g.verify(&[self.ca], &self.network, now));
-        state
-            .records()
-            .map(|entry| {
-                let refreshed = grant
-                    .as_ref()
-                    .filter(|g| g.valid_until > entry.grant.valid_until)
-                    .and_then(|g| {
-                        Revocation::issue(
-                            g.clone(),
-                            &self.key,
-                            entry.member,
-                            entry.signing,
-                            entry.cutoff,
-                            now,
-                        )
-                    });
-                hex_encode(&refreshed.as_ref().unwrap_or(entry).encode())
-            })
-            .collect()
+        let grant = read_grant(&self.directory).ok().filter(|g| {
+            g.verify(&[self.ca], &self.network, now)
+                && g.delegate == self.key.verifying_key().to_bytes()
+                && now < g.valid_until
+        });
+        if let Some(cache) = &mut state.cache {
+            if cache.grant == grant {
+                cache.checked = checked;
+                return Ok(Arc::clone(&cache.notices));
+            }
+        }
+        let notices = Arc::new(
+            state
+                .records
+                .records()
+                .map(|entry| {
+                    let refreshed = grant
+                        .as_ref()
+                        .filter(|g| g.valid_until > entry.grant.valid_until)
+                        .and_then(|g| {
+                            Revocation::issue(
+                                g.clone(),
+                                &self.key,
+                                entry.member,
+                                entry.signing,
+                                entry.cutoff,
+                                now,
+                            )
+                        });
+                    hex_encode(&refreshed.as_ref().unwrap_or(entry).encode())
+                })
+                .collect(),
+        );
+        state.cache = Some(NoticeCache {
+            grant,
+            checked,
+            notices: Arc::clone(&notices),
+        });
+        Ok(notices)
     }
 }
 
@@ -203,8 +285,8 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
-    #[test]
-    fn reopening_a_journal_keeps_cutoffs_and_only_refreshes_a_longer_grant() {
+    #[tokio::test]
+    async fn reopening_a_journal_keeps_cutoffs_and_only_refreshes_a_longer_grant() {
         let dir = std::env::temp_dir().join(format!("yip-ctrl-revocations-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let key = SigningKey::from_bytes(&[2; 32]);
@@ -250,19 +332,37 @@ mod tests {
         };
         assert!(open("", &ca).is_err());
         assert!(open("mesh", &[0; 32]).is_err());
-        let authority = open("mesh", &ca).unwrap();
-        assert!(authority.notices("other").is_empty());
+        // The late-delivery allowance for receivers never permits a
+        // controller to start issuing with an expired delegation.
+        publish(grant(now - 120, now));
+        assert!(open("mesh", &ca).is_err());
+        publish(grant(now - 120, now + 600));
+        let authority = Arc::new(open("mesh", &ca).unwrap());
+        assert!(!authority.serves("other"));
         assert!(matches!(
-            authority.revoke("other", ""),
+            authority.revoke("other", "", [0; 32], [0; 32]),
             Err(StoreError::NotFound(_))
         ));
         for expires in [now + 300, now + 600] {
             publish(grant(now, expires));
-            assert_eq!(authority.notices("mesh"), [hex_encode(&entry.encode())]);
+            assert_eq!(
+                *authority.notices(true).await.unwrap(),
+                [hex_encode(&entry.encode())]
+            );
         }
         let renewed = grant(now, now + 1200);
         publish(renewed.clone());
-        let notices = authority.notices("mesh");
+        let notices = authority.notices(true).await.unwrap();
+        // Even sequential reconnects reuse the attestations. The broadcast
+        // path reuses the same bytes without rereading the delegation.
+        assert!(Arc::ptr_eq(
+            &notices,
+            &authority.notices(true).await.unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &notices,
+            &authority.notices(false).await.unwrap()
+        ));
         assert_eq!(notices.len(), 1);
         let fresh = Revocation::decode(&decode_hex(&notices[0]).unwrap()).unwrap();
         assert_eq!(fresh.grant, renewed);
@@ -271,6 +371,18 @@ mod tests {
             (entry.member, entry.signing, entry.cutoff)
         );
         assert!(fresh.verify(&[ca], &network, now));
+        std::fs::remove_file(dir.join("delegation.bin")).unwrap();
+        assert_eq!(
+            *authority.notices(true).await.unwrap(),
+            [hex_encode(&entry.encode())]
+        );
+        let poison = Arc::clone(&authority);
+        let _ = std::thread::spawn(move || {
+            let _lock = poison.state.lock().unwrap();
+            panic!("simulate a failed writer");
+        })
+        .join();
+        assert!(authority.notices(true).await.is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

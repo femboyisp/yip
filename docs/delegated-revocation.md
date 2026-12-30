@@ -75,13 +75,14 @@ signing context. Keep existing short certificate lifetimes as a fallback.
 7. Enrol each peer with a pinned CA, a ticket carrying a bootstrap token,
    and a writable state directory. A controller-enrolled CA peer can
    discover peers through the network map without a seed root. The
-   controller needs the enrolled node's uploaded, current certificate
-   to derive both public keys. The daemon checks in with its current
+   controller needs an uploaded certificate for the enrolled node.
+   For revocation it verifies the certificate against the configured
+   CA, network and both registered public keys. An expired certificate
+   still identifies the enrolment, so revocation works even if the
+   node never uploaded its renewal. The daemon submits its current
    certificate on startup and reconnect, then uploads renewals on the
    next controller heartbeat. It retries failed uploads in the background.
-   An unchanged upload leaves the mesh revision alone. After a controller
-   outage, let the renewed certificate synchronize before revoking a
-   member whose original certificate has expired.
+   An unchanged upload leaves the mesh revision alone.
 
 ## Revoke a node
 
@@ -121,10 +122,11 @@ can attest an old cutoff under a new delegation without moving that cutoff.
 
 ## Limits and verification
 
-- A fresh recipient requires a currently valid delegation. Keep clocks
-  synchronized. If the CA is unavailable through the end of the grant,
-  new revocations and first receipt of expired proofs must wait for
-  refresh. A fully isolated peer relies on normal certificate expiry.
+- Keep clocks synchronized. Receivers tolerate up to five minutes of
+  clock skew for delegation validity, cutoffs and journal receipts.
+  The controller stops issuing notices at the grant's signed expiry.
+  After the receiver's tolerance expires, a new recipient needs a
+  refreshed grant. A fully isolated peer relies on certificate expiry.
 - This first implementation needs a trusted, consistent journal shared
   between the controller and the CA. It is unsuitable for independent
   replicas without that storage. The journal holds 4,096 distinct key

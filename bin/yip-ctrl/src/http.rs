@@ -577,7 +577,7 @@ async fn send_frame<W: tokio::io::AsyncWrite + Unpin>(
     signer: &mut StreamSigner<'_>,
     delta: NetmapDelta,
 ) -> std::io::Result<()> {
-    let frame = signer.frame(delta);
+    let frame = signer.frame(delta).await?;
     write_ndjson_chunk(stream, &frame).await?;
     if let Some(line) = signer.sent(&frame) {
         eprintln!("{line}");
@@ -757,11 +757,7 @@ async fn handle_connection(
 
             // A rotation or a refreshed delegation can change without a
             // mesh revision. Send them immediately even on a current resume.
-            let announce = state
-                .netmap_key
-                .as_deref()
-                .is_some_and(|s| s.is_rotating() || s.revocations.is_some());
-            let initial = if initial.is_empty() && announce {
+            let initial = if initial.is_empty() && signer.announce_on_resume() {
                 vec![keepalive_delta(last_rev)]
             } else {
                 initial

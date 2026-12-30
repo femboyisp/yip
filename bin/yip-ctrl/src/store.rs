@@ -1955,17 +1955,19 @@ fn op_delete_node(
         return Err(StoreError::NotFound("node not found".into()));
     };
     if let Some(authority) = revoke {
-        let cert: Option<String> = tx
+        let (cert, signing): (Option<String>, String) = tx
             .query_row(
-                "SELECT cert_hex FROM nodes WHERE mesh_id = ?1 AND node_id = ?2",
+                "SELECT cert_hex, sign_pubkey_hex FROM nodes WHERE mesh_id = ?1 AND node_id = ?2",
                 params![mesh_id, node_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .map_err(|e| StoreError::Internal(e.to_string()))?;
         authority.revoke(
             mesh_id,
             cert.as_deref()
                 .ok_or_else(|| StoreError::BadRequest("node has no uploaded certificate".into()))?,
+            decode_hex_32(&pubkey_hex).map_err(StoreError::Internal)?,
+            decode_hex_32(&signing).map_err(StoreError::Internal)?,
         )?;
     }
     tx.execute(
@@ -2223,8 +2225,8 @@ mod tests {
         .unwrap();
     }
 
-    #[test]
-    fn renewed_node_can_be_revoked_after_its_original_certificate_expires() {
+    #[tokio::test]
+    async fn renewed_node_can_be_revoked_after_its_original_certificate_expires() {
         use crate::relay_http::load_or_create_signing_key;
         use crate::revocation::Authority;
         use ed25519_dalek::{Signer, SigningKey};
@@ -2251,8 +2253,10 @@ mod tests {
         std::fs::write(dir.join("delegation.bin"), grant.encode()).unwrap();
         let journal = dir.join("revoked.bin");
         std::fs::write(&journal, []).unwrap();
-        let authority =
-            Authority::open(mesh.clone(), dir.clone(), &path, &hex_encode(&ca_pk)).unwrap();
+        let authority = Arc::new(
+            Authority::open(mesh.clone(), dir.clone(), &path, &hex_encode(&ca_pk)).unwrap(),
+        );
+        assert!(authority.notices(true).await.unwrap().is_empty());
 
         let issue = |not_before, not_after| {
             let mut cert = Cert {
@@ -2284,15 +2288,50 @@ mod tests {
             params![mesh, hex_encode(&original.member_pubkey), hex_encode(&original.member_sign_pubkey), old],
         ).unwrap();
         let revoke = || op_delete_node(&c, &mesh, "n", Some(&authority));
-        assert!(matches!(revoke(), Err(StoreError::BadRequest(_))));
-        assert!(std::fs::read(&journal).unwrap().is_empty());
+        // Both registered keys, the CA, and the network must still match.
+        let replace = |hex: &str| {
+            c.execute(
+                "UPDATE nodes SET cert_hex = ?1 WHERE node_id = 'n'",
+                params![hex],
+            )
+            .unwrap();
+        };
+        for i in 0..6 {
+            let mut invalid = original.clone();
+            match i {
+                0 => invalid.member_pubkey = [7; 32],
+                1 => invalid.member_sign_pubkey = [7; 32],
+                2 => invalid.network_id = [7; 16],
+                3 => invalid.not_before = invalid.not_after,
+                4 => {
+                    invalid.not_before = now + 300;
+                    invalid.not_after = now + 600;
+                }
+                _ => {}
+            }
+            invalid.ca_sig = ca.sign(&cert_signing_body(&invalid)).to_bytes();
+            if i == 5 {
+                invalid.ca_sig[0] ^= 1;
+            }
+            let mut bytes = Vec::new();
+            invalid.encode(&mut bytes);
+            replace(&hex_encode(&bytes));
+            assert!(matches!(revoke(), Err(StoreError::BadRequest(_))));
+            assert!(std::fs::read(&journal).unwrap().is_empty());
+        }
+        replace(&old);
         let upload = |hex: &str| op_upload_cert(&c, &mesh, "n", hex);
         let (rev, changed) = upload(&current).unwrap();
         assert!(changed);
         assert_eq!(upload(&current.to_uppercase()).unwrap(), (rev, false));
         let (_, delayed) = issue(now - 700, now + 100);
         assert!(matches!(upload(&delayed), Err(StoreError::Conflict(_))));
+        // Simulate a controller that never received the renewal. Upload
+        // still rejects expired certs. Administrative revocation must work.
+        assert!(matches!(upload(&old), Err(StoreError::Unauthorized(_))));
+        replace(&old);
         assert_eq!(revoke().unwrap(), rev + 1);
+        assert_eq!(authority.notices(false).await.unwrap().len(), 1);
         let records = Revocations::restore(
             &std::fs::read(&journal).unwrap(),
             &[ca_pk],
