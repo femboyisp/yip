@@ -40,9 +40,11 @@ def tcp_result(report, expected_cc):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        sys.exit(f"Usage: {sys.argv[0]} <expected_cc>")
     try:
         mbps, retx = tcp_result(json.load(sys.stdin), sys.argv[1])
-    except (AttributeError, KeyError, TypeError, ValueError, OverflowError) as error:
+    except (AttributeError, KeyError, IndexError, TypeError, ValueError, OverflowError) as error:
         sys.exit(f"Invalid iperf3 TCP result ({error})")
     # Decimal output also works with the chaos sweep's sort -n median.
     print(f"{mbps:.1f} {Decimal(str(retx)):f}")
