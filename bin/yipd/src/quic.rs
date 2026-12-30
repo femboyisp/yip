@@ -68,6 +68,7 @@ use yip_io::poll::DispatchOut;
 use yip_io::MAX_WIRE_DATAGRAM;
 use yip_transport::plpmtu::PLPMTU_LADDER;
 
+use crate::config::canonical_endpoint;
 use crate::handshake::PacketType;
 use crate::net_group::net_group;
 use crate::peer_manager::PeerManager;
@@ -440,6 +441,12 @@ struct ConnEntry {
 }
 
 impl ConnEntry {
+    /// Compare the configured route to the canonical lookup address.
+    /// The peer manager still receives its exact configured spelling.
+    fn matches_route(&self, addr: SocketAddr) -> bool {
+        self.route.map_or(self.peer_addr, canonical_endpoint) == addr
+    }
+
     /// Whether it may be anybody's.
     fn unproven(&self) -> bool {
         !self.dialed && !self.proven
@@ -514,7 +521,9 @@ impl QuicEndpoint {
             .find(|c| c.handle == handle && !c.closing)
         {
             c.proven = true;
-            c.route = route;
+            if route.is_some() {
+                c.route = route;
+            }
         }
     }
 
@@ -606,11 +615,8 @@ impl QuicEndpoint {
     /// sends the CONNECTION_CLOSE on the next drive; the entry is reaped once
     /// drained.
     pub(crate) fn close_to(&mut self, addr: SocketAddr, now: Instant) {
-        for c in self
-            .conns
-            .iter_mut()
-            .filter(|c| c.route.unwrap_or(c.peer_addr) == addr)
-        {
+        let addr = canonical_endpoint(addr);
+        for c in self.conns.iter_mut().filter(|c| c.matches_route(addr)) {
             if !c.closing {
                 c.closing = true;
                 c.conn
@@ -621,14 +627,16 @@ impl QuicEndpoint {
 
     /// Whether any connection, live or closing, is to `addr`.
     pub(crate) fn any_conn_to(&self, addr: SocketAddr) -> bool {
+        let addr = canonical_endpoint(addr);
         self.conns.iter().any(|c| c.peer_addr == addr && !c.dead)
     }
 
     /// Whether a 1-RTT, live connection to `addr` exists.
     pub(crate) fn is_up_to(&self, addr: SocketAddr) -> bool {
+        let addr = canonical_endpoint(addr);
         self.conns
             .iter()
-            .any(|c| c.route.unwrap_or(c.peer_addr) == addr && c.up && !c.dead && !c.closing)
+            .any(|c| c.matches_route(addr) && c.up && !c.dead && !c.closing)
     }
 
     /// The number of connections held, closing ones included.
@@ -642,6 +650,8 @@ impl QuicEndpoint {
         now: Instant,
         peer_addr: SocketAddr,
     ) -> Result<(), ConnectError> {
+        let configured = peer_addr;
+        let peer_addr = canonical_endpoint(peer_addr);
         let (handle, conn) = self
             .endpoint
             .connect(now, client_config(), peer_addr, QUIC_SNI)?;
@@ -649,7 +659,7 @@ impl QuicEndpoint {
             handle,
             conn,
             peer_addr,
-            route: None,
+            route: (configured != peer_addr).then_some(configured),
             up: false,
             dead: false,
             created_at: now,
@@ -662,6 +672,7 @@ impl QuicEndpoint {
 
     /// Whether we already hold a live (non-dead) connection to `addr`.
     pub(crate) fn has_conn_to(&self, addr: SocketAddr) -> bool {
+        let addr = canonical_endpoint(addr);
         self.conns
             .iter()
             .any(|c| c.peer_addr == addr && !c.dead && !c.closing)
@@ -694,6 +705,9 @@ impl QuicEndpoint {
         out: &mut Vec<OutPacket>,
         respond: bool,
     ) -> bool {
+        // Dual-stack sockets report IPv4 peers in either form. Present
+        // one consistent path to quinn from the first packet.
+        let from = canonical_endpoint(from);
         let mut resp = Vec::new();
         let Some(event) = self.endpoint.handle(now, from, None, None, data, &mut resp) else {
             return false;
@@ -934,9 +948,10 @@ impl QuicEndpoint {
     fn live_conn(&mut self, dst: SocketAddr) -> Option<&mut ConnEntry> {
         // Prefer the newest proven connection on reconnect. Until
         // proof, an exact address match lets the first Init go out.
+        let dst = canonical_endpoint(dst);
         let mut pending = None;
         for c in self.conns.iter_mut().rev() {
-            if c.route.unwrap_or(c.peer_addr) == dst && c.up && !c.dead && !c.closing {
+            if c.matches_route(dst) && c.up && !c.dead && !c.closing {
                 if c.proven {
                     return Some(c);
                 }
@@ -1297,6 +1312,7 @@ mod tests {
         }
 
         pub(crate) fn is_proven(&self, addr: SocketAddr) -> bool {
+            let addr = canonical_endpoint(addr);
             self.conns.iter().any(|c| c.peer_addr == addr && c.proven)
         }
     }
@@ -1464,14 +1480,14 @@ mod tests {
                 if self.drop_this() {
                     continue;
                 }
-                if p.dst == self.server_addr {
+                if p.dst == canonical_endpoint(self.server_addr) {
                     self.server.handle_datagram(
                         self.now,
                         self.client_addr,
                         BytesMut::from(&p.bytes[..]),
                         &mut self.pending,
                     );
-                } else if p.dst == self.client_addr {
+                } else if p.dst == canonical_endpoint(self.client_addr) {
                     self.client.handle_datagram(
                         self.now,
                         self.server_addr,
@@ -1562,6 +1578,33 @@ mod tests {
         pair.run(1_000);
         assert!(!pair.client.any_conn_to(target));
         assert_eq!(pair.client.conn_count(), 0);
+    }
+
+    #[test]
+    fn dual_stack_ipv4_endpoints_share_one_quic_path() {
+        // Deliver packets with the addresses recv_from on a dual-stack
+        // socket yields, and use the configured IPv4 addresses for egress.
+        let mut pair = TestPair::new();
+        let client = pair.client_addr;
+        let server = pair.server_addr;
+        pair.client_addr = "[::ffff:127.0.0.1]:1".parse().unwrap();
+        pair.server_addr = "[::ffff:127.0.0.1]:2".parse().unwrap();
+        pair.run(300);
+        assert!(pair.established());
+        assert!(pair.client.has_conn_to(pair.server_addr));
+        assert!(pair.client.is_up_to(server));
+        assert!(pair.server.any_conn_to(pair.client_addr));
+        let handle = pair.server.live_conn(client).unwrap().handle;
+        pair.server.prove(handle, Some(client));
+        assert!(pair.server.is_up_to(pair.client_addr));
+        assert!(pair.server.is_proven(client));
+        pair.server
+            .send_yip_datagram(client, b"hello", pair.now, &mut pair.pending)
+            .unwrap();
+        pair.run(50);
+        assert!(pair.recvd.contains(&(server, b"hello".to_vec())));
+        pair.server.close_to(pair.client_addr, pair.now);
+        assert!(!pair.server.is_up_to(client));
     }
 
     #[test]

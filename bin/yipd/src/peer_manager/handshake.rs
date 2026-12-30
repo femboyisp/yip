@@ -90,6 +90,11 @@ impl PeerManager {
         emit_junk: bool,
         now_ms: u64,
     ) -> Option<Vec<EgressDatagram>> {
+        if self.peers[idx].path.is_direct_only()
+            && (via_relay || self.peers[idx].endpoint != Some(target))
+        {
+            return None;
+        }
         let pubkey = self.peers[idx].pubkey;
         let kem = self.peers[idx].kem;
         let remote_pq_ek = self.peers[idx]
@@ -594,7 +599,7 @@ impl PeerManager {
                 .is_some_and(|rk| !rk.via_relay && rk.target == src),
             PeerSessionState::Idle => false,
         });
-        let Some(idx) = target else {
+        let Some(idx) = target.filter(|&idx| self.accepts_ingress(idx)) else {
             return DispatchOut::None;
         };
         let pubkey = self.peers[idx].pubkey;
@@ -1022,7 +1027,12 @@ impl PeerManager {
         // drop. Membership only supplies a candidate; the Noise session that
         // `start_responder` just built still gates admission (anti-hijack).
         let idx = match self.index_of_pubkey(&remote_static) {
-            Some(i) => i,
+            Some(i) if self.accepts_ingress(i) => i,
+            Some(_) => return DispatchOut::None,
+            // Only explicitly configured peers can have carrier routes.
+            None if self.carriers.is_some() && self.ingress_carrier.is_costume() => {
+                return DispatchOut::None;
+            }
             None => {
                 let cert_admits = self.membership.as_ref().is_some_and(|m| {
                     Cert::decode(initiator_cert)
@@ -1372,6 +1382,9 @@ impl PeerManager {
                         .is_some_and(|rk| !rk.via_relay && rk.target == src)
             )
         }) {
+            if !self.accepts_ingress(idx) {
+                return DispatchOut::None;
+            }
             return self.handle_rekey_resp(idx, dg, now_ms);
         }
 
@@ -1381,6 +1394,9 @@ impl PeerManager {
             return DispatchOut::None;
         };
 
+        if !self.accepts_ingress(idx) {
+            return DispatchOut::None;
+        }
         let PeerSessionState::Handshaking(dial) = &mut self.peers[idx].state else {
             return DispatchOut::None;
         };

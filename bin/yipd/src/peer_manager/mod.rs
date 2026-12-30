@@ -5741,6 +5741,9 @@ impl PeerManager {
             return;
         };
         self.set_endpoint(idx, Some(addr));
+        if self.peers[idx].endpoint != Some(addr) {
+            return;
+        }
         if let PeerSessionState::Established(epochs) = &mut self.peers[idx].state {
             epochs.set_peer_addr(addr);
         }

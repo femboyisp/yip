@@ -1237,7 +1237,10 @@ impl PeerManager {
         now_ms: u64,
     ) -> DispatchOut<'_> {
         let mut tried = None;
-        if let Some(idx) = self.route_data(src, dg) {
+        if let Some(idx) = self
+            .route_data(src, dg)
+            .filter(|&i| self.accepts_ingress(i))
+        {
             let shape = Shape::of(&self.dispatch_established(idx, src, dg, now_ms));
             if self.opened {
                 return self.shaped(shape);
@@ -1279,6 +1282,7 @@ impl PeerManager {
             (0..if share.is_some() { self.peers.len() } else { 0 }).filter(|i| !known.contains(i));
         for (n, idx) in known.iter().copied().chain(others).enumerate() {
             if tried == Some(idx)
+                || !self.accepts_ingress(idx)
                 || !matches!(self.peers[idx].state, PeerSessionState::Established(_))
             {
                 continue;

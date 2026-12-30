@@ -73,6 +73,19 @@ impl PeerManager {
         self.peers[idx].transport.unwrap_or(self.transport_mode)
     }
 
+    /// Once the inner peer is known, only its configured carrier may
+    /// deliver packets. The outer port alone cannot identify a NAT peer.
+    pub(super) fn accepts_ingress(&self, idx: usize) -> bool {
+        self.carriers.is_none() || self.peer_transport_at(idx) == self.ingress_carrier
+    }
+
+    /// Raw UDP cannot claim an endpoint reserved for a carrier.
+    pub(super) fn carrier_endpoint(&self, addr: SocketAddr) -> bool {
+        self.carriers
+            .as_ref()
+            .is_some_and(|c| c.kind_to(addr).is_some())
+    }
+
     /// Whether any peer rides QUIC or TLS.
     pub(crate) fn any_costume_peer(&self) -> bool {
         (0..self.peers.len()).any(|i| self.peer_transport_at(i).is_costume())
@@ -167,6 +180,8 @@ impl PeerManager {
         self.discard_pending_handshake(idx);
         self.peers[idx].transport = Some(t);
         self.peers[idx].path.set_direct_only(t.is_costume(), now_ms);
+        // Challenges belong to the old session and its transport.
+        self.peers[idx].roam = Default::default();
         self.peers[idx].relay = false;
         self.peers[idx].rtt_us = None;
         self.peers[idx].path_transport = None;
@@ -307,16 +322,14 @@ impl PeerManager {
         if took {
             self.deliver_carrier_inbound(now_ms, out, &mut tun, &mut wire);
         } else {
-            if self
-                .carriers
-                .as_ref()
-                .is_some_and(|c| c.kind_to(src).is_some())
-            {
-                self.raw_from_costume += 1;
-            }
             self.ingress_carrier = TransportMode::RawUdp;
-            let disp = self.on_udp(src, dg, now_ms);
-            collect_out(disp, &mut tun, out);
+            if self.carrier_endpoint(src) {
+                self.raw_from_costume += 1;
+                self.metrics.record_drop(1);
+            } else {
+                let disp = self.on_udp(src, dg, now_ms);
+                collect_out(disp, &mut tun, out);
+            }
         }
         self.carrier_egress(now, out, start);
         out.append(&mut wire);

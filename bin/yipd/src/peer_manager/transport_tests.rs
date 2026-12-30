@@ -915,3 +915,78 @@ fn live_add_and_transport_switch_require_distinct_carrier_endpoints() {
     assert_eq!(pm.peers.len(), 1);
     assert_eq!(pm.peer_transport_at(0), TransportMode::Quic);
 }
+
+#[test]
+fn a_carried_peer_cannot_start_or_move_a_session_over_raw_udp() {
+    for transport in [TransportMode::Quic, TransportMode::Tls] {
+        let mut nodes = mesh(2);
+        let configured = nodes[0].ep;
+        let other = SocketAddr::from(([127, 0, 0, 1], 12009));
+        let remote = nodes[1].ep;
+        let init = nodes[0].pm.begin_handshake(0, remote, false, 0).unwrap();
+        let pm = &mut nodes[1].pm;
+        pm.init_peer_transport(0, transport).unwrap();
+        pm.peers[0].pending_tun.push(dummy_tun_pkt());
+        let mut out = Vec::new();
+        for src in [other, configured] {
+            for dg in &init {
+                let disp = Dispatch::on_udp(pm, src, &dg.bytes, 1, &mut out);
+                assert!(matches!(disp, DispatchOut::None));
+                assert!(out.is_empty());
+            }
+        }
+        assert!(matches!(pm.peers[0].state, PeerSessionState::Idle));
+        assert!(pm.peers[0].last_seen_init_ts.is_none());
+        assert_eq!(pm.peers[0].pending_tun.len(), 1);
+        assert!(pm.begin_handshake(0, other, false, 2).is_none());
+        assert!(pm.begin_handshake(0, configured, true, 2).is_none());
+        assert_eq!(pm.peers[0].endpoint, Some(configured));
+    }
+}
+
+#[test]
+fn carried_data_only_opens_on_its_carrier_and_roaming_keeps_the_session_pinned() {
+    for transport in [TransportMode::Quic, TransportMode::Tls] {
+        let (mut a, mut b, configured, _, client, _) = established_pm_pair(u64::MAX);
+        let other = SocketAddr::from(([127, 0, 0, 1], 12010));
+        b.enable_test_carriers();
+        b.init_peer_transport(0, transport).unwrap();
+        let packet = a.on_tun(&dummy_tun_pkt(), 3)[0].bytes.clone();
+        for src in [configured, other] {
+            assert!(matches!(b.on_udp(src, &packet, 4), DispatchOut::None));
+            assert!(b.take_proven_sender().is_none());
+        }
+        // Rejected packets must not advance the inner replay window.
+        b.ingress_carrier = transport;
+        b.on_udp(configured, &packet, 5);
+        assert_eq!(b.take_proven_sender(), Some(client.public));
+        b.heard_from(0, other, None, 6);
+        b.heard_data(0, other, 6);
+        b.roam_to(0, other, 6);
+        b.follow_roam(&client.public, other);
+        b.bind_peer_endpoint(&client.public, other);
+        assert!(!b.peers[0].roam.pending());
+        assert_eq!(b.peers[0].endpoint, Some(configured));
+        let PeerSessionState::Established(epochs) = &b.peers[0].state else {
+            panic!("session lost");
+        };
+        assert_eq!(epochs.current().peer_addr(), configured);
+    }
+}
+
+#[test]
+fn udp_roaming_and_pending_challenges_respect_carrier_routes() {
+    let mut nodes = mesh(3);
+    let carried = nodes[1].ep;
+    let raw = nodes[2].ep;
+    let pm = &mut nodes[0].pm;
+    pm.heard_from(0, raw, None, 1);
+    assert!(pm.peers[0].roam.pending());
+    let peer = pm.peers[0].pubkey;
+    pm.set_peer_transport(&peer, TransportMode::Quic).unwrap();
+    assert!(!pm.peers[0].roam.pending());
+    pm.heard_from(1, carried, None, 2);
+    pm.roam_to(1, carried, 2);
+    assert_eq!(pm.peers[1].endpoint, Some(raw));
+    assert!(!pm.peers[1].roam.pending());
+}

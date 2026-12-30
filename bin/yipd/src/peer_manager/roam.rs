@@ -271,6 +271,12 @@ fn challenge_id() -> u16 {
 }
 
 impl PeerManager {
+    /// Only UDP peers can change addresses, and a configured QUIC or
+    /// TLS endpoint cannot become the destination of a raw UDP peer.
+    fn can_roam_to(&self, idx: usize, addr: SocketAddr) -> bool {
+        !self.peers[idx].path.is_direct_only() && !self.carrier_endpoint(addr)
+    }
+
     /// Peer `idx` sent an authenticated, fresh packet from its listen socket,
     /// and it arrived from `src`. `path_ack`: the challenge it acknowledges.
     /// Only shard 0 follows roams: the others hand it what they open.
@@ -283,7 +289,11 @@ impl PeerManager {
     ) {
         // A relayed peer's endpoint is a placeholder, and a relay's address is
         // never the peer's own.
-        if self.shard_id != 0 || self.peers[idx].relay || self.relays.slot_of(src).is_some() {
+        if self.shard_id != 0
+            || self.peers[idx].relay
+            || self.relays.slot_of(src).is_some()
+            || !self.can_roam_to(idx, src)
+        {
             return;
         }
         if path_ack.is_some_and(|id| self.peers[idx].roam.answer(src, id) == Answer::Valid) {
@@ -305,7 +315,10 @@ impl PeerManager {
     }
 
     fn data_from_elsewhere(&mut self, idx: usize, src: SocketAddr, now_ms: u64) {
-        if self.peers[idx].relay || self.relays.slot_of(src).is_some() {
+        if self.peers[idx].relay
+            || self.relays.slot_of(src).is_some()
+            || !self.can_roam_to(idx, src)
+        {
             return;
         }
         if self.shard_id == 0 {
@@ -343,11 +356,6 @@ impl PeerManager {
     }
 
     fn challenge(&mut self, idx: usize, addr: SocketAddr, now_ms: u64) {
-        // A carrier's observed source port may be ephemeral. It is never
-        // a candidate destination for a raw UDP path challenge.
-        if self.carriers.is_some() && self.peer_transport_at(idx).is_costume() {
-            return;
-        }
         let id = self.peers[idx].roam.fresh_id(challenge_id);
         if self.peers[idx].roam.start(addr, id, now_ms) {
             self.wake_peer(idx);
@@ -357,6 +365,9 @@ impl PeerManager {
     /// Peer `idx` answered from `addr`: move there, tell the other shards, and
     /// ask the old address whether the peer is still there.
     pub(super) fn roam_to(&mut self, idx: usize, addr: SocketAddr, now_ms: u64) {
+        if !self.can_roam_to(idx, addr) {
+            return;
+        }
         let old = self.peers[idx].endpoint.filter(|&old| old != addr);
         self.move_endpoint(idx, addr);
         if self.num_shards > 1 {
@@ -374,6 +385,9 @@ impl PeerManager {
     /// Shard 0 moved peer `peer_pk` to `addr`.
     pub fn follow_roam(&mut self, peer_pk: &[u8; 32], addr: SocketAddr) {
         if let Some(idx) = self.index_of_pubkey(peer_pk) {
+            if !self.can_roam_to(idx, addr) {
+                return;
+            }
             // Shard 0 moves only a peer that is off the relay. If it still is
             // on it here, the `EpochConfirmed` that takes it off is on its way
             // from another worker (#568): it then goes to `addr`.
@@ -392,7 +406,7 @@ impl PeerManager {
     /// epoch follows: egress goes where the epoch says, not to
     /// `Peer::endpoint`.
     pub(super) fn move_endpoint(&mut self, idx: usize, addr: SocketAddr) {
-        if self.peers[idx].relay {
+        if self.peers[idx].relay || !self.can_roam_to(idx, addr) {
             return;
         }
         let old = self.peers[idx].endpoint;
@@ -428,6 +442,9 @@ impl PeerManager {
             return;
         }
         for (addr, id) in self.peers[idx].roam.due(now_ms) {
+            if !self.can_roam_to(idx, addr) {
+                continue;
+            }
             let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
                 return;
             };
