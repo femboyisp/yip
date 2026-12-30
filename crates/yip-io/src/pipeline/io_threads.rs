@@ -765,10 +765,7 @@ mod tests {
     }
 
     fn pipe() -> (RawFd, RawFd) {
-        let mut fds = [0 as libc::c_int; 2];
-        // SAFETY: fds is a valid 2-element array; pipe2 creates two fds.
-        let r = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK) };
-        assert_eq!(r, 0);
+        let fds = crate::pipe_nonblock_cloexec().expect("pipe");
         (fds[0], fds[1])
     }
 

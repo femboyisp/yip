@@ -12,7 +12,7 @@ use std::os::fd::RawFd;
 /// Read one packet from `fd` into `buf`.
 #[inline]
 pub(crate) fn read(fd: RawFd, buf: &mut [u8]) -> libc::ssize_t {
-    #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+    #[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "macos"))]
     if yip_device::af_frame::is_framed(fd) {
         return yip_device::af_frame::read(fd, buf);
     }
@@ -24,7 +24,7 @@ pub(crate) fn read(fd: RawFd, buf: &mut [u8]) -> libc::ssize_t {
 /// Write the packet `buf` to `fd`.
 #[inline]
 pub(crate) fn write(fd: RawFd, buf: &[u8]) -> libc::ssize_t {
-    #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+    #[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "macos"))]
     if yip_device::af_frame::is_framed(fd) {
         return yip_device::af_frame::write(fd, buf);
     }

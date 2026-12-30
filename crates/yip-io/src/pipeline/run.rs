@@ -791,17 +791,23 @@ mod tests {
         const TUN_STAND_IN: libc::c_int = libc::SOCK_SEQPACKET;
         #[cfg(not(target_os = "linux"))]
         const TUN_STAND_IN: libc::c_int = libc::SOCK_DGRAM;
+        #[cfg(not(target_os = "macos"))]
+        let sock_type = TUN_STAND_IN | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
+        #[cfg(target_os = "macos")]
+        let sock_type = TUN_STAND_IN;
         let mut fds = [0 as libc::c_int; 2];
         // SAFETY: `fds` is a valid 2-element array for socketpair to fill.
-        let r = unsafe {
-            libc::socketpair(
-                libc::AF_UNIX,
-                TUN_STAND_IN | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-                0,
-                fds.as_mut_ptr(),
-            )
-        };
+        let r = unsafe { libc::socketpair(libc::AF_UNIX, sock_type, 0, fds.as_mut_ptr()) };
         assert_eq!(r, 0, "socketpair: {}", io::Error::last_os_error());
+        #[cfg(target_os = "macos")]
+        for &fd in &fds {
+            // SAFETY: `fd` is a newly opened socketpair descriptor.
+            let cloexec_rc = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            assert_eq!(cloexec_rc, 0);
+            // SAFETY: `fd` is a newly opened socketpair descriptor.
+            let nonblock_rc = unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) };
+            assert_eq!(nonblock_rc, 0);
+        }
         // SAFETY: both fds were just created and are owned by nobody else.
         let a = unsafe { OwnedFd::from_raw_fd(fds[0]) };
         // SAFETY: as above, for the second fd.

@@ -50,7 +50,7 @@ const _: () = assert!(IFREQ_LEN == 32);
 
 const SIOCSIFFLAGS: libc::c_ulong = iow(b'i', 16, IFREQ_LEN);
 const SIOCGIFFLAGS: libc::c_ulong = iowr(b'i', 17, IFREQ_LEN);
-#[cfg(target_os = "freebsd")]
+#[cfg(any(target_os = "freebsd", target_os = "macos"))]
 const SIOCSIFMTU: libc::c_ulong = iow(b'i', 52, IFREQ_LEN);
 #[cfg(target_os = "openbsd")]
 const SIOCSIFMTU: libc::c_ulong = iow(b'i', 127, IFREQ_LEN);
@@ -112,6 +112,7 @@ pub(crate) fn set_mtu(name: &str, mtu: u32) -> Result<(), DeviceError> {
 }
 
 /// The unit number of a `tunN` name.
+#[cfg(any(test, not(target_os = "macos")))]
 fn tun_unit(name: &str) -> Option<u32> {
     let digits = name.strip_prefix("tun")?;
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
@@ -123,6 +124,24 @@ fn tun_unit(name: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
+/// The `sc_unit` for a macOS `utun` name: `"utun"` -> `0` (kernel auto-assigns
+/// the next free `utunN`), `"utunN"` -> `N + 1` (1-based).
+#[cfg(any(test, target_os = "macos"))]
+fn utun_unit(name: &str) -> Option<u32> {
+    if name == "utun" {
+        return Some(0);
+    }
+    let digits = name.strip_prefix("utun")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if digits.len() > 1 && digits.starts_with('0') {
+        return None;
+    }
+    digits.parse::<u32>().ok()?.checked_add(1)
+}
+
+#[cfg(not(target_os = "macos"))]
 fn open_rw(path: &str) -> io::Result<std::fs::File> {
     std::fs::OpenOptions::new()
         .read(true)
@@ -255,6 +274,91 @@ fn open_tun(name: &str) -> Result<(std::fs::File, String, bool), DeviceError> {
     Ok((file, name.to_owned(), false))
 }
 
+/// Open a macOS `utun` device via `PF_SYSTEM` / `SYSPROTO_CONTROL` (#571).
+/// Accepts `"utun"` (kernel auto-assigns the next free `utunN`) or `"utunN"`.
+/// Every packet carries a 4-byte network-byte-order address family header, and
+/// the kernel destroys the interface automatically when the socket closes.
+#[cfg(target_os = "macos")]
+fn open_tun(name: &str) -> Result<(std::fs::File, String, bool), DeviceError> {
+    use std::os::fd::FromRawFd;
+
+    const UTUN_CONTROL_NAME: &[u8] = b"com.apple.net.utun_control";
+    const UTUN_OPT_IFNAME: libc::c_int = 2;
+
+    let Some(sc_unit) = utun_unit(name) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "macOS utun interfaces cannot be renamed: use \"utun\" (auto-assign) or a \
+                 utunN name, not {name:?}"
+            ),
+        )
+        .into());
+    };
+
+    // SAFETY: plain socket(2); wrapped in `File` (OwnedFd) below or closed on error.
+    let fd = unsafe { libc::socket(libc::PF_SYSTEM, libc::SOCK_DGRAM, libc::SYSPROTO_CONTROL) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    // SAFETY: `fd` is a newly created owned descriptor.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+
+    // SAFETY: `fd` is valid; setting FD_CLOEXEC matches File::open semantics.
+    let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+
+    // SAFETY: `ctl_info` is integers and a fixed byte array; all-zero is valid.
+    let mut info: libc::ctl_info = unsafe { std::mem::zeroed() };
+    for (dst, &src) in info.ctl_name.iter_mut().zip(UTUN_CONTROL_NAME.iter()) {
+        *dst = src as libc::c_char;
+    }
+    // SAFETY: `fd` is a PF_SYSTEM/SYSPROTO_CONTROL socket and `info` is a live `ctl_info`.
+    if unsafe { libc::ioctl(fd, libc::CTLIOCGINFO, std::ptr::addr_of_mut!(info)) } < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+
+    let addr = libc::sockaddr_ctl {
+        sc_len: u8::try_from(std::mem::size_of::<libc::sockaddr_ctl>())
+            .expect("sockaddr_ctl fits u8"),
+        sc_family: u8::try_from(libc::AF_SYSTEM).expect("AF_SYSTEM fits u8"),
+        ss_sysaddr: u16::try_from(libc::AF_SYS_CONTROL).expect("AF_SYS_CONTROL fits u16"),
+        sc_id: info.ctl_id,
+        sc_unit,
+        sc_reserved: [0; 5],
+    };
+    let addr_len = libc::socklen_t::try_from(std::mem::size_of::<libc::sockaddr_ctl>())
+        .expect("sockaddr_ctl fits socklen_t");
+    // SAFETY: `addr` is a live `sockaddr_ctl` of `addr_len` bytes.
+    if unsafe {
+        libc::connect(
+            fd,
+            std::ptr::addr_of!(addr).cast::<libc::sockaddr>(),
+            addr_len,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error().into());
+    }
+
+    let mut ifname = [0u8; libc::IFNAMSIZ];
+    let mut ifname_len = libc::socklen_t::try_from(ifname.len()).expect("IFNAMSIZ fits socklen_t");
+    // SAFETY: `ifname` is a live writable buffer of `ifname_len` bytes.
+    if unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SYSPROTO_CONTROL,
+            UTUN_OPT_IFNAME,
+            ifname.as_mut_ptr().cast::<libc::c_void>(),
+            &raw mut ifname_len,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error().into());
+    }
+    let actual = crate::decode_ifname(&ifname)?;
+    Ok((file, actual, false))
+}
+
 /// Destroy interface `name`, best effort.
 #[cfg(target_os = "freebsd")]
 pub(crate) fn destroy(name: &str) {
@@ -292,6 +396,8 @@ impl Teardown {
 impl Drop for Teardown {
     fn drop(&mut self) {
         af_frame::unregister(self.fd);
+        #[cfg(target_os = "macos")]
+        assert_eq!(SIOCSIFMTU, 0x8020_6934);
         #[cfg(target_os = "freebsd")]
         if let Some(name) = self.destroy.take() {
             destroy(&name);
@@ -469,7 +575,7 @@ pub mod af_frame {
         (n - HEADER_LEN as libc::ssize_t).max(0)
     }
 
-    #[cfg(target_os = "freebsd")]
+    #[cfg(any(target_os = "freebsd", target_os = "macos"))]
     fn errno() -> *mut libc::c_int {
         // SAFETY: returns this thread's errno location.
         unsafe { libc::__error() }
@@ -491,6 +597,8 @@ mod tests {
         // From <sys/sockio.h> and <net/if_tun.h> with a 32-byte ifreq.
         assert_eq!(SIOCSIFFLAGS, 0x8020_6910);
         assert_eq!(SIOCGIFFLAGS, 0xc020_6911);
+        #[cfg(target_os = "macos")]
+        assert_eq!(SIOCSIFMTU, 0x8020_6934);
         #[cfg(target_os = "freebsd")]
         {
             assert_eq!(SIOCSIFMTU, 0x8020_6934);
@@ -512,6 +620,12 @@ mod tests {
         assert_eq!(tun_unit("tun01"), None);
         assert_eq!(tun_unit("tunx"), None);
         assert_eq!(tun_unit("yip0"), None);
+        assert_eq!(utun_unit("utun"), Some(0));
+        assert_eq!(utun_unit("utun0"), Some(1));
+        assert_eq!(utun_unit("utun17"), Some(18));
+        assert_eq!(utun_unit("utun01"), None);
+        assert_eq!(utun_unit("utunx"), None);
+        assert_eq!(utun_unit("yip0"), None);
     }
 
     #[test]

@@ -38,7 +38,7 @@ fn no_fragment(sock: &UdpSocket) {
 /// cleared before the bind. OpenBSD cannot clear it: there `[::]` takes
 /// IPv6 only (docs).
 fn bind_one(addr: SocketAddr) -> io::Result<UdpSocket> {
-    #[cfg(target_os = "freebsd")]
+    #[cfg(any(target_os = "freebsd", target_os = "macos"))]
     if addr.is_ipv6() && addr.ip().is_unspecified() {
         let sock = socket2::Socket::new(
             socket2::Domain::IPV6,

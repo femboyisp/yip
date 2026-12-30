@@ -693,6 +693,10 @@ exclude_re = [
     #     - `schedule` `self.next_id += 1` -> `*=`: every copy gets the same id,
     #       and taking due copies off the line spins until the 120 s timeout.
     "bin/yipd/src/copy_line\\.rs:171:.*replace \\+= with \\*= in CopyLine::schedule",
+    # 78. #571: macOS-only `#[cfg(target_os = "macos")]` `sendmmsg`/`recvmmsg`
+    #     and `pipe_nonblock_cloexec` shims in `yip-io/src/lib.rs` are not
+    #     compiled on Linux CI runners; tested on the `macos-latest` CI job.
+    "crates/yip-io/src/lib\\.rs:.*in (sendmmsg|recvmmsg|pipe_nonblock_cloexec)",
 ]
 
 skip_calls = ["reserve"]

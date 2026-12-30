@@ -549,6 +549,7 @@ pub fn run(mut config: Config) -> io::Result<()> {
     );
     let want_vnet_hdr = wants_vnet_hdr(use_uring, config.transport);
     tun = TunTap::create(&config.device, device_kind, want_vnet_hdr).map_err(io::Error::other)?;
+    config.device = tun.name().to_owned();
     #[cfg(target_os = "freebsd")]
     if let Some(name) = tun.destroyed_on_close() {
         destroy_on_term(name.to_owned());

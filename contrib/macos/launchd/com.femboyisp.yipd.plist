@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  yip mesh VPN LaunchDaemon for macOS (#571).
+
+  Install:
+    sudo install -d -m 0755 /usr/local/etc/yip /var/run/yipd
+    sudo cp example.config /usr/local/etc/yip/yipd.conf
+    # Set `device=utun` (or `device=utunN`) in /usr/local/etc/yip/yipd.conf
+    sudo cp com.femboyisp.yipd.plist /Library/LaunchDaemons/
+    sudo chown root:wheel /Library/LaunchDaemons/com.femboyisp.yipd.plist
+    sudo chmod 0644 /Library/LaunchDaemons/com.femboyisp.yipd.plist
+    sudo launchctl bootstrap system /Library/LaunchDaemons/com.femboyisp.yipd.plist
+
+  Stop / unload:
+    sudo launchctl bootout system /Library/LaunchDaemons/com.femboyisp.yipd.plist
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.femboyisp.yipd</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/yipd</string>
+    <string>/usr/local/etc/yip/yipd.conf</string>
+  </array>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <true/>
+
+  <key>ThrottleInterval</key>
+  <integer>3</integer>
+
+  <key>StandardOutPath</key>
+  <string>/var/log/yipd.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>/var/log/yipd.log</string>
+</dict>
+</plist>

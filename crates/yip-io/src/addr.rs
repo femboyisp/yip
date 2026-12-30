@@ -81,7 +81,7 @@ pub fn std_to_sockaddr(addr: SocketAddr) -> (libc::sockaddr_storage, libc::sockl
             sin.sin_addr = libc::in_addr {
                 s_addr: u32::from_ne_bytes(v4.ip().octets()),
             };
-            #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+            #[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "macos"))]
             {
                 sin.sin_len = u8::try_from(mem::size_of::<libc::sockaddr_in>())
                     .expect("sockaddr_in fits its length byte");
@@ -110,7 +110,7 @@ pub fn std_to_sockaddr(addr: SocketAddr) -> (libc::sockaddr_storage, libc::sockl
                 s6_addr: v6.ip().octets(),
             };
             sin6.sin6_scope_id = v6.scope_id();
-            #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+            #[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "macos"))]
             {
                 sin6.sin6_len = u8::try_from(mem::size_of::<libc::sockaddr_in6>())
                     .expect("sockaddr_in6 fits its length byte");

@@ -326,14 +326,10 @@ pub struct EventWake {
 #[cfg(not(target_os = "linux"))]
 fn open_bsd_wake_pipe() -> io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
     use std::os::fd::FromRawFd;
-    let mut fds = [-1 as libc::c_int; 2];
-    // SAFETY: `fds` is a valid 2-element array; return value is checked.
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `pipe2` succeeded and returned two newly owned file descriptors.
+    let fds = crate::pipe_nonblock_cloexec()?;
+    // SAFETY: `pipe_nonblock_cloexec` succeeded and returned two newly owned file descriptors.
     let read_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[0]) };
-    // SAFETY: `pipe2` succeeded and returned two newly owned file descriptors.
+    // SAFETY: `pipe_nonblock_cloexec` succeeded and returned two newly owned file descriptors.
     let write_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[1]) };
     Ok((read_fd, write_fd))
 }

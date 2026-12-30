@@ -6,7 +6,7 @@
 //! Only built on the BSDs, so the Linux mutation tests skip this file
 //! (`.cargo/mutants.toml`); the BSD VM jobs run its tests.
 
-#[cfg(target_os = "freebsd")]
+#[cfg(any(target_os = "freebsd", target_os = "macos"))]
 use crate::cred_from_xucred;
 use crate::PeerCred;
 #[cfg(target_os = "openbsd")]
@@ -16,7 +16,7 @@ use crate::{openbsd_groups, with_growing_buffer, LiveCred, PASSWD_BUF_MAX};
 /// `LOCAL_PEERCRED`: the effective uid and groups the peer had when it
 /// connected (as Linux's `SO_PEERCRED`/`SO_PEERGROUPS`), at most
 /// `XU_NGROUPS` (16) of them.
-#[cfg(target_os = "freebsd")]
+#[cfg(any(target_os = "freebsd", target_os = "macos"))]
 pub fn get_unix_peer_cred(stream: &std::os::unix::net::UnixStream) -> std::io::Result<PeerCred> {
     use std::os::unix::io::AsRawFd;
     // SAFETY: `xucred` is integers and arrays of them: all-zero is valid.

@@ -321,18 +321,23 @@ pub(crate) fn full_socket() -> (std::net::TcpStream, std::net::TcpStream) {
 /// without GSO.
 #[cfg(test)]
 pub(crate) fn refuse_gso(sock: &std::net::UdpSocket, refuse: bool) {
-    let value = libc::c_int::from(refuse);
-    // SAFETY: `sock` is open; `value` is a live `c_int` whose size is passed.
-    let rc = unsafe {
-        libc::setsockopt(
-            std::os::fd::AsRawFd::as_raw_fd(sock),
-            libc::SOL_SOCKET,
-            libc::SO_NO_CHECK,
-            std::ptr::from_ref(&value).cast::<libc::c_void>(),
-            libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>()).unwrap(),
-        )
-    };
-    assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+    #[cfg(target_os = "linux")]
+    {
+        let value = libc::c_int::from(refuse);
+        // SAFETY: `sock` is open; `value` is a live `c_int` whose size is passed.
+        let rc = unsafe {
+            libc::setsockopt(
+                std::os::fd::AsRawFd::as_raw_fd(sock),
+                libc::SOL_SOCKET,
+                libc::SO_NO_CHECK,
+                std::ptr::from_ref(&value).cast::<libc::c_void>(),
+                libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>()).unwrap(),
+            )
+        };
+        assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (sock, refuse);
 }
 
 /// Three datagrams to `good`, three to each address of [`REFUSED`], then three

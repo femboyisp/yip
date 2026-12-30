@@ -45,10 +45,10 @@ pub(crate) use not_linux::udp_segment_opt;
 #[cfg(not(target_os = "linux"))]
 pub use not_linux::{pin_current_thread, select_backend, unpin_current_thread, uring};
 
-/// Control socket peer credentials on FreeBSD and OpenBSD.
-#[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+/// Control socket peer credentials on FreeBSD, OpenBSD, and macOS.
+#[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "macos"))]
 mod peercred_bsd;
-#[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+#[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "macos"))]
 pub use peercred_bsd::get_unix_peer_cred;
 
 /// The `UDP_SEGMENT` (UDP GSO) socket option and cmsg, as `(level, name)`.
@@ -249,7 +249,7 @@ fn peer_groups(fd: std::os::unix::io::RawFd, room: usize) -> Vec<u32> {
 /// only when its version is the one this was built for (`expected`), and
 /// with the effective gid, `groups[0]`, present. At most `groups.len()`
 /// groups count, so a list the kernel cut short only ever refuses more.
-#[cfg(any(test, target_os = "freebsd"))]
+#[cfg(any(test, target_os = "freebsd", target_os = "macos"))]
 fn cred_from_xucred(
     version: u32,
     expected: u32,
@@ -415,10 +415,157 @@ pub(crate) fn empty_msghdr() -> libc::msghdr {
     unsafe { std::mem::zeroed() }
 }
 
+#[cfg(not(target_os = "macos"))]
+pub type Mmsghdr = libc::mmsghdr;
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Mmsghdr {
+    pub msg_hdr: libc::msghdr,
+    pub msg_len: libc::c_uint,
+}
+
 #[inline]
-pub(crate) fn empty_mmsghdr() -> libc::mmsghdr {
-    // SAFETY: mmsghdr contains msghdr and msg_len, which are valid when zeroed.
+pub(crate) fn empty_mmsghdr() -> Mmsghdr {
+    // SAFETY: Mmsghdr contains msghdr and msg_len, which are valid when zeroed.
     unsafe { std::mem::zeroed() }
+}
+
+/// Portable `sendmmsg`: calls `libc::sendmmsg` where available, or loops
+/// `libc::sendmsg` on macOS (which lacks `sendmmsg`).
+///
+/// # Safety
+/// `msgvec` must point to at least `vlen` valid initialized `Mmsghdr` entries.
+#[cfg(not(target_os = "macos"))]
+#[inline]
+pub(crate) unsafe fn sendmmsg(
+    sockfd: libc::c_int,
+    msgvec: *mut Mmsghdr,
+    vlen: MmsgLen,
+    flags: libc::c_int,
+) -> libc::c_int {
+    // SAFETY: caller upholds `sendmmsg` pointer/length invariants.
+    unsafe { libc::sendmmsg(sockfd, msgvec, vlen, flags) }
+}
+
+/// Portable `sendmmsg` fallback for macOS using `libc::sendmsg`.
+///
+/// # Safety
+/// `msgvec` must point to at least `vlen` valid initialized `Mmsghdr` entries.
+#[cfg(target_os = "macos")]
+pub(crate) unsafe fn sendmmsg(
+    sockfd: libc::c_int,
+    msgvec: *mut Mmsghdr,
+    vlen: MmsgLen,
+    flags: libc::c_int,
+) -> libc::c_int {
+    let count = usize::try_from(vlen).unwrap_or(0);
+    let mut sent: libc::c_int = 0;
+    for i in 0..count {
+        // SAFETY: `i < vlen` and caller guarantees `msgvec` has `vlen` valid entries.
+        let ptr = unsafe { msgvec.add(i) };
+        // SAFETY: `ptr` points to a live, exclusively accessed `Mmsghdr`.
+        let entry = unsafe { &mut *ptr };
+        // SAFETY: `entry.msg_hdr` is initialized by the caller for `sendmsg`.
+        let rc = unsafe { libc::sendmsg(sockfd, &raw const entry.msg_hdr, flags) };
+        if rc < 0 {
+            return if sent > 0 { sent } else { -1 };
+        }
+        entry.msg_len = libc::c_uint::try_from(rc).unwrap_or(libc::c_uint::MAX);
+        sent += 1;
+    }
+    sent
+}
+
+/// Portable `recvmmsg`: calls `libc::recvmmsg` where available, or loops
+/// `libc::recvmsg` on macOS (which lacks `recvmmsg`).
+///
+/// # Safety
+/// `msgvec` must point to at least `vlen` valid initialized `Mmsghdr` entries;
+/// `timeout` must be null or point to a valid `timespec`.
+#[cfg(not(target_os = "macos"))]
+#[inline]
+pub(crate) unsafe fn recvmmsg(
+    sockfd: libc::c_int,
+    msgvec: *mut Mmsghdr,
+    vlen: MmsgLen,
+    flags: libc::c_int,
+    timeout: *mut libc::timespec,
+) -> libc::c_int {
+    // SAFETY: caller upholds `recvmmsg` pointer/length invariants.
+    unsafe { libc::recvmmsg(sockfd, msgvec, vlen, flags, timeout) }
+}
+
+/// Portable `recvmmsg` fallback for macOS using `libc::recvmsg`.
+///
+/// # Safety
+/// `msgvec` must point to at least `vlen` valid initialized `Mmsghdr` entries.
+#[cfg(target_os = "macos")]
+pub(crate) unsafe fn recvmmsg(
+    sockfd: libc::c_int,
+    msgvec: *mut Mmsghdr,
+    vlen: MmsgLen,
+    flags: libc::c_int,
+    _timeout: *mut libc::timespec,
+) -> libc::c_int {
+    let count = usize::try_from(vlen).unwrap_or(0);
+    let mut recvd: libc::c_int = 0;
+    for i in 0..count {
+        // SAFETY: `i < vlen` and caller guarantees `msgvec` has `vlen` valid entries.
+        let ptr = unsafe { msgvec.add(i) };
+        // SAFETY: `ptr` points to a live, exclusively accessed `Mmsghdr`.
+        let entry = unsafe { &mut *ptr };
+        let call_flags = if recvd > 0 {
+            flags | libc::MSG_DONTWAIT
+        } else {
+            flags
+        };
+        // SAFETY: `entry.msg_hdr` is initialized by the caller for `recvmsg`.
+        let rc = unsafe { libc::recvmsg(sockfd, &raw mut entry.msg_hdr, call_flags) };
+        if rc < 0 {
+            return if recvd > 0 { recvd } else { -1 };
+        }
+        entry.msg_len = libc::c_uint::try_from(rc).unwrap_or(libc::c_uint::MAX);
+        recvd += 1;
+    }
+    recvd
+}
+
+/// Create a non-blocking, close-on-exec pipe `(read_fd, write_fd)`.
+#[cfg(any(not(target_os = "linux"), test))]
+pub(crate) fn pipe_nonblock_cloexec() -> std::io::Result<[std::os::fd::RawFd; 2]> {
+    let mut fds = [-1 as libc::c_int; 2];
+    #[cfg(not(target_os = "macos"))]
+    {
+        // SAFETY: `fds` is a valid 2-element array; return value is checked.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(fds)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: `fds` is a valid 2-element array; return value is checked.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        for &fd in &fds {
+            // SAFETY: `fd` is a newly opened pipe descriptor.
+            let cloexec_rc = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            // SAFETY: `fd` is a newly opened pipe descriptor.
+            let nonblock_rc = unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) };
+            if cloexec_rc < 0 || nonblock_rc < 0 {
+                let err = std::io::Error::last_os_error();
+                // SAFETY: `fds[0]` is owned here and closed once on failure.
+                unsafe { libc::close(fds[0]) };
+                // SAFETY: `fds[1]` is owned here and closed once on failure.
+                unsafe { libc::close(fds[1]) };
+                return Err(err);
+            }
+        }
+        Ok(fds)
+    }
 }
 
 /// Maximum number of datagrams in a single batched send/recv call.
@@ -620,7 +767,7 @@ impl DataPlaneIo for PlainIo {
         // We pass MSG_NOSIGNAL so a peer disconnect raises an error rather than
         // delivering SIGPIPE.
         let ret = unsafe {
-            libc::sendmmsg(
+            crate::sendmmsg(
                 self.socket.as_raw_fd(),
                 msgs.as_mut_ptr(),
                 MmsgLen::try_from(count).expect("count ≤ MAX_DATAGRAM_BATCH ≤ 128 fits vlen"),
@@ -673,12 +820,18 @@ impl DataPlaneIo for PlainIo {
         // waiting for the full `count` — matching the blocking semantics of recv
         // while still harvesting bursts.  The socket fd is valid for the lifetime
         // of PlainIo.  We pass a null timeout (block indefinitely).
+        #[cfg(not(target_os = "macos"))]
+        let recv_flags = libc::MSG_WAITFORONE as MsgFlags;
+        #[cfg(target_os = "macos")]
+        let recv_flags = 0 as MsgFlags;
+        // SAFETY: `msgs`, `iovs`, `addrs`, and `buffers` live on the stack for
+        // the duration of the syscall and are valid for `count` entries.
         let ret = unsafe {
-            libc::recvmmsg(
+            crate::recvmmsg(
                 self.socket.as_raw_fd(),
                 msgs.as_mut_ptr(),
                 MmsgLen::try_from(count).expect("count ≤ MAX_DATAGRAM_BATCH ≤ 128 fits vlen"),
-                libc::MSG_WAITFORONE as MsgFlags,
+                recv_flags,
                 std::ptr::null_mut(),
             )
         };

@@ -56,11 +56,17 @@ fn read() -> (u64, u64) {
         let without = clock_ns(libc::CLOCK_MONOTONIC);
         (clock_ns(libc::CLOCK_BOOTTIME), without)
     }
+    #[cfg(target_os = "macos")]
+    {
+        let without = clock_ns(libc::CLOCK_UPTIME_RAW);
+        (clock_ns(libc::CLOCK_MONOTONIC_RAW), without)
+    }
     #[cfg(not(any(
         target_os = "linux",
         target_os = "android",
         target_os = "freebsd",
-        target_os = "openbsd"
+        target_os = "openbsd",
+        target_os = "macos"
     )))]
     {
         (0, 0)
@@ -71,7 +77,8 @@ fn read() -> (u64, u64) {
     target_os = "linux",
     target_os = "android",
     target_os = "freebsd",
-    target_os = "openbsd"
+    target_os = "openbsd",
+    target_os = "macos"
 ))]
 fn clock_ns(clock: libc::clockid_t) -> u64 {
     let mut ts = libc::timespec {
