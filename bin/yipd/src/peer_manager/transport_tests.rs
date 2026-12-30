@@ -266,6 +266,20 @@ fn tls_dialers_at_one_ip_keep_their_own_streams_in_both_orders() {
             assert!(ping(&mut nodes, server, client, &mut now_ms));
             assert!(ping(&mut nodes, client, server, &mut now_ms));
         }
+        for client in [first, second] {
+            assert!(nodes[client]
+                .pm
+                .carriers
+                .as_ref()
+                .unwrap()
+                .tls_proven(&nodes[server].public));
+            assert!(nodes[server]
+                .pm
+                .carriers
+                .as_ref()
+                .unwrap()
+                .tls_proven(&nodes[client].public));
+        }
         assert_eq!(established_tag(&nodes[server].pm, other), Some(tag));
         assert_eq!(take_raw_from_costume(&mut nodes), 0);
     }

@@ -370,7 +370,14 @@ impl PeerManager {
             let start = out.len();
             let disp = self.on_udp(d.src, &d.bytes, now_ms);
             collect_out(disp, tun, out);
-            if let Some(handle) = d.quic_handle {
+            if let Some(token) = d.verify_tls_slot {
+                if let Some(peer) = self.take_proven_sender() {
+                    self.carriers
+                        .as_mut()
+                        .expect("carried ingress")
+                        .prove_tls_dial(token, &peer);
+                }
+            } else if let Some(handle) = d.quic_handle {
                 let proven = self.take_proven_sender();
                 let c = self.carriers.as_mut().expect("carried ingress");
                 if let Some(peer) = proven {
@@ -389,7 +396,7 @@ impl PeerManager {
         self.ingress_carrier = TransportMode::RawUdp;
     }
 
-    /// A stream shared by several possible TLS peers stays unassigned
+    /// Every accepted TLS stream stays unassigned
     /// until the ordinary inner protocol proves its sender. Send challenges
     /// back down the same stream, never to its ephemeral port over UDP.
     fn deliver_pending_tls(
@@ -432,6 +439,8 @@ impl PeerManager {
                     break;
                 };
                 self.bind_peer_endpoint(&pubkey, endpoint);
+                // On a reconnect the dialer needs fresh proof from us too.
+                self.stream_up(&pubkey);
                 for dg in &mut out[start..] {
                     if dg.dst == src {
                         dg.dst = endpoint;
