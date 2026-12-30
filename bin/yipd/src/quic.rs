@@ -2168,4 +2168,16 @@ mod tests {
         let err = run_quic(sock, -1, &mut pm, [1u8; 32], &[]).expect_err("an invalid TUN fd");
         assert_eq!(err.raw_os_error(), Some(libc::EBADF));
     }
+
+    #[test]
+    fn connect_sets_route_only_when_endpoint_is_non_canonical() {
+        let mut qe = QuicEndpoint::with_endpoint_config(EndpointConfig::default());
+        let now = Instant::now();
+        let canonical: SocketAddr = "127.0.0.1:4000".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:127.0.0.1]:4001".parse().unwrap();
+        qe.connect(now, canonical).unwrap();
+        qe.connect(now, mapped).unwrap();
+        assert_eq!(qe.conns[0].route, None);
+        assert_eq!(qe.conns[1].route, Some(mapped));
+    }
 }

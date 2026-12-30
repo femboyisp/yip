@@ -664,6 +664,16 @@ exclude_re = [
     #     - `schedule` `self.next_id += 1` -> `*=`: every copy gets the same id,
     #       and taking due copies off the line spins until the 120 s timeout.
     "bin/yipd/src/copy_line\\.rs:171:.*replace \\+= with \\*= in CopyLine::schedule",
+    # 78. #565:
+    #     - `Epoll::set_write_interest` `|` -> `^`: EPOLLIN (0x1) and EPOLLOUT
+    #       (0x4) are disjoint bits, so `|` and `^` are mathematically identical.
+    #     - `PeerManager::set_relay_list` `!=` -> `==`: only deduplicates the
+    #       stderr log line on repeated identical refused relay lists.
+    #     - `PeerManager::deliver_carrier_inbound` `out.len() > start` -> `>=`:
+    #       when `out.len() == start`, `out.extract_if(start.., ..)` is empty.
+    "crates/yip-io/src/epoll\\.rs:.*replace \\| with \\^ in Epoll::set_write_interest",
+    "bin/yipd/src/peer_manager/mod\\.rs:.*replace != with == in PeerManager::set_relay_list",
+    "bin/yipd/src/peer_manager/transport\\.rs:.*replace > with >= in PeerManager::deliver_carrier_inbound",
 ]
 
 skip_calls = ["reserve"]

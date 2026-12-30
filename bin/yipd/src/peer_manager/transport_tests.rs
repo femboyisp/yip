@@ -1064,3 +1064,95 @@ fn adding_a_peer_late_gives_it_a_full_direct_window() {
         PathAction::Probe(ep)
     );
 }
+
+#[test]
+fn dial_candidates_rotate_by_modulo_on_first_retry() {
+    let mut pm = test_peer_manager();
+    let ep0: SocketAddr = "192.0.2.10:444".parse().unwrap();
+    let ep1: SocketAddr = "192.0.2.11:444".parse().unwrap();
+    let key = [42u8; 32];
+    pm.admit_member(key, vec![ep0, ep1], 0);
+    let idx = pm.index_of_pubkey(&key).unwrap();
+    pm.begin_handshake(idx, ep0, false, 0).unwrap();
+    pm.dial_candidates.insert(key, vec![ep0, ep1]);
+    // On retry 1, `1 % 2 == 1` picks `ep1` (whereas `1 / 2 == 0` stays on `ep0`).
+    pm.tick(HANDSHAKE_RETRY_MS);
+    let PeerSessionState::Handshaking(h) = &pm.peers[idx].state else {
+        panic!("expected a direct handshake");
+    };
+    assert_eq!(h.target, ep1);
+}
+
+#[test]
+fn raw_udp_peer_with_carriers_keeps_ingress_src_in_dataplane() {
+    let mut nodes = mesh(2);
+    nodes[1].pm.enable_test_carriers();
+    let alt_src: SocketAddr = "198.51.100.77:5555".parse().unwrap();
+    let ep1 = nodes[1].ep;
+    let init = nodes[0].pm.begin_handshake(0, ep1, false, 1_000).unwrap();
+    let out = nodes[1].pm.on_udp(alt_src, &init[0].bytes, 1_001);
+    assert!(!matches!(out, DispatchOut::None));
+    let PeerSessionState::Established(epochs) = &nodes[1].pm.peers[0].state else {
+        panic!("expected established session");
+    };
+    assert_eq!(epochs.current().peer_addr(), alt_src);
+}
+
+#[test]
+fn unconfigured_member_init_rejected_on_costume_carrier_but_admitted_on_raw_udp() {
+    use ed25519_dalek::SigningKey;
+    use yip_crypto::generate_keypair;
+
+    let ca = test_ca();
+    let local_kp = generate_keypair();
+    let local_sign = SigningKey::from_bytes(&[201; 32]);
+    let local_cert = mk_cert(&ca, local_kp.public, local_sign.verifying_key().to_bytes());
+    let mut pm = PeerManager::new(
+        local_kp.private,
+        local_kp.public,
+        &[],
+        TunnelMode::L3Tun,
+        None,
+        None,
+        false,
+    );
+    pm.enable_test_carriers();
+    pm.membership = Some(Membership::new(
+        vec![ca.verifying_key().to_bytes()],
+        TEST_NET,
+        local_cert,
+        local_sign.to_bytes(),
+        empty_roots(),
+        vec![],
+    ));
+
+    let member_kp = generate_keypair();
+    let member_sign = SigningKey::from_bytes(&[202; 32]);
+    let member_cert = mk_cert(
+        &ca,
+        member_kp.public,
+        member_sign.verifying_key().to_bytes(),
+    );
+    let mut cert_bytes = Vec::new();
+    member_cert.encode(&mut cert_bytes);
+    let payload = crate::handshake::frame_init_payload(&cert_bytes);
+    let (_hs, init) = crate::handshake::HandshakeState::start_initiator(
+        &member_kp.private,
+        &local_kp.public,
+        &payload,
+    )
+    .unwrap();
+    let src: SocketAddr = "198.51.100.88:443".parse().unwrap();
+
+    // Over a costume carrier (TLS), an unconfigured member must be dropped.
+    pm.ingress_carrier = TransportMode::Tls;
+    let out = pm.on_udp(src, &init, 1_000);
+    assert!(matches!(out, DispatchOut::None));
+    assert!(pm.index_of_pubkey(&member_kp.public).is_none());
+
+    // Over raw UDP, the same cert-bearing Init must admit the member.
+    pm.ingress_carrier = TransportMode::RawUdp;
+    let out = pm.on_udp(src, &init, 1_001);
+    assert!(!matches!(out, DispatchOut::None));
+    assert!(pm.index_of_pubkey(&member_kp.public).is_some());
+}

@@ -1873,4 +1873,96 @@ mod tests {
         raw[0] = 2;
         assert!(!b.ingest_udp(now, a_ep, &raw, &mut Vec::new()));
     }
+
+    #[test]
+    fn half_open_cleanup_reply_and_flush_tls_boundaries() {
+        let now = Instant::now();
+        let mut c = carriers(1);
+        let ep1: SocketAddr = "127.0.0.1:41101".parse().unwrap();
+        let ep2: SocketAddr = "127.0.0.1:41102".parse().unwrap();
+        let t1 = 1001u64;
+        let t2 = 1002u64;
+
+        // `close_half_open(t1)` must drop only `t1`'s pending frames and retain `t2`.
+        c.half_open.insert(
+            t1,
+            HalfOpen {
+                conn: PeerConn::new_disconnected(now),
+                from: ep1,
+                wbuf: TlsWrites::default(),
+            },
+        );
+        c.pending_tls.push((t1, vec![]));
+        c.pending_tls.push((t2, vec![]));
+        c.close_half_open(t1);
+        assert_eq!(c.pending_tls.len(), 1);
+        assert_eq!(c.pending_tls[0].0, t2);
+
+        // `reply_pending_tls` must close the half-open entry when `queue` overflows
+        // (even if `retry_len != 0`) AND when `retry_len == 0` and `flush` fails.
+        c.half_open.insert(
+            t1,
+            HalfOpen {
+                conn: PeerConn::new_disconnected(now),
+                from: ep1,
+                wbuf: TlsWrites {
+                    bytes: vec![0u8; TLS_WBUF_CAP],
+                    retry_len: 1,
+                    writable: false,
+                },
+            },
+        );
+        c.reply_pending_tls(t1, b"overflow");
+        assert!(!c.half_open.contains_key(&t1));
+
+        c.half_open.insert(
+            t2,
+            HalfOpen {
+                conn: PeerConn::new_disconnected(now),
+                from: ep2,
+                wbuf: TlsWrites::default(),
+            },
+        );
+        c.reply_pending_tls(t2, b"reply");
+        assert!(!c.half_open.contains_key(&t2));
+
+        // `flush_tls` must skip slots with a blocked write (`retry_len != 0`)
+        // instead of flushing and tearing them down.
+        c.set_route(pk(9), Some(ep1), TransportMode::Tls, now)
+            .unwrap();
+        let slot_tok = c.slot_token(&pk(9)).unwrap();
+        {
+            let slot = c.slots.get_mut(&slot_tok).unwrap();
+            slot.conn = PeerConn::new_disconnected(now);
+            slot.wbuf.bytes = vec![1, 2, 3, 4];
+            slot.wbuf.retry_len = 4;
+        }
+        c.flush_tls(now);
+        assert_eq!(c.slots[&slot_tok].wbuf.bytes.len(), 4);
+    }
+
+    #[test]
+    fn tls_writes_flush_propagates_hard_ssl_error() {
+        let (mut a, b, _, _) = tls_pair();
+        let slot_tok = a.slot_token(&pk(9)).unwrap();
+        let slot = a.slots.get_mut(&slot_tok).unwrap();
+        let _ = slot
+            .conn
+            .stream_mut()
+            .unwrap()
+            .get_ref()
+            .shutdown(std::net::Shutdown::Both);
+        drop(b);
+
+        let mut wbuf = TlsWrites::default();
+        let mut saw_err = false;
+        for _ in 0..16 {
+            assert!(wbuf.queue(&[0x55; 64]));
+            if wbuf.flush(&mut slot.conn, &a.poller, slot_tok).is_err() {
+                saw_err = true;
+                break;
+            }
+        }
+        assert!(saw_err, "flush on a shut-down TLS socket must return Err");
+    }
 }
