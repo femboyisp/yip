@@ -4245,8 +4245,13 @@ impl PeerManager {
                     let bytes = crate::ctrl_client::decode_hex(hex).ok()?;
                     yip_membership::revocation::Revocation::decode(&bytes)
                 });
-                m.accept_revocations(notices, now_secs());
-                self.drop_revoked_peers(self.last_tick_ms);
+                if m.accept_revocations(notices, now_secs()) {
+                    self.drop_revoked_peers(self.last_tick_ms);
+                    self.reconcile_v4_owners();
+                    self.refresh_names();
+                } else {
+                    self.drop_revoked_peers(self.last_tick_ms);
+                }
             }
         }
         self.release_ctrl_roots();
@@ -4276,6 +4281,7 @@ impl PeerManager {
             // not the workers' to keep.
             let mut fwd = vetted.clone();
             fwd.remove_peers.clear();
+            fwd.revocations.clear();
             fwd.full_snapshot = false;
             fwd.upsert_peers.retain(|p| {
                 crate::config::hex_to_32(&p.public_key)
