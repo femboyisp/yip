@@ -266,6 +266,8 @@ fn collect_pipe(
 /// Writes `content` to a new file beside `target` and renames it over
 /// `target`; the data, then the rename, are on disk before this returns.
 fn replace_file(target: &Path, content: &str, mode: u32) -> io::Result<()> {
+    #[cfg(not(unix))]
+    let _ = mode;
     let parent = target.parent().unwrap_or_else(|| Path::new("/"));
     let file_name = target
         .file_name()
@@ -306,17 +308,14 @@ impl RealOsDnsOps {
         let Ok(meta) = fs::metadata(path) else {
             return false;
         };
-        if !meta.is_file() {
-            return false;
-        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            meta.permissions().mode() & 0o111 != 0
+            meta.is_file() && meta.permissions().mode() & 0o111 != 0
         }
         #[cfg(not(unix))]
         {
-            true
+            meta.is_file()
         }
     }
 }
@@ -469,6 +468,8 @@ impl OsDnsOps for RealOsDnsOps {
     }
 
     fn write_atomic_with_fsync(&self, target: &Path, content: &str, like: &Path) -> io::Result<()> {
+        #[cfg(not(unix))]
+        let _ = like;
         #[cfg(unix)]
         let mode = {
             use std::os::unix::fs::PermissionsExt;

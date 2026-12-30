@@ -686,6 +686,13 @@ exclude_globs = [
     "crates/yip-windows/src/pipe.rs",
     "crates/yip-windows/src/sid.rs",
     "crates/yip-windows/src/device.rs",
+    "crates/yip-windows/src/service.rs",
+    "crates/yip-io/src/poll_windows.rs",
+    "crates/yip-io/src/send_error_windows.rs",
+    "crates/yip-io/src/signal_windows.rs",
+    "crates/yip-io/src/bert_socket_windows.rs",
+    "bin/yipd/src/sharding_windows.rs",
+    "bin/yipd/src/tunnel_windows.rs",
     "bin/yipd/src/windows.rs",
     "bin/yipd/src/control/windows.rs",
 ]

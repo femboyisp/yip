@@ -192,7 +192,7 @@ pub fn bind_mdns_ipv4(ifaces: &[LocalInterface]) -> Option<UdpSocket> {
     if let Err(e) = sock.set_reuse_address(true) {
         eprintln!("yipd: warning: mDNS IPv4 SO_REUSEADDR failed: {e}");
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
         if let Err(e) = sock.set_reuse_port(true) {
             eprintln!("yipd: warning: mDNS IPv4 SO_REUSEPORT failed: {e}");
@@ -269,7 +269,7 @@ pub fn bind_mdns_ipv6(ifaces: &[LocalInterface]) -> Option<UdpSocket> {
     if let Err(e) = sock.set_reuse_address(true) {
         eprintln!("yipd: warning: mDNS IPv6 SO_REUSEADDR failed: {e}");
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
         if let Err(e) = sock.set_reuse_port(true) {
             eprintln!("yipd: warning: mDNS IPv6 SO_REUSEPORT failed: {e}");

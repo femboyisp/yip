@@ -235,6 +235,74 @@ jobs:
           # A main build's artifacts are only a check; keep them a week.
           retention-days: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 7 || 90 }}
 
+  # Static-CRT Windows release zip (#555): yipd.exe, yipctl.exe, pinned signed
+  # wintun.dll, licences, README, and example.config.
+  build-windows:
+    name: build (x86_64-pc-windows-msvc)
+    needs: [resolve]
+    runs-on: windows-2025
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-D warnings -C target-feature=+crt-static"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build static-CRT yipd.exe
+        run: cargo build --release --locked -p yipd --bin yipd --target x86_64-pc-windows-msvc
+
+      - name: Verify no dynamic VC++ CRT imports
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem -Path "$vs\VC\Tools\MSVC" -Filter dumpbin.exe -Recurse | Where-Object { $_.FullName -match 'Hostx64\\x64' } | Select-Object -First 1 -ExpandProperty FullName
+          $deps = (& $dumpbin /dependents target\x86_64-pc-windows-msvc\release\yipd.exe) -join "`n"
+          Write-Host $deps
+          if ($deps -match 'VCRUNTIME|MSVCP|api-ms-win-crt-') {
+            throw "yipd.exe imports dynamic VC++ CRT DLLs"
+          }
+
+      - name: Package Windows release zip with pinned wintun.dll
+        shell: pwsh
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          $ver = if ($env:TAG) { $env:TAG.TrimStart('v') } else { '0.0.0-dev' }
+          $zipIn = "$env:RUNNER_TEMP\wintun.zip"
+          Invoke-WebRequest https://www.wintun.net/builds/wintun-0.14.1.zip -OutFile $zipIn
+          $hash = (Get-FileHash $zipIn -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51") {
+            throw "wintun.zip checksum mismatch: $hash"
+          }
+          Expand-Archive $zipIn -DestinationPath "$env:RUNNER_TEMP\wintun"
+          $stage = "dist\yip-v$ver-x86_64-pc-windows-msvc"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\yipd.exe "$stage\yipd.exe"
+          Copy-Item target\x86_64-pc-windows-msvc\release\yipd.exe "$stage\yipctl.exe"
+          Copy-Item "$env:RUNNER_TEMP\wintun\wintun\bin\amd64\wintun.dll" "$stage\wintun.dll"
+          Copy-Item "$env:RUNNER_TEMP\wintun\wintun\LICENSE.txt" "$stage\wintun-LICENSE.txt"
+          Copy-Item LICENSE "$stage\LICENSE"
+          Copy-Item README.md "$stage\README.md"
+          Copy-Item example.config "$stage\example.config"
+          Compress-Archive -Path "$stage\*" -DestinationPath "dist\yip-v$ver-x86_64-pc-windows-msvc.zip" -Force
+          Remove-Item -Recurse -Force $stage
+
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-x86_64-pc-windows-msvc
+          path: dist/yip-*-x86_64-pc-windows-msvc.zip
+          if-no-files-found: error
+          retention-days: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 7 || 90 }}
+
   # Signed APT and DNF repositories (packaging/repo/), for the install tests.
   # Every run signs them with a throwaway key generated here, so the tests
   # check real signatures; the release key is never used outside sign-repos,
@@ -932,7 +1000,7 @@ jobs:
             [ -e "$f" ] || continue
             mv -- "$f" "${f//\~/-}"
           done
-          sha256sum yip-*.tar.gz *.deb *.rpm *.apk *.ipk > SHA256SUMS
+          sha256sum yip-*.tar.gz yip-*.zip *.deb *.rpm *.apk *.ipk > SHA256SUMS 2>/dev/null || sha256sum yip-*.tar.gz *.deb *.rpm *.apk *.ipk > SHA256SUMS
 
       - name: Render the AUR PKGBUILD (yip-bin)
         env:

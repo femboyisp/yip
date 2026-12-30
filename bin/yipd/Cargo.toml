@@ -25,6 +25,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 yip-wire = { workspace = true }
 yip-crypto = { workspace = true }
 yip-transport = { workspace = true }
+yip-io = { workspace = true }
 yip-rendezvous = { workspace = true }
 yip-membership = { workspace = true }
 yip-dns = { workspace = true }
@@ -54,7 +55,6 @@ ring = "0.17"
 unstable-mdns = []
 
 [target.'cfg(unix)'.dependencies]
-yip-io = { workspace = true }
 yip-device = { workspace = true }
 boring = "5"
 

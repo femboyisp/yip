@@ -2133,6 +2133,7 @@ impl DataPlane {
     /// counter reservation, RTT tracking, FEC planning, `sent_log`, and ARQ
     /// `retx` buffering), returning an [`OutboundWorkItem`] for a worker thread
     /// to AEAD-seal, FEC-encode, and wire-frame.
+    #[cfg(unix)]
     pub fn prepare_outbound_item(
         &mut self,
         inner: &[u8],

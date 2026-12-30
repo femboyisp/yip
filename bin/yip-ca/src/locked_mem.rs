@@ -60,12 +60,26 @@ pub(crate) type LockFn = fn(*mut u8, usize) -> Result<(), (&'static str, io::Err
 /// keeps the pages out of a core dump. On a platform with no such madvise
 /// (and no `MAP_CONCEAL`), the dump exclusion is reported as failed.
 pub(crate) fn os_lock(ptr: *mut u8, len: usize) -> Result<(), (&'static str, io::Error)> {
-    // SAFETY: `ptr..ptr+len` is a live private mapping owned by the caller.
-    let rc = unsafe { libc::mlock(ptr.cast(), len) };
-    if rc != 0 {
-        return Err(("mlock", io::Error::last_os_error()));
+    #[cfg(unix)]
+    {
+        // SAFETY: `ptr..ptr+len` is a live private mapping owned by the caller.
+        let rc = unsafe { libc::mlock(ptr.cast(), len) };
+        if rc != 0 {
+            return Err(("mlock", io::Error::last_os_error()));
+        }
+        exclude_from_dumps(ptr, len)
     }
-    exclude_from_dumps(ptr, len)
+    #[cfg(not(unix))]
+    {
+        let _ = (ptr, len);
+        Err((
+            "mlock",
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "locked memory is only supported on Unix",
+            ),
+        ))
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -94,13 +108,16 @@ fn exclude_from_dumps(_ptr: *mut u8, _len: usize) -> Result<(), (&'static str, i
     Ok(())
 }
 
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "freebsd",
-    target_os = "dragonfly",
-    target_os = "openbsd"
-)))]
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd"
+    ))
+))]
 fn exclude_from_dumps(_ptr: *mut u8, _len: usize) -> Result<(), (&'static str, io::Error)> {
     Err((
         "core-dump exclusion",
@@ -113,8 +130,40 @@ fn exclude_from_dumps(_ptr: *mut u8, _len: usize) -> Result<(), (&'static str, i
 
 #[cfg(target_os = "openbsd")]
 const MAP_FLAGS: libc::c_int = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_CONCEAL;
-#[cfg(not(target_os = "openbsd"))]
+#[cfg(all(unix, not(target_os = "openbsd")))]
 const MAP_FLAGS: libc::c_int = libc::MAP_PRIVATE | libc::MAP_ANON;
+
+#[cfg(unix)]
+fn map_slab(map_len: usize) -> Result<*mut u8, LockError> {
+    // SAFETY: a fresh anonymous private mapping; no existing memory is
+    // touched, and the result is checked against MAP_FAILED below.
+    let raw = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            map_len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            MAP_FLAGS,
+            -1,
+            0,
+        )
+    };
+    if raw == libc::MAP_FAILED {
+        return Err(LockError::Map(io::Error::last_os_error()));
+    }
+    Ok(raw.cast())
+}
+
+#[cfg(not(unix))]
+fn map_slab(map_len: usize) -> Result<*mut u8, LockError> {
+    let layout = std::alloc::Layout::from_size_align(map_len, 4096)
+        .map_err(|e| LockError::Map(io::Error::other(e.to_string())))?;
+    // SAFETY: `layout.size() > 0` because `map_len` is a non-zero multiple of 4096.
+    let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+    if raw.is_null() {
+        return Err(LockError::Map(io::Error::other("allocation failed")));
+    }
+    Ok(raw)
+}
 
 /// `capacity` slots of `T` in a private, page-aligned anonymous mapping.
 pub(crate) struct LockedSlab<T> {
@@ -152,21 +201,7 @@ impl<T> LockedSlab<T> {
             .max(1);
         let page = page_size();
         let map_len = bytes.div_ceil(page) * page;
-        // SAFETY: a fresh anonymous private mapping; no existing memory is
-        // touched, and the result is checked against MAP_FAILED below.
-        let raw = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                map_len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                MAP_FLAGS,
-                -1,
-                0,
-            )
-        };
-        if raw == libc::MAP_FAILED {
-            return Err(LockError::Map(io::Error::last_os_error()));
-        }
+        let raw = map_slab(map_len)?;
         let base = NonNull::new(raw.cast::<MaybeUninit<T>>())
             .ok_or_else(|| LockError::Map(io::Error::other("mmap returned null")))?;
         let mut slab = Self {
@@ -295,21 +330,38 @@ impl<T> LockedSlab<T> {
 impl<T> Drop for LockedSlab<T> {
     fn drop(&mut self) {
         self.wipe_all();
-        let base = self.base.as_ptr().cast::<libc::c_void>();
-        if self.mlocked {
-            // SAFETY: unlocks exactly the range this slab locked.
-            unsafe { libc::munlock(base, self.map_len) };
+        #[cfg(unix)]
+        {
+            let base = self.base.as_ptr().cast::<libc::c_void>();
+            if self.mlocked {
+                // SAFETY: unlocks exactly the range this slab locked.
+                unsafe { libc::munlock(base, self.map_len) };
+            }
+            // SAFETY: unmaps exactly the mapping this slab created; nothing
+            // refers to it after drop.
+            unsafe { libc::munmap(base, self.map_len) };
         }
-        // SAFETY: unmaps exactly the mapping this slab created; nothing
-        // refers to it after drop.
-        unsafe { libc::munmap(base, self.map_len) };
+        #[cfg(not(unix))]
+        {
+            if let Ok(layout) = std::alloc::Layout::from_size_align(self.map_len, 4096) {
+                // SAFETY: matches the `alloc_zeroed(layout)` performed in `map_slab`.
+                unsafe { std::alloc::dealloc(self.base.as_ptr().cast::<u8>(), layout) };
+            }
+        }
     }
 }
 
 fn page_size() -> usize {
-    // SAFETY: sysconf has no preconditions.
-    let p = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    usize::try_from(p).ok().filter(|p| *p > 0).unwrap_or(4096)
+    #[cfg(unix)]
+    {
+        // SAFETY: sysconf has no preconditions.
+        let p = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        usize::try_from(p).ok().filter(|p| *p > 0).unwrap_or(4096)
+    }
+    #[cfg(not(unix))]
+    {
+        4096
+    }
 }
 
 #[cfg(test)]

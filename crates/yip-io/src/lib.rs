@@ -3,54 +3,81 @@
 //! contain `unsafe`; every `unsafe` block must carry a `// SAFETY:` comment.
 
 pub mod ack_coalesce;
+#[cfg(unix)]
 pub mod addr;
+#[cfg(unix)]
 pub mod af_xdp;
+#[cfg(unix)]
 pub mod batch;
+#[cfg(unix)]
 pub mod bert_socket;
+#[cfg(not(unix))]
+#[path = "bert_socket_windows.rs"]
+pub mod bert_socket;
+#[cfg(unix)]
 pub mod bpf;
 pub mod clock;
+#[cfg(unix)]
 pub mod epoll;
+#[cfg(unix)]
 pub(crate) mod gso;
 pub mod ifaddrs;
 pub mod local_mtu;
 mod mark;
 pub mod nonce;
+#[cfg(unix)]
 pub mod pipeline;
 #[cfg(target_os = "linux")]
 pub mod pktinfo;
+#[cfg(unix)]
 pub mod poll;
+#[cfg(not(unix))]
+#[path = "poll_windows.rs"]
+pub mod poll;
+#[cfg(unix)]
 pub mod send_error;
+#[cfg(not(unix))]
+#[path = "send_error_windows.rs"]
+pub mod send_error;
+#[cfg(unix)]
+pub mod signal;
+#[cfg(not(unix))]
+#[path = "signal_windows.rs"]
 pub mod signal;
 pub mod spsc;
 pub mod tun_offload;
+#[cfg(unix)]
 pub mod uring;
 
-#[cfg(target_env = "musl")]
+#[cfg(all(unix, target_env = "musl"))]
 pub(crate) type MsgFlags = libc::c_uint;
-#[cfg(not(target_env = "musl"))]
+#[cfg(all(unix, not(target_env = "musl")))]
 pub(crate) type MsgFlags = libc::c_int;
 
-#[cfg(target_env = "musl")]
+#[cfg(all(unix, target_env = "musl"))]
 pub(crate) type CmsgLen = libc::socklen_t;
-#[cfg(not(target_env = "musl"))]
+#[cfg(all(unix, not(target_env = "musl")))]
 pub(crate) type CmsgLen = usize;
 
-#[cfg(target_env = "musl")]
+#[cfg(all(unix, target_env = "musl"))]
 pub(crate) type IovLen = libc::c_int;
-#[cfg(not(target_env = "musl"))]
+#[cfg(all(unix, not(target_env = "musl")))]
 pub(crate) type IovLen = libc::size_t;
 
 // ioctl(2)'s request argument: `c_int` in musl, `c_ulong` in glibc.
-#[cfg(target_env = "musl")]
+#[cfg(all(unix, target_env = "musl"))]
 pub(crate) type IoctlReq = libc::c_int;
-#[cfg(not(target_env = "musl"))]
+#[cfg(all(unix, not(target_env = "musl")))]
 pub(crate) type IoctlReq = libc::c_ulong;
 
 /// Steering of `SO_REUSEPORT` sockets.
+#[cfg(unix)]
 pub mod reuseport;
 
 pub use ack_coalesce::AckCompressor;
+#[cfg(unix)]
 pub use addr::{sockaddr_to_std, std_to_sockaddr};
+#[cfg(unix)]
 pub use bpf::{BpfFilterStatus, XdpRedirectFilter};
 pub use ifaddrs::{local_interface_addrs, local_interfaces, LocalInterfaceInfo};
 #[cfg(target_os = "linux")]
@@ -201,7 +228,7 @@ fn peer_groups(fd: std::os::unix::io::RawFd, room: usize) -> Vec<u32> {
 }
 
 /// Query the effective UID of a peer connected to a UNIX domain socket.
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 pub fn get_unix_peer_uid(_stream: &std::os::unix::net::UnixStream) -> std::io::Result<u32> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
@@ -295,6 +322,7 @@ pub fn get_current_uid() -> u32 {
     0
 }
 
+#[cfg(unix)]
 #[inline]
 pub(crate) fn empty_msghdr() -> libc::msghdr {
     // SAFETY: msghdr contains only pointers, lengths, and integer flags, which
@@ -302,6 +330,7 @@ pub(crate) fn empty_msghdr() -> libc::msghdr {
     unsafe { std::mem::zeroed() }
 }
 
+#[cfg(unix)]
 #[inline]
 pub(crate) fn empty_mmsghdr() -> libc::mmsghdr {
     // SAFETY: mmsghdr contains msghdr and msg_len, which are valid when zeroed.
@@ -331,9 +360,11 @@ pub enum Backend {
     Mmsg,
 }
 
+#[cfg(target_os = "linux")]
 use io_uring::{opcode, types, IoUring};
 use std::io;
 use std::net::UdpSocket;
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
 
 /// Sends and receives wire datagrams via the selected backend. Implemented in M4.
@@ -379,11 +410,13 @@ pub trait DataPlaneIo {
 
 /// A `DataPlaneIo` backend that submits Read/Write ops on a connected UDP
 /// socket through an `io_uring` ring.
+#[cfg(target_os = "linux")]
 pub struct IoUringIo {
     ring: IoUring,
     socket: UdpSocket,
 }
 
+#[cfg(target_os = "linux")]
 impl IoUringIo {
     /// Wrap a (connected) UDP socket with an io_uring ring.
     pub fn new(socket: UdpSocket) -> io::Result<IoUringIo> {
@@ -415,6 +448,7 @@ impl IoUringIo {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl DataPlaneIo for IoUringIo {
     fn backend(&self) -> Backend {
         Backend::IoUring
@@ -440,10 +474,12 @@ impl DataPlaneIo for IoUringIo {
 }
 
 /// A portable fallback backend over a plain (connected) UDP socket.
+#[cfg(unix)]
 pub struct PlainIo {
     socket: UdpSocket,
 }
 
+#[cfg(unix)]
 impl PlainIo {
     /// Wrap a connected UDP socket.
     pub fn new(socket: UdpSocket) -> PlainIo {
@@ -451,6 +487,7 @@ impl PlainIo {
     }
 }
 
+#[cfg(unix)]
 impl DataPlaneIo for PlainIo {
     fn backend(&self) -> Backend {
         Backend::Mmsg
@@ -586,6 +623,7 @@ impl DataPlaneIo for PlainIo {
 /// it to account for bookkeeping overhead), so callers should not assume the
 /// returned kernel value matches `bytes` exactly — only that the call succeeded.
 ///
+#[cfg(unix)]
 fn set_single_buffer_opt(
     fd: std::os::fd::RawFd,
     opt_force: Option<libc::c_int>,
@@ -630,18 +668,28 @@ fn set_single_buffer_opt(
 /// Helper to configure both send and receive buffer sizes on a UDP socket,
 /// so that the yipd daemon can stay `#![forbid(unsafe_code)]`.
 pub fn set_socket_buffers(sock: &UdpSocket, bytes: usize) -> io::Result<()> {
-    let size = i32::try_from(bytes)
-        .map_err(|_| io::Error::other("buffer size too large for setsockopt"))?;
-    let fd = sock.as_raw_fd();
+    #[cfg(unix)]
+    {
+        let size = i32::try_from(bytes)
+            .map_err(|_| io::Error::other("buffer size too large for setsockopt"))?;
+        let fd = sock.as_raw_fd();
 
-    #[cfg(target_os = "linux")]
-    let (snd_force, rcv_force) = (Some(libc::SO_SNDBUFFORCE), Some(libc::SO_RCVBUFFORCE));
-    #[cfg(not(target_os = "linux"))]
-    let (snd_force, rcv_force) = (None, None);
+        #[cfg(target_os = "linux")]
+        let (snd_force, rcv_force) = (Some(libc::SO_SNDBUFFORCE), Some(libc::SO_RCVBUFFORCE));
+        #[cfg(not(target_os = "linux"))]
+        let (snd_force, rcv_force) = (None, None);
 
-    set_single_buffer_opt(fd, snd_force, libc::SO_SNDBUF, size)?;
-    set_single_buffer_opt(fd, rcv_force, libc::SO_RCVBUF, size)?;
-    Ok(())
+        set_single_buffer_opt(fd, snd_force, libc::SO_SNDBUF, size)?;
+        set_single_buffer_opt(fd, rcv_force, libc::SO_RCVBUF, size)?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let sr = socket2::SockRef::from(sock);
+        sr.set_send_buffer_size(bytes)?;
+        sr.set_recv_buffer_size(bytes)?;
+        Ok(())
+    }
 }
 
 /// Never fragment `sock`'s datagrams: set DF and send at the interface MTU
@@ -779,10 +827,9 @@ pub fn is_no_fragment(sock: &UdpSocket) -> io::Result<bool> {
 /// If unsupported by the kernel or running on non-Linux systems, returns `Ok(())`
 /// gracefully without failing socket creation.
 pub fn enable_udp_gro(sock: &UdpSocket) -> io::Result<()> {
-    let fd = sock.as_raw_fd();
-
     #[cfg(target_os = "linux")]
     {
+        let fd = sock.as_raw_fd();
         // SOL_UDP is 17; UDP_GRO is 104 in linux/udp.h
         const SOL_UDP: libc::c_int = 17;
         const UDP_GRO: libc::c_int = 104;
@@ -811,7 +858,7 @@ pub fn enable_udp_gro(sock: &UdpSocket) -> io::Result<()> {
     }
 
     #[cfg(not(target_os = "linux"))]
-    let _ = fd;
+    let _ = sock;
 
     Ok(())
 }
@@ -819,6 +866,7 @@ pub fn enable_udp_gro(sock: &UdpSocket) -> io::Result<()> {
 /// Pin the calling thread to `core` via `libc::sched_setaffinity`.
 ///
 /// Returns `Ok(())` on success, or an `io::Error` if affinity could not be set.
+#[cfg(target_os = "linux")]
 pub fn pin_current_thread(core: usize) -> io::Result<()> {
     // SAFETY: `cpu_set_t` is a plain bit array; all-zero bytes are a valid value.
     let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
@@ -843,30 +891,34 @@ pub fn pin_current_thread(core: usize) -> io::Result<()> {
 /// spawned from a pinned one (a shard's busy-poll thread) inherits its pin.
 /// Every CPU is asked for; the kernel keeps only those the process's
 /// cpuset allows.
+/// Let the calling thread run on any CPU the process may use.
 pub fn unpin_current_thread() -> io::Result<()> {
-    // SAFETY: `cpu_set_t` is a plain bit array; all-zero bytes are a valid value.
-    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-    // SAFETY: `set` is a valid, initialized local; `CPU_ZERO` writes only within it.
-    unsafe { libc::CPU_ZERO(&mut set) };
-    for cpu in 0..libc::CPU_SETSIZE as usize {
-        // SAFETY: `set` is a valid local and `cpu < CPU_SETSIZE`, so `CPU_SET`
-        // writes a bit inside its array.
-        unsafe { libc::CPU_SET(cpu, &mut set) };
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `cpu_set_t` is a plain bit array; all-zero bytes are a valid value.
+        let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `set` is a valid, initialized local; `CPU_ZERO` writes only within it.
+        unsafe { libc::CPU_ZERO(&mut set) };
+        for cpu in 0..libc::CPU_SETSIZE as usize {
+            // SAFETY: `set` is a valid local and `cpu < CPU_SETSIZE`, so `CPU_SET`
+            // writes a bit inside its array.
+            unsafe { libc::CPU_SET(cpu, &mut set) };
+        }
+        // SAFETY: as in `pin_current_thread`: a fully-initialized local
+        // `cpu_set_t`, passed with its own size; the kernel only reads it.
+        let rc = unsafe {
+            libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &raw const set)
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
     }
-    // SAFETY: as in `pin_current_thread`: a fully-initialized local
-    // `cpu_set_t`, passed with its own size; the kernel only reads it.
-    let rc = unsafe {
-        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &raw const set)
-    };
-    if rc != 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+    Ok(())
 }
 
 /// Choose the lowest-latency backend that initializes: io_uring if its ring
 /// builds on this kernel, else the portable plain-socket fallback.
+#[cfg(target_os = "linux")]
 pub fn select_backend(socket: UdpSocket) -> Box<dyn DataPlaneIo> {
     let clone = socket.try_clone().expect("clone udp socket");
     match IoUringIo::new(clone) {

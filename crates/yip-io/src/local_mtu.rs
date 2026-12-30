@@ -204,6 +204,7 @@ impl DfClearCache {
 ///
 /// A failed `sendto`, or `Unsupported` off Linux. The caller drops the datagram
 /// ([`crate::send_error::note_dropped`]).
+#[cfg(unix)]
 pub fn send_df_clear(fd: std::os::fd::RawFd, bytes: &[u8], dst: SocketAddr) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {

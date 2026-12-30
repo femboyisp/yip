@@ -5,6 +5,7 @@
 //! must carry it, or it would go into the tunnel it is carrying.
 
 use std::io;
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -25,6 +26,7 @@ static FAILED: AtomicI32 = AtomicI32::new(0);
 /// returned: [`mark_failure`] reports it, and exit routes are refused.
 ///
 /// A no-op on other platforms.
+#[cfg(unix)]
 pub fn mark_underlay(sock: &impl AsRawFd) {
     #[cfg(target_os = "linux")]
     if let Err(e) = set_mark(sock.as_raw_fd(), UNDERLAY_MARK) {
@@ -33,6 +35,10 @@ pub fn mark_underlay(sock: &impl AsRawFd) {
     #[cfg(not(target_os = "linux"))]
     let _ = sock;
 }
+
+/// No-op on non-Unix platforms.
+#[cfg(not(unix))]
+pub fn mark_underlay<T>(_sock: &T) {}
 
 /// Why some underlay socket of this process is unmarked, if one is.
 pub fn mark_failure() -> Option<io::Error> {

@@ -358,14 +358,24 @@ pub struct IpCommand {
 }
 
 /// Where the lock is: one for each network namespace.
+#[cfg(unix)]
 fn lock_path() -> std::io::Result<std::path::PathBuf> {
     use std::os::unix::fs::MetadataExt;
     let ns = std::fs::metadata("/proc/thread-self/ns/net")?.ino();
     Ok(format!("/run/yipd/exit-{ns}.lock").into())
 }
 
+#[cfg(not(unix))]
+fn lock_path() -> std::io::Result<std::path::PathBuf> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "netns lock is Linux-only",
+    ))
+}
+
 /// Opens and locks `path`. `None`: another process has it. A path that was
 /// replaced in between is tried again.
+#[cfg(unix)]
 fn take_lock(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
     for _ in 0..10 {
         match try_lock(path)? {
@@ -377,6 +387,15 @@ fn take_lock(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
     Err(std::io::Error::other("it is replaced again and again"))
 }
 
+#[cfg(not(unix))]
+fn take_lock(_path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "netns lock is Linux-only",
+    ))
+}
+
+#[cfg(unix)]
 fn try_lock(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     if let Some(dir) = path.parent() {
@@ -401,6 +420,7 @@ fn try_lock(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
 
 /// Whether `path` is still this file: systemd clears `/run/yipd` when a unit
 /// stops.
+#[cfg(unix)]
 fn is_at(f: &std::fs::File, path: &std::path::Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     let id = |m: std::fs::Metadata| (m.dev(), m.ino());
@@ -408,6 +428,11 @@ fn is_at(f: &std::fs::File, path: &std::path::Path) -> bool {
         (Ok(a), Ok(b)) => id(a) == id(b),
         _ => false,
     }
+}
+
+#[cfg(not(unix))]
+fn is_at(_f: &std::fs::File, _path: &std::path::Path) -> bool {
+    false
 }
 
 impl Ip for IpCommand {

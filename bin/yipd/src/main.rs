@@ -2283,7 +2283,19 @@ fn run() -> std::io::Result<()> {
                 config.set_accept_dns()?;
             }
             #[cfg(windows)]
-            let result = yipd::windows::start(config);
+            let result = {
+                yipd::ctrl_state::prepare(
+                    &mut config,
+                    None,
+                    false,
+                    &yipd::ctrl_client::enroll_with_controller,
+                )?;
+                if std::env::var_os("YIP_WINDOWS_SERVICE").is_some() {
+                    yipd::windows::start_service(config)
+                } else {
+                    yipd::windows::start(config)
+                }
+            };
             #[cfg(unix)]
             let result = {
                 yipd::ctrl_state::prepare(
