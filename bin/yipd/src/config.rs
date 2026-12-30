@@ -124,6 +124,17 @@ pub fn peer_transport_refusal(
     None
 }
 
+/// A dual-stack socket can report an IPv4 endpoint as IPv4-mapped IPv6.
+/// Keep native IPv6 addresses intact, including link-local scope IDs.
+pub(crate) fn canonical_endpoint(ep: SocketAddr) -> SocketAddr {
+    if let SocketAddr::V6(v6) = ep {
+        if let Some(v4) = v6.ip().to_ipv4_mapped() {
+            return SocketAddr::new(v4.into(), v6.port());
+        }
+    }
+    ep
+}
+
 /// A carrier is selected by destination socket address. Two raw UDP
 /// peers can still share an address, including a relay.
 pub(crate) fn check_carrier_endpoints(
@@ -131,6 +142,7 @@ pub(crate) fn check_carrier_endpoints(
 ) -> Result<(), String> {
     let mut by_address = HashMap::new();
     for (ep, mode) in peers {
+        let ep = canonical_endpoint(ep);
         if let Some(old) = by_address.insert(ep, mode) {
             if old.is_costume() || mode.is_costume() {
                 return Err(format!(
@@ -5530,6 +5542,16 @@ peer_public=0000000000000000000000000000000000000000000000000000000000000003
                 .to_string()
                 .contains("duplicate peer endpoint 10.0.0.2:443"));
         }
+    }
+
+    #[test]
+    fn a_carrier_endpoint_uses_one_key_for_both_views_of_ipv4() {
+        let mixed = two_peer_cfg("", "transport=quic\n")
+            .replace("10.0.0.3:443", "[::ffff:10.0.0.2]:443");
+        let err = Config::parse(&mixed).unwrap_err();
+        assert!(err.to_string().contains("duplicate peer endpoint 10.0.0.2:443"));
+        let scoped: SocketAddr = "[fe80::1%7]:443".parse().unwrap();
+        assert_eq!(canonical_endpoint(scoped), scoped);
     }
 
     #[test]
