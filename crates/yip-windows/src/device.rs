@@ -389,6 +389,9 @@ unsafe fn signer_names(state: HANDLE) -> io::Result<(String, String)> {
     }
     // SAFETY: `signer` is live while the state is open.
     let chain = unsafe { (*signer).pasCertChain };
+    if chain.is_null() {
+        return Err(none());
+    }
     // SAFETY: the chain has at least one entry; the first is the signer's.
     let cert = unsafe { (*chain).pCert };
     if cert.is_null() {

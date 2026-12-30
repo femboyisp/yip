@@ -108,7 +108,7 @@ impl ControlHandle {
         let path = name.as_ref().to_path_buf();
         let name = path
             .to_str()
-            .filter(|n| n.starts_with(r"\\.\pipe\"))
+            .filter(|n| yip_windows::trust::check_local_pipe_name(n).is_ok())
             .ok_or_else(|| {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,

@@ -315,7 +315,7 @@ impl Sid {
 }
 
 /// This computer's NetBIOS name, the domain of its local accounts.
-fn computer_name() -> io::Result<String> {
+pub fn computer_name() -> io::Result<String> {
     use windows_sys::Win32::System::WindowsProgramming::{
         GetComputerNameW, MAX_COMPUTERNAME_LENGTH,
     };

@@ -80,7 +80,9 @@ impl DaemonTrust {
     pub fn from_env_value(value: Option<&str>) -> Self {
         let trust = Self::root_only();
         match value.map(str::trim) {
-            Some(sid) if sid.starts_with("S-1-") => trust.with_sid(sid),
+            Some(sid) if sid.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("S-1-")) => {
+                trust.with_sid(sid)
+            }
             _ => trust,
         }
     }

@@ -220,7 +220,7 @@ impl PipeListener {
     /// which the DACL keeps for SY and BA.
     /// `group` is the control group's SID (see
     /// [`control_pipe_sddl`]); `max_instances` caps the pipe's instances
-    /// (`1..=255`), so a client cannot have it open more.
+    /// (`2..=254`), so a client cannot have it open more.
     pub fn bind(name: &str, group: Option<&str>, max_instances: u32) -> io::Result<Self> {
         if !process_may_serve()? {
             return Err(io::Error::new(
@@ -240,7 +240,7 @@ impl PipeListener {
             .map(crate::sid::Sid::from_string)
             .transpose()?
             .map(Arc::new);
-        let max_instances = max_instances.clamp(1, PIPE_UNLIMITED_INSTANCES - 1);
+        let max_instances = max_instances.clamp(2, PIPE_UNLIMITED_INSTANCES - 1);
         let name = wide(name);
         let next = create_instance(&name, &sd, true, max_instances)?;
         Ok(Self {

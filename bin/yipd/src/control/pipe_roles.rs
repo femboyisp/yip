@@ -62,6 +62,11 @@ impl PipeRoles {
         access: &SocketAccess,
     ) -> (Self, Vec<String>) {
         let group = access.group.as_deref();
+        #[cfg(windows)]
+        let computer = yip_windows::sid::computer_name()
+            .ok()
+            .or_else(|| std::env::var("COMPUTERNAME").ok());
+        #[cfg(not(windows))]
         let computer = std::env::var("COMPUTERNAME").ok();
         let is_group = |p: &ControlPrincipal| {
             matches!(p, ControlPrincipal::Group(g)
