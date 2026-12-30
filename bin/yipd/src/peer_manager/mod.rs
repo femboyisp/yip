@@ -249,8 +249,8 @@ struct HandshakingState {
     hs: HandshakeState,
     /// When this handshake attempt first started. The attempt is abandoned
     /// once `now - started_ms >= HANDSHAKE_TOTAL_MS`; until then `init_pkt`
-    /// is retransmitted every `HANDSHAKE_RETRY_MS` (rebuilt with a new
-    /// timestamp at growing ages, #568, always with the same ephemeral).
+    /// is retransmitted at `retry_ms` intervals and rebuilt with a new
+    /// timestamp at growing ages (#568), always with the same ephemeral.
     started_ms: u64,
     /// When `[HandshakeInit]` was last (re)sent.
     last_sent_ms: u64,
@@ -260,11 +260,13 @@ struct HandshakingState {
     sent_us: u64,
     /// The retransmit spacing to apply the NEXT time `last_sent_ms` is
     /// checked against `now_ms` (see the retransmit arm in `tick_dispatch`).
-    /// Set to `HANDSHAKE_RETRY_MS` exactly when obfuscation is off (obf-off
-    /// timing is byte-identical); re-rolled via `jitter_ms(HANDSHAKE_RETRY_MS)`
-    /// at creation and after every retransmit when `obf_key.is_some()` (3a) —
-    /// stored and compared, never re-derived per-tick (see `jitter_ms`'s doc).
+    /// Normally `HANDSHAKE_RETRY_MS`. Space out larger relayed retries
+    /// after an unanswered bare Init. With obfuscation, draw the jitter
+    /// once after each transmission (see `jitter_ms`'s doc).
     retry_ms: u64,
+    /// Number of datagrams in the original Init, before a timed refresh
+    /// may add padding for a member's response.
+    initial_packets: usize,
     /// How many times `[HandshakeInit]` has been resent (for logging/metrics).
     retries: u32,
     /// The framed `[HandshakeInit]` datagram, resent on retry. Noise's
@@ -691,8 +693,9 @@ pub struct PeerManager {
     /// budget turned away, so every peer gets its turn.
     lookup_cursor: usize,
     lookup_refused_at: Option<usize>,
-    /// The first retry or rekey refused on the previous pass gets priority.
-    relay_retry_cursor: usize,
+    /// Budget window and index of the first refused retry or rekey.
+    /// Keep its place until a later window can serve it.
+    relay_retry_cursor: Option<(u64, usize)>,
     /// Test-only switch to disable the synthetic PQ key fallback in
     /// `begin_handshake_inner` so unit tests can exercise missing-key paths (#608).
     #[cfg(test)]
@@ -1582,7 +1585,7 @@ impl PeerManager {
             server_retries_in_window: 0,
             lookup_cursor: 0,
             lookup_refused_at: None,
-            relay_retry_cursor: 0,
+            relay_retry_cursor: None,
             #[cfg(test)]
             disable_test_pq_fallback: false,
             #[cfg(test)]
@@ -8267,7 +8270,7 @@ impl PeerManager {
         // Start at the first refused relay retry. Otherwise peers at the
         // front can consume the entire retry allowance every second.
         let n = self.peers.len();
-        let start = self.relay_retry_cursor.min(n);
+        let start = self.relay_retry_cursor.map_or(0, |(_, i)| i.min(n));
         let mut first_refused = None;
         for i in (start..n).chain(0..start) {
             // ── proactive escalation of an in-flight direct/punch handshake ──
@@ -8416,7 +8419,8 @@ impl PeerManager {
                     PeerSessionState::Established(epochs)
                 }
                 PeerSessionState::Handshaking(mut handshaking)
-                    if now_ms.saturating_sub(handshaking.last_sent_ms) >= handshaking.retry_ms =>
+                    if now_ms.saturating_sub(handshaking.last_sent_ms) >= handshaking.retry_ms
+                        || now_ms.saturating_sub(handshaking.started_ms) >= HANDSHAKE_TOTAL_MS =>
                 {
                     // A handshake goes the way it started (#568): `relay`
                     // can be set by a relayed packet while a direct one is
@@ -8455,13 +8459,25 @@ impl PeerManager {
                                 self.set_endpoint(i, Some(next));
                             }
                         }
-                        handshaking.retry_ms = if self.obf_key.is_some() {
-                            jitter_ms(HANDSHAKE_RETRY_MS)
+                        let frag_len = handshake_frag_len_for_path(self.max_egress_len, relay);
+                        let pkts = handshake_packets(&handshaking.init_pkt, frag_len);
+                        // A bare Init grows on refresh to fund a possible
+                        // member reply. If that costs extra relay packets,
+                        // retry every other second. The 8/16/32 s refresh
+                        // gaps still fall on retry ticks.
+                        let retry_ms = if relay
+                            && handshaking.hs.init_refreshes() > 0
+                            && pkts.len() > handshaking.initial_packets
+                        {
+                            2 * HANDSHAKE_RETRY_MS
                         } else {
                             HANDSHAKE_RETRY_MS
                         };
-                        let frag_len = handshake_frag_len_for_path(self.max_egress_len, relay);
-                        let pkts = handshake_packets(&handshaking.init_pkt, frag_len);
+                        handshaking.retry_ms = if self.obf_key.is_some() {
+                            jitter_ms(retry_ms)
+                        } else {
+                            retry_ms
+                        };
                         for pkt in pkts {
                             if relay {
                                 if let Some(d) = self.relay_wrap(i, pkt) {
@@ -8485,10 +8501,15 @@ impl PeerManager {
             self.claim_tick_egress(start, i);
         }
 
-        // An idle peer with a deferred scheduled rekey may be skipped
-        // for a second. An intervening quiet tick must not lose its turn.
+        // Idle peers may sleep through intervening ticks. Keep the first
+        // refusal in this window even if later retries also get refused.
+        let window = self.lookup_window_start_ms;
         if let Some(i) = first_refused {
-            self.relay_retry_cursor = i;
+            if self.relay_retry_cursor.is_none_or(|(w, _)| w != window) {
+                self.relay_retry_cursor = Some((window, i));
+                // Let a rekey refused mid-window wake when the budget resets.
+                self.idle_until_ms[i] = self.idle_until_ms[i].min(window.saturating_add(1_000));
+            }
         }
 
         // ── proactive path advancement ────────────────────────────────────

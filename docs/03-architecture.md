@@ -200,7 +200,7 @@ A `HandshakeInitCookie` retry (type 11) adds 48 bytes. The 24-byte cookie appear
 
 The encrypted form byte distinguishes plain Inits (0 or 2) from cookie retries (1 or 3). Forms 0 and 1 carry any certificate directly after the timestamp or echoed cookie. Forms 2 and 3 carry a two-byte big-endian certificate length, the certificate and zero padding. A length of zero means the whole field is padding. The receiver checks its exact width for the configured parameter set. The same certificate and root admission rules apply to every form.
 
-A root without a certificate starts with a compact Init when it has no record of the peer’s certificate. If the member’s full reply would exceed the request budget, the member stays silent. The existing timed refresh (normally after four seconds) reserves space for a full reply by sending form 2 or 3 with a certificate length of zero. A subsequent cookie challenge retains that space. Rekeys to a known member reserve it from the first request, both directly and over a relay.
+A root without a certificate starts with a compact Init when it has no record of the peer’s certificate. If the member’s full reply would exceed the request budget, the member stays silent. The existing timed refresh (normally after four seconds) reserves space for a full reply by sending form 2 or 3 with a certificate length of zero. A subsequent cookie challenge retains that space. If the padding adds relay fragments, the daemon spaces subsequent cold-start retries two seconds apart before jitter. Rekeys to a known member reserve space from the first request, both directly and over a relay.
 
 | Parameter set | Minimum certificate plus padding (bytes) | Minimum Init with a padded certificate, no cookie (bytes) |
 | --- | ---: | ---: |

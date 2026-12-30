@@ -314,6 +314,7 @@ impl PeerManager {
             last_sent_ms: now_ms,
             sent_us: (self.ping_clock)(),
             retry_ms,
+            initial_packets: dgs_init.len(),
             retries: 0,
             init_pkt,
             target,

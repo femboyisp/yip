@@ -5140,6 +5140,36 @@ fn rendezvous_traffic_is_paced_and_reaches_every_peer() {
     );
 }
 
+/// A bare relay Init grows from two packets to three on its first
+/// timed refresh. Spend fewer retries without delaying any refresh.
+#[test]
+fn padded_offline_relay_retries_keep_the_refresh_schedule() {
+    let local = generate_keypair();
+    let peer = PeerConfig::new(generate_keypair().public, None);
+    let (mut pm, _) = pm_with_mock_rdv(&local, &[peer]);
+    pm.relay_only = true;
+    assert!(pm.peers[0].path.skip_to_relay(0));
+    let mut last = Vec::new();
+    let mut versions = Vec::new();
+    for t in (0..HANDSHAKE_TOTAL_MS).step_by(HANDSHAKE_RETRY_MS.try_into().unwrap()) {
+        let packets = pm.tick(t).unwrap_or_default();
+        let inits = relayed_handshakes(packets);
+        if t > 4_000 && !t.is_multiple_of(2_000) {
+            assert!(inits.is_empty(), "early retry at {t}");
+            continue;
+        }
+        assert_eq!(inits.len(), 1, "one complete Init due at {t}");
+        let init = &inits[0];
+        assert_eq!(init[0], u8::from(PacketType::HandshakeInit));
+        assert_eq!(init.len(), if t < 4_000 { 2398 } else { 3536 });
+        if init != &last {
+            versions.push(t);
+            last.clone_from(init);
+        }
+    }
+    assert_eq!(versions, [0, 4_000, 12_000, 28_000, 60_000]);
+}
+
 /// Each bare v3 Init takes two relay datagrams. All twenty peers fit
 /// in the first window, then only ten fit per retry window. The second
 /// retry window must serve the peers that missed the first one.
@@ -5245,7 +5275,11 @@ fn relayed_rekeys_yield_to_cold_starts_and_rotate_whole_flights() {
             assert!(pm.peers[ESTABLISHED..]
                 .iter()
                 .all(|p| reached.contains(&p.node)));
-            assert_eq!(pm.relay_retry_cursor, 10);
+            assert_eq!(pm.relay_retry_cursor, Some((now, 10)));
+        } else if offset == 1_000 {
+            // The denied scheduled rekeys sleep on the intervening tick.
+            // A later cold retry must not take the next window's first turn.
+            assert_eq!(pm.relay_retry_cursor, Some((now, 20)));
         }
     }
     assert_eq!(reached.len(), peers.len());
