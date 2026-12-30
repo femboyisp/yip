@@ -532,6 +532,13 @@ yipd /etc/yip/yipd.conf --crypto-workers 4
 
 ### Engine 1: Standard Vectorized Socket Engine (`sendmmsg` / `recvmmsg` + GSO)
 
+The standard vectorized engine ([`crates/yip-io/src/batch.rs`](../crates/yip-io/src/batch.rs)) runs on any generic Linux distribution without hardware-specific requirements:
+
+1. **Syscall Amortization**: Collects bursts of datagrams (default `BATCH_SIZE = 32`, expandable to `BATCH_SIZE_64 = 64` and `BATCH_SIZE_128 = 128` via const-generic `sendmmsg_burst` and `recvmmsg_batch`) and transfers them in a single `recvmmsg(2)` or `sendmmsg(2)` invocation, amortizing CPU privilege boundary transitions.
+2. **Fate-Safe Generic Segmentation Offload (GSO)**: Uses the Linux `UDP_SEGMENT` socket control message to hand the kernel aggregated super-buffers up to 64 KB. The kernel or NIC hardware splits the buffer into physical MTU-sized segments.
+
+#### Threaded pipeline and reorder timers
+
 On a single shard with the [threaded pipeline](../crates/yip-io/src/pipeline/run.rs) enabled,
 the ordered stage plans up to four TUN batches of 64 packets each before checking
 for worker results, incoming feedback and timers. A backlog stays queued for the next
@@ -548,11 +555,6 @@ The peer manager runs the reorder timers during its periodic tick. The first
 drain after each tick checks every established peer for packets the timers
 released. Further drain calls skip that scan until another tick runs. Drivers
 that are waiting for room on TUN leave the scan pending.
-
-The standard vectorized engine ([`crates/yip-io/src/batch.rs`](../crates/yip-io/src/batch.rs)) runs on any generic Linux distribution without hardware-specific requirements:
-
-1. **Syscall Amortization**: Collects bursts of datagrams (default `BATCH_SIZE = 32`, expandable to `BATCH_SIZE_64 = 64` and `BATCH_SIZE_128 = 128` via const-generic `sendmmsg_burst` and `recvmmsg_batch`) and transfers them in a single `recvmmsg(2)` or `sendmmsg(2)` invocation, amortizing CPU privilege boundary transitions.
-2. **Fate-Safe Generic Segmentation Offload (GSO)**: Uses the Linux `UDP_SEGMENT` socket control message to hand the kernel aggregated super-buffers up to 64 KB. The kernel or NIC hardware splits the buffer into physical MTU-sized segments.
 
 #### Fate-Safety Rule
 

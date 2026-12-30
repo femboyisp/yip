@@ -57,6 +57,57 @@ done
 
 ## Paired UDP trials with and without slot notifications
 
+The [24 fresh trials](wake.tsv) isolate the notification in the final
+pipeline implementation. Both arms use the four-batch limit. The
+`park` control relies on the timeout and `wake` runs revision `734db3c`.
+Both use the default RS codec and two UDP flows targeting 2 Gbit/s in
+total over an uncapped link with 5 ms delay each way. Each row shows
+median Mbit/s and total counters over three matched seeds, with 2,499,996
+application packets sent per row.
+
+| IP | Loss | Build | Offered | Delivered | Missing | Sender TUN drops | Receiver UDP errors |
+|---|---:|---|---:|---:|---:|---:|---:|
+| 4 | 0% | park | 1,988.33 | 1,983.11 | 7,727 | 7,728 | 0 |
+| 4 | 0% | wake | 1,988.82 | 1,982.54 | 32,192 | 32,203 | 0 |
+| 4 | 10% | park | 1,989.09 | 1,791.59 | 244,141 | 0 | 0 |
+| 4 | 10% | wake | 1,992.97 | 1,793.70 | 244,190 | 0 | 0 |
+| 6 | 0% | park | 1,979.31 | 1,830.40 | 177,338 | 177,396 | 0 |
+| 6 | 0% | wake | 1,989.51 | 1,866.17 | 111,853 | 110,521 | 1,375 |
+| 6 | 10% | park | 1,990.41 | 1,727.59 | 343,545 | 111,202 | 0 |
+| 6 | 10% | wake | 1,992.23 | 1,753.06 | 274,406 | 34,185 | 0 |
+
+The reader notification improved goodput in 7 of 12 pairs. All trials
+passed the loss checks in both directions. Neither build produced a
+duplicate or corrupt datagram. The link queues recorded no extra drops.
+
+On IPv4, clean delivery varied sharply with seed 57013. The control
+delivered 1,987.66 Mbit/s without loss. The wake build delivered
+1,853.40 Mbit/s with 32,192 missing datagrams and 32,203 sender TUN
+drops. At 10% simulated loss neither arm recorded a TUN drop on IPv4,
+including on that seed, yet both still missed about 9.8% of packets.
+The large IPv4 sender drop count at 10% in the earlier experiment did
+not recur. That experiment used different builds and host load.
+
+On IPv6 the wake build lost fewer packets in aggregate at both settings.
+The receiver recorded 1,375 UDP receive buffer errors on its clean run
+with seed 57012. All other endpoint socket error counters were zero.
+All endpoint interface drops were sender TUN transmit drops. Those
+counts include ping traffic and cannot be subtracted directly from
+the application loss totals.
+
+The host was an AMD Ryzen 5 7640U running Linux 6.18.66_1 and Rust
+1.100.1. One-minute load averaged 2.02 at the start and 7.69 at the
+end. The sample is small, and the sender still saturates in some trials.
+These results do not establish a sustained throughput advantage.
+
+The SHA-256 digests identify the measured release binaries.
+
+```text
+2313d9225cd7952eb82c983dc953ffa78ae4360451e1ec640f604ff37fa1410d park
+78ec673c0750a1e46d265d96c8f1f08c3e229fe1d8400e57a048a1fe1603d11f wake
+7e8f5d64eea5a280dc2ef8f740396b5f38525aab22ea4a8be475a92b0efa9593 udp-goodput
+```
+
 ### Reproducing the paired wakeup run
 
 Both release builds used the same snapshot of `734db3c`, including the

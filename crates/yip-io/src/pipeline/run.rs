@@ -378,9 +378,9 @@ impl Ordered {
     /// TUN batches: pending feedback first, then `prepare_outbound_batch`,
     /// then to a worker (or inline when small and nothing is in flight).
     ///
-    /// Each batch gets the time `now` reads as it starts: up to
-    /// [`SLOTS_PER_DIRECTION`] batches of [`BATCH_PACKETS`] can wait here, and
-    /// one time for all of them would stamp their sends as old as the first.
+    /// Up to [`SLOTS_PER_DIRECTION`] batches of [`BATCH_PACKETS`] can wait
+    /// here. Each call plans at most [`TUN_BATCHES_PER_PASS`] of them and
+    /// reads `now` for each batch so later sends get their own timestamps.
     fn plan_outbound<D: Dispatch>(&mut self, d: &mut D, now: &dyn Fn() -> u64) -> io::Result<bool> {
         let mut any = false;
         // A completed pass with work stays busy, so queued batches resume
