@@ -424,11 +424,7 @@ async fn renew_delegation(
         if let Some(signature) = signed {
             grant.signature = signature;
             if grant.verify(&[ca], &policy.network, now_unix()) {
-                let tmp = policy.directory.join("delegation.tmp");
-                let path = policy.directory.join("delegation.bin");
-                match std::fs::write(&tmp, grant.encode())
-                    .and_then(|()| std::fs::rename(&tmp, path))
-                {
+                match policy.publish(grant).await {
                     Ok(()) => wait = REFRESH_SECS,
                     Err(e) => eprintln!("cannot publish revocation delegation: {e}"),
                 }
@@ -502,6 +498,7 @@ pub async fn run_coordinator(
         ));
     }
 
+    let journal = crate::revocation::JournalCache::default();
     let places = Places::new();
 
     loop {
@@ -524,6 +521,7 @@ pub async fn run_coordinator(
         let policy_lock = Arc::clone(&policy_lock);
         let enrollment_policy = Arc::clone(&enrollment_policy);
         let revocations = policy.revocations.clone();
+        let journal = journal.clone();
 
         tokio::spawn(async move {
             let permit = permit;
@@ -656,17 +654,22 @@ pub async fn run_coordinator(
                         pop_signature: &payload.pop_signature,
                     };
                     let now = now_unix();
-                    let approved = authorize(&enrollment_policy, &request, now).and_then(|()| {
+                    let approved = async {
+                        authorize(&enrollment_policy, &request, now)?;
                         if let Some(policy) = &revocations {
-                            policy.check(
-                                enrollment_policy.ca_pubkey,
-                                request.csr_tbs,
-                                request.credential,
-                                now,
-                            )?;
+                            journal
+                                .check(
+                                    policy,
+                                    enrollment_policy.ca_pubkey,
+                                    request.csr_tbs,
+                                    request.credential,
+                                    now,
+                                )
+                                .await?;
                         }
                         Ok(())
-                    });
+                    }
+                    .await;
                     if let Err(reason) = approved {
                         let rej = CaWireMessage::ClientResp(ClientRpcResponse::Rejected { reason });
                         let _ = write_untrusted(&mut socket, &rej).await;
@@ -916,6 +919,7 @@ async fn serve_signer(coord_addr: SocketAddr, signer: Arc<SignerState>) -> std::
         proof,
     });
     write_untrusted(&mut stream, &pub_msg).await?;
+    let journal = crate::revocation::JournalCache::default();
 
     loop {
         let msg: CaWireMessage = match read_framed(&mut stream).await {
@@ -925,7 +929,7 @@ async fn serve_signer(coord_addr: SocketAddr, signer: Arc<SignerState>) -> std::
 
         match msg {
             CaWireMessage::Quorum(QuorumRpcMessage::SignCertRequest(req)) => {
-                let resp = signer.handle_sign_request(&req);
+                let resp = signer.handle_online_sign_request(&req, &journal).await;
                 write_framed(&mut stream, &CaWireMessage::Quorum(resp)).await?;
             }
             CaWireMessage::Quorum(QuorumRpcMessage::SignDelegation {

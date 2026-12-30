@@ -120,6 +120,64 @@ async fn coordinator_publishes_a_delegation_approved_by_the_signers() {
     assert!(grant.verify(&[ca.root_pk], &NET, now_unix()));
 }
 
+#[tokio::test]
+async fn coordinator_and_signers_reopen_revocation_journals() {
+    let directory = std::env::temp_dir().join(format!(
+        "yip-ca-journal-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    let signers = directory.join("signers");
+    std::fs::create_dir_all(&signers).unwrap();
+    let coord_path = directory.join("revoked.bin");
+    let signer_path = signers.join("revoked.bin");
+    std::fs::write(&coord_path, []).unwrap();
+    std::fs::write(&signer_path, []).unwrap();
+    let policy = RevocationPolicy {
+        network: NET,
+        delegate: SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes(),
+        directory: directory.clone(),
+    };
+    let ca = start_ca_configured(Some(policy), |mut p| {
+        p.revocations.as_mut().unwrap().directory = signers.clone();
+        p
+    })
+    .await;
+    let node_sign = SigningKey::from_bytes(&[0x31; 32]);
+    let node_id = [0x44; 32];
+    let request = CertRequest {
+        member_pubkey: node_id,
+        network_id: NET,
+        tags: Vec::new(),
+        ttl_secs: 3_600,
+    };
+    let token = token_for(&ca, node_id, &node_sign, None);
+    let cert = enroll_node(ca.addr, &node_sign, request, EnrollAuth::Token(token))
+        .await
+        .unwrap();
+    let renew = || {
+        enroll_node(
+            ca.addr,
+            &node_sign,
+            CertRequest::renewal_of(&cert),
+            EnrollAuth::Renewal(cert.clone()),
+        )
+    };
+    for path in [&coord_path, &signer_path] {
+        std::fs::write(path, [1]).unwrap();
+        let err = renew().await.expect_err("bad journal must fail closed");
+        assert!(err.contains("invalid revocation journal length"), "{err}");
+        assert_eq!(
+            err.contains("a signer refused"),
+            path == &signer_path,
+            "{err}"
+        );
+        std::fs::write(path, []).unwrap();
+        renew().await.expect("CA must recover after journal repair");
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 fn token_for(
     ca: &Ca,
     node_id: [u8; 32],

@@ -226,7 +226,52 @@ impl SignerState {
     /// Handles a sign request from the Coordinator: validates payload and policy,
     /// atomically consumes the nonce, generates a replenishment commitment, and emits the share.
     pub fn handle_sign_request(&self, req: &SignCertRequestPayload) -> QuorumRpcMessage {
-        if let Err(reason) = self.check_request(req) {
+        let checked = self.check_request(req).and_then(|now| {
+            if let Some(policy) = &self.policy.revocations {
+                policy.check(
+                    group_pubkey(&self.pubkey_package),
+                    &req.cert_tbs,
+                    &req.credential,
+                    now,
+                )?;
+            }
+            Ok(())
+        });
+        self.finish_request(req, checked)
+    }
+
+    /// Online signers perform the same checks without blocking the reactor.
+    pub(crate) async fn handle_online_sign_request(
+        &self,
+        req: &SignCertRequestPayload,
+        journal: &crate::revocation::JournalCache,
+    ) -> QuorumRpcMessage {
+        let Some(policy) = &self.policy.revocations else {
+            return self.handle_sign_request(req);
+        };
+        let checked = match self.check_request(req) {
+            Ok(now) => {
+                journal
+                    .check(
+                        policy,
+                        group_pubkey(&self.pubkey_package),
+                        &req.cert_tbs,
+                        &req.credential,
+                        now,
+                    )
+                    .await
+            }
+            Err(e) => Err(e),
+        };
+        self.finish_request(req, checked)
+    }
+
+    fn finish_request(
+        &self,
+        req: &SignCertRequestPayload,
+        checked: Result<(), String>,
+    ) -> QuorumRpcMessage {
+        if let Err(reason) = checked {
             return self.refuse_slot(req.session_id, &req.slot_id, reason);
         }
         self.sign_with_slot(req.session_id, &req.slot_id, &req.signing_package)
@@ -329,10 +374,10 @@ impl SignerState {
         }
     }
 
-    /// Everything checked before a nonce is spent: size, that the signing
+    /// Checks before looking up revocations: size, that the signing
     /// package is this cert's canonical bytes, and (independently of the
     /// coordinator) that the request may be signed at all.
-    fn check_request(&self, req: &SignCertRequestPayload) -> Result<(), String> {
+    fn check_request(&self, req: &SignCertRequestPayload) -> Result<u64, String> {
         check_size(&req.cert_tbs)?;
         if req.signing_package.message() != req.cert_tbs.to_canonical_bytes().as_slice() {
             return Err("SigningPackage payload mismatch with CertTbs".into());
@@ -348,15 +393,7 @@ impl SignerState {
         };
         let now = now_unix();
         authorize(&policy, &request, now)?;
-        if let Some(policy) = &self.policy.revocations {
-            policy.check(
-                group_pubkey(&self.pubkey_package),
-                &req.cert_tbs,
-                &req.credential,
-                now,
-            )?;
-        }
-        Ok(())
+        Ok(now)
     }
 
     /// Refuses a signing request: discards the nonce it named, unused, and offers one
