@@ -275,10 +275,20 @@ impl PeerManager {
             return;
         }
         rekey.last_sent_ms = now_ms;
-        rekey.retry_ms = if self.obf_key.is_some() {
-            jitter_ms(HANDSHAKE_RETRY_MS)
+        let base_retry_ms = if rekey.via_relay && rekey.hs.init_refreshes() > 0 {
+            let limit = handshake_frag_len_for_path(self.max_egress_len, true);
+            if handshake_packet_count(rekey.init_pkt.len(), limit).is_some_and(|n| n > 2) {
+                2 * HANDSHAKE_RETRY_MS
+            } else {
+                HANDSHAKE_RETRY_MS
+            }
         } else {
             HANDSHAKE_RETRY_MS
+        };
+        rekey.retry_ms = if self.obf_key.is_some() {
+            jitter_ms(base_retry_ms)
+        } else {
+            base_retry_ms
         };
     }
 

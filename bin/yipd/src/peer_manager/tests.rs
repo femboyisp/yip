@@ -15026,6 +15026,7 @@ fn obf_egress_clamps_only_resp_fragments_not_init_fragments() {
     let mut pm = test_peer_manager();
     pm.set_obf_psk(Some([0xABu8; 32]));
     pm.set_traffic_defense(TrafficDefenseConfig {
+        preset: yip_obf::TrafficDefensePreset::Balanced,
         buckets: vec![1280],
         ..Default::default()
     });
