@@ -494,17 +494,15 @@ impl ObfKeyRing {
     }
 
     /// Check one key with zero allocations on header mismatch (`peek_header`),
-    /// then deobfuscate and validate that the body decodes as a rendezvous
-    /// [`crate::Message`].
+    /// verify zero trailing padding (`peek_strict`), then deobfuscate and
+    /// validate that the body decodes as a rendezvous [`crate::Message`].
     fn try_key(key: &[u8; 16], env: &[u8]) -> Option<crate::Message> {
         let (ptype, _body_len) = yip_obf::peek_header(key, env)?;
         if ptype != yip_obf::RDV_TYPE {
             return None;
         }
-        let (ptype2, body) = yip_obf::deobfuscate(key, env)?;
-        if ptype2 != yip_obf::RDV_TYPE {
-            return None;
-        }
+        yip_obf::peek_strict(key, env)?;
+        let (_ptype2, body) = yip_obf::deobfuscate(key, env)?;
         crate::decode(&body)
     }
 
@@ -781,6 +779,18 @@ mod tests {
         assert_eq!(dec.msg, msg);
         assert_eq!(dec.used_key, Some(target_key));
         assert_eq!(dec.matched_network, Some(target_net));
+
+        // Non-zero trailing padding must be rejected by `peek_strict`.
+        let mut body = Vec::new();
+        crate::encode(&msg, &mut body);
+        let mut padded = yip_obf::obfuscate(&target_key, yip_obf::RDV_TYPE, &body, 16).unwrap();
+        assert!(ring
+            .deobfuscate_udp(src, Some(target_net), &padded, 1001)
+            .is_some());
+        *padded.last_mut().unwrap() ^= 0xff;
+        assert!(ring
+            .deobfuscate_udp(src, Some(target_net), &padded, 1002)
+            .is_none());
     }
 
     #[test]
