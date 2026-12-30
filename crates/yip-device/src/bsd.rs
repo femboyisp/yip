@@ -354,15 +354,18 @@ pub mod af_frame {
         if fd < 0 {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         }
+        // Reserve the count before claiming a slot so a concurrent `is_framed`
+        // scan never underestimates the number of populated slots in `FDS`.
+        COUNT.fetch_add(1, Ordering::AcqRel);
         for slot in &FDS {
             if slot
                 .compare_exchange(-1, fd, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                COUNT.fetch_add(1, Ordering::AcqRel);
                 return Ok(());
             }
         }
+        COUNT.fetch_sub(1, Ordering::AcqRel);
         Err(io::Error::other("too many open tun devices"))
     }
 

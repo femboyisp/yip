@@ -2241,7 +2241,9 @@ mod tests {
                 .unwrap();
             let dst = rx.local_addr().unwrap();
             let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-            crate::set_no_fragment(&sock).unwrap();
+            if let Err(e) = crate::set_no_fragment(&sock) {
+                assert_eq!(e.kind(), io::ErrorKind::Unsupported);
+            }
             let mut gso = GsoScratch::new();
             gso.enabled = gso_on;
             let dg = |fate, bytes: Vec<u8>| EgressDatagram {

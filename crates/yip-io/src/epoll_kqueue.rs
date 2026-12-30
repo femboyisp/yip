@@ -73,8 +73,12 @@ pub(crate) unsafe fn epoll_ctl(epfd: c_int, op: c_int, fd: c_int, event: *mut Ep
             return -1;
         }
         kev.udata = usize::try_from(token).unwrap_or(usize::MAX) as *mut libc::c_void;
-    } else {
+    } else if op == EPOLL_CTL_DEL {
         kev.flags = libc::EV_DELETE;
+    } else {
+        // SAFETY: errno is this thread's.
+        unsafe { *errno() = libc::EINVAL };
+        return -1;
     }
     // SAFETY: one change from a live local; no event list.
     let rc = unsafe {

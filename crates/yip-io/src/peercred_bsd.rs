@@ -98,7 +98,10 @@ fn peer_pid(fd: std::os::unix::io::RawFd) -> Option<libc::pid_t> {
             &raw mut len,
         )
     };
-    (rc == 0 && pc.pid > 0).then_some(pc.pid)
+    (rc == 0
+        && usize::try_from(len).ok() == Some(std::mem::size_of::<libc::sockpeercred>())
+        && pc.pid > 0)
+        .then_some(pc.pid)
 }
 
 /// The process table entry of `pid`.

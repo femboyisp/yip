@@ -2479,7 +2479,20 @@ impl PeerManager {
     /// For `status`: each exit route refused on this system (FreeBSD,
     /// OpenBSD), and that it is not active. Empty on Linux.
     pub fn exit_route_status(&self) -> Vec<String> {
-        self.refused_exits.clone()
+        if !self.refuse_exits {
+            return Vec::new();
+        }
+        if !self.refused_exits.is_empty() {
+            return self.refused_exits.clone();
+        }
+        let mut desired = std::collections::BTreeSet::new();
+        for &(ip, pfx) in self.static_allowed_v4.values().flatten() {
+            desired.insert(crate::ctrl_routes::Route::v4(ip, pfx));
+        }
+        for &(ip, pfx) in self.static_allowed_v6.values().flatten() {
+            desired.insert(crate::ctrl_routes::Route::v6(ip, pfx));
+        }
+        crate::ctrl_routes::refuse_exits(&mut desired)
     }
 
     /// Refuse exit routes, as on the BSDs (tests).
