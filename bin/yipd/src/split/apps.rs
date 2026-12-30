@@ -553,12 +553,23 @@ impl AppKernel {
                     if paths.is_empty() {
                         return Err(error);
                     }
-                    let cgroups = self.resolve(ops, &policy.apps)?;
+                    let prev_waiting = self.waiting.clone();
+                    let cgroups = match self.resolve(ops, &policy.apps) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            self.waiting = prev_waiting;
+                            return Err(e);
+                        }
+                    };
                     if self.k.nft.as_ref().is_some_and(|(_, old)| *old == cgroups) {
+                        self.waiting = prev_waiting;
                         return Err(error);
                     }
                     let fresh: Vec<_> = cgroups.iter().map(|(path, _)| path.clone()).collect();
-                    ops.load_nft(&nft_ruleset(policy, &self.device, &fresh))?;
+                    if let Err(e) = ops.load_nft(&nft_ruleset(policy, &self.device, &fresh)) {
+                        self.waiting = prev_waiting;
+                        return Err(e);
+                    }
                     self.k.nft = Some((policy.mode, cgroups));
                 }
                 self.k.mesh.clone_from(&policy.mesh);
@@ -1100,6 +1111,7 @@ impl AppOps for SysAppOps {
 /// Refuse priorities and table numbers already in use before any flush.
 #[cfg(any(target_os = "linux", test))]
 fn occupied_rule(rules: &str) -> Option<String> {
+    let table = TABLE.to_string();
     for line in rules.lines() {
         let mut fields = line.split_whitespace();
         let priority = fields
@@ -1109,7 +1121,7 @@ fn occupied_rule(rules: &str) -> Option<String> {
             || fields
                 .skip_while(|v| *v != "lookup")
                 .nth(1)
-                .is_some_and(|t| t == TABLE.to_string())
+                .is_some_and(|t| t == table)
         {
             return Some(format!("split routing conflicts with existing rule {line}"));
         }
