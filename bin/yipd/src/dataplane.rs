@@ -4138,7 +4138,13 @@ impl DataPlane {
             .set_round_trip(self.rtt.min_ms(), self.rtt.srtt_ms());
         // Startup samples can overestimate the floor. Resume repairs in
         // this report as soon as the path qualifies for fast recovery.
-        if self.overflow_until_ms != 0 && !self.long_path() {
+        // An absent sample says nothing about the minimum.
+        if self.overflow_until_ms != 0
+            && self
+                .rtt
+                .min_ms()
+                .is_some_and(|ms| ms < PROACTIVE_MIN_RTT_MS)
+        {
             self.overflow_until_ms = 0;
         }
         self.refresh_bulk_protection();
