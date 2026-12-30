@@ -272,12 +272,31 @@ jobs:
             throw "yipd.exe imports dynamic VC++ CRT DLLs"
           }
 
+      - name: Resolve release tag
+        id: vars
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $tag = $env:INPUT_TAG
+          if (-not $tag) {
+            if ($env:REF -like 'refs/tags/*') {
+              $tag = $env:REF_NAME
+            } else {
+              $tag = 'v99.0.0'
+            }
+          }
+          if (-not $tag.StartsWith('v')) { $tag = "v$tag" }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
       - name: Package Windows release zip with pinned wintun.dll
         shell: pwsh
         env:
-          TAG: ${{ needs.resolve.outputs.tag }}
+          TAG: ${{ steps.vars.outputs.tag }}
         run: |
-          $ver = if ($env:TAG) { $env:TAG.TrimStart('v') } else { '0.0.0-dev' }
+          $ver = $env:TAG.TrimStart('v')
           $zipIn = "$env:RUNNER_TEMP\wintun.zip"
           Invoke-WebRequest https://www.wintun.net/builds/wintun-0.14.1.zip -OutFile $zipIn
           $hash = (Get-FileHash $zipIn -Algorithm SHA256).Hash.ToLower()
