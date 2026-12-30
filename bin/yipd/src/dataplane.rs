@@ -2942,6 +2942,7 @@ impl DataPlane {
         if members[..n].iter().all(|&m| self.rlnc_rx.get(m).is_some()) {
             if !sym.data.is_empty()
                 && sym.data.len() <= yip_transport::rlnc_window::MAX_CODED_LEN
+                && (!header.is_rlc() || sym.object_size.to_be_bytes()[0] == 0)
                 && rlnc_glue::repair_is_recent(newest, self.rx_newest, u64::from(header.stride()))
             {
                 self.rlnc_rx.mark_active(now_ms);

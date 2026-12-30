@@ -702,7 +702,7 @@ The `rlnc` and `hybrid` offers have distinct capability bits. A peer without the
 
 RLC uses the dense GF(256) coding algorithm from [RFC 8681](https://www.rfc-editor.org/rfc/rfc8681.html#section-3.6) in yip data frames. The wire format is specific to yip. Both sliding codecs feed a shared decoder, so an RLC repair can help finish a pending RLNC recovery.
 
-Use `yipd metrics` to check `yip_rlc_repairs_sent_total`, `yip_rlc_recovered_total` and the corresponding `yip_rlnc_*` counters. Each authenticated recovery counts once, under the codec that supplied its pivot row. See the [codec measurements](../crates/yip-bench/results/491/README.md) for the current limits.
+Use `yipd metrics` to check `yip_rlc_repairs_sent_total`, `yip_rlc_recovered_total` and the corresponding `yip_rlnc_*` counters. Each authenticated recovery counts once, under the codec that supplied its pivot row. See the [codec measurements](../crates/yip-bench/results/491/rlc/README.md) (and earlier [RLNC/RS runs](../crates/yip-bench/results/491/README.md)) for the current limits.
 
 ---
 

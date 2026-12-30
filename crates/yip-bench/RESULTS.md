@@ -705,7 +705,7 @@ The 4-shard table that stood here was typed in from one run with no raw output a
 ### 6. Architectural Analysis
 - **GSO Offload:** Passing 64 KB `virtio_net_hdr` super-packets can replace about 40 TUN reads or writes of 1500-byte packets with one (arithmetic, not measured).
 - **Cross-Shard ARQ Loss Routing:** Routing `Control::LossFeedback` directly to the originating encoder shard (`shard_for_fec_control`) over lock-free SPSC channels prevents multi-queue loss recovery drops.
-- **Fountain Coding Independence:** Streaming rateless RLNC eliminates fixed $(K, R)$ block boundaries, allowing receivers to reconstruct source data from any $W$ linearly independent symbols. This table measures the library encoder. See [the tunnel experiments](results/491/README.md) for `yipd` measurements.
+- **Fountain Coding Independence:** Streaming rateless RLNC eliminates fixed $(K, R)$ block boundaries, allowing receivers to reconstruct source data from any $W$ linearly independent symbols. This table measures the library encoder. See [the tunnel experiments](results/491/rlc/README.md) (and earlier [RS/RLNC runs](results/491/README.md)) for `yipd` measurements.
 
 ---
 
