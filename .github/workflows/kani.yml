@@ -22,6 +22,7 @@ on:
       - 'crates/yip-transport/src/lib.rs'
       - 'crates/yip-transport/Cargo.toml'
       - 'crates/yip-crypto/src/session.rs'
+      - 'crates/yip-crypto/src/replay_math.rs'
       - 'crates/yip-crypto/Cargo.toml'
       - 'crates/yip-io/src/spsc.rs'
       - 'crates/yip-io/src/af_xdp/frame.rs'
@@ -62,7 +63,7 @@ jobs:
           simd=true
           if [ "${{ github.event_name }}" = pull_request ] &&
              files="$(git diff --name-only --no-renames "origin/${{ github.base_ref }}...HEAD")" &&
-             ! grep -qE '^(crates/yip-transport/src/(rs_simd|rs_simd_kani|gf256|fec|lib)\.rs|crates/yip-crypto/src/session\.rs|crates/yip-io/src/(spsc|af_xdp/frame)\.rs|crates/yip-wire/src/lib\.rs|crates/(yip-transport|yip-crypto|yip-io|yip-wire)/Cargo\.toml|Cargo\.toml|Cargo\.lock|\.github/workflows/kani\.yml)$' <<<"$files"; then
+             ! grep -qE '^(crates/yip-transport/src/(rs_simd|rs_simd_kani|gf256|fec|lib)\.rs|crates/yip-crypto/src/(session|replay_math)\.rs|crates/yip-io/src/(spsc|af_xdp/frame)\.rs|crates/yip-wire/src/lib\.rs|crates/(yip-transport|yip-crypto|yip-io|yip-wire)/Cargo\.toml|Cargo\.toml|Cargo\.lock|\.github/workflows/kani\.yml)$' <<<"$files"; then
             simd=false
           fi
           echo "simd=$simd" | tee -a "$GITHUB_OUTPUT"
