@@ -14675,3 +14675,32 @@ fn confirmed_rekey_duplicate_does_not_spend_the_next_challenge() {
         duplicate = Some(retry);
     }
 }
+
+/// A relayed established peer must drop a stale direct-addressed rekey Init
+/// (which does not qualify for the #568 fresh relay-to-direct upgrade) without
+/// issuing a cookie challenge or installing a next epoch.
+#[test]
+fn direct_rekey_init_for_relayed_peer_is_dropped() {
+    let (mut a, mut b, ep_a, _ep_b, ..) = established_pm_pair(1_000_000);
+    let orig_tag = established_tag(&b, 0).expect("established");
+    let ahead = (0..3600).fold(crate::handshake::now_tai64n(), |t, _| newer_ts(t));
+    b.peers[0].relay = true;
+    b.peers[0].last_accepted_init_ts = Some(ahead);
+    b.set_handshake_cookie_on_stale(Some(true));
+
+    let PeerSessionState::Established(epochs) = &mut a.peers[0].state else {
+        panic!("established");
+    };
+    epochs.trigger_rekey();
+    let init = rekey_version(&mut a, 1_000);
+
+    let out = b.on_udp(ep_a, &init, 1_001);
+    assert!(
+        matches!(out, DispatchOut::None),
+        "stale direct rekey Init must be dropped while peer is relayed"
+    );
+    assert_eq!(established_tag(&b, 0), Some(orig_tag));
+    assert!(
+        matches!(&b.peers[0].state, PeerSessionState::Established(e) if e.next_epoch().is_none())
+    );
+}
