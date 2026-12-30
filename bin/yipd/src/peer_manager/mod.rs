@@ -2096,6 +2096,16 @@ impl PeerManager {
                 return;
             }
         };
+        if let Some((_, addr)) = next
+            .iter()
+            .find(|(_, addr)| !self.raw_endpoint_available(*addr))
+        {
+            if self.relay_list_refused.as_deref() != Some(list) {
+                eprintln!("yipd: controller relay {addr} conflicts with a carrier endpoint, keeping the current relays");
+                self.relay_list_refused = Some(list.to_vec());
+            }
+            return;
+        }
         self.relay_list_refused = None;
         let current: Vec<(String, SocketAddr)> = self
             .relays
@@ -2126,7 +2136,9 @@ impl PeerManager {
                 if !restart {
                     continue;
                 }
+                let direct_only = p.path.is_direct_only();
                 p.path = PathState::new(p.endpoint.is_some(), true, now_ms);
+                p.path.set_direct_only(direct_only, now_ms);
                 if let Some(ep) = p.endpoint {
                     p.path.on_direct_addr(ep);
                 }
@@ -6336,7 +6348,10 @@ impl PeerManager {
                     .unwrap_or_default();
                 Some((p.endpoint?, t))
             });
-            crate::config::check_carrier_endpoints(retained.chain(requested))?;
+            crate::config::check_carrier_endpoints(
+                retained.chain(requested),
+                self.rdv_server_addrs.iter().copied(),
+            )?;
         }
 
         // What the file changes that a running node cannot apply is

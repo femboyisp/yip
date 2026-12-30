@@ -96,6 +96,22 @@ impl PeerManager {
             self.traffic_defense.is_enabled(),
             self.peers[idx].endpoint.is_some(),
         )
+        .or_else(|| self.relay_endpoint_conflict(t, self.peers[idx].endpoint))
+    }
+
+    // Include UDP relays resolved from hostnames after config parsing.
+    fn relay_endpoint_conflict(
+        &self,
+        t: TransportMode,
+        endpoint: Option<SocketAddr>,
+    ) -> Option<String> {
+        let ep = crate::config::canonical_endpoint(endpoint?);
+        (t.is_costume()
+            && self
+                .rdv_server_addrs
+                .iter()
+                .any(|&r| crate::config::canonical_endpoint(r) == ep))
+        .then(|| format!("QUIC or TLS peer endpoint {ep} conflicts with a UDP relay"))
     }
 
     /// A dynamic raw UDP peer cannot claim an address a carrier owns.
@@ -115,6 +131,9 @@ impl PeerManager {
         let (Some(carriers), Some(ep)) = (&self.carriers, endpoint) else {
             return Ok(());
         };
+        if let Some(why) = self.relay_endpoint_conflict(t, endpoint) {
+            return Err(why);
+        }
         let ep = crate::config::canonical_endpoint(ep);
         // Only a switch to a carrier needs to check raw UDP peers too.
         // Live changes are rare and the packet-path index deliberately

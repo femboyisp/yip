@@ -139,6 +139,7 @@ pub(crate) fn canonical_endpoint(ep: SocketAddr) -> SocketAddr {
 /// peers can still share an address, including a relay.
 pub(crate) fn check_carrier_endpoints(
     peers: impl IntoIterator<Item = (SocketAddr, TransportMode)>,
+    relays: impl IntoIterator<Item = SocketAddr>,
 ) -> Result<(), String> {
     let mut by_address = HashMap::new();
     for (ep, mode) in peers {
@@ -149,6 +150,16 @@ pub(crate) fn check_carrier_endpoints(
                     "duplicate peer endpoint {ep}: each QUIC or TLS peer needs a distinct IP:port"
                 ));
             }
+        }
+    }
+    for relay in relays {
+        if by_address
+            .get(&canonical_endpoint(relay))
+            .is_some_and(|t| t.is_costume())
+        {
+            return Err(format!(
+                "QUIC or TLS peer endpoint {relay} conflicts with a UDP relay"
+            ));
         }
     }
     Ok(())
@@ -3264,13 +3275,23 @@ impl Config {
             }
         }
         if !peer_transport.is_empty() {
-            check_carrier_endpoints(peers.iter().filter_map(|peer| {
-                let mode = peer_transport
-                    .get(&peer.public_key)
-                    .copied()
-                    .unwrap_or_default();
-                Some((peer.endpoint?, mode))
-            }))
+            let relay_addresses =
+                [&rendezvous, &rendezvous_secondary]
+                    .into_iter()
+                    .filter_map(|r| match r {
+                        Some(Rendezvous::Udp(addr)) => Some(*addr),
+                        _ => None,
+                    });
+            check_carrier_endpoints(
+                peers.iter().filter_map(|peer| {
+                    let mode = peer_transport
+                        .get(&peer.public_key)
+                        .copied()
+                        .unwrap_or_default();
+                    Some((peer.endpoint?, mode))
+                }),
+                relay_addresses,
+            )
             .map_err(|why| io::Error::new(io::ErrorKind::InvalidData, why))?;
             // A peer without its own transport (one discovered later, say)
             // rides the node's; with carriers, that must be raw UDP, or its
@@ -5554,6 +5575,17 @@ peer_public=0000000000000000000000000000000000000000000000000000000000000003
             .contains("duplicate peer endpoint 10.0.0.2:443"));
         let scoped: SocketAddr = "[fe80::1%7]:443".parse().unwrap();
         assert_eq!(canonical_endpoint(scoped), scoped);
+    }
+
+    #[test]
+    fn a_udp_relay_cannot_double_as_a_carrier_endpoint() {
+        let relay = "rendezvous=[::ffff:10.0.0.2]:443\n";
+        Config::parse(&two_peer_cfg(relay, "transport=udp\n")).unwrap();
+        let err = Config::parse(&two_peer_cfg(relay, "transport=tls\n")).unwrap_err();
+        assert!(
+            err.to_string().contains("conflicts with a UDP relay"),
+            "{err}"
+        );
     }
 
     #[test]

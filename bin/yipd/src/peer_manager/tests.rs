@@ -9182,6 +9182,31 @@ fn shard0_resends_relay_addresses_only_with_a_registration() {
 }
 
 #[test]
+fn a_controller_relay_preserves_a_carriers_address_and_direct_path() {
+    use crate::config::TransportMode;
+    let mut pm = pm_without_relays(&[peer_cfg(0x61, "10.0.0.61:1000")]);
+    pm.enable_test_carriers();
+    pm.init_peer_transport(0, TransportMode::Quic).unwrap();
+    let mut conflicting = one_relay_list();
+    conflicting[0].uri = "[::ffff:10.0.0.61]:1000".to_string();
+    pm.set_relay_list(&conflicting, 1);
+    assert!(pm.relays.is_empty());
+    pm.set_relay_list(&one_relay_list(), 10);
+    assert!(pm.peers[0].path.has_rendezvous());
+    assert!(pm.peers[0].path.is_direct_only());
+    let cfg = peer_cfg(0x62, "[::ffff:192.0.2.90]:4000");
+    let pk = cfg.public_key;
+    let err = pm
+        .add_peer_with_transport(cfg.clone(), Some(TransportMode::Tls))
+        .unwrap_err();
+    assert!(err.contains("conflicts with a UDP relay"));
+    pm.add_peer(cfg).unwrap();
+    assert!(pm.init_peer_transport(1, TransportMode::Quic).is_err());
+    assert!(pm.set_peer_transport(&pk, TransportMode::Tls).is_err());
+    assert_eq!(pm.peer_transport_at(1), TransportMode::RawUdp);
+}
+
+#[test]
 fn a_first_relay_list_restarts_only_peers_not_connecting() {
     use crate::path::PathStage;
     // An established peer is left alone, even on a failed path.

@@ -1036,3 +1036,31 @@ fn raw_candidates_cannot_claim_a_carrier_even_through_mapped_ipv4() {
     assert_eq!(h.target, allowed);
     assert_eq!(pm.peers[1].endpoint, Some(allowed));
 }
+
+#[test]
+fn failed_tls_setup_does_not_publish_or_evict_a_peer() {
+    let mut pm = test_peer_manager();
+    pm.enable_test_carriers();
+    pm.set_mdns_config(true, 100);
+    let mut invalid = peer_cfg(2, "192.0.2.2:443");
+    invalid.public_key = pm.local_pub;
+    let err = pm
+        .add_peer_with_transport(invalid, Some(TransportMode::Tls))
+        .unwrap_err();
+    assert!(err.contains("local_public"), "{err}");
+    assert!(pm.take_mdns_evicted_peers().is_empty());
+    assert_eq!(pm.peer_count(), 1);
+    assert!(!pm.carriers_engaged());
+}
+
+#[test]
+fn adding_a_peer_late_gives_it_a_full_direct_window() {
+    let mut pm = test_peer_manager();
+    pm.last_tick_ms = 60_000;
+    pm.add_peer(peer_cfg(2, "192.0.2.2:443")).unwrap();
+    let ep = pm.peers[1].endpoint.unwrap();
+    assert_eq!(
+        pm.peers[1].path.advance(pm.last_tick_ms),
+        PathAction::Probe(ep)
+    );
+}
