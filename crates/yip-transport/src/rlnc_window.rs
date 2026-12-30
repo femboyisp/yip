@@ -43,9 +43,13 @@
 //! steps. The [`WindowDecoder`] keeps at most [`MAX_UNKNOWNS`] unknown members
 //! (its columns) and as many equations (its rows, kept in reduced row echelon
 //! form), each at most [`META_LEN`] + [`MAX_CODED_LEN`] bytes, for at most
-//! [`ROW_TTL_MS`]. One repair or one late source costs at most
-//! `MAX_WINDOW + 2 * MAX_UNKNOWNS` row operations: there is no unbounded
-//! Gaussian elimination per packet.
+//! [`ROW_TTL_MS`]. Each pending row also tracks one coefficient per input
+//! equation. One repair or one late source costs at most
+//! `MAX_WINDOW + 2 * MAX_UNKNOWNS` symbol operations plus expiry and
+//! eviction. Each discarded input takes at most one pass over the other
+//! pending rows, at most 496 row additions in total for a full 32-row
+//! window. No extra copies of symbols are retained to rebuild the decoder.
+//! Pending equations and undrained recoveries share the same slot limit.
 #![forbid(unsafe_code)]
 
 use crate::gf256;
@@ -382,8 +386,8 @@ pub enum Member<'a> {
 pub enum RepairOutcome {
     /// Every member was already there.
     Redundant,
-    /// A member was delivered but not kept, or the repair did not fit what
-    /// was kept; dropped.
+    /// A member was unavailable, the repair did not fit the kept members,
+    /// or pending equations and undrained recoveries filled the window.
     Unusable,
     /// Field values no sender writes; dropped.
     Malformed,
@@ -396,8 +400,8 @@ pub enum RepairOutcome {
 /// A member the decoder recovered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recovered {
-    /// True when the pivot row came from an RLC repair. A solution can
-    /// use both codecs, but is counted only once.
+    /// True when solving this member consumed an RLC repair. A solution
+    /// can use both codecs, but is counted only once.
     pub is_rlc: bool,
     /// Its plain counter.
     pub counter: u64,
@@ -413,10 +417,17 @@ pub struct Recovered {
 struct Row {
     /// Coefficient per column.
     coeffs: [u8; MAX_UNKNOWNS],
+    /// Coefficient of each original repair in the reduced row. Slots index
+    /// `WindowDecoder::inputs`, independently of the pivot order.
+    inputs: [u8; MAX_UNKNOWNS],
     /// `meta || data`.
     sym: Vec<u8>,
     /// The column this row is solved for (its leading 1).
     pivot: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Input {
     born_ms: u64,
     is_rlc: bool,
 }
@@ -430,6 +441,7 @@ impl Row {
         for (a, &b) in self.coeffs.iter_mut().zip(&other.coeffs) {
             *a ^= gf256::mul(c, b);
         }
+        mul_add_row(c, &other.inputs, &mut self.inputs);
         // Grow to the longer symbol (no-op when already as long).
         self.sym.resize(self.sym.len().max(other.sym.len()), 0);
         mul_add_row(c, &other.sym, &mut self.sym[..other.sym.len()]);
@@ -448,6 +460,7 @@ pub struct WindowDecoder {
     /// The unknown member each column stands for.
     cols: [Option<u64>; MAX_UNKNOWNS],
     rows: Vec<Row>,
+    inputs: Vec<Input>,
     recovered: VecDeque<Recovered>,
     /// Members recovered, all time.
     recovered_total: u64,
@@ -462,6 +475,7 @@ impl WindowDecoder {
         Self {
             cols: [None; MAX_UNKNOWNS],
             rows: Vec::new(),
+            inputs: Vec::new(),
             recovered: VecDeque::new(),
             recovered_total: 0,
             dropped_total: 0,
@@ -494,7 +508,8 @@ impl WindowDecoder {
         !self.rows.is_empty() && self.cols.contains(&Some(counter))
     }
 
-    /// The next recovered member, oldest recovery first.
+    /// The next recovered member, oldest recovery first. Drain the queue
+    /// after each recovery to leave the full window available for repairs.
     pub fn pop_recovered(&mut self) -> Option<Recovered> {
         self.recovered.pop_front()
     }
@@ -525,6 +540,12 @@ impl WindowDecoder {
             coded_meta
         };
         self.expire(now_ms);
+        // Each pending equation can become one recovered member. Reserve
+        // that space up front so even a caller that never drains the queue
+        // cannot accumulate unbounded output or lose a previous recovery.
+        if self.rows.len() + self.recovered.len() >= MAX_UNKNOWNS {
+            return RepairOutcome::Unusable;
+        }
         let mut counters = [0u64; MAX_WINDOW];
         let n = header.members(&mut counters);
         let coeffs = header.coefficients();
@@ -537,7 +558,7 @@ impl WindowDecoder {
             match member(counter) {
                 Member::Known { meta, data } => {
                     // The sender pads every member to the longest.
-                    if data.len() > coded.len() {
+                    if data.is_empty() || data.len() > coded.len() {
                         return RepairOutcome::Unusable;
                     }
                     mul_add_row(c, &meta, &mut sym[..META_LEN]);
@@ -555,16 +576,22 @@ impl WindowDecoder {
         }
         let mut row = Row {
             coeffs: [0; MAX_UNKNOWNS],
+            inputs: [0; MAX_UNKNOWNS],
             sym,
             pivot: 0,
-            born_ms: now_ms,
-            is_rlc: header.rlc,
         };
         for &(counter, c) in &unknown[..u] {
             let col = self.column_for(counter, &unknown[..u]);
             row.coeffs[col] = c;
         }
-        self.insert(row);
+        // The admission check reserved a slot for this repair.
+        row.inputs[self.inputs.len()] = 1;
+        if self.insert(row) {
+            self.inputs.push(Input {
+                born_ms: now_ms,
+                is_rlc: header.rlc,
+            });
+        }
         match self.collect_solved() {
             0 => RepairOutcome::Pending,
             k => RepairOutcome::Recovered(k),
@@ -578,7 +605,7 @@ impl WindowDecoder {
         let Some(col) = self.cols.iter().position(|&c| c == Some(counter)) else {
             return 0;
         };
-        if data.len() > MAX_CODED_LEN {
+        if data.is_empty() || data.len() > MAX_CODED_LEN {
             return 0;
         }
         let mut known = Vec::with_capacity(META_LEN + data.len());
@@ -594,15 +621,14 @@ impl WindowDecoder {
             mul_add_row(a, &known, &mut row.sym[..known.len()]);
         }
         // Only one row has this pivot (its leading 1, so it held the member).
-        let reinsert = self
-            .rows
-            .iter()
-            .position(|r| r.pivot == col)
-            .map(|i| self.rows.swap_remove(i));
+        let reinsert = self.rows.iter().position(|r| r.pivot == col);
         self.cols[col] = None;
-        if let Some(row) = reinsert {
-            // It no longer has a pivot: insert it afresh.
-            self.insert(row);
+        if let Some(i) = reinsert {
+            let row = self.rows.swap_remove(i);
+            // It had at least one free variable and all other pivot
+            // coefficients were zero, so it always finds a new pivot.
+            let independent = self.insert(row);
+            debug_assert!(independent);
         }
         self.collect_solved()
     }
@@ -626,7 +652,10 @@ impl WindowDecoder {
             .min_by_key(|&(_, c)| c)
             .expect("keep is at most MAX_WINDOW < MAX_UNKNOWNS columns");
         let before = self.rows.len();
-        self.rows.retain(|r| r.coeffs[col] == 0);
+        while let Some(i) = self.rows.iter().position(|r| r.coeffs[col] != 0) {
+            let input = self.oldest_contributor(i);
+            self.remove_row(i, input, false);
+        }
         self.dropped_total +=
             u64::try_from(before - self.rows.len()).expect("bounded by MAX_UNKNOWNS");
         // Columns this drop left unused stay taken until the next repair:
@@ -637,19 +666,20 @@ impl WindowDecoder {
 
     /// Reduce `row` by the rows held, then, if it is independent of them,
     /// normalize it and clear its pivot from every other row.
-    fn insert(&mut self, mut row: Row) {
+    fn insert(&mut self, mut row: Row) -> bool {
         for r in &self.rows {
             let c = row.coeffs[r.pivot];
             row.axpy(c, r);
         }
         let Some(pivot) = row.coeffs.iter().position(|&c| c != 0) else {
-            // Dependent: nothing new.
-            return;
+            // Dependent: nothing new. Do not extend any repair's lifetime.
+            return false;
         };
         let inv = gf256::inv(row.coeffs[pivot]);
         for c in &mut row.coeffs {
             *c = gf256::mul(*c, inv);
         }
+        scale_row(inv, &mut row.inputs);
         scale_row(inv, &mut row.sym);
         row.pivot = pivot;
         for r in &mut self.rows {
@@ -657,13 +687,16 @@ impl WindowDecoder {
             r.axpy(c, &row);
         }
         self.rows.push(row);
+        true
     }
 
     /// Hand out every row left with only its pivot: that member is solved.
     fn collect_solved(&mut self) -> usize {
         let mut solved = 0;
         while let Some(i) = self.rows.iter().position(|r| r.nonzero() == 1) {
-            let row = self.rows.swap_remove(i);
+            let input = self.oldest_contributor(i);
+            let is_rlc = self.inputs[input].is_rlc;
+            let row = self.remove_row(i, input, true);
             let counter = self.cols[row.pivot].take();
             let meta = [row.sym[0], row.sym[1], row.sym[2], row.sym[3]];
             if let (Some(counter), Some((len, phase, class))) = (counter, parse_meta(meta)) {
@@ -672,7 +705,7 @@ impl WindowDecoder {
                     data.truncate(META_LEN + len);
                     data.drain(..META_LEN);
                     self.recovered.push_back(Recovered {
-                        is_rlc: row.is_rlc,
+                        is_rlc,
                         counter,
                         phase,
                         class,
@@ -689,17 +722,64 @@ impl WindowDecoder {
         solved
     }
 
+    /// Consume the oldest contributing repair first so newer ones retain
+    /// their full lifetime even when a partial solution reduces the rank.
+    fn oldest_contributor(&self, i: usize) -> usize {
+        self.inputs
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| self.rows[i].inputs[*j] != 0)
+            .min_by_key(|(_, input)| input.born_ms)
+            .map(|(j, _)| j)
+            .expect("an independent row has an input")
+    }
+
+    /// Remove one repair by eliminating its contribution from the other
+    /// rows. Their pivots stay intact because row i has zeros there. For a
+    /// solved pivot the value is now known, so its contribution cancels
+    /// immediately on substitution. Only the input coefficients change.
+    fn remove_row(&mut self, i: usize, input: usize, solved: bool) -> Row {
+        let removed = self.rows.swap_remove(i);
+        self.inputs.swap_remove(input);
+        let last = self.inputs.len();
+        let inv = gf256::inv(removed.inputs[input]);
+        for row in &mut self.rows {
+            let c = gf256::mul(row.inputs[input], inv);
+            if solved {
+                mul_add_row(c, &removed.inputs, &mut row.inputs);
+            } else {
+                row.axpy(c, &removed);
+            }
+            // The input slot vacated by swap_remove is now zero.
+            row.inputs.swap(input, last);
+        }
+        removed
+    }
+
     /// Drop equations older than [`ROW_TTL_MS`], including during periods
     /// without incoming repairs. Release their unused columns immediately.
     pub fn expire(&mut self, now_ms: u64) {
         let before = self.rows.len();
-        self.rows
-            .retain(|r| now_ms.saturating_sub(r.born_ms) <= ROW_TTL_MS);
-        if self.rows.len() != before {
-            self.free_unused_columns();
-            self.dropped_total +=
-                u64::try_from(before - self.rows.len()).expect("bounded by MAX_UNKNOWNS");
+        let expired = |r: &Input| now_ms.saturating_sub(r.born_ms) > ROW_TTL_MS;
+        if !self.inputs.iter().any(expired) {
+            return;
         }
+        if self.inputs.iter().all(expired) {
+            self.rows.clear();
+            self.inputs.clear();
+        } else {
+            while let Some(input) = self.inputs.iter().position(expired) {
+                let i = self
+                    .rows
+                    .iter()
+                    .position(|r| r.inputs[input] != 0)
+                    .expect("every pending input contributes");
+                self.remove_row(i, input, false);
+            }
+        }
+        self.free_unused_columns();
+        self.dropped_total +=
+            u64::try_from(before - self.rows.len()).expect("bounded by MAX_UNKNOWNS");
     }
 
     /// Free every column no row refers to.
@@ -910,6 +990,10 @@ mod tests {
             d.on_repair(&h, cm, &[], 0, |_| Member::Missing),
             RepairOutcome::Malformed
         );
+        assert_eq!(
+            d.on_repair(&h, cm, &coded, 0, |_| Member::Known { meta, data: &[] }),
+            RepairOutcome::Unusable
+        );
         let long = ct(2, 11);
         assert_eq!(
             d.on_repair(&h, cm, &coded, 0, |_| Member::Known { meta, data: &long }),
@@ -959,6 +1043,114 @@ mod tests {
         assert_eq!((r.counter, r.data), (12, cts[2].clone()));
         assert!(!d.is_waiting_on(12));
         assert_eq!(d.pending(), 0);
+    }
+
+    #[test]
+    fn expiry_preserves_newer_repairs_sharing_a_pivot() {
+        let a = (10, ct(10, 500));
+        let b = (11, ct(11, 1_000));
+        let c = (12, ct(12, 700));
+        let ab = RepairHeader::new(11, 1, 1, 0).unwrap();
+        let ac = RepairHeader::new(12, 2, 1, 1).unwrap();
+        for old in [ab, ab.prefer_rlc()] {
+            let mut d = WindowDecoder::new();
+            let (m, bytes) = code(&old, &[a.clone(), b.clone()]);
+            assert_eq!(
+                d.on_repair(&old, m, &bytes, 0, |_| Member::Missing),
+                RepairOutcome::Pending
+            );
+            let (m, bytes) = code(&ac, &[a.clone(), c.clone()]);
+            assert_eq!(
+                d.on_repair(&ac, m, &bytes, 20, |_| Member::Missing),
+                RepairOutcome::Pending
+            );
+            d.expire(ROW_TTL_MS);
+            assert_eq!(d.pending(), 2);
+            d.expire(ROW_TTL_MS + 1);
+            assert_eq!(d.pending(), 1);
+            assert_eq!(d.dropped_total(), 1);
+            assert!(d.is_waiting_on(a.0) && d.is_waiting_on(c.0));
+            assert!(!d.is_waiting_on(b.0));
+            assert_eq!(d.on_source(a.0, source_meta(a.1.len(), false, 1), &a.1), 1);
+            let recovered = d.pop_recovered().unwrap();
+            assert_eq!(recovered.counter, c.0);
+            assert_eq!(recovered.data, c.1);
+            assert!(!recovered.is_rlc);
+            assert_eq!(d.pending(), 0);
+        }
+    }
+
+    #[test]
+    fn expiring_a_chain_preserves_late_substitutions_and_input_slots() {
+        // The first four repairs all share A. A arrives before the first
+        // input expires. The oldest repair must be the only one discarded.
+        let a = (10, ct(10, 500));
+        let mut d = WindowDecoder::new();
+        for offset in 1..=4 {
+            let b = a.0 + 2 * offset - 1;
+            let mask = (1 << (2 * offset - 1)) | 1;
+            let h = RepairHeader::new(b + 1, mask, 1, 0).unwrap();
+            let (m, bytes) = code(&h, &[a.clone(), (b, ct(b, 240)), (b + 1, ct(b + 1, 700))]);
+            assert_eq!(
+                d.on_repair(&h, m, &bytes, offset, |_| Member::Missing),
+                RepairOutcome::Pending
+            );
+        }
+        assert_eq!(d.on_source(a.0, source_meta(500, false, 1), &a.1), 0);
+        d.expire(ROW_TTL_MS + 2);
+        assert_eq!(d.dropped_total(), 1);
+        assert!(!d.is_waiting_on(11) && !d.is_waiting_on(12));
+        assert_eq!(d.on_source(13, source_meta(240, false, 1), &ct(13, 240)), 1);
+        assert_eq!(d.pop_recovered().unwrap().data, ct(14, 700));
+        d.expire(ROW_TTL_MS + 4);
+        assert_eq!(d.dropped_total(), 2);
+        assert!(!d.is_waiting_on(15) && !d.is_waiting_on(16));
+        assert_eq!(d.on_source(17, source_meta(240, false, 1), &ct(17, 240)), 1);
+        assert_eq!(d.pop_recovered().unwrap().data, ct(18, 700));
+        assert_eq!(d.pending(), 0);
+    }
+
+    #[test]
+    fn duplicate_repairs_do_not_renew_an_input() {
+        let h = RepairHeader::new(2, 1, 1, 11).unwrap();
+        let (m, bytes) = code(&h, &[(1, ct(1, 8)), (2, ct(2, 12))]);
+        let mut d = WindowDecoder::new();
+        for t in [0, ROW_TTL_MS] {
+            assert_eq!(
+                d.on_repair(&h, m, &bytes, t, |_| Member::Missing),
+                RepairOutcome::Pending
+            );
+            assert_eq!(d.pending(), 1);
+        }
+        d.expire(ROW_TTL_MS + 1);
+        assert_eq!(d.pending(), 0);
+        assert_eq!(d.dropped_total(), 1);
+    }
+
+    #[test]
+    fn overlapping_repairs_survive_column_pressure_and_expiry() {
+        let mut d = WindowDecoder::new();
+        // A chain of 31 overlapping pairs fills all 32 columns. Moving
+        // the window two places should discard only the first two pairs.
+        for t in 1..=33 {
+            let h = RepairHeader::new(t, 1, 1, 9).unwrap();
+            let (m, bytes) = code(&h, &[(t - 1, ct(t - 1, 80)), (t, ct(t, 80))]);
+            assert_eq!(
+                d.on_repair(&h, m, &bytes, t, |_| Member::Missing),
+                RepairOutcome::Pending
+            );
+        }
+        assert_eq!(d.pending(), MAX_UNKNOWNS - 1);
+        assert_eq!(d.dropped_total(), 2);
+        d.expire(ROW_TTL_MS + 30);
+        assert_eq!(d.dropped_total(), 29);
+        assert_eq!(d.pending(), 4);
+        assert_eq!(d.on_source(29, source_meta(80, false, 1), &ct(29, 80)), 4);
+        let mut got: Vec<_> = std::iter::from_fn(|| d.pop_recovered())
+            .map(|r| (r.counter, r.data))
+            .collect();
+        got.sort();
+        assert_eq!(got, (30..=33).map(|n| (n, ct(n, 80))).collect::<Vec<_>>());
     }
 
     #[test]
@@ -1265,6 +1457,39 @@ mod tests {
     }
 
     #[test]
+    fn undrained_recoveries_leave_space_for_pending_equations() {
+        let mut d = WindowDecoder::new();
+        let cap = u64::try_from(MAX_UNKNOWNS).unwrap();
+        let h = RepairHeader::new(cap, 1, 1, 0).unwrap();
+        let (cm, coded) = code(&h, &[(cap - 1, ct(cap - 1, 12)), (cap, ct(cap, 20))]);
+        assert_eq!(
+            d.on_repair(&h, cm, &coded, 0, |_| Member::Missing),
+            RepairOutcome::Pending
+        );
+        let single = |decoder: &mut WindowDecoder, counter| {
+            let h = RepairHeader::new(counter, 0, 1, 0).unwrap();
+            let (cm, coded) = code(&h, &[(counter, ct(counter, 32))]);
+            decoder.on_repair(&h, cm, &coded, 0, |_| Member::Missing)
+        };
+        for n in 0..cap - 1 {
+            assert_eq!(single(&mut d, n), RepairOutcome::Recovered(1));
+        }
+        assert_eq!(single(&mut d, cap + 1), RepairOutcome::Unusable);
+        assert_eq!(
+            d.on_source(cap - 1, source_meta(12, false, 1), &ct(cap - 1, 12)),
+            1
+        );
+        assert_eq!(d.recovered_total(), cap);
+        assert_eq!(single(&mut d, cap + 1), RepairOutcome::Unusable);
+        assert_eq!(d.pop_recovered().unwrap().counter, 0);
+        assert_eq!(single(&mut d, cap + 1), RepairOutcome::Recovered(1));
+        for n in (1..cap - 1).chain([cap, cap + 1]) {
+            assert_eq!(d.pop_recovered().unwrap().counter, n);
+        }
+        assert!(d.pop_recovered().is_none());
+    }
+
+    #[test]
     fn a_late_member_may_be_max_coded_len_long_and_no_longer() {
         let a = (1u64, ct(1, MAX_CODED_LEN));
         let b = (2u64, ct(2, 10));
@@ -1275,6 +1500,7 @@ mod tests {
         let _ = d.on_repair(&h, cm, &coded, 0, |_| Member::Missing);
         let mut over = a.1.clone();
         over.push(0);
+        assert_eq!(d.on_source(1, meta, &[]), 0, "empty: ignored");
         assert_eq!(d.on_source(1, meta, &over), 0, "too long: ignored");
         assert!(d.is_waiting_on(1) && d.is_waiting_on(2));
         assert_eq!(d.on_source(1, meta, &a.1), 1);

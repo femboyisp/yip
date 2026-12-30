@@ -829,19 +829,29 @@ length. The identifier packs the class and phase. These fields let yip
 use its existing packet counters and framing. A generic FECFRAME receiver
 would need an adapter.
 
+Each direction keeps sending RS copies until a matching capability frame
+acknowledges that epoch’s offer. Active peers with matching offers retry
+after 250 ms within the existing budget of three retries. A retry that
+needs an acknowledgement clears the seen bit to request a reply.
+
 Only an active hybrid session that has carried data advertises RLC support.
 Shard zero sends an authenticated `ff 52 01` control message up to three times,
-at least 250 ms apart. Each direction switches independently after receiving
-the peer's announcement. A missing announcement leaves the sender on RLNC.
+at least 250 ms apart. A hybrid peer remembers an authenticated announcement
+that overtakes the capability frame. Each sender requires both confirmation
+and the announcement before using RLC. A missing announcement leaves the
+sender on RLNC.
 The earlier hybrid draft counts each unknown announcement as malformed
 control traffic and continues to use RS and RLNC. RS-only and RLNC-only
 peers never receive these announcements.
 
 Both sliding codecs use the [same decoder](../crates/yip-transport/src/rlnc_window.rs).
 It can combine their equations and substitute late originals. Each decoder
-holds up to 32 unknowns and 32 rows, with a one-second lifetime for each
-row. Every recovered ciphertext goes through normal packet authentication
-and replay checks before delivery.
+holds up to 32 unknowns and 32 independent repairs. Each row records how
+the original repairs contributed to it in 32 extra bytes. When a repair
+expires after one second, the decoder removes its contribution from the
+remaining rows in one pass. Overlapping repairs retain their own deadlines
+without storing a second copy of the ciphertexts. Every recovered ciphertext
+goes through normal packet authentication and replay checks before delivery.
 
 On a sender shard that exhausts the 5,000 packet/s allowance for Default
 traffic, matching hybrid peers with RLC support can share a repair across

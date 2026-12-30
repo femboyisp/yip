@@ -258,6 +258,8 @@ impl SourceRing {
     /// Forget `counter`'s object (a reseal that cannot be done).
     pub fn forget(&mut self, counter: u64) {
         if let Some(e) = self.map.remove(&counter) {
+            // A later keep of the same counter gets a fresh position.
+            self.order.retain(|&c| c != counter);
             self.recycle(e.bytes, e.sealed);
         }
     }
@@ -276,7 +278,9 @@ impl SourceRing {
 
     /// Once inactive, let everything go, plaintext wiped.
     pub fn sweep(&mut self, now_ms: u64) {
-        if self.is_active(now_ms) || self.order.is_empty() {
+        // After forgetting the last counter the empty ring can still own
+        // pooled buffers. Only a ring that has never allocated can skip this.
+        if self.is_active(now_ms) || self.order.capacity() == 0 {
             return;
         }
         // Drop wipes any remaining plaintext. Returning both the hash table
@@ -369,6 +373,26 @@ mod tests {
         assert!(r.get(2).is_some());
         assert_eq!(r.len(), 1);
         assert_eq!(r.pool_len(), 1);
+    }
+
+    #[test]
+    fn forgetting_a_counter_releases_its_place_in_the_eviction_order() {
+        let mut r = SourceRing::default();
+        let cap = u64::try_from(RING_CAP).unwrap();
+        r.keep(0, false, 1, &[1], false, 0);
+        r.keep(1, false, 1, &[2], true, 0);
+        r.forget(0);
+        r.keep(0, true, 1, &[3], true, 1);
+        for c in 2..cap {
+            r.keep(c, true, 1, &[4], true, 1);
+        }
+        assert_eq!(r.len(), RING_CAP);
+        assert_eq!(r.get(0).unwrap().bytes, [3]);
+        assert!(r.get(1).is_some());
+        r.keep(cap, true, 1, &[5], true, 1);
+        assert!(r.get(1).is_none());
+        assert_eq!(r.get(0).unwrap().bytes, [3]);
+        assert_eq!(r.len(), RING_CAP);
     }
 
     #[test]
