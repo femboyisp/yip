@@ -594,10 +594,15 @@ impl PeerManager {
         addr: SocketAddr,
         now_ms: u64,
     ) {
+        let pk = self.peers[idx].pubkey;
         if !observation_ok(addr, Some(relay)) {
+            if self.rdv_server_addrs.first() == Some(&relay) {
+                if let Some(pn) = self.nat.peers.get_mut(&pk) {
+                    pn.lan.observe(relay, None, now_ms);
+                }
+            }
             return;
         }
-        let pk = self.peers[idx].pubkey;
         let pn = self.nat.peers.entry(pk).or_default();
         pn.seen = Some(addr);
         if self.rdv_server_addrs.first() == Some(&relay) {

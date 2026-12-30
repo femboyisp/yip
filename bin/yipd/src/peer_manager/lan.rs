@@ -97,10 +97,16 @@ fn target(reply: &[u8], ifaces: &[LocalInterfaceInfo], cert: &Cert) -> Option<So
     if port == 0 || addresses.len() > MAX_ADDRS || !trailing.is_empty() {
         return None;
     }
+    let own = node_addr(&cert.member_pubkey);
+    let v4 = cert.node_ipv4().map(|(ip, _)| ip);
+    let routes = cert.advertised_routes_v4();
     let local: Vec<_> = interfaces(ifaces, cert).collect();
     let ip = addresses.iter().find_map(|&octets| {
         let ip = Ipv4Addr::from(octets);
-        if !is_local(ip.into()) || ifaces.iter().any(|i| i.all_addrs.contains(&ip.into())) {
+        if !is_local(ip.into())
+            || !not_own(ip.into(), own, v4, &routes)
+            || ifaces.iter().any(|i| i.all_addrs.contains(&ip.into()))
+        {
             return None;
         }
         local

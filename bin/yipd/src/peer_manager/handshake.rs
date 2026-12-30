@@ -1222,6 +1222,7 @@ impl PeerManager {
                         return DispatchOut::None;
                     };
                     self.egress = dgs;
+                    self.egress_peer = Some(idx);
                     return DispatchOut::Udp(&self.egress);
                 }
                 // The peer's Init came from where ours does not go, while

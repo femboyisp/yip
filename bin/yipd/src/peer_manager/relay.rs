@@ -367,8 +367,16 @@ impl PeerManager {
                             // A faster secondary drives punching, but cannot
                             // provide the primary observation for LAN hints.
                             let seen = super::nat::observation_ok(addr, Some(src)).then_some(addr);
-                            if let Some(pn) = self.nat.peers.get_mut(&self.peers[idx].pubkey) {
-                                pn.lan.observe(src, seen, now_ms);
+                            if seen.is_some() {
+                                self.nat
+                                    .peers
+                                    .entry(self.peers[idx].pubkey)
+                                    .or_default()
+                                    .lan
+                                    .observe(src, seen, now_ms);
+                            } else if let Some(pn) = self.nat.peers.get_mut(&self.peers[idx].pubkey)
+                            {
+                                pn.lan.observe(src, None, now_ms);
                             }
                         }
                     }
