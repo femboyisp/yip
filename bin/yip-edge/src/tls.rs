@@ -243,7 +243,7 @@ pub(crate) async fn serve(mut stream: TcpStream, edge: Arc<Edge>) -> Result<()> 
         let tls = StartHandshake::from_parts(accepted, stream).into_stream(config);
         let mut tls = timeout(HANDSHAKE, tls).await??;
         if challenge {
-            tls.shutdown().await?
+            timeout(HANDSHAKE, tls.shutdown()).await??
         } else {
             http::serve(tls, Arc::clone(&edge), Arc::clone(&site)).await?
         }
