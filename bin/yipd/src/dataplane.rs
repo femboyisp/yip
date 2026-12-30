@@ -3132,8 +3132,8 @@ impl DataPlane {
                         continue;
                     }
 
-                    // FEC off (#560): the resend is the object alone.
-                    let extra_repair = if self.transport.fec_off() {
+                    // FEC off (#560) or standing queue (#601): the resend is the object alone.
+                    let extra_repair = if self.transport.fec_off() || self.rtt.queue_standing() {
                         0
                     } else if self.retx.was_retransmitted(missing_counter) {
                         RETX_REPAIR_REPEAT
@@ -10259,5 +10259,53 @@ mod tests {
                 "symbol {symbol}: QUIC_YIP_OVERHEAD is larger than needed"
             );
         }
+    }
+
+    #[test]
+    fn standing_queue_suppresses_extra_repair_copies_on_arq_retransmit() {
+        let resent = |standing: bool, len: u16| -> (usize, bool) {
+            let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+            a.rtt.on_send(10_000, 0);
+            a.rtt.on_feedback(10_000, 10);
+            if standing {
+                for step in 0..8u64 {
+                    let t = 50 + step * 50;
+                    a.rtt.on_send(10_001 + step, t);
+                    a.rtt.on_feedback(10_001 + step, t + 50);
+                }
+            }
+            assert_eq!(a.rtt.queue_standing(), standing);
+            let mut p = vec![7u8; usize::from(len)];
+            p[0] = 0x45;
+            p[2..4].copy_from_slice(&len.to_be_bytes());
+            p[9] = 6; // TCP: Bulk, with ARQ
+            let dgs = a.on_tun_packet(&p, 500).to_vec();
+            a.take_copies(540, &mut Vec::new());
+            let c0 = split_wire_counter(data_wire_counter(&dgs[0])).0;
+            let report = yip_transport::LossReport {
+                delivered_count: 0,
+                high_counter: c0 + 1,
+                missing: vec![c0],
+            };
+            let sealed = b
+                .session
+                .seal(&ControlFrame::Feedback(report).encode())
+                .unwrap();
+            let mut fb = vec![PacketType::Control as u8];
+            fb.extend_from_slice(&sealed.counter.to_be_bytes());
+            fb.extend_from_slice(&sealed.ciphertext);
+            a.retx_budget = RETX_BUDGET_MAX;
+            let n = match a.on_udp_datagram(&fb, 551) {
+                Outcome::Send(out) => out.len(),
+                _ => 0,
+            };
+            assert_eq!(a.fec_adaptive_status().retransmits_tx, Some(1));
+            (n, a.next_copy_due_ms().is_some())
+        };
+        assert_eq!(resent(true, 1150), (1, false), "standing: no copy owed");
+        assert_eq!(resent(false, 1150), (1, true), "normal: a copy owed");
+        let ((standing_n, _), (normal_n, _)) = (resent(true, 1200), resent(false, 1200));
+        assert!(standing_n >= 1);
+        assert_eq!(normal_n, standing_n + RETX_REPAIR_FIRST as usize);
     }
 }
