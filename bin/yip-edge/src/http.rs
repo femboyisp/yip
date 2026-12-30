@@ -4,11 +4,11 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{ensure, Result};
+use anyhow::Result;
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Empty, Full};
 use hyper::body::{Body, Bytes, Incoming};
 use hyper::header::{
-    HeaderMap, HeaderName, HeaderValue, CONNECTION, COOKIE, HOST, LOCATION, SET_COOKIE,
+    HeaderMap, HeaderName, HeaderValue, ALLOW, CONNECTION, COOKIE, HOST, LOCATION, SET_COOKIE,
 };
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
@@ -146,7 +146,12 @@ async fn authorize<B>(req: &Request<B>, addr: SocketAddr, host: &str) -> Result<
     let path = req.uri().path();
     let login = matches!(path, "/oauth2/start" | "/oauth2/callback");
     let uri = if login {
-        ensure!(req.method() == Method::GET, "login requires GET");
+        if req.method() != Method::GET {
+            let mut res = response(StatusCode::METHOD_NOT_ALLOWED, "Login requires GET");
+            res.headers_mut()
+                .insert(ALLOW, HeaderValue::from_static("GET"));
+            return Ok(Authorization::Respond(res));
+        }
         req.uri().clone()
     } else {
         "/oauth2/auth".parse()?
@@ -155,7 +160,13 @@ async fn authorize<B>(req: &Request<B>, addr: SocketAddr, host: &str) -> Result<
         .header(HOST, host)
         .header("x-forwarded-proto", "https")
         .body(Empty::<Bytes>::new())?;
-    if let Some(value) = cookies(req.headers(), true)? {
+    let Ok(session_cookies) = cookies(req.headers(), true) else {
+        return Ok(Authorization::Respond(response(
+            StatusCode::BAD_REQUEST,
+            "Invalid Cookie header",
+        )));
+    };
+    if let Some(value) = session_cookies {
         check.headers_mut().insert(COOKIE, value);
     }
     let stream = timeout(HANDSHAKE, TcpStream::connect(addr)).await??;
@@ -212,7 +223,9 @@ async fn forward(mut req: Request<Incoming>, edge: &Edge, site: &Site) -> Result
         }
         // Browsers can still have a session or a pending callback when
         // the controller relaxes policy. Keep both local to the proxy.
-        let origin_cookies = cookies(req.headers(), false)?;
+        let Ok(origin_cookies) = cookies(req.headers(), false) else {
+            return Ok(response(StatusCode::BAD_REQUEST, "Invalid Cookie header"));
+        };
         req.headers_mut().remove(COOKIE);
         if let Some(value) = origin_cookies {
             req.headers_mut().insert(COOKIE, value);
@@ -248,7 +261,7 @@ async fn forward(mut req: Request<Incoming>, edge: &Edge, site: &Site) -> Result
 }
 
 pub(crate) async fn serve(
-    tls: TlsStream<TcpStream>,
+    tls: TlsStream<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>,
     edge: Arc<Edge>,
     site: Arc<Site>,
 ) -> Result<()> {
@@ -383,6 +396,29 @@ mod tests {
             .expect("expected an OIDC proxy request")
             .unwrap();
         (reply, request)
+    }
+
+    #[tokio::test]
+    async fn invalid_login_requests_get_client_errors_without_calling_the_proxy() {
+        let proxy = "127.0.0.1:0".parse().unwrap();
+        for uri in ["/oauth2/start", "/oauth2/callback"] {
+            let req = Request::post(uri).body(()).unwrap();
+            let Authorization::Respond(reply) = authorize(&req, proxy, "app.test").await.unwrap()
+            else {
+                panic!("expected method error")
+            };
+            assert_eq!(reply.status(), StatusCode::METHOD_NOT_ALLOWED);
+            assert_eq!(reply.headers()[ALLOW], "GET");
+        }
+        let req = Request::get("/")
+            .header(COOKIE, HeaderValue::from_bytes(&[255]).unwrap())
+            .body(())
+            .unwrap();
+        let Authorization::Respond(reply) = authorize(&req, proxy, "app.test").await.unwrap()
+        else {
+            panic!("expected bad cookie")
+        };
+        assert_eq!(reply.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

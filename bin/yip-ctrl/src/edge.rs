@@ -98,6 +98,7 @@ pub(crate) fn execute(
                     "expected distinct nodes, a nonzero port and HTTP for OIDC".into(),
                 ));
             }
+            let host = name(&host)?;
             let inserted = conn
                 .execute(
                     "INSERT INTO edge_grants (domain,mesh,edge,origin,port,passthrough,oidc)
@@ -106,7 +107,7 @@ pub(crate) fn execute(
                    AND EXISTS (SELECT 1 FROM nodes WHERE mesh_id=?2 AND node_id=?4)
                  ON CONFLICT(domain) DO NOTHING",
                     params![
-                        name(&host)?,
+                        host,
                         mesh,
                         grant.edge,
                         grant.origin,
@@ -117,9 +118,18 @@ pub(crate) fn execute(
                 )
                 .map_err(db)?;
             if inserted == 0 {
-                return Err(StoreError::Conflict(
-                    "domain already reserved or unknown mesh node".into(),
-                ));
+                let reserved = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM edge_grants WHERE domain=?1)",
+                        [&host],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .map_err(db)?;
+                return Err(if reserved {
+                    StoreError::Conflict("domain already reserved".into())
+                } else {
+                    StoreError::NotFound("unknown edge or origin node".into())
+                });
             }
             Ok(vec![])
         }
@@ -268,7 +278,8 @@ mod tests {
         assert!(owner(expose()).is_err());
         exec(Action::Reserve("Web.Test".into(), grant())).unwrap();
         assert!(list().is_empty());
-        assert!(exec(Action::Reserve("web.test".into(), grant())).is_err());
+        let duplicate = exec(Action::Reserve("web.test".into(), grant())).unwrap_err();
+        assert_eq!(map_store_error(duplicate).0, 409);
         assert!(exec(Action::Expose("other".into(), expose())).is_err());
         assert!(execute(&conn, "other", Action::Expose("web".into(), expose())).is_err());
         assert!(owner(Expose {
@@ -338,6 +349,11 @@ mod tests {
                 origin: "unknown".into(),
                 ..grant()
             },
+        ] {
+            let unknown = exec(Action::Reserve("bad.test".into(), bad)).unwrap_err();
+            assert_eq!(map_store_error(unknown).0, 404);
+        }
+        for bad in [
             Grant {
                 origin: "edge".into(),
                 ..grant()
@@ -349,7 +365,8 @@ mod tests {
                 ..grant()
             },
         ] {
-            assert!(exec(Action::Reserve("bad.test".into(), bad)).is_err());
+            let invalid = exec(Action::Reserve("bad.test".into(), bad)).unwrap_err();
+            assert_eq!(map_store_error(invalid).0, 400);
         }
         for (host, mode) in [("a.test", Mode::Http), ("b.test", Mode::Tls)] {
             exec(Action::Reserve(host.into(), Grant { mode, ..grant() })).unwrap();

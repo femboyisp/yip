@@ -70,6 +70,17 @@ impl HttpClient for Https {
     }
 }
 
+fn create_cache(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
 fn save(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     file.write_all(bytes)?;
@@ -155,8 +166,21 @@ impl Config {
     }
 
     async fn account(&self) -> Result<Account> {
-        let mut config =
-            yipd::ctrl_conn::client_config(self.ca_file.as_deref()).map_err(anyhow::Error::msg)?;
+        let ca_file = self.ca_file.clone();
+        let cache = self.cache.clone();
+        let (mut config, saved) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let config =
+                yipd::ctrl_conn::client_config(ca_file.as_deref()).map_err(anyhow::Error::msg)?;
+            create_cache(&cache)?;
+            let path = cache.join("account");
+            let saved = if path.try_exists()? {
+                Some(Zeroizing::new(std::fs::read(path)?))
+            } else {
+                None
+            };
+            Ok((config, saved))
+        })
+        .await??;
         // hyper-rustls populates ALPN to match the enabled protocols.
         config.alpn_protocols.clear();
         let https = HttpsConnectorBuilder::new()
@@ -167,10 +191,7 @@ impl Config {
         let builder = Account::builder_with_http(Box::new(Https(
             Client::builder(TokioExecutor::new()).build(https),
         )));
-        std::fs::create_dir_all(&self.cache)?;
-        let path = self.cache.join("account");
-        if path.try_exists()? {
-            let bytes = Zeroizing::new(std::fs::read(path)?);
+        if let Some(bytes) = saved {
             let (directory, credentials): (String, _) = serde_json::from_slice(&bytes)?;
             ensure!(
                 directory == self.directory,
@@ -190,18 +211,23 @@ impl Config {
             )
             .await?;
         let bytes = Zeroizing::new(serde_json::to_vec(&(&self.directory, credentials))?);
-        save(&self.cache, "account", &bytes)?;
+        let cache = self.cache.clone();
+        tokio::task::spawn_blocking(move || save(&cache, "account", &bytes)).await??;
         Ok(account)
     }
 
-    pub(crate) fn cached(&self, host: &str) -> Result<Option<Certificate>> {
+    pub(crate) async fn cached(&self, host: &str) -> Result<Option<Certificate>> {
         let path = self.cache.join(host);
-        if !path.try_exists()? {
-            return Ok(None);
-        }
-        let pem = Zeroizing::new(std::fs::read(path)?);
-        // An expired or unusable cache entry needs a fresh order.
-        Ok(Certificate::parse(host, &pem, &pem).ok())
+        let host = host.to_owned();
+        tokio::task::spawn_blocking(move || {
+            if !path.try_exists()? {
+                return Ok(None);
+            }
+            let pem = Zeroizing::new(std::fs::read(path)?);
+            // An expired or unusable cache entry needs a fresh order.
+            Ok(Certificate::parse(&host, &pem, &pem).ok())
+        })
+        .await?
     }
 
     pub(crate) async fn issue(&self, edge: &Edge, site: &Site) -> Result<Certificate> {
@@ -266,7 +292,9 @@ impl Config {
         let cert = Certificate::parse(host, chain.as_bytes(), key.as_bytes())?;
         chain.push('\n');
         chain.push_str(&key);
-        save(&self.cache, host, chain.as_bytes())?;
+        let cache = self.cache.clone();
+        let name = host.clone();
+        tokio::task::spawn_blocking(move || save(&cache, &name, chain.as_bytes())).await??;
         Ok(cert)
     }
 }
@@ -322,18 +350,31 @@ mod tests {
         assert_eq!(config.alpn_protocols, vec![b"acme-tls/1".to_vec()]);
     }
 
+    #[cfg(unix)]
     #[test]
-    fn cache_requires_matching_name_and_key_and_private_permissions() {
+    fn new_cache_directories_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("edge/cache");
+        create_cache(&path).unwrap();
+        create_cache(&path).unwrap();
+        for dir in [path.as_path(), path.parent().unwrap()] {
+            assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_requires_matching_name_and_key_and_private_permissions() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = settings(dir.path(), serde_json::json!({"type":"tls-alpn-01"}));
-        assert!(cfg.cached("app.test").unwrap().is_none());
+        assert!(cfg.cached("app.test").await.unwrap().is_none());
         let pair = rcgen::generate_simple_self_signed(vec!["app.test".into()]).unwrap();
         let pem = format!("{}{}", pair.cert.pem(), pair.signing_key.serialize_pem());
         for host in ["app.test", "other.test"] {
             save(dir.path(), host, pem.as_bytes()).unwrap();
         }
-        assert!(cfg.cached("app.test").unwrap().is_some());
-        assert!(cfg.cached("other.test").unwrap().is_none());
+        assert!(cfg.cached("app.test").await.unwrap().is_some());
+        assert!(cfg.cached("other.test").await.unwrap().is_none());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -352,7 +393,7 @@ mod tests {
             rcgen::KeyPair::generate().unwrap().serialize_pem()
         );
         save(dir.path(), "app.test", wrong.as_bytes()).unwrap();
-        assert!(cfg.cached("app.test").unwrap().is_none());
+        assert!(cfg.cached("app.test").await.unwrap().is_none());
     }
 
     #[cfg(unix)]

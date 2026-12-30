@@ -96,7 +96,9 @@ or expired certificates leave that name unavailable.
 The optional top-level `acme` object handles terminating routes without
 a static certificate. Use a dedicated private cache directory per ACME
 directory. It holds the account and each domain's certificate and
-private key. Account and key files are replaced atomically. Accept
+private key. The edge creates new cache directories with mode 0700 on
+Unix. Check permissions on existing directories. Account and key files
+are replaced atomically. Accept
 the selected CA's terms before setting `terms_of_service_agreed`. The
 following example uses a placeholder directory URL.
 
@@ -176,7 +178,9 @@ second. An expired ten-second lease or a withdrawn grant stops new and
 in-flight requests for that route. A failed origin connection leaves
 other sites and both listeners running. Terminating routes currently
 serve HTTP/1.1 with one request per connection. Use TLS passthrough for
-protocols that need upgrades.
+protocols that need upgrades. Both modes close a connection after 60
+seconds without a successful read or write on the public socket. Active
+transfers can continue past that limit.
 
 ## Isolated integration test
 

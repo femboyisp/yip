@@ -155,9 +155,8 @@ async fn missing_tunnel_cannot_fall_back_to_loopback() {
         .is_err());
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn failed_provisioning_backs_off_and_recovers_when_files_appear() {
-    use tokio::time::advance;
     let dir = tempfile::tempdir().unwrap();
     let key = dir.path().join("key");
     let chain = dir.path().join("chain");
@@ -169,20 +168,29 @@ async fn failed_provisioning_backs_off_and_recovers_when_files_appear() {
         }))
         .unwrap(),
     );
-    let edge = Arc::new(Edge::new(cfg));
-    edge.replace(vec![route()]);
-    let site = edge.site("app.test").unwrap();
-    tokio::task::yield_now().await;
-    advance(Duration::from_secs(30)).await;
-    tokio::task::yield_now().await;
+    let edge = Edge::new(cfg);
+    let site = Site {
+        route: route(),
+        slots: Semaphore::new(1),
+        certificate: RwLock::new(None),
+        challenge: RwLock::new(None),
+    };
+    let mut retry = Duration::from_secs(30);
+    for delay in [30, 60, 120, 240, 480, 960, 1920, 3600, 3600] {
+        assert_eq!(
+            tls::refresh_delay(&edge, &site, &mut retry).await,
+            Duration::from_secs(delay)
+        );
+    }
+    assert!(site.certificate.read().await.is_none());
     let pair = rcgen::generate_simple_self_signed(vec!["app.test".into()]).unwrap();
     std::fs::write(&key, pair.signing_key.serialize_pem()).unwrap();
     std::fs::write(&chain, pair.cert.pem()).unwrap();
-    advance(Duration::from_secs(59)).await;
-    tokio::task::yield_now().await;
-    assert!(site.certificate.read().await.is_none());
-    advance(Duration::from_secs(1)).await;
-    tokio::task::yield_now().await;
+    assert_eq!(
+        tls::refresh_delay(&edge, &site, &mut retry).await,
+        Duration::from_secs(60)
+    );
+    assert_eq!(retry, Duration::from_secs(30));
     assert!(site.certificate.read().await.is_some());
 }
 

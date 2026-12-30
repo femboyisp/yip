@@ -1,6 +1,6 @@
 //! Route a bounded, potentially fragmented ClientHello without losing bytes.
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -8,17 +8,18 @@ use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerNam
 use rustls::server::{Accepted, Acceptor};
 use rustls::ServerConfig;
 use serde::Deserialize;
-use tokio::io::{copy_bidirectional, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{copy_bidirectional, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::time::{sleep, timeout};
+use tokio::time::{sleep, sleep_until, timeout, Instant};
 use tokio_rustls::server::StartHandshake;
+use tokio_util::io::{InspectReader, InspectWriter};
 use x509_parser::prelude::{ASN1Time, FromDer, X509Certificate};
 use yip_proto::edge::{domain, Mode};
 use zeroize::Zeroizing;
 
 use crate::{acme::Challenge, http, origin, Edge, Site, HANDSHAKE};
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Files {
     chain: PathBuf,
@@ -82,9 +83,15 @@ impl Certificate {
 async fn refresh(edge: &Edge, site: &Site) -> Result<Duration> {
     let host = &site.route.domain;
     if let Some(files) = edge.config.certificates.get(host) {
-        let key = Zeroizing::new(std::fs::read(&files.key)?);
-        let chain = std::fs::read(&files.chain)?;
-        *site.certificate.write().await = Some(Certificate::parse(host, &chain, &key)?);
+        let files = files.clone();
+        let host = host.clone();
+        let cert = tokio::task::spawn_blocking(move || {
+            let key = Zeroizing::new(std::fs::read(files.key)?);
+            let chain = std::fs::read(files.chain)?;
+            Certificate::parse(&host, &chain, &key)
+        })
+        .await??;
+        *site.certificate.write().await = Some(cert);
         return Ok(Duration::from_secs(60));
     }
     let issuer = edge
@@ -93,7 +100,7 @@ async fn refresh(edge: &Edge, site: &Site) -> Result<Duration> {
         .as_ref()
         .context("no certificate or ACME configured")?;
     if site.certificate.read().await.is_none() {
-        if let Some(cert) = issuer.cached(host)? {
+        if let Some(cert) = issuer.cached(host).await? {
             *site.certificate.write().await = Some(cert);
         }
     }
@@ -116,28 +123,32 @@ async fn refresh(edge: &Edge, site: &Site) -> Result<Duration> {
     Ok(delay)
 }
 
+pub(crate) async fn refresh_delay(edge: &Edge, site: &Site, retry: &mut Duration) -> Duration {
+    match refresh(edge, site).await {
+        Ok(d) => {
+            *retry = Duration::from_secs(30);
+            d
+        }
+        Err(e) => {
+            eprintln!("certificate for {} unavailable: {e}", site.route.domain);
+            let delay = site
+                .certificate
+                .read()
+                .await
+                .as_ref()
+                .map_or(*retry, |cert| {
+                    cert.retry_after(ASN1Time::now().timestamp(), *retry)
+                });
+            *retry = (*retry * 2).min(Duration::from_secs(3600));
+            delay
+        }
+    }
+}
+
 pub(crate) async fn provision(edge: Arc<Edge>, site: Arc<Site>) {
     let mut retry = Duration::from_secs(30);
     loop {
-        let delay = match refresh(&edge, &site).await {
-            Ok(d) => {
-                retry = Duration::from_secs(30);
-                d
-            }
-            Err(e) => {
-                eprintln!("certificate for {} unavailable: {e}", site.route.domain);
-                let delay = site
-                    .certificate
-                    .read()
-                    .await
-                    .as_ref()
-                    .map_or(retry, |cert| {
-                        cert.retry_after(ASN1Time::now().timestamp(), retry)
-                    });
-                retry = (retry * 2).min(Duration::from_secs(3600));
-                delay
-            }
-        };
+        let delay = refresh_delay(&edge, &site, &mut retry).await;
         tokio::select! {
             ()=edge.revoked(&site)=>return,
             ()=sleep(delay)=>{}
@@ -166,6 +177,37 @@ async fn hello(stream: &mut TcpStream) -> Result<(Accepted, Vec<u8>)> {
     }
 }
 
+// Track real progress on the public socket. An independent timer must keep
+// running even when Hyper has no body data to write or a write is blocked.
+const IDLE: Duration = Duration::from_secs(60);
+
+struct Activity(Mutex<Instant>);
+
+impl Activity {
+    fn monitor<T: AsyncRead + AsyncWrite + Unpin + 'static>(
+        &self,
+        stream: T,
+    ) -> impl AsyncRead + AsyncWrite + Unpin + '_ {
+        let progress = |bytes: &[u8]| {
+            if !bytes.is_empty() {
+                *self.0.lock().expect("activity clock") = Instant::now();
+            }
+        };
+        InspectWriter::new(InspectReader::new(stream, progress), progress)
+    }
+
+    async fn expired(&self) {
+        loop {
+            let last = *self.0.lock().expect("activity clock");
+            let deadline = last + IDLE;
+            if Instant::now() >= deadline {
+                return;
+            }
+            sleep_until(deadline).await;
+        }
+    }
+}
+
 pub(crate) async fn serve(mut stream: TcpStream, edge: Arc<Edge>) -> Result<()> {
     let (accepted, wire) = timeout(HANDSHAKE, hello(&mut stream)).await??;
     let hello = accepted.client_hello();
@@ -175,6 +217,8 @@ pub(crate) async fn serve(mut stream: TcpStream, edge: Arc<Edge>) -> Result<()> 
     let challenge = hello
         .alpn()
         .is_some_and(|mut p| p.next() == Some(b"acme-tls/1".as_slice()) && p.next().is_none());
+    let activity = Activity(Mutex::new(Instant::now()));
+    let mut stream = activity.monitor(stream);
     let connection = async {
         if site.route.mode == Mode::Tls {
             let mut remote = origin(&edge.config.device, site.route.upstream).await?;
@@ -207,6 +251,7 @@ pub(crate) async fn serve(mut stream: TcpStream, edge: Arc<Edge>) -> Result<()> 
     };
     tokio::select! {
         result=connection=>result,
+        ()=activity.expired()=>bail!("idle edge connection"),
         ()=edge.revoked(&site)=>Ok(()),
     }
 }
@@ -214,6 +259,26 @@ pub(crate) async fn serve(mut stream: TcpStream, edge: Arc<Edge>) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn blocked_stream_expires_only_after_a_full_idle_interval() {
+        let activity = Activity(Mutex::new(Instant::now()));
+        let (socket, mut peer) = tokio::io::duplex(1);
+        let mut stream = activity.monitor(socket);
+        let start = Instant::now();
+        let connection = async {
+            sleep(Duration::from_secs(59)).await;
+            peer.write_all(b"a").await.unwrap();
+            assert_eq!(stream.read_u8().await.unwrap(), b'a');
+            sleep(Duration::from_secs(59)).await;
+            // One byte fits. Nobody reads the peer end.
+            stream.write_all(b"bc").await.unwrap();
+        };
+        tokio::select! {
+            ()=connection=>panic!("write unexpectedly completed"),
+            ()=activity.expired()=>assert_eq!(start.elapsed(), Duration::from_secs(178)),
+        }
+    }
 
     #[test]
     fn renew_after_two_thirds_and_stop_serving_at_expiry() {

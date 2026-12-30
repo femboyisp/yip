@@ -1180,11 +1180,27 @@ async fn ingress_needs_admin_reservation_origin_activation_and_a_signed_edge_pol
     ] {
         assert_eq!(http_json(addr, method, path, None, input).await.0, 401);
     }
+    for field in ["edge", "origin"] {
+        let mut missing: serde_json::Value = serde_json::from_str(&grant).unwrap();
+        missing[field] = "missing".into();
+        assert_eq!(
+            http_json(addr, "PUT", &reserve, Some(&admin), &missing.to_string())
+                .await
+                .0,
+            404
+        );
+    }
     assert_eq!(
         http_json(addr, "PUT", &reserve, Some(&admin), &grant)
             .await
             .0,
         200
+    );
+    assert_eq!(
+        http_json(addr, "PUT", &reserve, Some(&admin), &grant)
+            .await
+            .0,
+        409
     );
     let origin_key = SigningKey::from_bytes(&[63; 32]);
     let edge_key = SigningKey::from_bytes(&[64; 32]);
