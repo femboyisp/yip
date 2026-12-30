@@ -235,6 +235,165 @@ jobs:
           # A main build's artifacts are only a check; keep them a week.
           retention-days: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 7 || 90 }}
 
+  # FreeBSD release tarball (#415): built inside a FreeBSD VM with the
+  # pinned Rust toolchain, bundling binaries and contrib/freebsd/rc.d/yipd.
+  build-freebsd:
+    name: build (x86_64-unknown-freebsd)
+    needs: [resolve]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    outputs:
+      sums-x86_64-unknown-freebsd: ${{ steps.sums.outputs.sums }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Resolve release tag
+        id: vars
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          TAG="$INPUT_TAG"
+          if [ -z "$TAG" ]; then
+            if [[ "$REF" == refs/tags/* ]]; then
+              TAG="$REF_NAME"
+            else
+              TAG="v99.0.0"
+            fi
+          fi
+          case "$TAG" in
+            v*) ;;
+            *) TAG="v$TAG" ;;
+          esac
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Build and package in FreeBSD VM
+        uses: vmactions/freebsd-vm@v1
+        env:
+          TAG: ${{ steps.vars.outputs.tag }}
+          RUSTUP_TOOLCHAIN: '1.100'
+          CARGO_INCREMENTAL: '0'
+        with:
+          usesh: true
+          mem: 12288
+          cpu: 4
+          envs: 'TAG RUSTUP_TOOLCHAIN CARGO_INCREMENTAL'
+          prepare: |
+            pkg install -y curl git cmake gmake perl5 llvm
+            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          run: |
+            set -e
+            . "$HOME/.cargo/env"
+            rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+            LIBCLANG_PATH=$(dirname "$(find /usr/local/llvm* -name 'libclang.so*' | head -1)")
+            export LIBCLANG_PATH
+            cargo build --release --locked -p yipd -p yip-ca -p yip-rendezvous-bin -p yip-ctrl
+            STAGE="yip-${TAG}-x86_64-unknown-freebsd"
+            mkdir -p "dist/${STAGE}/rc.d"
+            cp target/release/yipd target/release/yip-ca target/release/yip-rendezvous target/release/yip-ctrl "dist/${STAGE}/"
+            ln -s yipd "dist/${STAGE}/yipctl"
+            cp contrib/freebsd/rc.d/yipd "dist/${STAGE}/rc.d/yipd"
+            cp LICENSE README.md example.config "dist/${STAGE}/"
+            tar -czf "dist/${STAGE}.tar.gz" -C dist "${STAGE}"
+            rm -rf "dist/${STAGE}"
+
+      - name: Record the release hashes
+        id: sums
+        run: |
+          cd dist
+          sha256sum -- *.tar.gz
+          echo "sums=$(sha256sum -- *.tar.gz | base64 -w0)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload FreeBSD release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-x86_64-unknown-freebsd
+          path: dist/yip-*-x86_64-unknown-freebsd.tar.gz
+          if-no-files-found: error
+          retention-days: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 7 || 90 }}
+
+  # OpenBSD release tarball (#415): built inside an OpenBSD VM with the
+  # packaged Rust toolchain, bundling binaries and contrib/openbsd/rc.d/yipd.
+  build-openbsd:
+    name: build (x86_64-unknown-openbsd)
+    needs: [resolve]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    outputs:
+      sums-x86_64-unknown-openbsd: ${{ steps.sums.outputs.sums }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Resolve release tag
+        id: vars
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          TAG="$INPUT_TAG"
+          if [ -z "$TAG" ]; then
+            if [[ "$REF" == refs/tags/* ]]; then
+              TAG="$REF_NAME"
+            else
+              TAG="v99.0.0"
+            fi
+          fi
+          case "$TAG" in
+            v*) ;;
+            *) TAG="v$TAG" ;;
+          esac
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Build and package in OpenBSD VM
+        uses: vmactions/openbsd-vm@v1
+        env:
+          TAG: ${{ steps.vars.outputs.tag }}
+          CARGO_INCREMENTAL: '0'
+        with:
+          usesh: true
+          mem: 12288
+          cpu: 4
+          envs: 'TAG CARGO_INCREMENTAL'
+          prepare: |
+            pkg_add -I rust cmake gmake git
+            pkg_add -I "$(pkg_info -Q llvm | grep -E '^llvm-[0-9]' | sort -V | tail -1)"
+          run: |
+            set -e
+            LIBCLANG_PATH=$(dirname "$(find /usr/local/lib /usr/local/llvm* -name 'libclang.so*' 2>/dev/null | head -1)")
+            export LIBCLANG_PATH
+            cargo build --release --locked -p yipd -p yip-ca -p yip-rendezvous-bin -p yip-ctrl
+            STAGE="yip-${TAG}-x86_64-unknown-openbsd"
+            mkdir -p "dist/${STAGE}/rc.d"
+            cp target/release/yipd target/release/yip-ca target/release/yip-rendezvous target/release/yip-ctrl "dist/${STAGE}/"
+            ln -s yipd "dist/${STAGE}/yipctl"
+            cp contrib/openbsd/rc.d/yipd "dist/${STAGE}/rc.d/yipd"
+            cp LICENSE README.md example.config "dist/${STAGE}/"
+            tar -czf "dist/${STAGE}.tar.gz" -C dist "${STAGE}"
+            rm -rf "dist/${STAGE}"
+
+      - name: Record the release hashes
+        id: sums
+        run: |
+          cd dist
+          sha256sum -- *.tar.gz
+          echo "sums=$(sha256sum -- *.tar.gz | base64 -w0)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload OpenBSD release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-x86_64-unknown-openbsd
+          path: dist/yip-*-x86_64-unknown-openbsd.tar.gz
+          if-no-files-found: error
+          retention-days: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 7 || 90 }}
+
   # Signed APT and DNF repositories (packaging/repo/), for the install tests.
   # Every run signs them with a throwaway key generated here, so the tests
   # check real signatures; the release key is never used outside sign-repos,
@@ -823,7 +982,7 @@ jobs:
   # it.
   publish-release:
     name: publish
-    needs: [resolve, build-release, install-sh, test-packages, openwrt, void, oci]
+    needs: [resolve, build-release, build-freebsd, build-openbsd, install-sh, test-packages, openwrt, void, oci]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -847,7 +1006,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           names=()
-          for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf; do
+          for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf x86_64-unknown-freebsd x86_64-unknown-openbsd; do
             names+=(-n "release-$t")
           done
           for sdk in x86-64 armsr-armv8 mediatek-filogic bcm27xx-bcm2711 ipq40xx-generic mvebu-cortexa9; do
@@ -868,13 +1027,15 @@ jobs:
       - name: Check the files against the build's hashes
         env:
           OUTS: ${{ toJSON(needs.build-release.outputs) }}
+          OUTS_FREEBSD: ${{ toJSON(needs.build-freebsd.outputs) }}
+          OUTS_OPENBSD: ${{ toJSON(needs.build-openbsd.outputs) }}
           OUTS_OPENWRT: ${{ toJSON(needs.openwrt.outputs) }}
         run: |
           python3 - <<'PY' > build-sums
           import base64, json, os, sys
-          want = ["sums-" + t for t in ("x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "armv7-unknown-linux-musleabihf")]
+          want = ["sums-" + t for t in ("x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "armv7-unknown-linux-musleabihf", "x86_64-unknown-freebsd", "x86_64-unknown-openbsd")]
           want += [f"sums-{sdk}-{rel}" for sdk in ("x86-64", "armsr-armv8", "mediatek-filogic", "bcm27xx-bcm2711", "ipq40xx-generic", "mvebu-cortexa9") for rel in ("24_10_5", "25_12_0")]
-          outs = {**json.loads(os.environ["OUTS"]), **json.loads(os.environ["OUTS_OPENWRT"])}
+          outs = {**json.loads(os.environ["OUTS"]), **json.loads(os.environ["OUTS_FREEBSD"]), **json.loads(os.environ["OUTS_OPENBSD"]), **json.loads(os.environ["OUTS_OPENWRT"])}
           for k in want:
               if not outs.get(k):
                   sys.exit(f"no hashes recorded as {k}")
