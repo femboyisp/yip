@@ -115,7 +115,7 @@ impl RateTable {
         let tag = u64::from_le_bytes([
             bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
         ]) | 1;
-        let i = (at as usize) % SLOTS;
+        let i = usize::try_from(at % (SLOTS as u64)).unwrap_or(0);
         let (burst, refill_ms) = (self.burst, self.refill_ms);
         let slot = &mut self.slots[i];
         if slot.tag != tag {

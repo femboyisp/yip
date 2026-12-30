@@ -37,6 +37,10 @@ thiserror = "2.0.9"
 [workspace.metadata.cargo-shear]
 ignored = []
 
+# Note: `clippy::unwrap_used`, `clippy::expect_used`, and `clippy::panic` are
+# enforced via `#![deny(...)]` on all 21 workspace crate/binary roots (with
+# `clippy.toml` allowing them in unit tests) rather than workspace-wide so
+# integration tests and Criterion benchmarks remain ergonomic.
 [workspace.lints.clippy]
 allow_attributes = "warn"
 as_ptr_cast_mut = "warn"

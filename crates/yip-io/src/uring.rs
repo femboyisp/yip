@@ -471,10 +471,6 @@ impl UringDriver {
     /// socket seam — at the cost of one submission per completion instead of
     /// one submission serving an unbounded burst. Acceptable: io_uring is
     /// opt-in and correctness (recovering `src`) comes first (see #33).
-    #[expect(
-        clippy::expect_used,
-        reason = "size_of::<sockaddr_storage>() fits socklen_t and slot index fits u64"
-    )]
     fn arm_udp_recv_slot(&mut self, idx: usize) -> io::Result<()> {
         // Restore `msg_namelen` to the full `sockaddr_storage` capacity before
         // re-submitting: `recvmsg` writes back the *actual* source address size
@@ -490,6 +486,7 @@ impl UringDriver {
             .expect("size_of::<sockaddr_storage>() fits socklen_t");
         self.udp_recv_slots[idx].msg.msg_namelen = namelen;
         let msg_ptr = std::ptr::addr_of_mut!(self.udp_recv_slots[idx].msg);
+        #[expect(clippy::expect_used, reason = "udp recv slot index fits u64")]
         let tag = TAG_UDP_RECV | u64::try_from(idx).expect("udp recv slot index fits u64");
         let entry = opcode::RecvMsg::new(types::Fd(self.udp_fd), msg_ptr)
             .build()

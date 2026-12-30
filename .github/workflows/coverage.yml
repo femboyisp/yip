@@ -71,7 +71,7 @@ jobs:
           path: |
             ~/.cargo/bin/cargo-llvm-cov
             ~/.cargo/bin/cargo-nextest
-          key: ${{ runner.os }}-cargo-bin-llvm-cov-nextest-0.9.154
+          key: ${{ runner.os }}-cargo-bin-llvm-cov-0.9.4-nextest-0.9.154
       - name: Install build prerequisites (BoringSSL needs cmake + libclang)
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
@@ -79,7 +79,7 @@ jobs:
       # taiki-e/install-action is not mirrored on this Forgejo instance.
       - name: Install cargo-llvm-cov and cargo-nextest
         run: |
-          command -v cargo-llvm-cov >/dev/null 2>&1 || cargo install cargo-llvm-cov --locked
+          command -v cargo-llvm-cov >/dev/null 2>&1 || cargo install cargo-llvm-cov --version 0.9.4 --locked
           command -v cargo-nextest >/dev/null 2>&1 || cargo install cargo-nextest --version 0.9.154 --locked
       - name: Coverage (logic crates + yipd control plane; root/netns files regex-excluded)
         # Same reason as the `build-test` job in ci.yml: this job runs as root in
