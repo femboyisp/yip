@@ -1683,6 +1683,50 @@ mod tests {
     }
 
     #[test]
+    fn reply_budget_accepts_exact_relay_and_minimum_fragment_limits() {
+        use yip_wire::fragment::FRAGMENT_HEADER_LEN;
+        let mut pm = test_peer_manager();
+        let reply = crate::handshake::resp_pkt_len(0, pm.default_kem);
+        let wrapped = reply + usize::try_from(relay::RELAY_SEND_OVERHEAD).unwrap();
+        assert!(pm.handshake_reply_fits(reply, wrapped, true));
+        assert!(!pm.handshake_reply_fits(reply, wrapped - 1, true));
+
+        let limit = FRAGMENT_HEADER_LEN + 64;
+        pm.set_max_egress_len(limit);
+        let wire = (reply - 1) + (reply - 1).div_ceil(64) * FRAGMENT_HEADER_LEN;
+        assert!(pm.handshake_reply_fits(reply, wire, false));
+        assert!(!pm.handshake_reply_fits(reply, wire - 1, false));
+        pm.set_max_egress_len(limit - 1);
+        assert!(!pm.handshake_reply_fits(reply, usize::MAX, false));
+    }
+
+    #[test]
+    fn direct_init_accepts_the_last_cert_byte_before_counting_load() {
+        let local = generate_keypair();
+        let peer = generate_keypair();
+        let src = "192.0.2.1:2000".parse().unwrap();
+        let (mut pm, _) = pm_with_mock_rdv(&local, &[PeerConfig::new(peer.public, Some(src))]);
+        let cert = vec![7; crate::handshake::MAX_INIT_CERT_LEN];
+        let payload = crate::handshake::frame_member_init_payload(pm.default_kem, &cert, None);
+        let (_, init) =
+            HandshakeState::start_initiator(&peer.private, &local.public, &payload).unwrap();
+        // The core receives the complete Init after the outer check.
+        // A longer frame must leave the load counter untouched.
+        let mut longer = init.clone();
+        longer.push(0);
+        assert!(matches!(
+            pm.handshake_init_core(src, &longer, None, 1),
+            DispatchOut::None
+        ));
+        assert_eq!(pm.handshake_load.current, 0);
+        assert!(matches!(
+            pm.handshake_init_core(src, &init, None, 2),
+            DispatchOut::Udp(_)
+        ));
+        assert_eq!(pm.handshake_load.current, 1);
+    }
+
+    #[test]
     fn reply_budget_includes_masking_and_relay_headers() {
         use crate::handshake::{resp_pkt_len, MAX_INIT_CERT_LEN};
         let peer = peer_cfg(9, "10.0.0.9:9000");

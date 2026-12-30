@@ -1327,6 +1327,50 @@ mod tests {
     }
 
     #[test]
+    fn relayed_reply_accepts_exactly_the_maximum_member_certificate() {
+        use crate::handshake::{frame_member_init_payload, MAX_INIT_CERT_LEN};
+        use ed25519_dalek::Signer;
+        use yip_membership::cert::cert_signing_body;
+
+        let local = generate_keypair();
+        let root = generate_keypair();
+        let ca = test_ca();
+        let key = SigningKey::from_bytes(&[200; 32]);
+        let root_ep = "198.51.100.1:51820".parse().unwrap();
+        let payload = frame_member_init_payload(
+            yip_crypto::PqKemAlgorithm::MlKem768,
+            &vec![7; MAX_INIT_CERT_LEN],
+            None,
+        );
+        let (_, init) =
+            HandshakeState::start_initiator(&root.private, &local.public, &payload).unwrap();
+        for len in [MAX_INIT_CERT_LEN, MAX_INIT_CERT_LEN + 1] {
+            let mut cert = mk_cert(&ca, local.public, key.verifying_key().to_bytes());
+            let mut encoded = Vec::new();
+            cert.encode(&mut encoded);
+            // One opaque extension plus its tag and two-byte length.
+            cert.tags.push((0xfe, vec![0; len - encoded.len() - 3]));
+            cert.ca_sig = ca.sign(&cert_signing_body(&cert)).to_bytes();
+            let membership = Membership::new(
+                vec![ca.verifying_key().to_bytes()],
+                TEST_NET,
+                cert,
+                key.to_bytes(),
+                yip_membership::RootSet {
+                    roots: vec![(root.public, root_ep)],
+                    ..empty_roots()
+                },
+                vec![],
+            );
+            assert_eq!(membership.own_cert_bytes().len(), len);
+            let (mut pm, _) = pm_with_mock_rdv_and_membership(&local, &[], membership);
+            let out = pm.relayed_handshake_init(0, &init, None, 1);
+            assert_eq!(has_relayed_handshake_resp(&out), len == MAX_INIT_CERT_LEN);
+            assert_eq!(established_tag(&pm, 0).is_some(), len == MAX_INIT_CERT_LEN);
+        }
+    }
+
+    #[test]
     fn fragmented_relay_replies_fit_the_carrier_and_replay_verbatim() {
         let (mut pm, peers) = relay_responder();
         let (kp, _) = &peers[0];

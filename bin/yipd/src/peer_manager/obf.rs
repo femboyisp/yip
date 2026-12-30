@@ -1810,6 +1810,31 @@ mod tests {
     }
 
     #[test]
+    fn relay_padding_cap_applies_only_to_reply_fragments() {
+        let (mut pm, _, _, _) = established_relay_pm(100);
+        pm.set_obf_psk(Some([7; 32]));
+        pm.set_traffic_defense(TrafficDefenseConfig {
+            preset: yip_obf::TrafficDefensePreset::Balanced,
+            buckets: vec![OBF_MTU_BUDGET],
+            ..Default::default()
+        });
+        for kind in [PacketType::HandshakeInit, PacketType::HandshakeResp] {
+            let mut msg = vec![0; 200];
+            msg[0] = u8::from(kind);
+            let part = handshake_packets(&msg, 120).pop().unwrap();
+            let mut out = vec![pm.relay_wrap(0, part).unwrap()];
+            let wire = out[0].bytes.len() + yip_obf::MIN_ENVELOPE;
+            pm.obf_egress(&mut out);
+            let expected = if kind == PacketType::HandshakeResp {
+                wire + super::super::handshake::REPLY_FRAGMENT_PAD_MAX
+            } else {
+                OBF_MTU_BUDGET
+            };
+            assert_eq!(out[0].bytes.len(), expected);
+        }
+    }
+
+    #[test]
     fn obf_egress_wraps_only_reflect_to_nat_probe_addrs() {
         let (mut pm, _local, _peer_kp, _tag) = established_relay_pm(100);
         let psk = [0x33u8; 32];
