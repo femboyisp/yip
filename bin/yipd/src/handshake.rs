@@ -1771,6 +1771,50 @@ mod tests {
         assert_eq!(initiator_payload, payload);
     }
 
+    /// The explicit-KEM responder sees an Init after the outer cookie
+    /// has been removed. Its inner cookie, length and certificate still
+    /// count toward Flight 1. Flight 2 may include an observed IPv6 address.
+    #[test]
+    fn configured_responder_accepts_exact_frame_limits_and_rejects_one_byte_more() {
+        use yip_crypto::PqKemAlgorithm::{MlKem1024, MlKem512, MlKem768};
+        let a = generate_keypair();
+        let b = generate_keypair();
+        let cert = vec![7; MAX_INIT_CERT_LEN];
+        let cookie = [8; yip_crypto::cookie::COOKIE_LEN];
+        let observed = "[2001:db8::10]:4433".parse().unwrap();
+        let reply = frame_resp_payload(&cert, Some(observed));
+        assert_eq!(reply.len(), MAX_INIT_CERT_LEN + 21);
+
+        for kem in [MlKem512, MlKem768, MlKem1024] {
+            let initiate = |payload: &[u8]| {
+                HandshakeState::start_initiator_with_kem(&a.private, &b.public, payload, kem)
+                    .unwrap()
+            };
+            let respond = |init: &[u8], payload: &[u8]| {
+                HandshakeState::start_responder_with_kem(&b.private, init, payload, kem)
+            };
+            let mut request = frame_padded_init_payload(kem, &cert, Some(&cookie));
+            let (initiator, init) = initiate(&request);
+            let (_, response, _, received) = respond(&init, &reply).unwrap();
+            assert_eq!(received, request);
+            assert_eq!(initiator.read_response(&response).unwrap().1, reply);
+
+            // Use a complete larger flight so the framing limit alone
+            // decides whether the extra byte is accepted.
+            request.push(0);
+            let (_, too_long) = initiate(&request);
+            assert!(respond(&too_long, &reply).is_err());
+            let mut too_long = reply.clone();
+            too_long.push(0);
+            assert!(respond(&init, &too_long).is_err());
+
+            assert!(respond(&[], &reply).is_err());
+            let mut wrong_type = init;
+            wrong_type[0] = u8::from(PacketType::HandshakeResp);
+            assert!(respond(&wrong_type, &reply).is_err());
+        }
+    }
+
     #[test]
     fn configured_kem_rejects_a_mismatched_peer_key_and_wrong_response_length() {
         use yip_crypto::PqKemAlgorithm::{MlKem512, MlKem768};
