@@ -1448,6 +1448,13 @@ impl DataPlane {
     pub fn adopt_path_state(&mut self, old: &mut Self) {
         self.inherit_peer_shards(old);
         std::mem::swap(&mut self.reorder_buffer, &mut old.reorder_buffer);
+        // Packets already released by a timer belong to the same stream.
+        // Carry them ahead of the remaining gaps across the epoch switch.
+        std::mem::swap(&mut self.tick_tun_drained, &mut old.tick_tun_drained);
+        std::mem::swap(
+            &mut self.tick_tun_drained_count,
+            &mut old.tick_tun_drained_count,
+        );
         // Another address, another path: from a relay to direct, say.
         if old.peer_addr == self.peer_addr {
             self.rtt = old.rtt.for_new_counters();
@@ -3326,7 +3333,10 @@ impl DataPlane {
             self.tun_drained.truncate(DRAINED_SCRATCH_CAP);
             self.tun_drained.shrink_to_fit();
         }
-        if self.tick_tun_drained.len() > DRAINED_SCRATCH_CAP {
+        // The TUN writer can stay blocked across ticks. Its pending batch
+        // still owns every buffer, including any beyond the reusable prefix.
+        let can_poll_reorder = self.tick_tun_drained_count == 0;
+        if can_poll_reorder {
             self.tick_tun_drained.truncate(DRAINED_SCRATCH_CAP);
             self.tick_tun_drained.shrink_to_fit();
         }
@@ -3344,19 +3354,22 @@ impl DataPlane {
         }
 
         self.refresh_reorder_hold();
-        self.tick_tun_drained_count = 0;
-        warm_drained(&mut self.tick_tun_drained);
-        let tick_drained = &mut self.tick_tun_drained;
-        let tick_drained_count = &mut self.tick_tun_drained_count;
-        self.reorder_buffer.poll_timeouts(now_ms, |pkt| {
-            if *tick_drained_count < tick_drained.len() {
-                tick_drained[*tick_drained_count].clear();
-                tick_drained[*tick_drained_count].extend_from_slice(pkt);
-            } else {
-                tick_drained.push(pkt.to_vec());
-            }
-            *tick_drained_count += 1;
-        });
+        // Later gaps stay in the bounded reorder buffer until drain_tun
+        // takes the ready batch. Control traffic and key updates continue.
+        if can_poll_reorder {
+            warm_drained(&mut self.tick_tun_drained);
+            let tick_drained = &mut self.tick_tun_drained;
+            let tick_drained_count = &mut self.tick_tun_drained_count;
+            self.reorder_buffer.poll_timeouts(now_ms, |pkt| {
+                if *tick_drained_count < tick_drained.len() {
+                    tick_drained[*tick_drained_count].clear();
+                    tick_drained[*tick_drained_count].extend_from_slice(pkt);
+                } else {
+                    tick_drained.push(pkt.to_vec());
+                }
+                *tick_drained_count += 1;
+            });
+        }
 
         if now_ms.saturating_sub(self.last_sweep_ms) >= MAC_SWEEP_INTERVAL_MS {
             self.last_sweep_ms = now_ms;
@@ -4125,8 +4138,17 @@ impl DataPlane {
 
     /// Drain any pending packets (e.g. flushed due to expired reorder deadlines).
     pub fn drain_tun(&mut self, out: &mut Vec<Vec<u8>>) {
-        for pkt in &self.tick_tun_drained[..self.tick_tun_drained_count] {
-            out.push(pkt.clone());
+        let count = self.tick_tun_drained_count;
+        if count == 0 {
+            return;
+        }
+        // Copy only the prefix whose buffers we reuse. Give the caller the
+        // rest directly instead of cloning a burst and dropping it next tick.
+        let keep = count.min(DRAINED_SCRATCH_CAP);
+        out.reserve(count);
+        out.extend_from_slice(&self.tick_tun_drained[..keep]);
+        if keep != count {
+            out.extend(self.tick_tun_drained.drain(keep..count));
         }
         self.tick_tun_drained_count = 0;
     }
@@ -7576,6 +7598,34 @@ mod tests {
         a.set_daita_profile(yip_obf::DaitaProfile::Off, now)
             .unwrap();
         assert!(a.daita_engine().is_none());
+    }
+
+    #[test]
+    fn drain_tun_reuses_the_prefix_and_moves_overflow_in_order() {
+        let (mut a, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        let mut expected = vec![b"queued".to_vec()];
+        let mut out = expected.clone();
+        for tag in [1, 2] {
+            for pkt in &mut a.tick_tun_drained {
+                pkt.clear();
+                pkt.push(tag);
+            }
+            a.tick_tun_drained.push(vec![tag, 1]);
+            a.tick_tun_drained.push(vec![tag, 2]);
+            a.tick_tun_drained_count = a.tick_tun_drained.len();
+            let reusable = a.tick_tun_drained[0].as_ptr();
+            let overflow = a.tick_tun_drained[DRAINED_SCRATCH_CAP].as_ptr();
+            let first_overflow = out.len() + DRAINED_SCRATCH_CAP;
+            expected.extend_from_slice(&a.tick_tun_drained);
+
+            a.drain_tun(&mut out);
+            assert_eq!(out, expected);
+            assert_eq!(out[first_overflow].as_ptr(), overflow);
+            assert_eq!(a.tick_tun_drained.len(), DRAINED_SCRATCH_CAP);
+            assert_eq!(a.tick_tun_drained[0].as_ptr(), reusable);
+            a.drain_tun(&mut out);
+            assert_eq!(out, expected);
+        }
     }
 
     #[test]

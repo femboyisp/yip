@@ -240,6 +240,44 @@ fn test_dataplane_tcp_packet_reordering_and_timeout() {
 }
 
 #[test]
+fn expired_tcp_batches_survive_writer_backpressure_and_rekey() {
+    let (_, mut old) = test_dataplane_pair();
+    let (_, mut new) = test_dataplane_pair();
+    let first = make_ipv4_tcp_packet(1000, &[0]);
+    assert_eq!(old.reorder_inner(vec![first.clone()], 0), [first]);
+
+    // Leave a one-byte gap before each run. The first run exceeds the
+    // normal scratch size, so trimming its buffer early would lose data.
+    let run = (2_u8..=34)
+        .map(|i| make_ipv4_tcp_packet(1000 + u32::from(i), &[i]))
+        .collect::<Vec<_>>();
+    let later = make_ipv4_tcp_packet(1036, &[36]);
+    assert!(old.reorder_inner(run.clone(), 1).is_empty());
+    assert!(old.reorder_inner(vec![later.clone()], 11).is_empty());
+
+    // Both deadlines pass while the writer holds every slot. Keep one
+    // ready batch, leaving the second run in the bounded reorder buffer.
+    let hold = yip_transport::reorder::DEFAULT_REORDER_DEADLINE_MS;
+    old.tick(1 + hold);
+    old.tick(11 + hold);
+    new.adopt_path_state(&mut old);
+    new.tick(21 + hold);
+    let mut out = Vec::new();
+    old.drain_tun(&mut out);
+    assert!(out.is_empty());
+    new.drain_tun(&mut out);
+    assert_eq!(out, run);
+    out.clear();
+    new.tick(31 + hold);
+    new.drain_tun(&mut out);
+    assert_eq!(out, [later]);
+    out.clear();
+    new.tick(41 + hold);
+    new.drain_tun(&mut out);
+    assert!(out.is_empty());
+}
+
+#[test]
 fn test_peermanager_tcp_packet_reordering_and_drain() {
     let (mut pm_a, mut pm_b, ep_a, _ep_b) = setup_peer_manager_pair();
 
