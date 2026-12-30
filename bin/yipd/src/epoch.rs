@@ -407,7 +407,7 @@ impl EpochSet {
                     .on_preopened_single_symbol(counter, class, plaintext, now_ms),
             );
         }
-        if self.epoch == epoch.saturating_add(1) {
+        if self.previous_epoch() == Some(epoch) {
             if let Some(prev) = self.previous_for_receive(now_ms) {
                 let out =
                     Self::own(prev.on_preopened_single_symbol(counter, class, plaintext, now_ms));
