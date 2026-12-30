@@ -1217,14 +1217,7 @@ impl PeerManager {
         let Some(msg) = GossipMsg::decode(&dg[1..]) else {
             return DispatchOut::None;
         };
-        let (replies, changed) = match self.membership.as_mut() {
-            Some(m) => m.on_gossip_at(msg, now_secs(), now_ms),
-            None => return DispatchOut::None,
-        };
-        if changed {
-            self.reconcile_v4_owners();
-            self.refresh_names();
-        }
+        let replies = self.apply_gossip(msg, now_ms);
         if replies.is_empty() {
             return DispatchOut::None;
         }
@@ -2399,6 +2392,45 @@ mod tests {
         let out2 = pm.on_udp(mock_server(), &relay_deliver(&peer_kp, gossip_bytes), 10);
         // With membership None in pm_with_mock_rdv, it should return None.
         assert!(matches!(out2, DispatchOut::None));
+    }
+
+    #[test]
+    fn relayed_gossip_revocation_drops_the_session_on_all_shards() {
+        use ed25519_dalek::Signer;
+        use yip_membership::revocation::{Delegation, Revocation};
+
+        let (mut pm, local, peer, tag) = established_relay_pm(60_000);
+        let ca = test_ca();
+        let cert = mk_cert(&ca, peer.public, [9; 32]);
+        pm.membership = Some(membership_for(&ca, local.public));
+        pm.install_cert_routes(peer.public, &cert);
+        pm.set_num_shards(2);
+        assert_eq!(established_tag(&pm, 0), Some(tag));
+
+        let delegate = SigningKey::from_bytes(&[43; 32]);
+        let now = now_secs();
+        let mut grant = Delegation {
+            network: TEST_NET,
+            delegate: delegate.verifying_key().to_bytes(),
+            valid_from: now - 10,
+            valid_until: now + 600,
+            signature: [0; 64],
+        };
+        grant.signature = ca.sign(&grant.signing_bytes()).to_bytes();
+        let notice = Revocation::issue(grant, &delegate, peer.public, [9; 32], now, now).unwrap();
+        let mut gossip = vec![PacketType::Gossip as u8];
+        GossipMsg::Revocation(Box::new(notice)).encode(&mut gossip);
+        let _ = pm.on_udp(mock_server(), &relay_deliver(&peer, gossip), 10);
+
+        assert!(!pm
+            .membership()
+            .unwrap()
+            .verify_cert(&cert, &peer.public, now));
+        assert!(established_tag(&pm, 0).is_none());
+        assert!(!pm.by_tag.contains_key(&tag));
+        assert!(pm.shard_msgs.iter().any(
+            |m| matches!(m, crate::sharding::ShardMsg::SessionDropped(pk) if *pk == peer.public)
+        ));
     }
 
     #[test]

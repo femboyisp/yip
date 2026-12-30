@@ -1230,7 +1230,10 @@ impl Membership {
                 let record = self.revocations.set.get(member, signing);
                 let missing =
                     record.is_none_or(|r| (r.cutoff, r.grant.valid_until) < (cutoff, valid_until));
-                if valid_until > now && missing {
+                // Match the exclusive end of Delegation::valid_at on a pull.
+                if missing
+                    && now.saturating_sub(yip_membership::revocation::CLOCK_SKEW_SECS) < valid_until
+                {
                     return (vec![GossipMsg::RevocationPull { member, signing }], false);
                 }
                 (Vec::new(), false)
@@ -2888,13 +2891,16 @@ mod tests {
         };
         assert_eq!(messages.len(), 2);
         let digest = round_trip(messages.pop().unwrap());
-        assert!(late.on_gossip(digest.clone(), 600).is_empty());
-        let pull = round_trip(late.on_gossip(digest.clone(), 510).remove(0));
-        assert!(connected.on_gossip(pull.clone(), 600).is_empty());
-        let notice = connected.on_gossip(pull, 510).remove(0);
-        assert!(late.on_gossip_at(notice, 510, 5000).1);
-        assert!(!late.verify_cert(&record.cert, &member, 510));
-        assert!(late.on_gossip(digest, 510).is_empty());
+        // A skewed peer can still fetch and accept the notice up to the
+        // same exclusive deadline used by delegation verification.
+        let expiry = 600 + yip_membership::revocation::CLOCK_SKEW_SECS;
+        assert!(late.on_gossip(digest.clone(), expiry).is_empty());
+        let pull = round_trip(late.on_gossip(digest.clone(), expiry - 1).remove(0));
+        assert!(connected.on_gossip(pull.clone(), expiry).is_empty());
+        let notice = connected.on_gossip(pull, expiry - 1).remove(0);
+        assert!(late.on_gossip_at(notice, expiry - 1, 5000).1);
+        assert!(!late.verify_cert(&record.cert, &member, expiry - 1));
+        assert!(late.on_gossip(digest, expiry - 1).is_empty());
         let newer = GossipMsg::RevocationDigest {
             member,
             signing: signer,
@@ -2902,7 +2908,7 @@ mod tests {
             valid_until: 600,
         };
         assert_eq!(
-            late.on_gossip(newer, 510),
+            late.on_gossip(newer, expiry - 1),
             vec![GossipMsg::RevocationPull {
                 member,
                 signing: signer

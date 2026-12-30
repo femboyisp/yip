@@ -757,6 +757,20 @@ pub fn run(mut config: Config) -> io::Result<()> {
 
 /// A CA-enrolled controller peer can bootstrap from its network map without
 /// any seed roots. Standalone meshes still require a signed root set.
+/// Workers consult these same prerequisites without constructing a directory.
+pub(crate) fn membership_credentials(
+    config: &Config,
+) -> Option<(&yip_membership::Cert, &[u8; 32], [u8; 16])> {
+    if config.ca_public.is_empty() || (config.roots.is_none() && config.control_mesh_id.is_none()) {
+        return None;
+    }
+    Some((
+        config.cert.as_ref()?,
+        config.member_sign_private.as_ref()?,
+        config.network_id?,
+    ))
+}
+
 /// `own_endpoints` seeds our own
 /// gossip record with `config.listen`, so call this after binding. Both the
 /// single-shard path ([`run`]) and the sharded path
@@ -765,48 +779,37 @@ pub fn run(mut config: Config) -> io::Result<()> {
 pub(crate) fn build_membership(
     config: &Config,
 ) -> io::Result<Option<crate::membership::Membership>> {
-    let roots = config.roots.clone().or_else(|| {
-        config
-            .control_mesh_id
-            .as_ref()
-            .map(|_| yip_membership::RootSet {
-                roots: Vec::new(),
-                pq_keys: Default::default(),
-                version: 0,
-                ca_sig: [0; 64],
-            })
-    });
-    match (
-        &config.cert,
+    let Some((cert, sign_priv, network_id)) = membership_credentials(config) else {
+        return Ok(None);
+    };
+    let roots = config
+        .roots
+        .clone()
+        .unwrap_or_else(|| yip_membership::RootSet {
+            roots: Vec::new(),
+            pq_keys: Default::default(),
+            version: 0,
+            ca_sig: [0; 64],
+        });
+    let own_nid = yip_membership::node_id(&config.local_public);
+    let resolved_name = config
+        .resolve_local_device_name(Some(cert), &own_nid)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let mut m = crate::membership::Membership::with_device_name(
+        config.ca_public.clone(),
+        network_id,
+        cert.clone(),
+        *sign_priv,
         roots,
-        config.member_sign_private,
-        config.network_id,
-    ) {
-        (Some(cert), Some(roots), Some(sign_priv), Some(network_id))
-            if !config.ca_public.is_empty() =>
-        {
-            let own_nid = yip_membership::node_id(&config.local_public);
-            let resolved_name = config
-                .resolve_local_device_name(Some(cert), &own_nid)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            let mut m = crate::membership::Membership::with_device_name(
-                config.ca_public.clone(),
-                network_id,
-                cert.clone(),
-                sign_priv,
-                roots,
-                crate::membership::own_endpoints(config.listen, cert, &config.advertise),
-                Some(resolved_name),
-            );
-            // `advertise=` overrides any address learned from peers (#527).
-            m.set_endpoints_fixed(!config.advertise.is_empty());
-            if let Some(path) = &config.cert_path {
-                m.load_revocations(path)?;
-            }
-            Ok(Some(m))
-        }
-        _ => Ok(None),
+        crate::membership::own_endpoints(config.listen, cert, &config.advertise),
+        Some(resolved_name),
+    );
+    // `advertise=` overrides any address learned from peers (#527).
+    m.set_endpoints_fixed(!config.advertise.is_empty());
+    if let Some(path) = &config.cert_path {
+        m.load_revocations(path)?;
     }
+    Ok(Some(m))
 }
 
 /// Port of the DNS stub where 53 can't be bound and only `systemd-resolved`,
