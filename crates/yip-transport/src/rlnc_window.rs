@@ -49,6 +49,7 @@
 //! eviction. Each discarded input takes at most one pass over the other
 //! pending rows, at most 496 row additions in total for a full 32-row
 //! window. No extra copies of symbols are retained to rebuild the decoder.
+//! Pending equations and undrained recoveries share the same slot limit.
 #![forbid(unsafe_code)]
 
 use crate::gf256;
@@ -385,8 +386,8 @@ pub enum Member<'a> {
 pub enum RepairOutcome {
     /// Every member was already there.
     Redundant,
-    /// A member was delivered but not kept, or the repair did not fit what
-    /// was kept; dropped.
+    /// A member was unavailable, the repair did not fit the kept members,
+    /// or pending equations and undrained recoveries filled the window.
     Unusable,
     /// Field values no sender writes; dropped.
     Malformed,
@@ -507,7 +508,8 @@ impl WindowDecoder {
         !self.rows.is_empty() && self.cols.contains(&Some(counter))
     }
 
-    /// The next recovered member, oldest recovery first.
+    /// The next recovered member, oldest recovery first. Drain the queue
+    /// after each recovery to leave the full window available for repairs.
     pub fn pop_recovered(&mut self) -> Option<Recovered> {
         self.recovered.pop_front()
     }
@@ -538,6 +540,12 @@ impl WindowDecoder {
             coded_meta
         };
         self.expire(now_ms);
+        // Each pending equation can become one recovered member. Reserve
+        // that space up front so even a caller that never drains the queue
+        // cannot accumulate unbounded output or lose a previous recovery.
+        if self.rows.len() + self.recovered.len() >= MAX_UNKNOWNS {
+            return RepairOutcome::Unusable;
+        }
         let mut counters = [0u64; MAX_WINDOW];
         let n = header.members(&mut counters);
         let coeffs = header.coefficients();
@@ -550,7 +558,7 @@ impl WindowDecoder {
             match member(counter) {
                 Member::Known { meta, data } => {
                     // The sender pads every member to the longest.
-                    if data.len() > coded.len() {
+                    if data.is_empty() || data.len() > coded.len() {
                         return RepairOutcome::Unusable;
                     }
                     mul_add_row(c, &meta, &mut sym[..META_LEN]);
@@ -576,8 +584,7 @@ impl WindowDecoder {
             let col = self.column_for(counter, &unknown[..u]);
             row.coeffs[col] = c;
         }
-        // Pending rows are independent and each still has a free variable.
-        // At least one slot is therefore available for this repair.
+        // The admission check reserved a slot for this repair.
         row.inputs[self.inputs.len()] = 1;
         if self.insert(row) {
             self.inputs.push(Input {
@@ -598,7 +605,7 @@ impl WindowDecoder {
         let Some(col) = self.cols.iter().position(|&c| c == Some(counter)) else {
             return 0;
         };
-        if data.len() > MAX_CODED_LEN {
+        if data.is_empty() || data.len() > MAX_CODED_LEN {
             return 0;
         }
         let mut known = Vec::with_capacity(META_LEN + data.len());
@@ -982,6 +989,10 @@ mod tests {
         assert_eq!(
             d.on_repair(&h, cm, &[], 0, |_| Member::Missing),
             RepairOutcome::Malformed
+        );
+        assert_eq!(
+            d.on_repair(&h, cm, &coded, 0, |_| Member::Known { meta, data: &[] }),
+            RepairOutcome::Unusable
         );
         let long = ct(2, 11);
         assert_eq!(
@@ -1446,6 +1457,39 @@ mod tests {
     }
 
     #[test]
+    fn undrained_recoveries_leave_space_for_pending_equations() {
+        let mut d = WindowDecoder::new();
+        let cap = u64::try_from(MAX_UNKNOWNS).unwrap();
+        let h = RepairHeader::new(cap, 1, 1, 0).unwrap();
+        let (cm, coded) = code(&h, &[(cap - 1, ct(cap - 1, 12)), (cap, ct(cap, 20))]);
+        assert_eq!(
+            d.on_repair(&h, cm, &coded, 0, |_| Member::Missing),
+            RepairOutcome::Pending
+        );
+        let single = |decoder: &mut WindowDecoder, counter| {
+            let h = RepairHeader::new(counter, 0, 1, 0).unwrap();
+            let (cm, coded) = code(&h, &[(counter, ct(counter, 32))]);
+            decoder.on_repair(&h, cm, &coded, 0, |_| Member::Missing)
+        };
+        for n in 0..cap - 1 {
+            assert_eq!(single(&mut d, n), RepairOutcome::Recovered(1));
+        }
+        assert_eq!(single(&mut d, cap + 1), RepairOutcome::Unusable);
+        assert_eq!(
+            d.on_source(cap - 1, source_meta(12, false, 1), &ct(cap - 1, 12)),
+            1
+        );
+        assert_eq!(d.recovered_total(), cap);
+        assert_eq!(single(&mut d, cap + 1), RepairOutcome::Unusable);
+        assert_eq!(d.pop_recovered().unwrap().counter, 0);
+        assert_eq!(single(&mut d, cap + 1), RepairOutcome::Recovered(1));
+        for n in (1..cap - 1).chain([cap, cap + 1]) {
+            assert_eq!(d.pop_recovered().unwrap().counter, n);
+        }
+        assert!(d.pop_recovered().is_none());
+    }
+
+    #[test]
     fn a_late_member_may_be_max_coded_len_long_and_no_longer() {
         let a = (1u64, ct(1, MAX_CODED_LEN));
         let b = (2u64, ct(2, 10));
@@ -1456,6 +1500,7 @@ mod tests {
         let _ = d.on_repair(&h, cm, &coded, 0, |_| Member::Missing);
         let mut over = a.1.clone();
         over.push(0);
+        assert_eq!(d.on_source(1, meta, &[]), 0, "empty: ignored");
         assert_eq!(d.on_source(1, meta, &over), 0, "too long: ignored");
         assert!(d.is_waiting_on(1) && d.is_waiting_on(2));
         assert_eq!(d.on_source(1, meta, &a.1), 1);
