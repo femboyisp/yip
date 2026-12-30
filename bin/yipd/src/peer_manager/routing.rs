@@ -409,6 +409,24 @@ struct RouteEntryV6 {
     pubkey: [u8; 32],
 }
 
+#[derive(Debug, Clone)]
+struct PrefixRoutesV6 {
+    mask: u128,
+    owners: FxHashMap<u128, [u8; 32]>,
+}
+
+#[derive(Debug, Clone)]
+enum CompiledV6 {
+    Scan(Vec<RouteEntryV6>),
+    Index(Vec<PrefixRoutesV6>),
+}
+
+impl Default for CompiledV6 {
+    fn default() -> Self {
+        Self::Scan(Vec::new())
+    }
+}
+
 /// IPv6 L3 routing table for static `[[peer]] allowed_ips` / `allowed_ips_v6`
 /// prefixes routed behind a peer (in addition to its self-certifying `/128`).
 ///
@@ -418,7 +436,7 @@ struct RouteEntryV6 {
 #[derive(Debug, Clone, Default)]
 pub(super) struct RouteTableV6 {
     static_routes: HashMap<[u8; 32], Vec<(Ipv6Addr, u8)>>,
-    compiled_static: Vec<RouteEntryV6>,
+    compiled_static: CompiledV6,
 }
 
 impl RouteTableV6 {
@@ -432,7 +450,7 @@ impl RouteTableV6 {
         }
     }
 
-    fn compile_map(map: &HashMap<[u8; 32], Vec<(Ipv6Addr, u8)>>) -> Vec<RouteEntryV6> {
+    fn compile_map(map: &HashMap<[u8; 32], Vec<(Ipv6Addr, u8)>>) -> CompiledV6 {
         let mut entries = Vec::new();
         for (&pubkey, cidrs) in map {
             for &(addr, prefix) in cidrs {
@@ -452,10 +470,33 @@ impl RouteTableV6 {
                 .then_with(|| a.pubkey.cmp(&b.pubkey))
                 .then_with(|| a.net.cmp(&b.net))
         });
-        entries
+
+        // A hash probe per prefix length costs more than scanning a few
+        // entries, especially when almost every route has a different mask.
+        let groups = || entries.chunk_by(|a, b| a.prefix == b.prefix);
+        let lengths = groups().count();
+        if entries.len() <= 8 * lengths {
+            return CompiledV6::Scan(entries);
+        }
+        let mut index = Vec::with_capacity(lengths);
+        for group in groups() {
+            let mut owners = FxHashMap::with_capacity_and_hasher(group.len(), Default::default());
+            for entry in group {
+                // Equal prefixes are sorted by key, so the first owner wins.
+                owners.entry(entry.net).or_insert(entry.pubkey);
+            }
+            index.push(PrefixRoutesV6 {
+                mask: group[0].mask,
+                owners,
+            });
+        }
+        CompiledV6::Index(index)
     }
 
     pub(super) fn set_static_routes(&mut self, map: HashMap<[u8; 32], Vec<(Ipv6Addr, u8)>>) {
+        if self.static_routes == map {
+            return;
+        }
         self.static_routes = map;
         self.compiled_static = Self::compile_map(&self.static_routes);
     }
@@ -468,14 +509,22 @@ impl RouteTableV6 {
 
     pub(super) fn lookup(&self, dst: Ipv6Addr) -> Option<[u8; 32]> {
         let dst_u128 = u128::from(dst);
-        self.compiled_static
-            .iter()
-            .find(|e| (dst_u128 & e.mask) == e.net)
-            .map(|e| e.pubkey)
+        match &self.compiled_static {
+            CompiledV6::Scan(entries) => entries
+                .iter()
+                .find(|e| (dst_u128 & e.mask) == e.net)
+                .map(|e| e.pubkey),
+            CompiledV6::Index(prefixes) => prefixes
+                .iter()
+                .find_map(|routes| routes.owners.get(&(dst_u128 & routes.mask)).copied()),
+        }
     }
 
     pub(super) fn has_any_routes(&self) -> bool {
-        !self.compiled_static.is_empty()
+        match &self.compiled_static {
+            CompiledV6::Scan(entries) => !entries.is_empty(),
+            CompiledV6::Index(_) => true,
+        }
     }
 
     pub(super) fn routes_for(&self, pubkey: &[u8; 32]) -> Vec<(Ipv6Addr, u8)> {
@@ -1877,6 +1926,83 @@ mod tests {
         );
         assert_eq!(single_pm.route_tun_index(&to_unknown), Some(0));
         assert!(single_pm.verify_ingress_ipv4(0, &from_a));
+    }
+
+    #[test]
+    fn ipv6_lookup_uses_the_longest_matching_prefix_at_every_length() {
+        let mut table = RouteTableV6::default();
+        let routes = (0..=128)
+            .map(|prefix| ([prefix; 32], vec![(Ipv6Addr::UNSPECIFIED, prefix)]))
+            .collect();
+        table.set_static_routes(routes);
+        assert!(matches!(table.compiled_static, CompiledV6::Scan(_)));
+        for prefix in 0..=128 {
+            // Exactly this many leading zero bits match the all-zero network.
+            let dst = u128::MAX.checked_shr(u32::from(prefix)).unwrap_or_default();
+            assert_eq!(table.lookup(Ipv6Addr::from(dst)), Some([prefix; 32]));
+        }
+    }
+
+    #[test]
+    fn ipv6_table_scans_up_to_eight_routes_per_prefix_length() {
+        let mut table = RouteTableV6::default();
+        assert!(!table.has_any_routes());
+        let mut routes: Vec<_> = (0..15u128).map(|i| (Ipv6Addr::from(i), 128)).collect();
+        routes.push((Ipv6Addr::UNSPECIFIED, 64));
+        let outside = Ipv6Addr::from(u128::MAX);
+        table.set_static_routes(HashMap::from([([1; 32], routes.clone())]));
+        assert!(matches!(table.compiled_static, CompiledV6::Scan(_)));
+        assert_eq!(table.lookup(outside), None);
+        routes.push((outside, 128));
+        table.set_static_routes(HashMap::from([([1; 32], routes)]));
+        assert!(matches!(table.compiled_static, CompiledV6::Index(_)));
+        assert_eq!(table.lookup(outside), Some([1; 32]));
+        assert_eq!(table.lookup(Ipv6Addr::from(u128::MAX - 1)), None);
+    }
+
+    #[test]
+    fn ipv6_dense_index_preserves_ties_and_fallbacks_across_removal() {
+        let mut table = RouteTableV6::default();
+        let host = Ipv6Addr::LOCALHOST;
+        let net = Ipv6Addr::UNSPECIFIED;
+        let mut routes: Vec<_> = (0..24u128).map(|i| (Ipv6Addr::from(i << 64), 64)).collect();
+        routes.push((net, 0));
+        table.set_static_routes(HashMap::from([
+            ([3; 32], routes),
+            ([2; 32], vec![(host, 64)]),
+            ([4; 32], vec![(host, 128)]),
+        ]));
+        assert!(matches!(table.compiled_static, CompiledV6::Index(_)));
+        assert!(table.has_any_routes());
+        assert_eq!(table.lookup(net), Some([2; 32]));
+        assert_eq!(table.lookup(host), Some([4; 32]));
+        assert_eq!(table.lookup(Ipv6Addr::from(u128::MAX)), Some([3; 32]));
+        table.remove_peer(&[2; 32]);
+        assert!(matches!(table.compiled_static, CompiledV6::Index(_)));
+        assert_eq!(table.lookup(net), Some([3; 32]));
+        table.remove_peer(&[3; 32]);
+        assert!(matches!(table.compiled_static, CompiledV6::Scan(_)));
+        assert_eq!(table.lookup(net), None);
+        assert_eq!(table.lookup(host), Some([4; 32]));
+    }
+
+    #[test]
+    fn ipv6_ties_ignore_host_bits_and_removing_the_winner_restores_the_next_peer() {
+        let mut table = RouteTableV6::default();
+        let a = [1; 32];
+        let b = [2; 32];
+        let host = Ipv6Addr::LOCALHOST;
+        let net = Ipv6Addr::UNSPECIFIED;
+        table.set_static_routes(HashMap::from([(b, vec![(net, 64)]), (a, vec![(host, 64)])]));
+        assert_eq!(table.lookup(net), Some(a));
+        assert_eq!(table.routes_for(&a), [(host, 64)]);
+        table.remove_peer(&a);
+        assert_eq!(table.lookup(host), Some(b));
+        table.set_static_routes(HashMap::from([(a, vec![(host, 128)])]));
+        assert_eq!(table.lookup(net), None);
+        assert_eq!(table.lookup(host), Some(a));
+        table.remove_peer(&a);
+        assert!(!table.has_any_routes());
     }
 
     fn make_ipv6_packet(src: Ipv6Addr, dst: Ipv6Addr) -> Vec<u8> {
