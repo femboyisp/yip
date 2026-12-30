@@ -25,13 +25,27 @@ def check_transfer(row, cc, duration):
         raise ValueError(f'iperf3 exited with {row["client_exit"]}')
     if row["sender_cc"] != cc:
         raise ValueError(f'expected sender {cc}, got {row["sender_cc"]!r}')
-    # Allow control traffic and scheduling jitter at high RTT, but never
-    # compare a short transfer with the full requested interval.
+    # Only the receiver can keep counting while TCP delivers TEST_END
+    # after a queue drains or a control packet needs retransmission.
+    # Keep the same minimum on both ends, and bound this extra time.
     tolerance = min(1.0, 0.05 * duration)
-    for field in ("sender_seconds", "receiver_seconds"):
+    drain = min(3.0, 0.15 * duration)
+    for field, upper in (("sender_seconds", tolerance), ("receiver_seconds", drain)):
         seconds = number(row[field], field)
-        if abs(seconds - duration) > tolerance:
+        if not duration - tolerance <= seconds <= duration + upper:
             raise ValueError(f"{field} was {seconds}, expected {duration}")
+
+
+def sender_interval(sample):
+    def optional(field):
+        value = sample.get(field)
+        return None if value is None else number(value, field)
+
+    return dict(start_s=number(sample["start"], "sender start"),
+                seconds=number(sample["seconds"], "sender interval duration"),
+                mbit_s=number(sample["bits_per_second"], "sender interval rate") / 1e6,
+                cwnd_bytes=optional("snd_cwnd"), window_bytes=optional("snd_wnd"),
+                rtt_us=optional("rtt"), retransmits=optional("retransmits"))
 
 
 def rounded(value, scale=1):
@@ -44,7 +58,8 @@ def summarize(report, row, args):
         raise ValueError("iperf3 reported an error")
     test = report["start"]["test_start"]
     if (test["protocol"] != "TCP" or test["reverse"] or test.get("bidir")
-            or test["num_streams"] != 1 or test["duration"] != args.duration):
+            or type(test["num_streams"]) is not int or test["num_streams"] != 1
+            or type(test["duration"]) is not int or test["duration"] != args.duration):
         raise ValueError("expected a single forward TCP stream of the requested duration")
     end = report["end"]
     sent, received = end["sum_sent"], end["sum_received"]
@@ -80,10 +95,7 @@ def summarize(report, row, args):
                    srtt_ms=math.floor(srtt / 1000 + 0.5), stalled_s=longest)
     if args.trace:
         metrics["sender_intervals"] = [
-            dict(start_s=s["start"], seconds=s["seconds"], mbit_s=s["bits_per_second"] / 1e6,
-                 cwnd_bytes=s.get("snd_cwnd"), window_bytes=s.get("snd_wnd"),
-                 rtt_us=s.get("rtt"), retransmits=s.get("retransmits"))
-            for s in (i["streams"][0] for i in report["intervals"])
+            sender_interval(i["streams"][0]) for i in report["intervals"]
         ]
     return metrics
 

@@ -261,6 +261,25 @@ stop_tunnel() {
 
 wire_bytes() { in_b cat /sys/class/net/e0/statistics/tx_bytes; }
 
+# Plain jobs -p can include a completed listener whose PID is reusable.
+server_active() { jobs -pr | grep -Fxq "$1" || jobs -ps | grep -Fxq "$1"; }
+
+# Let the one-shot listener flush its JSON before reading the diagnostics.
+# A failed client can leave it listening, so bound the wait after TERM.
+reap_server() {
+    local pid="$1" i
+    for i in {0..20}; do
+        server_active "$pid" || break
+        # Give a server already exiting one poll to finish normally.
+        if (( i == 1 )); then kill -TERM "$pid" 2>/dev/null || true; fi
+        sleep 0.05
+    done
+    if server_active "$pid"; then
+        kill -KILL "$pid" 2>/dev/null || true
+    fi
+    wait "$pid" 2>/dev/null || true
+}
+
 available_cc="$(sysctl -n net.ipv4.tcp_available_congestion_control)"
 FAILED=0
 tcp_failed=false
@@ -377,10 +396,7 @@ for rtt in $RTTS; do
                 fi
                 [ "$valid" = true ] || echo "[invalid] rtt=${rtt}ms loss=${loss}% cc=$cc run=$run: netem data ${NETEM_CELL_LOSS}% of $NETEM_CELL_PACKETS ($NETEM_CELL_LOSS_CHECK), $NETEM_CELL_DROPS dropped outside netem, ${NETEM_CELL_SKB} bytes/skb, $NETEM_CELL_IN skbs in, INVALID because: $NETEM_CELL_WHY; acks ${ack_loss}%, INVALID because: $ack_why"
                 [ -z "$sampler" ] || kill "$sampler" 2>/dev/null || true
-                if jobs -pr | grep -Fxq "$server"; then
-                    kill -KILL "$server" 2>/dev/null || true
-                fi
-                wait "$server" 2>/dev/null || true
+                reap_server "$server"
                 cell="rtt=${rtt}ms loss=${loss}% cc=$cc run=$run"
                 tcp="$(python3 "$TCP_PARSER" "$cc" "$DURATION" "$client_exit" "$((after - before))" "$TCP_INTERVALS" <<<"$out")"
                 # Preserve every attempt, including malformed or missing client output.

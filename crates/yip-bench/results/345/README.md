@@ -171,8 +171,12 @@ invalid measurements, and requires at least two five-transfer batches per
 build with matching, non-overlapping seeds.
 
 Each attempt records `client_exit`, `sender_cc`, `sender_seconds` and
-`receiver_seconds` when available. Both durations must be within 5% of the
-request, with a maximum tolerance of one second. A failed command, malformed
+`receiver_seconds` when available. The sender must finish within 5% of the
+requested duration, capped at one second of difference. The same minimum
+applies to the receiver. To allow the TCP end signal to arrive after a
+queue drains or a retransmission, the receiver may finish up to 15% late,
+capped at three seconds. For these 40-second runs, the sender must report
+39–41 seconds and the receiver 39–43 seconds. A failed command, malformed
 report, wrong sender controller or incomplete transfer leaves a `tcp_error`
 and null throughput in the JSON. With `STRICT=1` the sweep then exits with
 failure after writing the data.

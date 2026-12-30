@@ -663,7 +663,9 @@ direction. Timing and packet counts can still change which packets drop.
 `TCP_INTERVALS=1` includes sender rate, congestion window, advertised window,
 RTT and retransmit counts in each valid `OUTPUT_JSON` row. The Python 3
 parser checks the iperf3 exit code, measured sender algorithm and both
-transfer durations. Failed attempts retain an error and null rates.
+transfer durations. The receiver may run up to 15% longer than requested
+(at most three seconds) while the TCP end signal arrives. Failed attempts
+retain an error and null rates.
 Use `SETUPS=wire` and `STRICT=1` to validate loss after packet segmentation
 and fail the sweep on any invalid transfer. The
 [#345 comparison](../crates/yip-bench/results/345/README.md) also uses
