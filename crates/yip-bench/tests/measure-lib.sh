@@ -2,12 +2,18 @@
 # measure-lib.sh — Shared measurement helpers for the netns benchmark scripts
 # (iperf comparison, driver matrix, SCP and chaos sweeps).
 #
-# Source it AFTER contenders-lib.sh. It defines functions only, plus the
-# PING_COUNT / PING_INTERVAL defaults measure_ping reads; callers own
-# TMPDIR_TEST, SSH_PORT, TCP_CC, IPERF_STREAMS and IPERF_DURATION.
+# Source after contenders-lib.sh. Ping uses PING_COUNT and PING_INTERVAL.
+# SCP callers set TMPDIR_TEST and SSH_PORT. iperf callers set SCRIPT_DIR
+# to the parser directory and IPERF_STREAMS when omitting [streams].
+# TCP_CC, IPERF_DURATION, IPERF_TIMEOUT and IPERF_CONNECT_MS are optional.
+# UDP callers supply UDP_RATE, UDP_LEN, sample_cpu_start, sample_cpu_end
+# and calc_cpu_efficiency.
 #
 #   measure_ping  <ns> <dst>                          -> "<loss%> <avg_rtt_ms>"
 #   measure_iperf <ns_srv> <srv_ip> <ns_cli> [streams] -> "<mbps> <retx_loss%>"
+#   measure_iperf_udp <ns_srv> <srv_ip> <ns_cli>       -> "<mbps> <loss%> <cpu%> <efficiency>"
+#   measure_iperf_protocol <ns_srv> <srv_ip> <ns_cli> <tcp|udp> <streams>
+#       returns the same fields on success and exits nonzero on failure.
 #   gen_ssh_keys                                       (host + client keys in $TMPDIR_TEST)
 #   start_sshd    <ns> <pidfile> <logfile>             (listens on $SSH_PORT)
 #   stop_sshd     <pidfile>
@@ -54,7 +60,6 @@ iperf_attempt() (
     local ns_srv="$1" srv_ip="$2" ns_cli="$3" protocol="$4" streams="$5"
     local family=-4 srv_pid attempt report parsed cpu_pct mbps loss ready=false
     local -a options
-    [[ -n "$srv_ip" ]] || return 1
     [[ "$srv_ip" == *:* ]] && family=-6
     if [[ "$protocol" == tcp ]]; then
         options=(-C "${TCP_CC:-cubic}" -P "$streams")
@@ -73,7 +78,7 @@ iperf_attempt() (
     ' EXIT
     trap 'exit 1' HUP INT TERM
     for attempt in {1..40}; do
-        kill -0 "$srv_pid" 2>/dev/null || break
+        jobs -pr | grep -Fxq "$srv_pid" || break
         if ip netns exec "$ns_srv" ss -Hltnp 'sport = :5201' 2>/dev/null | grep -Fq "pid=$srv_pid,"; then
             ready=true
             break
@@ -101,9 +106,10 @@ iperf_attempt() (
 
 measure_iperf_protocol() {
     local attempt
+    [[ -n "$2" ]] || return 1
     for attempt in 1 2 3; do
+        if (( attempt > 1 )); then sleep 0.5; fi
         if iperf_attempt "$@"; then return 0; fi
-        sleep 0.5
     done
     return 1
 }

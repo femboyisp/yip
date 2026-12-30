@@ -64,6 +64,10 @@ if [ "$1" = --genkey ]; then
     printf 'private=a\npublic=b\nlocal_pq_seed=d\npq_public=c\n'
     exit
 fi
+if [ "$1" = metrics ]; then
+    echo "yip_fec_symbols_tx_total 42"
+    exit
+fi
 echo "fake yipd started"
 grep -q '^pipeline=on' "$1" && echo "pipeline: on (workers=2)"
 exec tail -f /dev/null
@@ -231,6 +235,7 @@ fake iperf3 <<'SH'
 if [ "$1" = -s ]; then
     [[ " $* " == *" -1 "* ]] || exit 1
     echo "$$" >> "$FAKE_DIR/servers"
+    if [ "${SERVER_EXIT:-0}" = 1 ]; then exit 1; fi
     echo "$$" > "$FAKE_DIR/iperf-server"
     exec tail -f /dev/null
 fi
@@ -263,6 +268,25 @@ DRIVER_TEST=yes DRIVERS=epoll SHARD_COUNTS=1 run bash "$TEMP_DIR/run-driver-matr
 
 echo "==> TCP retries and listener isolation"
 : > "$TEMP_DIR/clients"
+run bash -c '
+    set -euo pipefail
+    source "$REAL_TESTS/measure-lib.sh"
+    sleep() { echo "$1" >> "$FAKE_DIR/sleeps"; }
+    measure_iperf nsA "" nsB 1
+    measure_iperf_udp nsA "" nsB
+'
+[ "$RC" = 0 ] && [ "$(cat "$OUT")" = $'N/A N/A\nN/A N/A N/A N/A' ] && [ ! -e "$TEMP_DIR/sleeps" ] || fail "retried an empty server address"
+SERVER_EXIT=1 run bash -c '
+    set -euo pipefail
+    source "$REAL_TESTS/measure-lib.sh"
+    # A terminated child can still have a PID until it is reaped.
+    kill() { [[ "$1" = -0 ]] || builtin kill "$@"; }
+    sleep() { echo "$1" >> "$FAKE_DIR/sleeps"; }
+    measure_iperf nsA 127.0.0.1 nsB 1
+'
+[ "$RC" = 0 ] && [ "$(cat "$OUT")" = "N/A N/A" ] && [ ! -s "$TEMP_DIR/clients" ] || fail "used an exited listener"
+[ "$(grep -c '^0\.5$' "$TEMP_DIR/sleeps")" = 2 ] || fail "expected delays only between the three server attempts"
+[ "$(grep -c '^0\.05$' "$TEMP_DIR/sleeps")" -lt 40 ] || fail "polled a dead listener for the full readiness window"
 # A failed client with a valid-looking JSON body must still be rejected.
 TCP_EXIT=1 CONTENDERS=yip ASSERT_THRESHOLDS=true run bash "$TEMP_DIR/run-iperf-compare.sh" "$TEMP_DIR/bin/yipd"
 [ "$RC" = 1 ] && grep -q "tcp_min_mbps at loss=0% was N/A" "$OUT" || fail "missing TCP passed threshold"
@@ -327,5 +351,14 @@ jq -e '[.results[] | select(.netem_valid and (.test | startswith("iperf-"))) |
     [[2716.5,0.01,1,3],[null,null,0,3],[200,0.02,3,3]]' "$OUTPUT_JSON" >/dev/null || fail "wrong chaos JSON"
 jq -e '.results[] | select(.profile == "loss-1" and .test == "iperf-P1") |
     .throughput_mbps == null and .valid_runs == null and .attempted_runs == null' "$OUTPUT_JSON" >/dev/null || fail "invalid chaos data in JSON"
+
+# A successful second repetition must not hide the first YIP failure.
+: > "$TEMP_DIR/repeats"
+CONTENDERS=yip PROFILES=corrupt-1 STREAMS=1 REPEATS=2 \
+    UL_ROUNDS=0 WARMUP_SECONDS=0 BERT_CHECK=0 SCP_SIZE_MB=0 \
+    run bash "$TEMP_DIR/run-chaos-compare.sh" "$TEMP_DIR/bin/yipd"
+[ "$RC" = 1 ] && [ "$(grep '^\[fail\]' "$ERR")" = '[fail] yip/corrupt-1: iperf3 -P 1 gave no result' ] || fail "missing YIP repetition did not fail the sweep"
+jq -e '.results[] | select(.contender == "yip" and .test == "iperf-P1") |
+    .throughput_mbps == 2716.5 and .valid_runs == 1 and .attempted_runs == 2' "$OUTPUT_JSON" >/dev/null || fail "failed YIP sweep lost partial counts"
 
 echo "ALL TESTS PASSED!"
