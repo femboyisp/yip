@@ -59,6 +59,15 @@ resumes repairs immediately. Run both cases with
 `cargo test -p yipd --lib queue_pressure_`. The capped comparisons below
 predate this correction.
 
+The shallow-queue signal uses the same long-lived RTT floor as the
+standing-queue check. A steady 5 ms increase can outlast the two short
+minimum windows. The short minimum still determines whether repairs can
+resume below 40 ms. When a report times another shard but lists 32 new
+consecutive local gaps, the local shard remembers that burst for one
+30 ms feedback interval. The first new local RTT sample within that
+interval decides whether to pause. Repeated gaps cannot renew the
+evidence or extend the pause. A path change clears it.
+
 ### Reproducing the short-path comparison
 
 The [runner](reproduce-loss.sh) uses private Linux user, mount, PID and

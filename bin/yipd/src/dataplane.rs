@@ -647,6 +647,9 @@ pub struct DataPlane {
     // A shallow queue can overflow before the smoothed RTT crosses the
     // standing-queue threshold. Let one burst drain before sending copies.
     overflow_until_ms: u64,
+    // A page timed by another shard can still contain a local bulk burst.
+    // Keep it for one feedback interval, awaiting our own timing sample.
+    burst_until_ms: u64,
 
     // Feedback / log timers (mirror what ingress thread holds in tunnel.rs).
     last_feedback_ms: u64,
@@ -1156,6 +1159,7 @@ impl DataPlane {
             mac_table: MacTable::new(DEFAULT_MAC_TABLE_CAPACITY, DEFAULT_MAC_TABLE_TTL_MS),
             last_loss_report_high: 0,
             overflow_until_ms: 0,
+            burst_until_ms: 0,
             last_feedback_ms: 0,
             keepalive_wanted: false,
             last_traffic_ms: 0,
@@ -1320,6 +1324,7 @@ impl DataPlane {
                 self.rtt.reset();
                 self.bare_lost = 0;
                 self.overflow_until_ms = 0;
+                self.burst_until_ms = 0;
                 self.refresh_bulk_protection();
                 self.detector.set_retry_ms(NACK_RETRY_DEFAULT_MS);
                 self.detector.reset_reorder();
@@ -1348,6 +1353,7 @@ impl DataPlane {
                 self.transport.clear_fec_repair_floor();
                 self.bare_lost = 0;
                 self.queued_bare_lost = 0;
+                self.burst_until_ms = 0;
                 self.refresh_bulk_protection();
             }
         }
@@ -2894,12 +2900,11 @@ impl DataPlane {
                 // when the timing sample belongs to another shard.
                 report.missing.retain(|&c| self.is_own_counter(c));
                 let own_high = self.is_own_counter(report.high_counter);
-                if own_high {
-                    self.on_feedback_rtt(report.high_counter, now_ms);
-                } else if report.missing.is_empty() {
+                if !own_high && report.missing.is_empty() {
                     self.release_copies(now_ms);
                     return Outcome::None;
                 }
+                let sampled = own_high && self.on_feedback_rtt(report.high_counter, now_ms);
 
                 // Attribute missing counters to flow classes and size buckets via the sent-log.
                 let mut missing_rt: u32 = 0;
@@ -2982,17 +2987,26 @@ impl DataPlane {
                         )
                     };
 
+                // A foreign high counter cannot time our stream. Preserve
+                // a fresh local burst once without counting its losses twice.
+                // Only a new RTT sample can confirm or dismiss that burst.
+                if !own_high && longest >= OVERFLOW_RUN && self.overflow_until_ms == 0 {
+                    self.burst_until_ms = now_ms.saturating_add(FEEDBACK_INTERVAL_MS);
+                }
+                let deferred = sampled && now_ms < std::mem::take(&mut self.burst_until_ms);
+
                 // Only pause ARQ where repairs are slow enough to warrant
                 // proactive copies. On fast paths, a batch loss and ordinary
                 // feedback delay can otherwise cost hundreds of repair rounds.
                 // Don't renew a pause while the path loss estimate is frozen.
                 if own_high
-                    && longest >= OVERFLOW_RUN
+                    && (longest >= OVERFLOW_RUN || deferred)
                     && self.overflow_until_ms == 0
                     && self.long_path()
                     && self.rtt.queue_rising()
                     && self.transport.bulk_unqueued_loss() < LOW_PATH_LOSS
                 {
+                    self.burst_until_ms = 0;
                     self.overflow_until_ms = now_ms.saturating_add(OVERFLOW_COOLDOWN_MS);
                     self.refresh_bulk_protection();
                 }
@@ -3086,11 +3100,9 @@ impl DataPlane {
                 // their time hold a NACK back.
                 self.release_copies(now_ms);
 
-                // Under queue pressure let TCP see the drop instead of refilling
-                // the bottleneck with a retransmission and its extra copies.
-                if now_ms < self.overflow_until_ms {
-                    return Outcome::None;
-                }
+                // Only Bulk yields to TCP under queue pressure. Any other
+                // class that enables ARQ keeps its usual retransmission budget.
+                let pause_bulk = now_ms < self.overflow_until_ms;
                 for &missing_counter in &report.missing {
                     if self
                         .retx
@@ -3109,7 +3121,7 @@ impl DataPlane {
                     else {
                         continue;
                     };
-                    if !cls.params().arq {
+                    if !cls.params().arq || (pause_bulk && cls == FlowClass::Bulk) {
                         continue;
                     }
                     if is_plaintext
@@ -4115,8 +4127,8 @@ impl DataPlane {
     /// Take a round-trip sample, then retune the NACK retry timer, the loss
     /// detector's reordering grace and whether to protect bulk traffic ahead
     /// of loss.
-    fn on_feedback_rtt(&mut self, high_counter: u64, now_ms: u64) {
-        self.rtt.on_feedback(high_counter, now_ms);
+    fn on_feedback_rtt(&mut self, high_counter: u64, now_ms: u64) -> bool {
+        let sampled = self.rtt.sample_feedback(high_counter, now_ms);
         if let Some(upper) = self.rtt.upper_ms() {
             self.detector.set_retry_ms(upper.max(NACK_RETRY_MIN_MS));
         }
@@ -4126,15 +4138,11 @@ impl DataPlane {
             .set_round_trip(self.rtt.min_ms(), self.rtt.srtt_ms());
         // Startup samples can overestimate the floor. Resume repairs in
         // this report as soon as the path qualifies for fast recovery.
-        if self.overflow_until_ms != 0
-            && self
-                .rtt
-                .min_ms()
-                .is_some_and(|ms| ms < PROACTIVE_MIN_RTT_MS)
-        {
+        if self.overflow_until_ms != 0 && !self.long_path() {
             self.overflow_until_ms = 0;
         }
         self.refresh_bulk_protection();
+        sampled
     }
 
     // A quiet shard may receive no timing sample when its pause ends.
@@ -5991,6 +5999,62 @@ mod tests {
             feed_report(&mut a, &mut b, high, missing, 210);
             assert_eq!(a.overflow_until_ms > 210, drain);
         }
+    }
+
+    #[test]
+    fn queue_pressure_pairs_a_local_burst_with_the_next_local_timing_sample() {
+        // A page can name the highest counter of another shard even when
+        // all 32 gaps belong here. Only the next local sample may confirm it.
+        for (wait, rise, pause) in [(29, 5, true), (30, 5, false), (10, 4, false)] {
+            let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+            a.set_shard(1, 4);
+            b.set_shard(0, 4);
+            for c in (5..=145).step_by(4) {
+                a.sent_log.insert(c, FlowClass::Bulk, 1000);
+            }
+            a.rtt.on_send(5, 0);
+            feed_report(&mut a, &mut b, 5, vec![], 100);
+            let gaps = || (13..141).step_by(4).collect();
+            let at = 200 + wait;
+            a.rtt.on_send(141, at - 100 - rise);
+            feed_report(&mut a, &mut b, 142, gaps(), 200);
+            assert_eq!(a.overflow_until_ms, 0);
+            assert_eq!(a.last_loss_report_high, 5);
+            assert_eq!(a.reported_missing.len(), 32);
+
+            // Repeated NACKs and non-advancing feedback must neither erase
+            // the pending evidence nor extend its deadline.
+            feed_report(&mut a, &mut b, 146, gaps(), 201);
+            feed_report(&mut a, &mut b, 5, vec![], 202);
+            feed_report(&mut a, &mut b, 141, gaps(), at);
+            assert_eq!(a.overflow_until_ms, if pause { at + 2_000 } else { 0 });
+            assert_eq!(a.reported_missing.len(), 32);
+
+            // The first local sample consumes the evidence, even on a
+            // healthy path. A later rise cannot revive the old burst.
+            a.rtt.on_send(145, at - 100);
+            feed_report(&mut a, &mut b, 145, gaps(), at + 6);
+            assert_eq!(a.overflow_until_ms, if pause { at + 2_000 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn queue_pressure_cannot_defer_short_or_already_paused_bursts() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.set_shard(1, 4);
+        b.set_shard(0, 4);
+        for c in (5..=401).step_by(4) {
+            a.sent_log.insert(c, FlowClass::Bulk, 1000);
+        }
+        feed_report(&mut a, &mut b, 130, (5..129).step_by(4).collect(), 190);
+        assert_eq!(a.burst_until_ms, 0, "only 31 gaps");
+        a.overflow_until_ms = 205;
+        feed_report(&mut a, &mut b, 262, (129..257).step_by(4).collect(), 200);
+        assert_eq!(a.burst_until_ms, 0, "cannot prolong the cooldown");
+        feed_report(&mut a, &mut b, 390, (257..385).step_by(4).collect(), 210);
+        assert_eq!(a.burst_until_ms, 240);
+        a.set_peer_addr("198.51.100.9:9".parse().unwrap());
+        assert_eq!(a.burst_until_ms, 0, "burst belongs to the previous path");
     }
 
     // A single dropped GSO batch can look like 32 consecutive losses. A

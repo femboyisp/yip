@@ -105,28 +105,33 @@ impl RttEstimator {
     /// Only a report that advances `high_counter` is a sample: one that repeats
     /// it says nothing about when the counter arrived.
     pub fn on_feedback(&mut self, high_counter: u64, now_ms: u64) {
+        self.sample_feedback(high_counter, now_ms);
+    }
+
+    /// As [`Self::on_feedback`], returning whether this report provided a new sample.
+    pub fn sample_feedback(&mut self, high_counter: u64, now_ms: u64) -> bool {
         // A peer that has received nothing yet reports 0 as well, and keeps
         // reporting, as a keepalive. Taken as a sample, a report arriving right
         // after counter 0 left would pass for a round trip of a millisecond or two
         // and stay the minimum for its window. A genuine report of counter 0 is
         // one sample lost.
         if high_counter == 0 {
-            return;
+            return false;
         }
         if self.last_high.is_some_and(|last| high_counter <= last) {
-            return;
+            return false;
         }
         self.last_high = Some(high_counter);
         let idx = self
             .send_times
             .partition_point(|&(counter, _)| counter <= high_counter);
         let Some(&(_, sent_ms)) = idx.checked_sub(1).and_then(|i| self.send_times.get(i)) else {
-            return;
+            return false;
         };
         self.send_times.drain(..idx - 1);
         let sample = now_ms.saturating_sub(sent_ms);
         if sample > MAX_SAMPLE_MS {
-            return;
+            return false;
         }
         if now_ms.saturating_sub(self.window_start_ms) >= MIN_WINDOW_MS {
             self.window_start_ms = now_ms;
@@ -147,6 +152,7 @@ impl RttEstimator {
                 0.75 * var + 0.25 * (srtt - sample).abs(),
             ),
         });
+        true
     }
 
     /// Forget everything, e.g. when the peer's address changes.
@@ -202,9 +208,10 @@ impl RttEstimator {
             .is_some_and(|floor| self.srtt_ms().max(self.last_sample) > Some(loaded_above(floor)))
     }
 
-    /// Whether delay has risen at least five milliseconds above the recent minimum.
+    /// Whether delay has risen at least five milliseconds above the path floor.
+    /// As in [`Self::queue_standing`], a loaded path can outlast the short minimum.
     pub fn queue_rising(&self) -> bool {
-        self.min_ms().is_some_and(|floor| {
+        smaller(self.floor_current, self.floor_previous).is_some_and(|floor| {
             self.srtt_ms().max(self.last_sample) >= Some(floor.saturating_add(QUEUE_RISE_MS))
         })
     }
@@ -430,6 +437,23 @@ mod tests {
         assert!(!r.has_headroom());
         until(&mut r, 400, 2 * FLOOR_WINDOW_MS + 2_000);
         assert!(r.has_headroom(), "a longer route");
+    }
+
+    #[test]
+    fn queue_rising_keeps_the_floor_through_a_sustained_shallow_queue() {
+        let mut r = RttEstimator::new();
+        sample(&mut r, 1, 0, 100);
+        sample(&mut r, 2, MIN_WINDOW_MS, 105);
+        sample(&mut r, 3, 2 * MIN_WINDOW_MS, 105);
+        assert_eq!(r.min_ms(), Some(105));
+        assert!(r.queue_rising());
+        assert!(!r.queue_standing());
+
+        let mut r = r.for_new_counters();
+        sample(&mut r, 1, FLOOR_WINDOW_MS, 105);
+        assert!(r.queue_rising());
+        sample(&mut r, 2, 2 * FLOOR_WINDOW_MS, 105);
+        assert!(!r.queue_rising(), "the old path floor has aged out");
     }
 
     #[test]
