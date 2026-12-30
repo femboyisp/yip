@@ -204,6 +204,7 @@ pub(crate) mod testkit {
     pub fn delta(rev: u64, full: bool) -> NetmapDelta {
         NetmapDelta {
             rev,
+            revocations: Vec::new(),
             full_snapshot: full,
             self_ipv4: None,
             self_ipv6: None,

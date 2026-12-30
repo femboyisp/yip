@@ -291,6 +291,16 @@ pub(crate) fn save_cert(path: &Path, cert: &Cert) -> io::Result<()> {
 /// state directory cannot plant `<state> -> /etc/shadow` and have a root
 /// yipd overwrite the target. On Windows any link is followed, as before.
 pub(crate) fn write_private_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
+    replace_private(path, contents, false)
+}
+
+/// Journal saves retry even when only the final directory sync failed.
+/// Other callers retain their existing best-effort directory sync.
+pub(crate) fn write_private_journal(path: &Path, contents: &[u8]) -> io::Result<()> {
+    replace_private(path, contents, cfg!(unix))
+}
+
+fn replace_private(path: &Path, contents: &[u8], require_directory_sync: bool) -> io::Result<()> {
     // Renaming over a symlink would replace the link, leaving its target
     // with the old contents, so the path is resolved first: on Unix once,
     // checking each link on the way, and the result is what is written.
@@ -327,12 +337,11 @@ pub(crate) fn write_private_atomic(path: &Path, contents: &[u8]) -> io::Result<(
         let _ = std::fs::remove_file(&tmp);
         return written;
     }
-    // Make the rename itself durable. Best effort: not every platform lets
-    // a directory be opened and synced (and a bare file name has an empty
-    // parent, which fails to open).
+    // Make the rename itself durable where the platform supports it.
     if let Some(dir) = path.parent() {
-        if let Ok(d) = std::fs::File::open(dir) {
-            let _ = d.sync_all();
+        let sync = std::fs::File::open(dir).and_then(|d| d.sync_all());
+        if require_directory_sync {
+            sync?;
         }
     }
     Ok(())

@@ -68,8 +68,9 @@ policy in one transaction and returns the mesh revision. The controller
 checks both the 16,384-rule limit per receiver and the 16 MiB signed
 snapshot budget before committing changes to policy, enrollment, certificates,
 routes or DNS. It reserves space for the longest endpoint and rule encodings,
-key rotation, relay changes and the largest records the projection could
-include, even when a separate visibility ACL hides some peers. A change
+key rotation, relay changes and all 4,096 revocation notices the signer
+can append. It includes the largest records the projection could contain,
+even when a separate visibility ACL hides some peers. A change
 can therefore be refused before the current snapshot reaches 16 MiB.
 A refusal leaves the previous revision intact.
 

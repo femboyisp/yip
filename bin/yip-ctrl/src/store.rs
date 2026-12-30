@@ -109,7 +109,7 @@ enum StoreCmd {
         mesh_id: String,
         node_id: String,
         cert_hex: String,
-        reply: oneshot::Sender<Result<u64, StoreError>>,
+        reply: oneshot::Sender<Result<(u64, bool), StoreError>>,
     },
     GetNodeAuth {
         mesh_id: String,
@@ -146,6 +146,7 @@ enum StoreCmd {
     DeleteNode {
         mesh_id: String,
         node_id: String,
+        revoke: Option<Arc<crate::revocation::Authority>>,
         reply: oneshot::Sender<Result<u64, StoreError>>,
     },
     UpdateRoutes {
@@ -385,10 +386,12 @@ impl StoreHandle {
             })
             .await
             .map_err(|_| StoreError::Internal("store writer closed".into()))?;
-        let rev = rx
+        let (rev, changed) = rx
             .await
             .map_err(|_| StoreError::Internal("store writer dropped".into()))??;
-        self.presence.notify_revision(&mesh_id, rev);
+        if changed {
+            self.presence.notify_revision(&mesh_id, rev);
+        }
         Ok(rev)
     }
 
@@ -498,9 +501,19 @@ impl StoreHandle {
     }
 
     pub async fn delete_node(&self, mesh_id: String, node_id: String) -> Result<u64, StoreError> {
+        self.remove_node(mesh_id, node_id, None).await
+    }
+
+    pub(crate) async fn remove_node(
+        &self,
+        mesh_id: String,
+        node_id: String,
+        revoke: Option<Arc<crate::revocation::Authority>>,
+    ) -> Result<u64, StoreError> {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(StoreCmd::DeleteNode {
+                revoke,
                 mesh_id: mesh_id.clone(),
                 node_id: node_id.clone(),
                 reply,
@@ -1041,9 +1054,10 @@ fn dispatch_cmd(
         StoreCmd::DeleteNode {
             mesh_id,
             node_id,
+            revoke,
             reply,
         } => {
-            let _ = reply.send(op_delete_node(conn, &mesh_id, &node_id));
+            let _ = reply.send(op_delete_node(conn, &mesh_id, &node_id, revoke.as_deref()));
         }
         StoreCmd::UpdateRoutes {
             mesh_id,
@@ -1468,12 +1482,13 @@ fn op_enroll_node(
     })
 }
 
+/// The current revision and whether this upload changed it.
 pub(crate) fn op_upload_cert(
     conn: &Connection,
     mesh_id: &str,
     node_id: &str,
     cert_hex: &str,
-) -> Result<u64, StoreError> {
+) -> Result<(u64, bool), StoreError> {
     let cert_bytes = decode_hex(cert_hex).map_err(StoreError::BadRequest)?;
     let cert = Cert::decode(&cert_bytes)
         .ok_or_else(|| StoreError::BadRequest("invalid encoded yip certificate".into()))?;
@@ -1482,11 +1497,11 @@ pub(crate) fn op_upload_cert(
         .unchecked_transaction()
         .map_err(|e| StoreError::Internal(e.to_string()))?;
 
-    let ca_json: String = tx
+    let (ca_json, revision): (String, i64) = tx
         .query_row(
-            "SELECT ca_pubkeys_json FROM meshes WHERE id = ?1",
+            "SELECT ca_pubkeys_json, revision FROM meshes WHERE id = ?1",
             params![mesh_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
         .map_err(|e| StoreError::Internal(e.to_string()))?
@@ -1502,11 +1517,11 @@ pub(crate) fn op_upload_cert(
         ));
     }
 
-    let (pubkey_hex, sign_pubkey_hex): (String, String) = tx
+    let (pubkey_hex, sign_pubkey_hex, previous): (String, String, Option<String>) = tx
         .query_row(
-            "SELECT pubkey_hex, sign_pubkey_hex FROM nodes WHERE mesh_id = ?1 AND node_id = ?2",
+            "SELECT pubkey_hex, sign_pubkey_hex, cert_hex FROM nodes WHERE mesh_id = ?1 AND node_id = ?2",
             params![mesh_id, node_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
         .map_err(|e| StoreError::Internal(e.to_string()))?
@@ -1558,9 +1573,27 @@ pub(crate) fn op_upload_cert(
         ));
     }
 
+    // A node reconciles the current certificate after reconnecting. Do
+    // not publish a mesh-wide update on every reconnect or let a delayed
+    // upload replace a newer certificate for the same network.
+    let encoded = cert_hex.trim().to_ascii_lowercase();
+    if let Some(previous) = previous {
+        if previous == encoded {
+            let rev = u64::try_from(revision)
+                .map_err(|_| StoreError::Internal("negative mesh revision".into()))?;
+            return Ok((rev, false));
+        }
+        if let Some(old) = decode_hex(&previous).ok().and_then(|b| Cert::decode(&b)) {
+            if old.network_id == cert.network_id && old.not_before > cert.not_before {
+                return Err(StoreError::Conflict(
+                    "a newer certificate is already registered".into(),
+                ));
+            }
+        }
+    }
     tx.execute(
         "UPDATE nodes SET cert_hex = ?3 WHERE mesh_id = ?1 AND node_id = ?2",
-        params![mesh_id, node_id, cert_hex.trim().to_ascii_lowercase()],
+        params![mesh_id, node_id, encoded],
     )
     .map_err(|e| StoreError::Internal(e.to_string()))?;
     if let Some(policy) = load_mesh_policy(&tx, mesh_id)? {
@@ -1569,7 +1602,7 @@ pub(crate) fn op_upload_cert(
     let rev = bump_revision(&tx, mesh_id, "upsert", node_id, &pubkey_hex)?;
     tx.commit()
         .map_err(|e| StoreError::Internal(e.to_string()))?;
-    Ok(rev)
+    Ok((rev, true))
 }
 
 fn op_get_node_auth(
@@ -1898,6 +1931,7 @@ fn op_build_presence_delta(
     }
     Ok(Some(NetmapDelta {
         rev,
+        revocations: Vec::new(),
         full_snapshot: false,
         self_ipv4: None,
         self_ipv6: None,
@@ -1981,6 +2015,7 @@ pub(crate) fn op_compute_sync_deltas(
         };
         return Ok(vec![NetmapDelta {
             rev: current_rev,
+            revocations: Vec::new(),
             full_snapshot: true,
             self_ipv4,
             self_ipv6: Some(self_ipv6),
@@ -2054,6 +2089,7 @@ pub(crate) fn op_compute_sync_deltas(
 
     Ok(vec![NetmapDelta {
         rev: current_rev,
+        revocations: Vec::new(),
         full_snapshot: false,
         self_ipv4: None,
         self_ipv6: None,
@@ -2076,7 +2112,12 @@ pub(crate) fn op_compute_sync_deltas(
     }])
 }
 
-fn op_delete_node(conn: &Connection, mesh_id: &str, node_id: &str) -> Result<u64, StoreError> {
+fn op_delete_node(
+    conn: &Connection,
+    mesh_id: &str,
+    node_id: &str,
+    revoke: Option<&crate::revocation::Authority>,
+) -> Result<u64, StoreError> {
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| StoreError::Internal(e.to_string()))?;
@@ -2091,6 +2132,22 @@ fn op_delete_node(conn: &Connection, mesh_id: &str, node_id: &str) -> Result<u64
     let Some(pubkey_hex) = pk_hex else {
         return Err(StoreError::NotFound("node not found".into()));
     };
+    if let Some(authority) = revoke {
+        let (cert, signing): (Option<String>, String) = tx
+            .query_row(
+                "SELECT cert_hex, sign_pubkey_hex FROM nodes WHERE mesh_id = ?1 AND node_id = ?2",
+                params![mesh_id, node_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        authority.revoke(
+            mesh_id,
+            cert.as_deref()
+                .ok_or_else(|| StoreError::BadRequest("node has no uploaded certificate".into()))?,
+            decode_hex_32(&pubkey_hex).map_err(StoreError::Internal)?,
+            decode_hex_32(&signing).map_err(StoreError::Internal)?,
+        )?;
+    }
     tx.execute(
         "DELETE FROM ip_leases WHERE mesh_id = ?1 AND node_id = ?2",
         params![mesh_id, node_id],
@@ -2369,6 +2426,125 @@ mod tests {
             params![rev],
         )
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn renewed_node_can_be_revoked_after_its_original_certificate_expires() {
+        use crate::relay_http::load_or_create_signing_key;
+        use crate::revocation::Authority;
+        use ed25519_dalek::{Signer, SigningKey};
+        use yip_membership::cert::cert_signing_body;
+        use yip_membership::revocation::{Delegation, Revocations};
+
+        let dir = std::env::temp_dir().join(format!("yip-revoke-renewed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("delegate");
+        let key = load_or_create_signing_key(&path, "delegate").unwrap();
+        let ca = SigningKey::from_bytes(&[34; 32]);
+        let ca_pk = ca.verifying_key().to_bytes();
+        let network = [8; 16];
+        let mesh = hex_encode(&network);
+        let now = now_unix();
+        let mut grant = Delegation {
+            network,
+            delegate: key.verifying_key().to_bytes(),
+            valid_from: now - 60,
+            valid_until: now + 600,
+            signature: [0; 64],
+        };
+        grant.signature = ca.sign(&grant.signing_bytes()).to_bytes();
+        std::fs::write(dir.join("delegation.bin"), grant.encode()).unwrap();
+        let journal = dir.join("revoked.bin");
+        std::fs::write(&journal, []).unwrap();
+        let authority = Arc::new(
+            Authority::open(mesh.clone(), dir.clone(), &path, &hex_encode(&ca_pk)).unwrap(),
+        );
+        assert!(authority.notices(true).await.unwrap().is_empty());
+
+        let issue = |not_before, not_after| {
+            let mut cert = Cert {
+                version: 1,
+                member_pubkey: [5; 32],
+                member_sign_pubkey: [6; 32],
+                network_id: network,
+                not_before,
+                not_after,
+                tags: vec![],
+                ca_sig: [0; 64],
+            };
+            cert.set_first_issued(now - 1500);
+            cert.ca_sig = ca.sign(&cert_signing_body(&cert)).to_bytes();
+            let mut bytes = Vec::new();
+            cert.encode(&mut bytes);
+            (cert, hex_encode(&bytes))
+        };
+        let (original, old) = issue(now - 1200, now - 400);
+        let (renewed, current) = issue(now - 600, now + 600);
+        let c = mem();
+        c.execute(
+            "INSERT INTO meshes (id, name, ca_pubkeys_json, created_at) VALUES (?1, 'renew', ?2, 0)",
+            params![mesh, serde_json::to_string(&[hex_encode(&ca_pk)]).unwrap()],
+        ).unwrap();
+        c.execute(
+            "INSERT INTO nodes (mesh_id, node_id, pubkey_hex, sign_pubkey_hex, cert_hex, ipv6, created_at)
+             VALUES (?1, 'n', ?2, ?3, ?4, 'fd00::1/128', 0)",
+            params![mesh, hex_encode(&original.member_pubkey), hex_encode(&original.member_sign_pubkey), old],
+        ).unwrap();
+        let revoke = || op_delete_node(&c, &mesh, "n", Some(&authority));
+        // Both registered keys, the CA, and the network must still match.
+        let replace = |hex: &str| {
+            c.execute(
+                "UPDATE nodes SET cert_hex = ?1 WHERE node_id = 'n'",
+                params![hex],
+            )
+            .unwrap();
+        };
+        for i in 0..6 {
+            let mut invalid = original.clone();
+            match i {
+                0 => invalid.member_pubkey = [7; 32],
+                1 => invalid.member_sign_pubkey = [7; 32],
+                2 => invalid.network_id = [7; 16],
+                3 => invalid.not_before = invalid.not_after,
+                4 => {
+                    invalid.not_before = now + 300;
+                    invalid.not_after = now + 600;
+                }
+                _ => {}
+            }
+            invalid.ca_sig = ca.sign(&cert_signing_body(&invalid)).to_bytes();
+            if i == 5 {
+                invalid.ca_sig[0] ^= 1;
+            }
+            let mut bytes = Vec::new();
+            invalid.encode(&mut bytes);
+            replace(&hex_encode(&bytes));
+            assert!(matches!(revoke(), Err(StoreError::BadRequest(_))));
+            assert!(std::fs::read(&journal).unwrap().is_empty());
+        }
+        replace(&old);
+        let upload = |hex: &str| op_upload_cert(&c, &mesh, "n", hex);
+        let (rev, changed) = upload(&current).unwrap();
+        assert!(changed);
+        assert_eq!(upload(&current.to_uppercase()).unwrap(), (rev, false));
+        let (_, delayed) = issue(now - 700, now + 100);
+        assert!(matches!(upload(&delayed), Err(StoreError::Conflict(_))));
+        // Simulate a controller that never received the renewal. Upload
+        // still rejects expired certs. Administrative revocation must work.
+        assert!(matches!(upload(&old), Err(StoreError::Unauthorized(_))));
+        replace(&old);
+        assert_eq!(revoke().unwrap(), rev + 1);
+        assert_eq!(authority.notices(false).await.unwrap().len(), 1);
+        let records = Revocations::restore(
+            &std::fs::read(&journal).unwrap(),
+            &[ca_pk],
+            &network,
+            now_unix(),
+        )
+        .unwrap();
+        assert!(records.denies_cert(&original));
+        assert!(records.denies_cert(&renewed));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2949,7 +3125,9 @@ mod tests {
         .unwrap();
         // Wire sizes with maximal addresses and rotation, including
         // the final newline and a separator for every list entry.
-        let frame = 1877;
+        // A full set of 4096 hex notices may be added by the signer.
+        let notices = serde_json::to_vec(&vec!["0".repeat(528); 4096]).unwrap();
+        let frame = 1877 + r#","revocations":"#.len() + notices.len();
         let peer = 285 + r#","name":"""#.len() + 1024;
         let routes = 30 + 2 * 46;
         let rules = 2 * 278;
@@ -2988,8 +3166,9 @@ mod tests {
     fn policy_snapshot_budget_rolls_back_policy_and_enrollment() {
         let c = mem();
         // Long records stay under the one MiB request limit individually.
-        // Seventeen complete records would overflow one sixteen MiB frame.
-        let large = "a".repeat(990_000);
+        // With a full journal, sixteen visible records fit in 16 MiB.
+        // A seventeenth would exceed the budget only after signing.
+        let large = "a".repeat(890_000);
         for n in 1_u8..=17 {
             c.execute(
                 "INSERT INTO nodes (mesh_id,node_id,pubkey_hex,sign_pubkey_hex,ipv6,pq_pubkey_hex,created_at)

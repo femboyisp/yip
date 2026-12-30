@@ -878,6 +878,7 @@ struct LegacyMap {
 /// The controller's network map as last received, merged from its deltas.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NetmapCache {
+    pub revocations: Vec<String>,
     pub rev: u64,
     pub self_ipv4: Option<String>,
     pub self_ipv6: Option<String>,
@@ -918,6 +919,9 @@ impl NetmapCache {
 
     /// Merges one raw delta from the controller.
     pub fn merge(&mut self, d: &NetmapDelta) {
+        if !d.revocations.is_empty() {
+            self.revocations.clone_from(&d.revocations);
+        }
         if d.keepalive {
             return;
         }
@@ -1030,6 +1034,7 @@ impl NetmapCache {
     pub fn as_snapshot(&self) -> NetmapDelta {
         NetmapDelta {
             rev: self.rev,
+            revocations: self.revocations.clone(),
             full_snapshot: true,
             self_ipv4: self.self_ipv4.clone(),
             self_ipv6: self.self_ipv6.clone(),
@@ -2082,6 +2087,7 @@ mod tests {
     fn d(rev: u64, full: bool, up: &[&str], rm: &[&str]) -> NetmapDelta {
         NetmapDelta {
             rev,
+            revocations: Vec::new(),
             full_snapshot: full,
             self_ipv4: None,
             self_ipv6: None,

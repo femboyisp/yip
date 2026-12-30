@@ -12342,6 +12342,7 @@ fn name_table_netmap_delta_ignores_unverified_cert_hex_without_membership() {
 
     let delta = NetmapDelta {
         rev: 1,
+        revocations: Vec::new(),
         full_snapshot: true,
         self_ipv4: None,
         self_ipv6: None,

@@ -17,6 +17,7 @@ use crate::rpc::{
 /// Policy rules enforced independently by each signer before computing partial signatures.
 #[derive(Clone, Debug)]
 pub struct SignerPolicy {
+    pub revocations: Option<crate::revocation::RevocationPolicy>,
     pub max_ttl_secs: u64,
     pub admin_provisioning_pubkey: Option<ed25519_dalek::VerifyingKey>,
     pub ipv4_network_mask: Option<(u32, u32)>,
@@ -52,6 +53,7 @@ impl Default for SignerPolicy {
     fn default() -> Self {
         Self {
             max_ttl_secs: 7 * 86_400, // 7 days max TTL
+            revocations: None,
             admin_provisioning_pubkey: None,
             ipv4_network_mask: None,
             allow_unlocked_memory: false,
@@ -224,7 +226,52 @@ impl SignerState {
     /// Handles a sign request from the Coordinator: validates payload and policy,
     /// atomically consumes the nonce, generates a replenishment commitment, and emits the share.
     pub fn handle_sign_request(&self, req: &SignCertRequestPayload) -> QuorumRpcMessage {
-        if let Err(reason) = self.check_request(req) {
+        let checked = self.check_request(req).and_then(|now| {
+            if let Some(policy) = &self.policy.revocations {
+                policy.check(
+                    group_pubkey(&self.pubkey_package),
+                    &req.cert_tbs,
+                    &req.credential,
+                    now,
+                )?;
+            }
+            Ok(())
+        });
+        self.finish_request(req, checked)
+    }
+
+    /// Online signers perform the same checks without blocking the reactor.
+    pub(crate) async fn handle_online_sign_request(
+        &self,
+        req: &SignCertRequestPayload,
+        journal: &crate::revocation::JournalCache,
+    ) -> QuorumRpcMessage {
+        let Some(policy) = &self.policy.revocations else {
+            return self.handle_sign_request(req);
+        };
+        let checked = match self.check_request(req) {
+            Ok(now) => {
+                journal
+                    .check(
+                        policy,
+                        group_pubkey(&self.pubkey_package),
+                        &req.cert_tbs,
+                        &req.credential,
+                        now,
+                    )
+                    .await
+            }
+            Err(e) => Err(e),
+        };
+        self.finish_request(req, checked)
+    }
+
+    fn finish_request(
+        &self,
+        req: &SignCertRequestPayload,
+        checked: Result<(), String>,
+    ) -> QuorumRpcMessage {
+        if let Err(reason) = checked {
             return self.refuse_slot(req.session_id, &req.slot_id, reason);
         }
         self.sign_with_slot(req.session_id, &req.slot_id, &req.signing_package)
@@ -238,6 +285,26 @@ impl SignerState {
             return self.refuse_slot(req.session_id, &req.slot_id, reason);
         }
         self.sign_with_slot(req.session_id, &req.slot_id, &req.signing_package)
+    }
+
+    pub(crate) fn sign_delegation(
+        &self,
+        session_id: u128,
+        slot: &NonceSlotId,
+        package: &frost::SigningPackage,
+        valid_from: u64,
+    ) -> QuorumRpcMessage {
+        let authorized = self.policy.revocations.as_ref().is_some_and(|policy| {
+            policy.approves(package.message(), valid_from, now_unix(), CLOCK_SKEW_SECS)
+        });
+        if !authorized {
+            return self.refuse_slot(
+                session_id,
+                slot,
+                "revocation delegation outside signer policy".into(),
+            );
+        }
+        self.sign_with_slot(session_id, slot, package)
     }
 
     fn check_policy_request(&self, req: &SignPolicyRequestPayload, now: u64) -> Result<(), String> {
@@ -307,10 +374,10 @@ impl SignerState {
         }
     }
 
-    /// Everything checked before a nonce is spent: size, that the signing
+    /// Checks before looking up revocations: size, that the signing
     /// package is this cert's canonical bytes, and (independently of the
     /// coordinator) that the request may be signed at all.
-    fn check_request(&self, req: &SignCertRequestPayload) -> Result<(), String> {
+    fn check_request(&self, req: &SignCertRequestPayload) -> Result<u64, String> {
         check_size(&req.cert_tbs)?;
         if req.signing_package.message() != req.cert_tbs.to_canonical_bytes().as_slice() {
             return Err("SigningPackage payload mismatch with CertTbs".into());
@@ -324,7 +391,9 @@ impl SignerState {
             challenge_nonce: &req.challenge_nonce,
             pop_signature: &req.pop_signature,
         };
-        authorize(&policy, &request, now_unix())
+        let now = now_unix();
+        authorize(&policy, &request, now)?;
+        Ok(now)
     }
 
     /// Refuses a signing request: discards the nonce it named, unused, and offers one

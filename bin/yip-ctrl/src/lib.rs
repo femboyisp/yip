@@ -13,4 +13,5 @@ pub mod relay_http;
 pub mod relay_hub;
 pub mod relay_reconcile;
 pub mod relay_store;
+pub mod revocation;
 pub mod store;

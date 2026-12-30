@@ -3,6 +3,7 @@
 pub mod enroll;
 pub mod locked_mem;
 pub mod policy;
+pub mod revocation;
 pub mod roast_coordinator;
 pub mod rpc;
 pub mod serve;
