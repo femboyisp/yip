@@ -657,6 +657,11 @@ exclude_re = [
     #     - `schedule` `self.next_id += 1` -> `*=`: every copy gets the same id,
     #       and taking due copies off the line spins until the 120 s timeout.
     "bin/yipd/src/copy_line\\.rs:171:.*replace \\+= with \\*= in CopyLine::schedule",
+    # 78. #620:
+    #     - `run_initiator_with_kem` / `run_responder`: test-only legacy blocking
+    #       UDP socket helpers superseded in production by `HandshakeState`.
+    "bin/yipd/src/handshake\\.rs:.*replace \\|\\| with && in run_initiator_with_kem",
+    "bin/yipd/src/handshake\\.rs:.*replace (== with !=|match guard assembled\\.first\\(\\) == Some\\(&u8::from\\(PacketType::HandshakeInit\\)\\) with true) in run_responder",
 ]
 
 skip_calls = ["reserve"]

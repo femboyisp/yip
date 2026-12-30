@@ -9590,4 +9590,21 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn worker_receive_step_and_accepts_worker_packet_boundaries() {
+        let (_a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        let c0 = Arc::clone(&b.recv_cipher);
+
+        b.advance_worker_receive_step(1);
+        let c1 = Arc::clone(&b.recv_cipher);
+        b.advance_worker_receive_step(2);
+        let c2 = Arc::clone(&b.recv_cipher);
+
+        assert!(b.accepts_worker_packet(&c1, 10, 0));
+        assert!(!b.accepts_worker_packet(&c0, 10, 0));
+        assert!(b.session.try_commit_replay(10));
+        assert!(!b.accepts_worker_packet(&c2, 10, 0));
+        assert!(b.accepts_worker_packet(&c2, 11, 0));
+    }
 }

@@ -14987,3 +14987,82 @@ fn confirmed_rekey_duplicate_does_not_spend_the_next_challenge() {
         duplicate = Some(retry);
     }
 }
+
+#[test]
+fn handshake_packet_count_exact_boundary() {
+    use yip_wire::fragment::FRAGMENT_HEADER_LEN;
+    let limit = 100;
+    let chunk = limit - FRAGMENT_HEADER_LEN;
+    // (pkt_len - 1).div_ceil(chunk) == 2, whereas (pkt_len / 1).div_ceil(chunk) == 3.
+    assert_eq!(super::handshake_packet_count(1 + 2 * chunk, limit), Some(2));
+    assert_eq!(super::handshake_packet_count(2 + 2 * chunk, limit), Some(3));
+}
+
+#[test]
+fn relayed_handshaking_retry_stays_at_base_interval_without_growth() {
+    let local = generate_keypair();
+    let peer_kp = generate_keypair();
+    let (ek, _) =
+        yip_crypto::derive_pq_keypair(&peer_kp.private, yip_crypto::PqKemAlgorithm::MlKem768);
+    let peer = PeerConfig {
+        public_key: peer_kp.public,
+        endpoint: None,
+        alias: None,
+        kem: None,
+        pq_public_key: Some(ek.as_bytes().to_vec()),
+    };
+    let (mut pm, _sent) = pm_with_mock_rdv(&local, &[peer]);
+    let _ = pm.begin_handshake(0, mock_server(), true, 1_000).unwrap();
+    let _ = pm.tick(1_000 + HANDSHAKE_RETRY_MS);
+    let PeerSessionState::Handshaking(h) = &pm.peers[0].state else {
+        panic!("still handshaking");
+    };
+    assert_eq!(h.hs.init_refreshes(), 0);
+    assert_eq!(h.retry_ms, HANDSHAKE_RETRY_MS);
+}
+
+#[test]
+fn obf_egress_clamps_only_resp_fragments_not_init_fragments() {
+    let mut pm = test_peer_manager();
+    pm.set_obf_psk(Some([0xABu8; 32]));
+    pm.set_traffic_defense(TrafficDefenseConfig {
+        buckets: vec![1280],
+        ..Default::default()
+    });
+    let ep: SocketAddr = "10.0.0.1:1000".parse().unwrap();
+    let mut init_frag = vec![
+        PacketType::HandshakeFrag as u8,
+        PacketType::HandshakeInit as u8,
+    ];
+    init_frag.resize(64, 0x11);
+    let mut resp_frag = vec![
+        PacketType::HandshakeFrag as u8,
+        PacketType::HandshakeResp as u8,
+    ];
+    resp_frag.resize(64, 0x22);
+    let mut out = vec![
+        EgressDatagram {
+            fate: 0,
+            dst: ep,
+            bytes: init_frag,
+            df_clear: false,
+        },
+        EgressDatagram {
+            fate: 0,
+            dst: ep,
+            bytes: resp_frag,
+            df_clear: false,
+        },
+    ];
+    pm.obf_egress_by(&mut out, |_| Some(0));
+    assert!(
+        out[0].bytes.len() > 64 + super::handshake::REPLY_FRAGMENT_PAD_MAX + 64,
+        "HandshakeInit fragment must not be clamped to REPLY_FRAGMENT_PAD_MAX: {}",
+        out[0].bytes.len()
+    );
+    assert!(
+        out[1].bytes.len() <= 64 + super::handshake::REPLY_FRAGMENT_PAD_MAX + 64,
+        "HandshakeResp fragment must stay within REPLY_FRAGMENT_PAD_MAX: {}",
+        out[1].bytes.len()
+    );
+}

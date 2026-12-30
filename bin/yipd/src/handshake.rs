@@ -1953,4 +1953,34 @@ mod tests {
         assert_eq!(inner_type_a, crate::control_codec::INNER_TYPE_GOSSIP);
         assert_eq!(opened_a, payload_b);
     }
+
+    #[test]
+    fn member_payload_and_read_reply_length_boundaries() {
+        let max_cert = vec![0u8; MAX_INIT_CERT_LEN];
+        assert!(
+            member_payload(yip_crypto::PqKemAlgorithm::MlKem768, &max_cert, None, false).is_ok()
+        );
+        let too_big = vec![0u8; MAX_INIT_CERT_LEN + 1];
+        assert!(
+            member_payload(yip_crypto::PqKemAlgorithm::MlKem768, &too_big, None, false).is_err()
+        );
+
+        let init_kp = yip_crypto::generate_keypair();
+        let resp_kp = yip_crypto::generate_keypair();
+        let (mut hs, _init) = HandshakeState::start_initiator_with_kem(
+            &init_kp.private,
+            &resp_kp.public,
+            &[],
+            yip_crypto::PqKemAlgorithm::MlKem768,
+        )
+        .unwrap();
+        let base = yip_crypto::PqKemAlgorithm::MlKem768.flight_2_base_len();
+        let mut oversized_resp = vec![0u8; 1 + base + MAX_INIT_CERT_LEN + 22];
+        oversized_resp[0] = PacketType::HandshakeResp as u8;
+        let err = hs.read_reply(&oversized_resp, 1_000).unwrap_err();
+        assert!(
+            err.to_string().contains("invalid HandshakeResp length"),
+            "expected length error, got: {err}"
+        );
+    }
 }

@@ -1096,4 +1096,15 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn validate_fragment_remaining_bytes_boundary() {
+        // total=10, len=8, count=3: total - len = 2 >= count - 1 (valid),
+        // whereas total / len = 1 < 2.
+        assert_eq!(validate_fragment(1, 0, 3, 10, 0, 8), Ok(()));
+        assert_eq!(
+            validate_fragment(1, 0, 3, 10, 0, 9),
+            Err(WireError::Malformed)
+        );
+    }
 }
