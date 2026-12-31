@@ -491,17 +491,14 @@ fn unique_suffix() -> String {
 fn write_private_atomic(dir: &Path, name: &str, contents: &str) -> io::Result<bool> {
     let path = dir.join(name);
     let mode_ok = fs::symlink_metadata(&path).is_ok_and(|m| {
-        if !m.file_type().is_file() {
-            return false;
-        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            (m.permissions().mode() & 0o777) == 0o600
+            m.file_type().is_file() && (m.permissions().mode() & 0o777) == 0o600
         }
         #[cfg(not(unix))]
         {
-            true
+            m.file_type().is_file()
         }
     });
     if mode_ok {
