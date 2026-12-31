@@ -5,6 +5,9 @@ All notable changes to this project are documented here, following
 
 ## [Unreleased]
 
+### Added
+- **Native macOS (`utun`) support (`crates/yip-device`, `crates/yip-io`, `bin/yipd`, `contrib/macos`, #571).** `yipd` now runs natively on macOS over kernel `utun` devices (`device=utun` auto-assign or `device=utunN`), using kqueue, `LOCAL_PEERCRED` control-socket auth, BSD `ifconfig`/`route` configuration (`Os::Darwin`), a `launchd` LaunchDaemon plist (`contrib/macos/launchd/com.femboyisp.yipd.plist`), `macos-latest` CI with a two-node `utun` smoke test, and `aarch64-apple-darwin` / `x86_64-apple-darwin` release tarballs.
+
 ### Changed
 - **Indexed large static IPv6 route tables (`bin/yipd`, #624).** `yipd` now indexes large static IPv6 route tables by prefix length and network. Small and sparse tables keep the direct scan.
 - **Faster `yipctl status` on large meshes (`bin/yipd`, #621).** The daemon counts peers directly without collecting statistics for each one.

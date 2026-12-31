@@ -49,7 +49,7 @@ jobs:
 
       - name: Unit tests
         run: |
-          sudo sysctl -w kern.ipc.maxsockbuf=67108864
+          sudo sysctl -w kern.ipc.maxsockbuf=16777216 || true
           cargo test --workspace --locked --no-fail-fast
 
       - name: Two-node utun tunnel smoke test
