@@ -678,6 +678,9 @@ exclude_re = [
     #     reading for CLIENT_TIMEOUT (5 s); before #408 it was a direct
     #     `let _ = stream.set_write_timeout(..)`, which no mutant touched.
     "bin/yipd/src/control\\.rs:.*replace <impl ControlStream for UnixStream>::set_write_timeout",
+    # 79. #408: non-Unix fallback arms compiled out on Linux runners.
+    "bin/yip-ca/src/locked_mem\\.rs:.*in (map_slab|unmap_slab|os_lock)",
+    "bin/yipd/src/control\\.rs:.*in client_wait",
 ]
 
 # Windows-only files (#408), see 55 above: compiled out on the Linux

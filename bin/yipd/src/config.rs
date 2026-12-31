@@ -3427,6 +3427,7 @@ mod tests {
     }
 
     /// BERT (#557): off unless asked for, limits within their ceilings.
+    #[cfg(unix)]
     #[test]
     fn bert_keys_default_to_refusing_and_check_their_limits() {
         let base = BASE_CFG;
@@ -5552,7 +5553,9 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
             Some(std::path::PathBuf::from("/var/lib/yip/n.ctrl"))
         );
         assert!(c.control_insecure && c.control_allow_exit);
-        assert!(!c.require_exit && c.exit_local.is_empty());
+        assert!(!c.require_exit);
+        #[cfg(unix)]
+        assert!(c.exit_local.is_empty());
         assert_eq!(c.control_public, Some([1; 32]));
         assert!(c.control_allow_unsigned_map);
         assert!(c.control_require_signed_map);
@@ -5566,17 +5569,20 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
         );
         assert_eq!(c.control_accept_v6, vec![("fd12::".parse().unwrap(), 48)]);
 
-        let c = Config::parse(&format!(
-            "{CTRL_BASE}control_url=https://c\nrequire_exit = true\n\
-             exit_local = 203.0.113.9/24, 2001:db8::/56\nexit_local = 198.51.100.0/24\n"
-        ))
-        .unwrap();
-        assert!(c.require_exit);
-        let local: Vec<String> = c.exit_local.iter().map(ToString::to_string).collect();
-        assert_eq!(
-            local,
-            ["203.0.113.0/24", "2001:db8::/56", "198.51.100.0/24"]
-        );
+        #[cfg(unix)]
+        {
+            let c = Config::parse(&format!(
+                "{CTRL_BASE}control_url=https://c\nrequire_exit = true\n\
+                 exit_local = 203.0.113.9/24, 2001:db8::/56\nexit_local = 198.51.100.0/24\n"
+            ))
+            .unwrap();
+            assert!(c.require_exit);
+            let local: Vec<String> = c.exit_local.iter().map(ToString::to_string).collect();
+            assert_eq!(
+                local,
+                ["203.0.113.0/24", "2001:db8::/56", "198.51.100.0/24"]
+            );
+        }
 
         // Empty values set nothing; booleans parse both ways.
         let c = Config::parse(&format!(
@@ -6329,6 +6335,7 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
         assert!(Config::parse(&outside_peer).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn auto_does_not_change_on_a_pinned_thread() {
         let read = || {

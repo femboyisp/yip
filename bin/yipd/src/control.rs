@@ -694,7 +694,7 @@ impl ControlHandle {
     /// `spec` does now (a name since moved to another uid, say).
     #[cfg(test)]
     pub(crate) fn resolved_at_start_as(mut self, spec: &ControlRolesSpec) -> Self {
-        self.roles = std::sync::Arc::new(ControlRoles::resolve(spec, &self.access));
+        self.roles = std::sync::Arc::new(Roles::resolve(spec, &self.access));
         self
     }
 
