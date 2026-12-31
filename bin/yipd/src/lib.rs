@@ -28,6 +28,7 @@ pub mod metrics;
 pub mod mode;
 mod nat;
 mod net_group;
+pub(crate) mod netcfg;
 mod path;
 pub mod peer_manager;
 pub mod pipeline_work;

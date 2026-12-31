@@ -79,6 +79,9 @@ fn a_controller_peer_gets_its_lease_as_a_host_route() {
 #[test]
 fn a_default_route_or_one_over_this_node_is_not_installed() {
     let mut pm = plain_pm();
+    // The exit-route rules themselves, on every system: the BSDs refuse
+    // exits after them (`the_bsds_refuse_exit_routes_and_say_so_in_status`).
+    pm.set_refuse_exits(false);
     let b = generate_keypair().public;
     pm.apply_netmap_delta(&delta(
         true,
@@ -611,6 +614,7 @@ fn known_peers_have_their_own_route_beside_the_mesh_prefix() {
 }
 
 /// On a device that does not exist: `ip` changes nothing.
+#[cfg(target_os = "linux")]
 #[test]
 fn the_route_thread_starts_with_the_real_ip_too() {
     let mut pm = plain_pm();
@@ -621,6 +625,7 @@ fn the_route_thread_starts_with_the_real_ip_too() {
 
 /// An older version's default route on a persistent device: status must not
 /// leave it out.
+#[cfg(target_os = "linux")]
 #[test]
 fn status_knows_a_default_route_left_on_the_device() {
     let mut pm = plain_pm();
@@ -670,6 +675,7 @@ fn the_half_that_vetting_leaves_of_a_full_tunnel_is_withheld() {
 
 /// From the config, from the controller, and gone again, on a host where it
 /// can go in.
+#[cfg(target_os = "linux")]
 #[test]
 fn an_exit_goes_in_from_every_source() {
     let mut pm = plain_pm();
@@ -708,6 +714,7 @@ fn an_exit_goes_in_from_every_source() {
 /// Static, reloaded or offered by the controller: where an exit cannot be (the
 /// device is down here), none of it reaches the main table. The mesh stays up,
 /// and the peer may still send from any address.
+#[cfg(target_os = "linux")]
 #[test]
 fn an_exit_that_cannot_be_stays_out_of_the_main_table() {
     let mut pm = plain_pm();
@@ -1559,6 +1566,58 @@ fn a_configured_host_relay_keeps_its_state_when_the_controller_names_its_address
     assert_eq!(pm.peers[0].relay_track.found, 1);
     // Not re-registered: its refresh timer was kept.
     assert!(!registered_at(&tick_out(&mut pm, 2_000)).contains(&mock_server()));
+}
+
+/// FreeBSD and OpenBSD (#415): an exit route, from the controller or from
+/// static `allowed_ips`, a `/0` or either `/1`, is refused before the route
+/// set is handed to the kernel, and `status` says the exit is not active. A
+/// `/2` and the rest of the config still go in. On Linux nothing is refused.
+#[test]
+fn the_bsds_refuse_exit_routes_and_say_so_in_status() {
+    let exit_pm = |refuse: bool| {
+        let mut pm = plain_pm();
+        pm.set_refuse_exits(refuse);
+        pm.set_ctrl_allow_exit(true);
+        let s = generate_keypair().public;
+        let mut allowed = HashMap::new();
+        allowed.insert(s, vec![v4("128.0.0.0/1"), v4("64.0.0.0/2")]);
+        pm.set_peer_allowed_ips(allowed);
+        let b = generate_keypair().public;
+        pm.apply_netmap_delta(&delta(
+            true,
+            vec![ctrl_peer(b, Some("10.55.0.2/32"), &["0.0.0.0/0"])],
+            vec![],
+        ));
+        pm
+    };
+    let default_v4 = Route::v4("0.0.0.0".parse().unwrap(), 0);
+    let half = |a: &str| Route::v4(a.parse().unwrap(), 1);
+    let quarter = Route::v4("64.0.0.0".parse().unwrap(), 2);
+    let lease = Route::v4("10.55.0.2".parse().unwrap(), 32);
+
+    let bsd = exit_pm(true);
+    let d = bsd.ctrl_desired_routes();
+    assert!(!d.contains(&default_v4), "{d:?}");
+    assert!(!d.contains(&half("128.0.0.0")), "{d:?}");
+    assert!(d.contains(&quarter) && d.contains(&lease), "{d:?}");
+    let status = bsd.exit_route_status();
+    assert_eq!(status.len(), 2, "{status:?}");
+    assert!(status[0].starts_with("0.0.0.0/0 "), "{status:?}");
+    assert!(status[1].starts_with("128.0.0.0/1 "), "{status:?}");
+    for line in &status {
+        assert!(
+            line.ends_with(
+                "exit is NOT active; traffic leaves by the normal route, outside the tunnel."
+            ),
+            "{line}"
+        );
+    }
+
+    let linux = exit_pm(false);
+    let d = linux.ctrl_desired_routes();
+    assert!(d.contains(&default_v4) && d.contains(&half("128.0.0.0")));
+    assert!(d.contains(&quarter), "{d:?}");
+    assert!(linux.exit_route_status().is_empty());
 }
 
 /// A delta listing more peers than a worker drains in one loop pass (512)

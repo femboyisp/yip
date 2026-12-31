@@ -66,11 +66,9 @@ pub fn set_nonblocking(fd: RawFd) -> io::Result<()> {
 /// pull frames off a non-socket fd (e.g. a TUN/TAP device, which is not a
 /// `UdpSocket` and so has no std read method available through this crate's
 /// callers). A would-block condition surfaces as `io::ErrorKind::WouldBlock`.
+/// A BSD TUN device's address-family header is stripped (see `tun_fd`).
 pub fn read_fd(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
-    // SAFETY: `buf` is a valid, writable slice of length `buf.len()`; `fd` is a
-    // valid open fd supplied by the caller. `read` writes at most `buf.len()`
-    // bytes into `buf` and never beyond it.
-    let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+    let n = crate::tun_fd::read(fd, buf);
     if n < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -80,12 +78,10 @@ pub fn read_fd(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
 /// Write `buf` to a raw fd, returning the number of bytes written.
 ///
 /// The safe counterpart of [`read_fd`] for a non-socket fd (e.g. writing a
-/// decoded inner frame to a TUN/TAP device).
+/// decoded inner frame to a TUN/TAP device). A BSD TUN device gets its
+/// address-family header (see `tun_fd`).
 pub fn write_fd(fd: RawFd, buf: &[u8]) -> io::Result<usize> {
-    // SAFETY: `buf` is a valid, readable slice of length `buf.len()`; `fd` is a
-    // valid open fd supplied by the caller. `write` reads at most `buf.len()`
-    // bytes from `buf` and never beyond it.
-    let n = unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len()) };
+    let n = crate::tun_fd::write(fd, buf);
     if n < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -97,7 +93,7 @@ impl Epoll {
     pub fn create() -> io::Result<Self> {
         // SAFETY: `epoll_create1` creates a new epoll instance. `EPOLL_CLOEXEC`
         // is the only flag passed; the return value is checked below.
-        let epoll_fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+        let epoll_fd = unsafe { crate::epoll_sys::epoll_create1(crate::epoll_sys::EPOLL_CLOEXEC) };
         if epoll_fd < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -136,15 +132,22 @@ impl Epoll {
     }
 
     fn ctl_add(&self, fd: RawFd, token: u64) -> io::Result<()> {
-        let mut ev = libc::epoll_event {
-            events: libc::EPOLLIN as u32,
+        let mut ev = crate::epoll_sys::EpollEvent {
+            events: crate::epoll_sys::EPOLLIN as u32,
             u64: token,
         };
         // SAFETY: `self.epoll_fd` is a valid epoll fd we created and own;
         // `fd` is a valid fd supplied by the caller; `ev` is a correctly
         // initialised `epoll_event` living on this stack frame for the duration
         // of the call.
-        let rc = unsafe { libc::epoll_ctl(self.epoll_fd, libc::EPOLL_CTL_ADD, fd, &raw mut ev) };
+        let rc = unsafe {
+            crate::epoll_sys::epoll_ctl(
+                self.epoll_fd,
+                crate::epoll_sys::EPOLL_CTL_ADD,
+                fd,
+                &raw mut ev,
+            )
+        };
         if rc < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -158,7 +161,12 @@ impl Epoll {
         // SAFETY: `self.epoll_fd` is a valid epoll fd we created and own.
         // For `EPOLL_CTL_DEL`, Linux ignores the event pointer; passing null is safe.
         let rc = unsafe {
-            libc::epoll_ctl(self.epoll_fd, libc::EPOLL_CTL_DEL, fd, std::ptr::null_mut())
+            crate::epoll_sys::epoll_ctl(
+                self.epoll_fd,
+                crate::epoll_sys::EPOLL_CTL_DEL,
+                fd,
+                std::ptr::null_mut(),
+            )
         };
         if rc < 0 {
             return Err(io::Error::last_os_error());
@@ -179,12 +187,12 @@ impl Epoll {
     /// is left empty and `Ok(())` is returned.
     pub fn wait_tokens(&self, timeout_ms: i32, out: &mut Vec<u64>) -> io::Result<()> {
         out.clear();
-        let mut events = [libc::epoll_event { events: 0, u64: 0 }; 64];
+        let mut events = [crate::epoll_sys::EpollEvent { events: 0, u64: 0 }; 64];
         // SAFETY: `self.epoll_fd` is a valid epoll fd. `events` is a valid,
         // stack-allocated array whose length we pass as `maxevents`. The kernel
         // writes at most `maxevents` initialised entries, which we read below.
         let nfds = unsafe {
-            libc::epoll_wait(
+            crate::epoll_sys::epoll_wait(
                 self.epoll_fd,
                 events.as_mut_ptr(),
                 libc::c_int::try_from(events.len()).expect("event array len fits c_int"),
@@ -230,12 +238,12 @@ impl Epoll {
             .registered
             .load(std::sync::atomic::Ordering::Relaxed)
             .max(2);
-        let mut stack = [libc::epoll_event { events: 0, u64: 0 }; ON_STACK];
+        let mut stack = [crate::epoll_sys::EpollEvent { events: 0, u64: 0 }; ON_STACK];
         let mut heap = Vec::new();
-        let events: &mut [libc::epoll_event] = if n <= ON_STACK {
+        let events: &mut [crate::epoll_sys::EpollEvent] = if n <= ON_STACK {
             &mut stack[..]
         } else {
-            heap.resize(n, libc::epoll_event { events: 0, u64: 0 });
+            heap.resize(n, crate::epoll_sys::EpollEvent { events: 0, u64: 0 });
             &mut heap[..]
         };
         // SAFETY: `self.epoll_fd` is a valid epoll fd. `events` is a valid,
@@ -243,7 +251,7 @@ impl Epoll {
         // `maxevents`. The kernel writes at most `maxevents` initialised
         // entries, which we read below.
         let nfds = unsafe {
-            libc::epoll_wait(
+            crate::epoll_sys::epoll_wait(
                 self.epoll_fd,
                 events.as_mut_ptr(),
                 libc::c_int::try_from(events.len()).expect("event array len fits c_int"),
@@ -306,31 +314,70 @@ pub fn peer_hung_up(fd: RawFd) -> bool {
 /// Wakes coalesce: after one [`EventWake::wake`], further ones cost no
 /// syscall until the waiter calls [`EventWake::drain`].
 pub struct EventWake {
+    #[cfg(target_os = "linux")]
     fd: std::os::fd::OwnedFd,
+    #[cfg(not(target_os = "linux"))]
+    read_fd: std::os::fd::OwnedFd,
+    #[cfg(not(target_os = "linux"))]
+    write_fd: std::os::fd::OwnedFd,
     pending: std::sync::atomic::AtomicBool,
 }
 
+#[cfg(not(target_os = "linux"))]
+fn open_bsd_wake_pipe() -> io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+    use std::os::fd::FromRawFd;
+    let mut fds = [-1 as libc::c_int; 2];
+    // SAFETY: `fds` is a valid 2-element array; return value is checked.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `pipe2` succeeded and returned two newly owned file descriptors.
+    let read_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[0]) };
+    // SAFETY: `pipe2` succeeded and returned two newly owned file descriptors.
+    let write_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[1]) };
+    Ok((read_fd, write_fd))
+}
+
 impl EventWake {
-    /// A fresh, non-blocking eventfd with nothing pending.
+    /// A fresh, non-blocking wake fd with nothing pending.
     pub fn new() -> io::Result<Self> {
-        use std::os::fd::FromRawFd;
-        // SAFETY: plain eventfd(2) call with no pointers; the result is checked.
-        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::FromRawFd;
+            // SAFETY: plain eventfd(2) call with no pointers; the result is checked.
+            let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: eventfd(2) just returned this fd and nothing else owns it.
+            let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+            Ok(Self {
+                fd,
+                pending: std::sync::atomic::AtomicBool::new(false),
+            })
         }
-        // SAFETY: eventfd(2) just returned this fd and nothing else owns it.
-        let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
-        Ok(Self {
-            fd,
-            pending: std::sync::atomic::AtomicBool::new(false),
-        })
+        #[cfg(not(target_os = "linux"))]
+        {
+            let (read_fd, write_fd) = open_bsd_wake_pipe()?;
+            Ok(Self {
+                read_fd,
+                write_fd,
+                pending: std::sync::atomic::AtomicBool::new(false),
+            })
+        }
     }
 
     /// The fd to add to the waiter's [`Epoll`]; readable once woken.
     pub fn fd(&self) -> RawFd {
         use std::os::fd::AsRawFd;
-        self.fd.as_raw_fd()
+        #[cfg(target_os = "linux")]
+        {
+            self.fd.as_raw_fd()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.read_fd.as_raw_fd()
+        }
     }
 
     /// Make [`EventWake::fd`] readable, unless a wake is already pending.
@@ -340,10 +387,26 @@ impl EventWake {
         if self.pending.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return;
         }
-        let one: u64 = 1;
-        // SAFETY: writes 8 bytes from a live u64 to our own open eventfd.
-        // A failed write (EAGAIN at counter saturation) already means "woken".
-        let _ = unsafe { libc::write(self.fd.as_raw_fd(), std::ptr::from_ref(&one).cast(), 8) };
+        #[cfg(target_os = "linux")]
+        {
+            let one: u64 = 1;
+            // SAFETY: writes 8 bytes from a live u64 to our own open eventfd.
+            // A failed write (EAGAIN at counter saturation) already means "woken".
+            let _ = unsafe { libc::write(self.fd.as_raw_fd(), std::ptr::from_ref(&one).cast(), 8) };
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let one: u8 = 1;
+            // SAFETY: writes 1 byte from a live u8 to our own open nonblocking pipe.
+            // EAGAIN (pipe full) already means "woken".
+            let _ = unsafe {
+                libc::write(
+                    self.write_fd.as_raw_fd(),
+                    std::ptr::from_ref(&one).cast(),
+                    1,
+                )
+            };
+        }
     }
 
     /// Consume a wake, before looking for the work: the fd is no longer
@@ -352,10 +415,24 @@ impl EventWake {
     /// before this returns, so the waiter's look afterwards sees it.
     pub fn drain(&self) {
         use std::os::fd::AsRawFd;
-        let mut buf: u64 = 0;
-        // SAFETY: reads 8 bytes into a live u64 from our own nonblocking
-        // eventfd; EAGAIN (nothing to drain) is fine.
-        let _ = unsafe { libc::read(self.fd.as_raw_fd(), std::ptr::from_mut(&mut buf).cast(), 8) };
+        #[cfg(target_os = "linux")]
+        {
+            let mut buf: u64 = 0;
+            // SAFETY: reads 8 bytes into a live u64 from our own nonblocking
+            // eventfd; EAGAIN (nothing to drain) is fine.
+            let _ =
+                unsafe { libc::read(self.fd.as_raw_fd(), std::ptr::from_mut(&mut buf).cast(), 8) };
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let mut buf = [0u8; 64];
+            // SAFETY: drains bytes into a live stack buffer from our own
+            // nonblocking pipe until EAGAIN (<= 0).
+            while unsafe {
+                libc::read(self.read_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
+            } > 0
+            {}
+        }
         // Cleared after the read: a wake between the two found `pending`
         // set and skipped its write, and its work is already published.
         // A swap (a read-modify-write) synchronizes with that wake's swap,
@@ -464,6 +541,7 @@ mod tests {
         assert!(write_fd(-1, b"fail").is_err());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn rearm_and_disarm_tolerate_the_state_they_leave() {
         let epoll = Epoll::create().expect("create epoll");

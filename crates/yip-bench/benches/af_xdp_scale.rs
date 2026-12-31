@@ -655,7 +655,7 @@ fn run_af_xdp_scale(num_workers: usize, baseline_gbps: Option<f64>) -> RunResult
     }
 }
 
-fn main() {
+pub(crate) fn main() {
     println!("================================================================================");
     println!("  YIP Way C: AF_XDP Zero-Copy Kernel-Bypass Scaling Microbenchmark              ");
     println!("================================================================================");

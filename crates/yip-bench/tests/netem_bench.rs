@@ -1,5 +1,9 @@
 //! Measures the yip tunnel's ping latency + effective loss under tc netem.
 //! Requires root (netns + netem + TUN); SKIPs otherwise.
+
+// Network namespaces, `ip`, netem and multi-queue TUN: Linux only. The
+// BSDs run scripts/bsd-smoke.sh instead.
+#![cfg(target_os = "linux")]
 use std::process::Command;
 
 fn is_root() -> bool {

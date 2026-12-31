@@ -5,6 +5,20 @@
 //! a suspend adds [`suspended_ms`] to it: `CLOCK_BOOTTIME` runs on through a
 //! suspend, so the gap between the two grows by exactly the time suspended.
 //!
+//! What [`suspended_ms`] must count is the suspend that `Instant` missed,
+//! so it pairs a suspend-inclusive clock with `CLOCK_MONOTONIC`, the clock
+//! `Instant` reads on every Unix but Apple's:
+//!
+//! - OpenBSD: `CLOCK_MONOTONIC` and `CLOCK_BOOTTIME` are the same clock
+//!   (`nanouptime`), which runs on through a suspend (it is `CLOCK_UPTIME`
+//!   that stops). `Instant` already counts the suspend, so the gap stays 0,
+//!   and 0 is right: adding more would count the suspend twice.
+//! - FreeBSD: `CLOCK_BOOTTIME` is an alias of `CLOCK_UPTIME`, and both read
+//!   the same `nanouptime` as `CLOCK_MONOTONIC`. No pair of clocks there
+//!   tells a suspend apart, so the gap stays 0 whether or not `Instant` ran
+//!   on through it. If it did not, the key ratchet's desync detection (a
+//!   forced rekey on step clocks out of line) is what brings the peers back.
+//!
 //! Elsewhere there is no such pair of clocks here, and [`suspended_ms`] is 0.
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,25 +46,41 @@ pub fn suspended_ms() -> u64 {
 /// The suspend-inclusive and the monotonic clock, in nanoseconds. The
 /// monotonic one is read first, so the other is never behind it.
 fn read() -> (u64, u64) {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "openbsd"
+    ))]
     {
         let without = clock_ns(libc::CLOCK_MONOTONIC);
         (clock_ns(libc::CLOCK_BOOTTIME), without)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "openbsd"
+    )))]
     {
         (0, 0)
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "openbsd"
+))]
 fn clock_ns(clock: libc::clockid_t) -> u64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
     // SAFETY: `ts` is a valid, writable `timespec` on the stack, and both
-    // clocks this module passes are supported by every Linux since 2.6.39.
+    // clocks this module passes are supported by every Linux since 2.6.39,
+    // FreeBSD since 14 (`CLOCK_UPTIME` itself is older) and OpenBSD 6.1.
     // On failure `ts` stays zero, which reads as no suspend.
     let _ = unsafe { libc::clock_gettime(clock, &raw mut ts) };
     let secs = u64::try_from(ts.tv_sec).unwrap_or(0);
@@ -104,5 +134,24 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         let b = clock_ns(libc::CLOCK_MONOTONIC);
         assert!((20_000_000..2_000_000_000).contains(&(b - a)), "{}", b - a);
+    }
+
+    /// On the BSDs the suspend-inclusive clock is the very clock `Instant`
+    /// reads, so the gap between them never grows and none is added.
+    #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+    #[test]
+    fn the_bsd_clocks_are_one_clock() {
+        let base = read();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let now = read();
+        assert!(now.0 >= now.1, "{now:?}");
+        assert_eq!(suspended_between(base, now), 0);
+        // `Instant` reads `CLOCK_MONOTONIC`: it moves with ours.
+        let i = std::time::Instant::now();
+        let a = clock_ns(libc::CLOCK_MONOTONIC);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let b = clock_ns(libc::CLOCK_MONOTONIC);
+        let e = u64::try_from(i.elapsed().as_nanos()).unwrap();
+        assert!(e + 5_000_000 >= b - a, "{e} vs {}", b - a);
     }
 }

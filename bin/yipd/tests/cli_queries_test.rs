@@ -308,6 +308,7 @@ fn full(cmd: &str) -> Option<ControlResponse> {
                 },
             ],
             netmap_key: Some("ab".repeat(32)),
+            exit_routes: Vec::new(),
             nat: Some(Box::new(nat_full())),
             exits: Vec::new(),
             routes_not_installed: vec![yip_proto::control::RouteNotInstalled {
@@ -645,6 +646,7 @@ fn bare(cmd: &str) -> Option<ControlResponse> {
             mesh_ipv4: None,
             relays: vec![],
             netmap_key: None,
+            exit_routes: Vec::new(),
             nat: None,
             exits: Vec::new(),
             routes_not_installed: Vec::new(),

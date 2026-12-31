@@ -4,6 +4,10 @@
 //! SO_REUSEPORT binding, and worker threads initialize without panics or deadlocks.
 //! When unprivileged (non-root / non-CAP_NET_ADMIN), tests skip gracefully.
 
+// Network namespaces, `ip`, netem and multi-queue TUN: Linux only. The
+// BSDs run scripts/bsd-smoke.sh instead.
+#![cfg(target_os = "linux")]
+
 use std::fs;
 use std::io::Write;
 use std::process::{Child, Command, Stdio};

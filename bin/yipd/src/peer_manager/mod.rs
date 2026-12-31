@@ -1085,6 +1085,11 @@ pub struct PeerManager {
     /// What is wanted of the kernel. `ctrl_route_sync` has it once it runs:
     /// it starts with the full set.
     wanted_routes: crate::ctrl_routes::plan::Wanted,
+    /// Whether exit routes are refused ([`crate::netcfg::REFUSES_EXITS`]:
+    /// on FreeBSD and OpenBSD); tests set it.
+    refuse_exits: bool,
+    /// The `status` line of each exit route refused (see `refuse_exits`).
+    refused_exits: Vec<String>,
     /// Names from verified controller-supplied peer certs.
     ctrl_cert_names: HashMap<[u8; 32], CtrlCertName>,
     /// Immutable snapshot of resolved mesh device names, swapped on mutations (#383).
@@ -1705,6 +1710,8 @@ impl PeerManager {
             ctrl_accept_v4: Vec::new(),
             ctrl_accept_v6: Vec::new(),
             wanted_routes: Default::default(),
+            refuse_exits: crate::netcfg::REFUSES_EXITS,
+            refused_exits: Vec::new(),
             ctrl_cert_names: HashMap::new(),
             names_seen: NamesGeneration::default(),
             names_built_ms: 0,
@@ -4070,6 +4077,31 @@ impl PeerManager {
         self.ctrl_sync = client;
     }
 
+    /// For `status`: each exit route refused on this system (FreeBSD,
+    /// OpenBSD), and that it is not active. Empty on Linux.
+    pub fn exit_route_status(&self) -> Vec<String> {
+        if !self.refuse_exits {
+            return Vec::new();
+        }
+        if !self.refused_exits.is_empty() {
+            return self.refused_exits.clone();
+        }
+        let mut desired = std::collections::BTreeSet::new();
+        for &(ip, pfx) in self.static_allowed_v4.values().flatten() {
+            desired.insert(crate::ctrl_routes::Route::v4(ip, pfx));
+        }
+        for &(ip, pfx) in self.static_allowed_v6.values().flatten() {
+            desired.insert(crate::ctrl_routes::Route::v6(ip, pfx));
+        }
+        crate::ctrl_routes::refuse_exits(&mut desired)
+    }
+
+    /// Refuse exit routes, as on the BSDs (tests).
+    #[cfg(test)]
+    pub(crate) fn set_refuse_exits(&mut self, refuse: bool) {
+        self.refuse_exits = refuse;
+    }
+
     /// Install this node's routes on `device` and keep them there: static
     /// `allowed_ips`, configured peers, and the controller's. Nothing else in
     /// yipd puts a route in the kernel. Call it once the device is up and has
@@ -4082,6 +4114,25 @@ impl PeerManager {
         listen: crate::ctrl_routes::exit::Listen,
         mesh_prefix: bool,
     ) {
+        if crate::netcfg::Os::HOST != crate::netcfg::Os::Linux {
+            if self.shard_id != 0 || device.is_empty() || self.ctrl_route_sync.is_some() {
+                return;
+            }
+            self.mesh_prefix_route = mesh_prefix;
+            self.sync_kernel_routes();
+            let wanted = self.wanted_routes.clone();
+            let metrics = std::sync::Arc::clone(&self.metrics);
+            match crate::ctrl_routes::RouteSync::start_bsd(
+                device.into(),
+                crate::netcfg::Os::HOST,
+                wanted,
+                metrics,
+            ) {
+                Ok(rs) => self.ctrl_route_sync = Some(rs),
+                Err(e) => eprintln!("yipd: {e}; no routes will reach the kernel"),
+            }
+            return;
+        }
         let ip = Box::new(crate::ctrl_routes::IpCommand::default());
         self.start_route_sync_on(ip, device, listen, mesh_prefix);
     }
@@ -5170,7 +5221,13 @@ impl PeerManager {
         if self.shard_id != 0 {
             return;
         }
-        let wanted = self.work_out_routes();
+        let mut wanted = self.work_out_routes();
+        if self.refuse_exits {
+            self.refused_exits = crate::ctrl_routes::refuse_exits(&mut wanted.tunnel);
+            wanted.offered.retain(|r| wanted.tunnel.contains(r));
+        } else {
+            self.refused_exits.clear();
+        }
         if wanted == self.wanted_routes {
             return;
         }

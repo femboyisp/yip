@@ -4071,6 +4071,7 @@ mod tests {
         assert!(run_sharded(quic_config, 2).is_err());
     }
 
+    #[cfg(target_os = "linux")]
     fn have_root() -> bool {
         std::process::Command::new("id")
             .arg("-u")
@@ -4157,6 +4158,8 @@ mod tests {
         drop(release);
     }
 
+    // Two shards need a multi-queue TUN, which only Linux has.
+    #[cfg(target_os = "linux")]
     #[test]
     fn test_run_sharded_smoke_launch() {
         if !have_root() {
@@ -5092,6 +5095,7 @@ mod tests {
     /// The sharded start-up wiring (#567): shard 0 reloads on `SIGHUP` and
     /// reports a changed `rendezvous` against what it started with; the
     /// worker shards follow shard 0's reload and do not take the signal.
+    #[cfg(target_os = "linux")]
     #[test]
     fn create_peer_manager_wires_reload_on_shard0_only() {
         let text =

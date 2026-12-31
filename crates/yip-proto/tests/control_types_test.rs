@@ -200,6 +200,7 @@ fn test_all_existing_control_response_variants_round_trip() {
                 last_answer_ms_ago: Some(1_500),
             }],
             netmap_key: Some("ab".repeat(32)),
+            exit_routes: Vec::new(),
             nat: None,
             exits: Vec::new(),
             routes_not_installed: vec![yip_proto::control::RouteNotInstalled {

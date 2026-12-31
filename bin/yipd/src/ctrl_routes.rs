@@ -14,6 +14,9 @@
 //!   of it: that network must not decide what is sent outside the tunnel.
 //! - With an exit (routes that make a full tunnel, or most of one) the family
 //!   is switched to policy routing: see [`plan`], [`steps`] and [`exit`].
+//! - On FreeBSD and OpenBSD routes go in through `route(8)` ([`SysRoute`]),
+//!   and exit routes (a `/0`, or either `/1` half) are refused before the set
+//!   is built ([`refuse_exits`]).
 
 pub mod exit;
 pub mod plan;
@@ -1461,6 +1464,207 @@ fn keep(
     }
 }
 
+/// Route management through `route(8)` on FreeBSD and OpenBSD (see
+/// [`crate::netcfg`]), which never replaces or deletes a route that is not
+/// the tunnel's. Exit routes never reach it: the BSDs refuse them before
+/// the route set is built ([`refuse_exits`]).
+pub struct SysRoute {
+    device: String,
+    os: crate::netcfg::Os,
+}
+
+impl SysRoute {
+    pub(crate) fn new(device: impl Into<String>, os: crate::netcfg::Os) -> Self {
+        Self {
+            device: device.into(),
+            os,
+        }
+    }
+
+    pub(crate) fn replace(&mut self, r: Route) -> Result<(), String> {
+        let (net, prefix) = r.net_prefix();
+        let local = crate::netcfg::local_of(self.os, &self.device, net);
+        crate::netcfg::install_route(self.os, &self.device, net, prefix, local)
+    }
+
+    /// Removes the prefix's route only if it is over the tunnel device.
+    pub(crate) fn delete(&mut self, r: Route) -> Result<(), String> {
+        let (net, prefix) = r.net_prefix();
+        let local = crate::netcfg::local_of(self.os, &self.device, net);
+        crate::netcfg::remove_route(self.os, &self.device, net, prefix, local)
+    }
+}
+
+impl Route {
+    /// The prefix this route covers.
+    fn net_prefix(self) -> (std::net::IpAddr, u8) {
+        match self {
+            Route::V4(ip, p) => (std::net::IpAddr::V4(ip), p),
+            Route::V6(ip, p) => (std::net::IpAddr::V6(ip), p),
+        }
+    }
+}
+
+/// Takes the exit routes (a `/0`, or either `/1` half) out of `routes`, for
+/// a system that refuses them ([`crate::netcfg::REFUSES_EXITS`]): each is
+/// logged once, and its `status` line returned. A `/2` or longer stays.
+pub fn refuse_exits(routes: &mut BTreeSet<Route>) -> Vec<String> {
+    let mut refused = Vec::new();
+    routes.retain(|&r| {
+        let (net, prefix) = r.net_prefix();
+        let exit = crate::netcfg::is_exit(prefix);
+        if exit {
+            refused.push(crate::netcfg::refuse_exit(net, prefix));
+        }
+        !exit
+    });
+    refused
+}
+
+impl RouteSync {
+    /// FreeBSD/OpenBSD route sync using `route(8)` via [`SysRoute`].
+    pub(crate) fn start_bsd(
+        device: String,
+        os: crate::netcfg::Os,
+        wanted: Wanted,
+        metrics: Arc<crate::metrics::MetricsRegistry>,
+    ) -> Result<Self, String> {
+        let shared = Arc::new(Shared {
+            metrics,
+            ..Shared::default()
+        });
+        let (tx, rx) = mpsc::channel::<Msg>();
+        let mut sys = SysRoute::new(device, os);
+        let mut installed = BTreeSet::new();
+        apply_bsd(&mut sys, &mut installed, &wanted.tunnel);
+        let thread = std::thread::Builder::new()
+            .name("yipd-ctrl-routes".into())
+            .spawn(move || {
+                let _ = yip_io::unpin_current_thread();
+                let mut current = wanted;
+                loop {
+                    match rx.recv_timeout(REFRESH) {
+                        Ok(Msg::Want(_gen, next)) => {
+                            current = *next;
+                            apply_bsd(&mut sys, &mut installed, &current.tunnel);
+                        }
+                        Ok(Msg::Event) | Err(mpsc::RecvTimeoutError::Timeout) => {
+                            apply_bsd(&mut sys, &mut installed, &current.tunnel);
+                        }
+                        Ok(Msg::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            for r in installed {
+                                let _ = sys.delete(r);
+                            }
+                            break;
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("spawn yipd-ctrl-routes: {e}"))?;
+        Ok(Self {
+            tx,
+            sent: AtomicU64::new(0),
+            shared,
+            thread: Some(thread),
+        })
+    }
+}
+
+fn apply_bsd(sys: &mut SysRoute, installed: &mut BTreeSet<Route>, desired: &BTreeSet<Route>) {
+    let stale: Vec<Route> = installed.difference(desired).copied().collect();
+    for r in stale {
+        if let Err(e) = sys.delete(r) {
+            if crate::netcfg::first_refusal(&e) {
+                eprintln!("yipd: ctrl route removal: {e}");
+            }
+        }
+        installed.remove(&r);
+    }
+    for &r in desired {
+        if installed.contains(&r) {
+            continue;
+        }
+        match sys.replace(r) {
+            Ok(()) => {
+                installed.insert(r);
+            }
+            Err(e) => {
+                if crate::netcfg::first_refusal(&e) {
+                    eprintln!("yipd: ctrl route install: {e}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod sys_route_tests {
+    use super::*;
+
+    /// An install that cannot be done says so, and touches nothing: with no
+    /// address on the device OpenBSD has no gateway to route through, and
+    /// where `route -n get` cannot be read (a non-BSD `route`) the lookup
+    /// is refused first.
+    #[test]
+    fn a_bsd_install_reports_failure() {
+        let mut r = SysRoute::new("yip-no-such-dev", crate::netcfg::Os::OpenBsd);
+        let e = r
+            .replace(Route::v4("10.255.0.0".parse().unwrap(), 16))
+            .unwrap_err();
+        assert!(e.contains("10.255.0.0"), "{e}");
+    }
+
+    /// Off a BSD, `route -n get` gives no answer a BSD lookup can read (no
+    /// `route`, or Linux's own): a delete is refused instead of claiming
+    /// there was nothing to remove.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_bsd_delete_with_an_unreadable_lookup_fails() {
+        for os in [crate::netcfg::Os::FreeBsd, crate::netcfg::Os::OpenBsd] {
+            let mut r = SysRoute::new("yip-no-such-dev", os);
+            let e = r
+                .delete(Route::v4("10.255.0.0".parse().unwrap(), 16))
+                .unwrap_err();
+            assert!(
+                e.contains("not touching the route for 10.255.0.0/16"),
+                "{e}"
+            );
+        }
+    }
+
+    #[test]
+    fn routes_cover_their_prefix() {
+        let v4 = Route::V4("10.1.0.0".parse().unwrap(), 16);
+        assert_eq!(v4.net_prefix(), ("10.1.0.0".parse().unwrap(), 16));
+        let v6 = Route::V6("fd00::".parse().unwrap(), 8);
+        assert_eq!(v6.net_prefix(), ("fd00::".parse().unwrap(), 8));
+    }
+
+    /// Only a `/0` or a `/1` is an exit: each is taken out with its status
+    /// line; a `/2` and a host route stay.
+    #[test]
+    fn refused_exits_are_the_0s_and_1s_only() {
+        let mut routes: BTreeSet<Route> = [
+            Route::v4(Ipv4Addr::UNSPECIFIED, 0),
+            Route::v4(Ipv4Addr::new(128, 0, 0, 0), 1),
+            Route::v6(Ipv6Addr::UNSPECIFIED, 1),
+            Route::v4(Ipv4Addr::new(64, 0, 0, 0), 2),
+            Route::v6("fd00::1".parse().unwrap(), 128),
+        ]
+        .into_iter()
+        .collect();
+        let refused = refuse_exits(&mut routes);
+        assert_eq!(refused.len(), 3, "{refused:?}");
+        for (line, cidr) in refused.iter().zip(["0.0.0.0/0", "128.0.0.0/1", "::/1"]) {
+            assert!(line.starts_with(cidr), "{line}");
+            assert!(line.ends_with(crate::netcfg::EXIT_NOT_ACTIVE), "{line}");
+        }
+        assert_eq!(routes.len(), 2, "{routes:?}");
+        assert!(routes.contains(&Route::v4(Ipv4Addr::new(64, 0, 0, 0), 2)));
+        assert!(refuse_exits(&mut routes).is_empty());
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::steps::tests::Kernel;
@@ -2833,6 +3037,7 @@ pub(crate) mod tests {
         drop(sync);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn one_lock_for_one_holder_at_one_path() {
         let dir = std::env::temp_dir().join(format!("yip-exit-lock-{}", std::process::id()));
@@ -3448,6 +3653,7 @@ table inet yip_exit {\n\
         assert!(ip.0.lock().unwrap().nft.is_none());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_host_is_read_through_proc() {
         let mut ip = IpCommand::default();
@@ -3470,6 +3676,7 @@ table inet yip_exit {\n\
         assert!(ip.lock.is_none());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_watcher_runs_until_its_child_ends() {
         // Also without `ip` installed.

@@ -358,6 +358,12 @@ fn build_fixture(worker_id: usize, count: usize) -> Vec<Vec<u8>> {
 /// prints a warning (via `eprintln!`) and this thread simply runs unpinned
 /// (scheduler-shuffled) instead -- the measurement is less clean for that
 /// thread but the run still completes and reports.
+#[cfg(not(target_os = "linux"))]
+fn pin_current_thread(core: usize) {
+    eprintln!("warning: cannot pin to core {core} here (Linux only); running unpinned");
+}
+
+#[cfg(target_os = "linux")]
 fn pin_current_thread(core: usize) {
     // SAFETY: `cpu_set_t` is a plain bit array; all-zero bytes are a valid value.
     let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };

@@ -1,0 +1,54 @@
+#!/bin/sh
+#
+# PROVIDE: yipd
+# REQUIRE: NETWORKING
+# BEFORE: DAEMON
+# KEYWORD: shutdown
+#
+# yip mesh VPN daemon. Add to /etc/rc.conf:
+#   yipd_enable="YES"
+#   yipd_config="/usr/local/etc/yip/yipd.conf"   # the default
+#
+# The control socket roles need two groups (see docs/02-configuration.md):
+#   pw groupadd yip; pw groupadd yip-operators
+
+. /etc/rc.subr
+
+name="yipd"
+rcvar="yipd_enable"
+desc="yip high-performance obfuscated mesh VPN daemon"
+
+load_rc_config "$name"
+
+: "${yipd_enable:=NO}"
+: "${yipd_config:=/usr/local/etc/yip/yipd.conf}"
+: "${yipd_logfile:=/var/log/yipd.log}"
+
+# Not `yipd_program`: rc.subr takes ${name}_program as an override for
+# `command`, which must stay daemon(8).
+: "${yipd_binary:=/usr/local/bin/yipd}"
+
+# daemon(8) supervises yipd and restarts it if it exits (as systemd's
+# Restart=always does). The pidfile (-P) holds daemon(8)'s own pid, so
+# procname stays at its default, `command`, for `stop` and `status` to
+# find that process; stopping it stops yipd too.
+#
+# yipd refuses to start if its device name (e.g. yip0) is already taken,
+# and daemon(8) then retries every 3 s, logging why in ${yipd_logfile}.
+# yipd supports FreeBSD 14 and later. The interface goes when yipd stops:
+# with its last close where the kernel has TUNSTRANSIENT, otherwise yipd
+# destroys it on SIGTERM (`service yipd stop`). One left by a yipd killed
+# with SIGKILL on such a kernel must go first: `ifconfig yip0 destroy`.
+pidfile="/var/run/${name}.pid"
+command="/usr/sbin/daemon"
+command_args="-f -r -R 3 -P ${pidfile} -o ${yipd_logfile} ${yipd_binary} ${yipd_config}"
+required_files="${yipd_config}"
+start_precmd="${name}_prestart"
+
+yipd_prestart()
+{
+	install -d -m 0755 /var/run/yipd
+	kldload -n if_tuntap 2>/dev/null || true
+}
+
+run_rc_command "$1"

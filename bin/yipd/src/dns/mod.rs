@@ -1072,6 +1072,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn negative_failure_cache_hits_expires_and_evicts() {
         let mut cache = forward::NegativeFailureCache::new(2, Duration::from_secs(5));
@@ -1102,7 +1103,14 @@ mod tests {
     #[tokio::test]
     async fn loopback_udp_and_tcp_stub_server_local_and_tc_retry_forwarding() {
         // Bind a mock upstream on 127.0.0.2:0 (distinct from stub's 127.0.0.1 so loop guard keeps it).
-        let mock_udp = UdpSocket::bind("127.0.0.2:0").await.unwrap();
+        // FreeBSD/OpenBSD/macOS only assign 127.0.0.1 to lo0 by default, so fall back to [::1]:0.
+        let mock_udp = match UdpSocket::bind("127.0.0.2:0").await {
+            Ok(sock) => sock,
+            Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => {
+                UdpSocket::bind("[::1]:0").await.unwrap()
+            }
+            Err(e) => panic!("bind mock upstream UDP: {e}"),
+        };
         let mock_addr = mock_udp.local_addr().unwrap();
         let mock_tcp = TcpListener::bind(mock_addr).await.unwrap();
 

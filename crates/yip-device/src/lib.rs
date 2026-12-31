@@ -1,26 +1,50 @@
 //! L3 (TUN) and L2 (TAP) tunnel endpoints behind one trait. Real device
 //! I/O lands in M4; this milestone fixes the public surface.
+//!
+//! Linux opens `/dev/net/tun`; FreeBSD and OpenBSD open `tun(4)` (see the
+//! `bsd` module, L3 only).
 #![deny(unsafe_op_in_unsafe_fn)]
 
-#[cfg(target_env = "musl")]
+#[cfg(all(target_os = "linux", target_env = "musl"))]
 type IoctlReq = libc::c_int;
-#[cfg(not(target_env = "musl"))]
+#[cfg(all(target_os = "linux", not(target_env = "musl")))]
 type IoctlReq = libc::c_ulong;
+
+#[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+mod bsd;
+#[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+pub use bsd::af_frame;
+
+/// Destroy the interface `name` (FreeBSD), best effort: for a process ending
+/// on a signal, which skips the device's own drop
+/// ([`TunTap::destroyed_on_close`] names the interface).
+#[cfg(target_os = "freebsd")]
+pub fn destroy_interface(name: &str) {
+    bsd::destroy(name);
+}
 
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
+#[cfg(target_os = "linux")]
 const TUN_PATH: &str = "/dev/net/tun";
+#[cfg(target_os = "linux")]
 const IFF_TUN: libc::c_short = 0x0001;
+#[cfg(target_os = "linux")]
 const IFF_TAP: libc::c_short = 0x0002;
 /// Support multiple independent queue file descriptors for the same interface.
+#[cfg(target_os = "linux")]
 const IFF_MULTI_QUEUE: libc::c_short = 0x0100;
+#[cfg(target_os = "linux")]
 const IFF_NO_PI: libc::c_short = 0x1000;
 /// Prefix every TUN read/write with a `virtio_net_hdr` (GSO/GRO framing).
+#[cfg(target_os = "linux")]
 const IFF_VNET_HDR: libc::c_short = 0x4000;
 // _IOW('T', 202, int) on Linux.
+#[cfg(target_os = "linux")]
 const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
 // _IOW('T', 208, unsigned int) on Linux.
+#[cfg(target_os = "linux")]
 const TUNSETOFFLOAD: libc::c_ulong = 0x4004_54d0;
 // _IOW('T', 216, int) on Linux.
 pub const TUNSETVNETHDRSZ: libc::c_ulong = 0x4004_54d8;
@@ -60,6 +84,7 @@ fn encode_ifname(name: &str) -> Result<[u8; libc::IFNAMSIZ], DeviceError> {
 }
 
 /// Decode a NUL-padded `IFNAMSIZ` buffer into a `String`.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn decode_ifname(buf: &[u8; libc::IFNAMSIZ]) -> Result<String, DeviceError> {
     let nul_pos = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
     let s = std::str::from_utf8(&buf[..nul_pos])
@@ -84,6 +109,7 @@ impl OffloadMode {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn negotiate_offload(fd: std::os::fd::RawFd) -> Option<OffloadMode> {
     // 1. Try FullUso: CSUM | TSO4 | TSO6 | USO4 | USO6 (Linux 6.2+)
     // SAFETY: `fd` is a valid open /dev/net/tun fd on which TUNSETIFF (with IFF_VNET_HDR)
@@ -128,6 +154,7 @@ fn negotiate_offload(fd: std::os::fd::RawFd) -> Option<OffloadMode> {
     None
 }
 
+#[cfg(target_os = "linux")]
 fn apply_offload(fd: std::os::fd::RawFd, mode: OffloadMode) -> Result<(), DeviceError> {
     let flags = match mode {
         OffloadMode::FullUso => {
@@ -163,6 +190,7 @@ pub trait Device {
     fn write_frame(&mut self, frame: &[u8]) -> std::io::Result<usize>;
 }
 
+#[cfg(target_os = "linux")]
 /// Bring a network interface up (set IFF_UP | IFF_RUNNING).
 ///
 /// Opens a temporary AF_INET socket to issue `SIOCGIFFLAGS` / `SIOCSIFFLAGS`.
@@ -212,6 +240,7 @@ fn bring_up(ifname: &[u8; libc::IFNAMSIZ]) -> Result<(), DeviceError> {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// Set the MTU of a network interface via `SIOCSIFMTU`.
 fn set_device_mtu(ifname: &[u8; libc::IFNAMSIZ], mtu: u32) -> Result<(), DeviceError> {
     #[repr(C)]
@@ -245,6 +274,7 @@ fn set_device_mtu(ifname: &[u8; libc::IFNAMSIZ], mtu: u32) -> Result<(), DeviceE
     }
 }
 
+#[cfg(target_os = "linux")]
 /// Set the transmit queue length (txqueuelen) of a network interface via `SIOCSIFTXQLEN`.
 fn set_device_tx_queue_len(ifname: &[u8; libc::IFNAMSIZ], qlen: u32) -> Result<(), DeviceError> {
     #[repr(C)]
@@ -278,6 +308,7 @@ fn set_device_tx_queue_len(ifname: &[u8; libc::IFNAMSIZ], qlen: u32) -> Result<(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 // struct ifreq: name[IFNAMSIZ] then a union; we only set ifr_flags.
 #[repr(C)]
 struct IfReq {
@@ -288,6 +319,9 @@ struct IfReq {
 
 /// A TUN (L3) or TAP (L2) tunnel device.
 pub struct TunTap {
+    /// Undone before `file` closes (fields drop in order).
+    #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+    teardown: bsd::Teardown,
     file: std::fs::File,
     kind: DeviceKind,
     name: String,
@@ -298,6 +332,7 @@ pub struct TunTap {
     offload_mode: Option<OffloadMode>,
 }
 
+#[cfg(target_os = "linux")]
 impl TunTap {
     /// Create a tunnel device of `kind` named `name`. Requires `CAP_NET_ADMIN`.
     ///
@@ -655,6 +690,74 @@ impl TunTap {
         Ok(queues)
     }
 
+    /// Set the MTU of this device. Requires `CAP_NET_ADMIN`.
+    pub fn set_mtu(&self, mtu: u32) -> Result<(), DeviceError> {
+        let ifname = encode_ifname(&self.name)?;
+        set_device_mtu(&ifname, mtu)
+    }
+
+    /// Set the transmit queue length (txqueuelen) of this device. Requires `CAP_NET_ADMIN`.
+    pub fn set_tx_queue_len(&self, qlen: u32) -> Result<(), DeviceError> {
+        let ifname = encode_ifname(&self.name)?;
+        set_device_tx_queue_len(&ifname, qlen)
+    }
+}
+
+#[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+impl TunTap {
+    /// Create the L3 tunnel device `name`. Requires root. There is no
+    /// virtio-net offload here, so `want_vnet_hdr` is ignored and
+    /// [`TunTap::vnet_hdr_len`] is always `None`; `kind` must be
+    /// [`DeviceKind::Tun`].
+    pub fn create(
+        name: &str,
+        kind: DeviceKind,
+        _want_vnet_hdr: bool,
+    ) -> Result<TunTap, DeviceError> {
+        bsd::create(name, kind)
+    }
+
+    /// One queue only: a BSD tun device has no multi-queue mode, so a
+    /// `queue_count` above 1 is refused. The queue is non-blocking.
+    pub fn create_multi_queue(
+        name: &str,
+        kind: DeviceKind,
+        queue_count: usize,
+        want_vnet_hdr: bool,
+    ) -> Result<Vec<TunTap>, DeviceError> {
+        if queue_count != 1 {
+            return Err(DeviceError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a tun device here has exactly one queue (use shards = 1)",
+            )));
+        }
+        let tun = Self::create(name, kind, want_vnet_hdr)?;
+        tun.set_nonblocking()?;
+        Ok(vec![tun])
+    }
+
+    /// Set the MTU of this device. Requires root.
+    pub fn set_mtu(&self, mtu: u32) -> Result<(), DeviceError> {
+        bsd::set_mtu(&self.name, mtu)
+    }
+
+    /// The interface yipd destroys when this device closes, on FreeBSD
+    /// where the kernel could not make it transient; `None` otherwise (the
+    /// kernel removes it with the last close, or it is not yipd's).
+    pub fn destroyed_on_close(&self) -> Option<&str> {
+        self.teardown.destroys()
+    }
+
+    /// The transmit queue length is a Linux knob: unsupported here.
+    pub fn set_tx_queue_len(&self, _qlen: u32) -> Result<(), DeviceError> {
+        Err(DeviceError::Io(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "txqueuelen is Linux-only",
+        )))
+    }
+}
+
+impl TunTap {
     /// The interface name.
     pub fn name(&self) -> &str {
         &self.name
@@ -705,35 +808,54 @@ impl TunTap {
             Ok(())
         }
     }
-
-    /// Set the MTU of this device. Requires `CAP_NET_ADMIN`.
-    pub fn set_mtu(&self, mtu: u32) -> Result<(), DeviceError> {
-        let ifname = encode_ifname(&self.name)?;
-        set_device_mtu(&ifname, mtu)
-    }
-
-    /// Set the transmit queue length (txqueuelen) of this device. Requires `CAP_NET_ADMIN`.
-    pub fn set_tx_queue_len(&self, qlen: u32) -> Result<(), DeviceError> {
-        let ifname = encode_ifname(&self.name)?;
-        set_device_tx_queue_len(&ifname, qlen)
-    }
 }
 
 /// The read half of a split [`TunTap`].
 pub struct TunReader {
+    #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+    _teardown: bsd::Teardown,
     file: std::fs::File,
 }
 
 /// The write half of a split [`TunTap`].
 pub struct TunWriter {
+    #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+    _teardown: bsd::Teardown,
     file: std::fs::File,
+}
+
+/// Read one packet from the device file.
+#[cfg(target_os = "linux")]
+fn read_device(file: &mut std::fs::File, buf: &mut [u8]) -> io::Result<usize> {
+    use std::io::Read;
+    file.read(buf)
+}
+
+/// Write one packet to the device file.
+#[cfg(target_os = "linux")]
+fn write_device(file: &mut std::fs::File, frame: &[u8]) -> io::Result<usize> {
+    use std::io::Write;
+    file.write(frame)
+}
+
+/// Read one packet from the device file, without its address family.
+#[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+fn read_device(file: &mut std::fs::File, buf: &mut [u8]) -> io::Result<usize> {
+    let n = af_frame::read(file.as_raw_fd(), buf);
+    usize::try_from(n).map_err(|_| io::Error::last_os_error())
+}
+
+/// Write one packet to the device file, behind its address family.
+#[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+fn write_device(file: &mut std::fs::File, frame: &[u8]) -> io::Result<usize> {
+    let n = af_frame::write(file.as_raw_fd(), frame);
+    usize::try_from(n).map_err(|_| io::Error::last_os_error())
 }
 
 impl TunReader {
     /// Read one inner frame.
     pub fn read_frame(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        use std::io::Read;
-        self.file.read(buf)
+        read_device(&mut self.file, buf)
     }
 
     /// Return the raw fd for this reader half.
@@ -745,8 +867,7 @@ impl TunReader {
 impl TunWriter {
     /// Write one inner frame.
     pub fn write_frame(&mut self, frame: &[u8]) -> io::Result<usize> {
-        use std::io::Write;
-        self.file.write(frame)
+        write_device(&mut self.file, frame)
     }
 
     /// Return the raw fd for this writer half.
@@ -768,8 +889,16 @@ impl TunTap {
         }
         // SAFETY: `dup` is a fresh, valid, exclusively-owned fd from `dup`.
         let dup_file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(dup) });
-        let reader = TunReader { file: dup_file };
-        let writer = TunWriter { file: self.file };
+        let reader = TunReader {
+            #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+            _teardown: bsd::Teardown::dup(dup)?,
+            file: dup_file,
+        };
+        let writer = TunWriter {
+            #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+            _teardown: self.teardown,
+            file: self.file,
+        };
         Ok((reader, writer))
     }
 }
@@ -782,12 +911,10 @@ impl Device for TunTap {
         self.kind
     }
     fn read_frame(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        use std::io::Read;
-        self.file.read(buf)
+        read_device(&mut self.file, buf)
     }
     fn write_frame(&mut self, frame: &[u8]) -> io::Result<usize> {
-        use std::io::Write;
-        self.file.write(frame)
+        write_device(&mut self.file, frame)
     }
 }
 
@@ -809,7 +936,7 @@ impl AsRawFd for TunWriter {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 

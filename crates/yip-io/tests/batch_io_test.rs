@@ -196,6 +196,10 @@ fn test_batch_size_64_burst() {
     let mut total_recvd = 0;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while total_recvd < BATCH_SIZE_64 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "received only {total_recvd} of {BATCH_SIZE_64}"
+        );
         let recvd = b2
             .recvmmsg_batch(&mut buffers, &mut out)
             .expect("recvmmsg 64");
@@ -255,6 +259,10 @@ fn test_batch_size_128_burst() {
     let mut total_recvd = 0;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while total_recvd < BATCH_SIZE_128 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "received only {total_recvd} of {BATCH_SIZE_128}"
+        );
         let recvd = b2
             .recvmmsg_batch(&mut buffers, &mut out)
             .expect("recvmmsg 128");

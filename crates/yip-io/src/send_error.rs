@@ -319,20 +319,25 @@ pub(crate) fn full_socket() -> (std::net::TcpStream, std::net::TcpStream) {
 /// Make `sock` send without a UDP checksum (or with one again), which
 /// `UDP_SEGMENT` refuses (`EINVAL`) and a plain send does not: a socket
 /// without GSO.
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn refuse_gso(sock: &std::net::UdpSocket, refuse: bool) {
-    let value = libc::c_int::from(refuse);
-    // SAFETY: `sock` is open; `value` is a live `c_int` whose size is passed.
-    let rc = unsafe {
-        libc::setsockopt(
-            std::os::fd::AsRawFd::as_raw_fd(sock),
-            libc::SOL_SOCKET,
-            libc::SO_NO_CHECK,
-            std::ptr::from_ref(&value).cast::<libc::c_void>(),
-            libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>()).unwrap(),
-        )
-    };
-    assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+    #[cfg(target_os = "linux")]
+    {
+        let value = libc::c_int::from(refuse);
+        // SAFETY: `sock` is open; `value` is a live `c_int` whose size is passed.
+        let rc = unsafe {
+            libc::setsockopt(
+                std::os::fd::AsRawFd::as_raw_fd(sock),
+                libc::SOL_SOCKET,
+                libc::SO_NO_CHECK,
+                std::ptr::from_ref(&value).cast::<libc::c_void>(),
+                libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>()).unwrap(),
+            )
+        };
+        assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (sock, refuse);
 }
 
 /// Three datagrams to `good`, three to each address of [`REFUSED`], then three
@@ -375,7 +380,9 @@ pub(crate) fn make_sends_fail(fd: RawFd) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
     use std::net::UdpSocket;
+    #[cfg(target_os = "linux")]
     use std::os::fd::AsRawFd;
 
     #[test]
@@ -526,6 +533,7 @@ mod tests {
         assert!(after >= before + 20, "{before} then {after}");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_plain_probe_tells_the_destination_from_gso() {
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();

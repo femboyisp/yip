@@ -34,7 +34,6 @@ use std::io;
 use std::net::{ToSocketAddrs, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixDatagram;
-use std::process::Command;
 
 use yip_device::{DeviceKind, TunTap};
 use yip_io::set_socket_buffers;
@@ -550,6 +549,10 @@ pub fn run(mut config: Config) -> io::Result<()> {
     );
     let want_vnet_hdr = wants_vnet_hdr(use_uring, config.transport);
     tun = TunTap::create(&config.device, device_kind, want_vnet_hdr).map_err(io::Error::other)?;
+    #[cfg(target_os = "freebsd")]
+    if let Some(name) = tun.destroyed_on_close() {
+        destroy_on_term(name.to_owned());
+    }
 
     let mtu = config.mtu.unwrap_or(DEFAULT_TUN_MTU);
     if let Err(e) = tun.set_mtu(mtu) {
@@ -558,6 +561,19 @@ pub fn run(mut config: Config) -> io::Result<()> {
     let derived_symbol_size = u16::try_from(mtu.saturating_add(48)).unwrap_or(u16::MAX);
     if config.transport != crate::config::TransportMode::Quic {
         manager.set_data_symbol_size(derived_symbol_size);
+    }
+    // PLPMTUD needs probes that do not fit to be lost, not fragmented. Where
+    // the socket cannot keep DF set (an IPv4 socket on OpenBSD), the size
+    // stays at the PLPMTUD floor for life instead. Linux always keeps DF.
+    if let Some(floor) = udp_sock
+        .as_ref()
+        .and_then(|s| symbol_floor_without_df(s, config.transport))
+    {
+        manager.pin_data_symbol_size(floor);
+        eprintln!(
+            "yipd: this system cannot keep the UDP socket's datagrams from fragmenting; \
+             path MTU discovery is off and the symbol size stays at {floor}"
+        );
     }
 
     // Assign this node's self-certifying mesh address, and its IPv4 one if it
@@ -1077,6 +1093,47 @@ pub(crate) fn needs_dataplane_udp(
         || (transport != crate::config::TransportMode::Tls && !relay_only)
 }
 
+/// FreeBSD, an interface the kernel could not make transient: on SIGTERM
+/// or SIGINT (`service yipd stop`), destroy it and exit, since a signal's
+/// default action skips the device's drop and would leave it behind (and
+/// the next start refuses a taken name). A second signal terminates as
+/// usual. Elsewhere the kernel removes the interface with the process's
+/// last close, so the default action is kept.
+#[cfg(target_os = "freebsd")]
+fn destroy_on_term(name: String) {
+    if let Err(e) = yip_io::signal::install() {
+        eprintln!("yipd: cannot handle SIGTERM ({e}); a signal will leave {name} behind");
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("yipd-term".into())
+        .spawn(move || {
+            while !yip_io::signal::stop_requested() {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            eprintln!("yipd: stopping: destroying {name}");
+            yip_device::destroy_interface(&name);
+            std::process::exit(0);
+        });
+    if let Err(e) = spawned {
+        eprintln!("yipd: cannot watch for SIGTERM ({e}); a signal will leave the interface behind");
+    }
+}
+
+/// The symbol size to pin a raw-UDP data plane at when `sock` may be
+/// fragmented by the kernel (DF not set: [`yip_io::is_no_fragment`] false,
+/// off Linux only): the PLPMTUD floor. `None` where PLPMTUD can run, on
+/// Linux, and for QUIC, which sizes its own datagrams.
+fn symbol_floor_without_df(
+    sock: &UdpSocket,
+    transport: crate::config::TransportMode,
+) -> Option<u16> {
+    (!cfg!(target_os = "linux")
+        && transport != crate::config::TransportMode::Quic
+        && !yip_io::is_no_fragment(sock).unwrap_or(false))
+    .then_some(yip_transport::plpmtu::PLPMTU_LADDER[0])
+}
+
 /// Bind the data-plane UDP socket — used only by the raw and QUIC transports —
 /// on the plausible port with the 3d 443→8443 fallback, raise its kernel
 /// buffers to 4 MiB, and set it non-blocking. The TLS costume (`transport=tls`)
@@ -1141,14 +1198,21 @@ pub(crate) fn exit_listen(config: &Config) -> crate::ctrl_routes::exit::Listen {
     }
 }
 
-/// Best-effort: assign this node's mesh addresses to `device` with `ip`. The
-/// routes are [`crate::peer_manager::PeerManager::start_route_sync`]'s.
+/// Best-effort: assign this node's mesh addresses to `device` via the system's
+/// tools (`ip` on Linux, `ifconfig`/`route` on the BSDs; see [`crate::netcfg`]).
+/// The routes are [`crate::peer_manager::PeerManager::start_route_sync`]'s.
 pub(crate) fn assign_mesh_addresses(
     device: &str,
     v6: std::net::Ipv6Addr,
     v4: Option<(std::net::Ipv4Addr, u8)>,
 ) {
-    let v4 = v4.map(|(ip, prefix)| {
+    let os = crate::netcfg::Os::HOST;
+    let local6 = std::net::IpAddr::V6(v6);
+    crate::netcfg::run_logged(
+        &crate::netcfg::add_addr(os, device, local6, 128),
+        &format!("could not assign mesh address {v6}/128 to {device}"),
+    );
+    if let Some((ip, prefix)) = v4 {
         let len = mesh_v4_prefix(prefix);
         if len != prefix {
             eprintln!(
@@ -1156,16 +1220,18 @@ pub(crate) fn assign_mesh_addresses(
                  a route for a /{prefix} would take much of the internet into the tunnel"
             );
         }
-        ("-4", format!("{ip}/{len}"))
-    });
-    for (family, addr) in [("-6", format!("{v6}/128"))].into_iter().chain(v4) {
-        match Command::new("ip")
-            .args([family, "addr", "add", &addr, "dev", device])
-            .status()
-        {
-            Ok(s) if s.success() => {}
-            Ok(s) => eprintln!("yipd: `ip {family} addr add {addr} dev {device}` exited {s}"),
-            Err(e) => eprintln!("yipd: could not run ip to assign mesh address {addr}: {e}"),
+        let local4 = std::net::IpAddr::V4(ip);
+        crate::netcfg::run_logged(
+            &crate::netcfg::add_addr(os, device, local4, len),
+            &format!("could not assign mesh IPv4 {ip}/{len} to {device}"),
+        );
+        // A BSD tun is point-to-point: its subnet needs a route of its own.
+        if let Some((net, slen)) = crate::netcfg::subnet_route(os, local4, len) {
+            if let Err(e) = crate::netcfg::install_route(os, device, net, slen, Some(local4)) {
+                if crate::netcfg::first_refusal(&e) {
+                    eprintln!("yipd: could not route {net}/{slen} over {device}: {e}");
+                }
+            }
         }
     }
 }
@@ -1625,6 +1691,23 @@ device=yip0
         assert!(!needs_dataplane_udp(TransportMode::Tls, false));
         assert!(!needs_dataplane_udp(TransportMode::Tls, true));
         assert!(!needs_dataplane_udp(TransportMode::RawUdp, true));
+    }
+
+    /// The symbol size is pinned at the PLPMTUD floor only off Linux, only
+    /// for raw UDP, and only on a socket whose datagrams may fragment.
+    #[test]
+    fn the_symbol_size_is_pinned_only_where_df_cannot_be_set() {
+        use crate::config::TransportMode::{Quic, RawUdp};
+        let floor = yip_transport::plpmtu::PLPMTU_LADDER[0];
+        let data = crate::port::bind_udp("127.0.0.1:0".parse().unwrap(), false).unwrap();
+        let want = cfg!(target_os = "openbsd").then_some(floor);
+        assert_eq!(symbol_floor_without_df(&data, RawUdp), want);
+        assert_eq!(symbol_floor_without_df(&data, Quic), None);
+        // A socket left as the kernel makes it fragments, except on Linux,
+        // which never pins.
+        let plain = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let want = cfg!(not(target_os = "linux")).then_some(floor);
+        assert_eq!(symbol_floor_without_df(&plain, RawUdp), want);
     }
 
     #[test]

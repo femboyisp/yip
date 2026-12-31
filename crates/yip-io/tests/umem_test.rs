@@ -1,3 +1,6 @@
+// AF_XDP and eBPF are Linux-only.
+#![cfg(target_os = "linux")]
+
 use yip_io::af_xdp::{
     CompletionRing, FillRing, UmemPool, UmemPoolConfig, UmemSlab, UMEM_CHUNK_SIZE, UMEM_RING_SIZE,
 };

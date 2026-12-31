@@ -1,27 +1,47 @@
 //! eventfd-based wakeup that only costs a syscall when the waiter is parked.
+//! OpenBSD has no eventfd: a non-blocking pipe stands in for it there.
 
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{fence, AtomicBool, Ordering};
 use std::sync::Arc;
 
 pub struct Waker {
-    /// Closed by `OwnedFd`'s own `Drop`, so no hand-written close.
+    /// Polled and drained by the waiter. Closed by `OwnedFd`'s own `Drop`,
+    /// so no hand-written close.
     fd: OwnedFd,
+    /// A pipe's write end (OpenBSD); `None` for an eventfd, which `wake`
+    /// writes to through `fd` itself.
+    wfd: Option<OwnedFd>,
     parked: AtomicBool,
+}
+
+#[cfg(target_os = "openbsd")]
+#[path = "waker_pipe.rs"]
+mod pipe;
+#[cfg(target_os = "openbsd")]
+use pipe::{drain, wake_fds};
+
+/// A non-blocking, close-on-exec eventfd, as `(read, write)`: one fd, so
+/// no separate write end.
+#[cfg(not(target_os = "openbsd"))]
+fn wake_fds() -> io::Result<(OwnedFd, Option<OwnedFd>)> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: plain eventfd(2) call with no pointers.
+    let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: eventfd(2) just returned this fd and nothing else owns it.
+    Ok((unsafe { OwnedFd::from_raw_fd(fd) }, None))
 }
 
 impl Waker {
     pub fn new() -> io::Result<Arc<Self>> {
-        // SAFETY: plain eventfd(2) call with no pointers.
-        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: eventfd(2) just returned this fd and nothing else owns it.
-        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        let (fd, wfd) = wake_fds()?;
         Ok(Arc::new(Self {
             fd,
+            wfd,
             parked: AtomicBool::new(false),
         }))
     }
@@ -32,9 +52,11 @@ impl Waker {
         fence(Ordering::SeqCst);
         if self.parked.swap(false, Ordering::SeqCst) {
             let one: u64 = 1;
-            // SAFETY: writes 8 bytes from a live u64 to our own open eventfd.
-            // A failed write (EAGAIN at counter saturation) already means "woken".
-            let _ = unsafe { libc::write(self.fd.as_raw_fd(), std::ptr::from_ref(&one).cast(), 8) };
+            let wfd = self.wfd.as_ref().unwrap_or(&self.fd);
+            // SAFETY: writes 8 bytes from a live u64 to our own open eventfd
+            // (or pipe). A failed write (EAGAIN at counter saturation, or a
+            // full pipe) already means "woken".
+            let _ = unsafe { libc::write(wfd.as_raw_fd(), std::ptr::from_ref(&one).cast(), 8) };
         }
     }
 
@@ -87,12 +109,18 @@ impl Waker {
             }
         }
         self.parked.store(false, Ordering::SeqCst);
-        let mut buf: u64 = 0;
-        // SAFETY: reads 8 bytes into a live u64 from our own nonblocking
-        // eventfd; EAGAIN (nothing to drain) is fine.
-        let _ = unsafe { libc::read(self.fd.as_raw_fd(), std::ptr::from_mut(&mut buf).cast(), 8) };
+        drain(self.fd.as_raw_fd());
         Ok(())
     }
+}
+
+/// Empty the eventfd: one read.
+#[cfg(not(target_os = "openbsd"))]
+fn drain(fd: std::os::fd::RawFd) {
+    let mut buf: u64 = 0;
+    // SAFETY: reads 8 bytes into a live u64 from our own nonblocking
+    // eventfd; EAGAIN (nothing to drain) is fine.
+    let _ = unsafe { libc::read(fd, std::ptr::from_mut(&mut buf).cast(), 8) };
 }
 
 #[cfg(test)]
@@ -156,5 +184,23 @@ mod tests {
         let t = Instant::now();
         w.wait(30, || false).unwrap();
         assert!(t.elapsed() >= Duration::from_millis(25));
+    }
+
+    /// Both ends are non-blocking (a wait never hangs on a drained fd) and
+    /// close on exec.
+    #[test]
+    fn wake_fds_are_non_blocking_and_close_on_exec() {
+        let (r, w) = wake_fds().unwrap();
+        for fd in std::iter::once(&r)
+            .chain(w.as_ref())
+            .map(AsRawFd::as_raw_fd)
+        {
+            // SAFETY: fcntl reads the flags of an fd just opened.
+            let fl = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            // SAFETY: as above, the fd flags.
+            let fdfl = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            assert!(fl & libc::O_NONBLOCK != 0, "fd {fd} blocks");
+            assert!(fdfl & libc::FD_CLOEXEC != 0, "fd {fd} is inherited");
+        }
     }
 }

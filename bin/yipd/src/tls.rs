@@ -1578,7 +1578,7 @@ pub(crate) fn run_tls(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod listener_tests;
 
 #[cfg(test)]

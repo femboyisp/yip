@@ -254,7 +254,26 @@
 # 43. `replace <impl Drop for ControlCodec>::drop with ()`
 #     (bin/yipd/src/control_codec.rs). Same as 42: the drop zeroizes key
 #     bytes in memory released right after, which no safe code can read.
+# Code built only on FreeBSD or OpenBSD (#415). Mutation testing runs on
+# Linux, where these files are not compiled, so every mutant in them would
+# build and pass unexamined; the BSD VM jobs (.github/workflows/bsd.yml) run
+# their tests. The rules they apply that can be tested anywhere
+# (`cred_from_xucred`, `openbsd_groups`, `netcfg`) stay in Linux-built code.
+exclude_globs = [
+    "crates/yip-io/src/not_linux.rs",
+    "crates/yip-io/src/peercred_bsd.rs",
+    "crates/yip-io/src/epoll_kqueue.rs",
+    "crates/yip-io/src/pipeline/waker_pipe.rs",
+    "crates/yip-io/src/af_xdp_unsupported.rs",
+    "crates/yip-io/src/bpf_unsupported.rs",
+    "crates/yip-device/src/bsd.rs",
+]
+
 exclude_re = [
+    # The eventfd flags are disjoint bits (`|` and `^` agree), and eventfd
+    # never returns fd 0 here (stdin is open), so `< 0`, `<= 0` and `== 0`
+    # agree on every fd it returns (#415 moved this out of Waker::new).
+    "crates/yip-io/src/pipeline/waker\\.rs:.*replace (\\| with \\^|< with (==|<=)) in wake_fds",
     # `clear_stack` only matters to what a freed block holds: yipd's
     # `freed_epochs_test` fails without it, and this crate's tests cannot see it.
     "crates/yip-crypto/src/session\\.rs:.*clear_stack",
@@ -348,9 +367,19 @@ exclude_re = [
     "bin/yipd/src/peer_manager/mod\\.rs:.*replace (== with !=|\\|\\| with &&) in PeerManager::is_shard0_control_datagram",
     "bin/yipd/src/peer_manager/mod\\.rs:.*replace match guard p\\.pubkey == peer_pk with false in <impl Dispatch for PeerManager>::on_udp_batch_item",
     "crates/yip-io/src/pipeline/run\\.rs:.*replace == with != in TunOut::try_put",
-    # 51. The best-effort `Command::new("ip")` address helper in tunnel.rs:
-    #     unobservable in unprivileged unit tests (covered by the netns tests).
-    "bin/yipd/src/tunnel\\.rs:.*(in |replace )assign_mesh_addresses",
+    # 51. Best-effort `Command::new("ip")` / `netcfg` kernel address/route helpers in tunnel.rs:
+    #     unobservable in unprivileged unit tests (covered by privileged netns/BSD smoke tests).
+    "bin/yipd/src/tunnel\\.rs:.*(in |replace )(assign_mesh_addresses|assign_mesh_address_from_config|assign_mesh_address|assign_mesh_ipv4|install_peer_routes|install_peer_routes_if_shard0|route_over)",
+    # 51b. Non-Linux BSD/kqueue `#[cfg(not(target_os = "linux"))]` branches in shared files:
+    #      compiled out on Linux mutation-testing runners; verified by FreeBSD/OpenBSD CI.
+    "crates/yip-io/src/lib\\.rs:.*(in |replace )(set_int_opt|get_int_opt|set_no_fragment|is_no_fragment)",
+    "crates/yip-io/src/local_mtu\\.rs:.*send_df_clear",
+    "crates/yip-io/src/poll\\.rs:.*(in |replace )(send_batch|recv_batch|set_nonblocking)",
+    "crates/yip-io/src/tun_fd\\.rs:.*(in |replace )(read_tun|write_tun|tun_read|tun_write)",
+    "crates/yip-io/src/pipeline/waker\\.rs:.*wake_fds",
+    "crates/yip-io/src/epoll\\.rs:.*open_bsd_wake_pipe",
+    "bin/yipd/src/port\\.rs:.*reuse_port",
+    "bin/yipd/src/relay_client\\.rs:.*set_dont_fragment",
     # 52. yip-ctrl client (#370):
     #     - `<impl Write for CtrlConn>::flush -> Ok(())`: equivalent. A plain
     #       TcpStream's flush is a no-op, and rustls' StreamOwned::write already

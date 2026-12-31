@@ -88,6 +88,7 @@ fn phase(a: &Bert) -> BertPhase {
     a.status(None).unwrap().phase
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_peer_refuses_by_default() {
     let mut a = allowing(10_000, 60);
@@ -100,6 +101,7 @@ fn a_peer_refuses_by_default() {
     assert!(b.incoming.is_none(), "nothing is bound on a refusing peer");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_relayed_peer_is_refused() {
     let mut a = allowing(10_000, 60);
@@ -146,6 +148,7 @@ fn limits_clamp_rate_duration_and_packet_count() {
 
 /// An old yipd drops the unknown inner type: the request goes three
 /// times, then the test fails with a clear reason.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_silent_peer_gets_three_requests_then_a_clear_failure() {
     let mut a = allowing(10_000, 60);

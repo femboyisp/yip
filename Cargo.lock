@@ -3517,6 +3517,7 @@ dependencies = [
  "loom",
  "rustc-hash 2.1.3",
  "socket2 0.5.10",
+ "yip-device",
 ]
 
 [[package]]

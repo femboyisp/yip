@@ -712,8 +712,6 @@ fn bind_via_private_dir(
 ) -> std::io::Result<UnixListener> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    /// `sun_path` is 108 bytes, with the terminating NUL.
-    const SUN_PATH_MAX: usize = 107;
     // Empty for a bare file name, which joins to a relative path.
     let parent = path.parent().unwrap_or(Path::new(""));
     if path.file_name().is_none() {
@@ -777,6 +775,10 @@ fn socket_identity(path: &Path) -> std::io::Result<(u64, u64)> {
 pub(crate) fn lookup_group_gid(group_name: &str) -> Option<u32> {
     yip_io::group_gid(group_name)
 }
+
+/// The longest socket path `bind` takes: `sun_path` holds 108 bytes on
+/// Linux and 104 on the BSDs, with the terminating NUL.
+const SUN_PATH_MAX: usize = if cfg!(target_os = "linux") { 107 } else { 103 };
 
 /// Maximum concurrent active control client connections.
 pub const MAX_CONCURRENT_CLIENTS: usize = 64;
@@ -956,10 +958,11 @@ fn run_listener(
         let Ok(stream) = stream else {
             break;
         };
-        // Credentials are read on Linux only; elsewhere every peer is refused.
-        #[cfg(target_os = "linux")]
+        // Credentials are read on Linux, FreeBSD and OpenBSD; elsewhere, or
+        // when they cannot be read, every peer is refused.
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
         let cred = yip_io::get_unix_peer_cred(&stream).ok();
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")))]
         let cred: Option<yip_io::PeerCred> = None;
         let _ = stream.set_write_timeout(Some(CLIENT_TIMEOUT));
         let Some(grant) = roles.grant(cred.as_ref(), daemon_uid) else {
@@ -1496,6 +1499,7 @@ pub fn dispatch_cmd(
                 mesh_ipv4: pm.local_ipv4().map(|(ip, prefix)| format!("{ip}/{prefix}")),
                 relays: pm.relay_status(),
                 netmap_key: pm.netmap_key_status(),
+                exit_routes: pm.exit_route_status(),
                 nat: Some(Box::new(pm.nat_status())).filter(|n| n.state != "unavailable"),
                 exits: pm.exits(),
                 routes_not_installed: pm.routes_not_installed(),
@@ -2124,11 +2128,16 @@ pub fn dispatch_cmd(
     }
 }
 
+#[cfg(target_os = "linux")]
 pub const DEFAULT_CONTROL_SOCKET: &str = "/run/yipd/yip.sock";
+/// The BSDs keep runtime state under `/var/run`.
+#[cfg(not(target_os = "linux"))]
+pub const DEFAULT_CONTROL_SOCKET: &str = "/var/run/yipd/yip.sock";
 
 /// The control socket `yipctl` talks to: `-c <path>`, or
-/// `/run/yipd/yip.sock`. There is no `/tmp` fallback (#567); a daemon on
-/// another path is reached with `-c`.
+/// [`DEFAULT_CONTROL_SOCKET`] (`/run/yipd/yip.sock`; `/var/run/yipd/yip.sock`
+/// on the BSDs). There is no `/tmp` fallback (#567); a daemon on another path
+/// is reached with `-c`.
 pub fn resolve_control_socket(override_path: Option<&Path>) -> PathBuf {
     override_path.map_or_else(|| PathBuf::from(DEFAULT_CONTROL_SOCKET), Path::to_path_buf)
 }
@@ -2158,7 +2167,7 @@ fn check_server(
     me: u32,
     server_user: Option<u32>,
 ) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
     {
         let cred = yip_io::get_unix_peer_cred(stream).map_err(|e| {
             format!(
@@ -2179,8 +2188,8 @@ fn check_server(
         Ok(())
     }
     // Without peer credentials there is no telling who serves the socket,
-    // so yipctl does not use it (#549 adds them for other platforms).
-    #[cfg(not(target_os = "linux"))]
+    // so yipctl does not use it.
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")))]
     {
         let _ = (stream, me, server_user);
         Err(format!(
@@ -2413,6 +2422,7 @@ pub fn format_cli_status(resp: &ControlResponse) -> Result<String, &str> {
             mesh_ipv4,
             relays,
             netmap_key,
+            exit_routes,
             nat,
             exits,
             routes_not_installed,
@@ -2486,6 +2496,10 @@ pub fn format_cli_status(resp: &ControlResponse) -> Result<String, &str> {
                 Some(key) => {
                     let _ = writeln!(out, "  Netmap:     \x1b[32mverified\x1b[0m (key {key})");
                 }
+            }
+            // Each one refused (FreeBSD, OpenBSD): not active.
+            for line in exit_routes {
+                let _ = writeln!(out, "  Exit:       \x1b[33m{line}\x1b[0m");
             }
             if let Some(n) = nat {
                 let _ = writeln!(out, "  NAT:        {}", nat_summary(n));
@@ -5162,6 +5176,13 @@ pub fn show_config(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> st
 
 #[cfg(test)]
 mod tests {
+    /// The name of group 0: `root` on Linux, `wheel` on the BSDs.
+    const ROOT_GROUP: &str = if cfg!(target_os = "linux") {
+        "root"
+    } else {
+        "wheel"
+    };
+
     #[test]
     fn xdp_set_waits_longer_than_a_query() {
         use super::{client_wait, ControlCmd, XDP_SET_TIMEOUT};
@@ -5255,8 +5276,8 @@ mod tests {
             group: group.map(str::to_owned),
             mode: None,
         };
-        let root_gid = super::lookup_group_gid("root").expect("a root group");
-        let d = ControlRoles::resolve(&ControlRolesSpec::default(), &access(Some("root")));
+        let root_gid = super::lookup_group_gid(ROOT_GROUP).expect("a root group");
+        let d = ControlRoles::resolve(&ControlRolesSpec::default(), &access(Some(ROOT_GROUP)));
         assert_eq!(d.read.gids, vec![root_gid]);
         assert_eq!(
             d.operate.gids,
@@ -5278,7 +5299,7 @@ mod tests {
             ]),
             admin: Some(vec![P::Gid(9), P::User("no such user yip".into())]),
         };
-        let c = ControlRoles::resolve(&spec, &access(Some("root")));
+        let c = ControlRoles::resolve(&spec, &access(Some(ROOT_GROUP)));
         assert_eq!(c.read, Principals::default());
         assert_eq!(
             c.operate,
@@ -5432,6 +5453,7 @@ mod tests {
     /// A reload compares the role entries as configured: the defaults stay
     /// the defaults even if their group appears later, the order does not
     /// count, and a different entry is a change even if it names nobody.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_reload_compares_the_configured_role_entries() {
         use super::{ControlHandle, SocketAccess};
@@ -5724,6 +5746,7 @@ mod tests {
             .unwrap_or(false)
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn bind_private_replaces_a_stale_socket_only() {
         let dir = scratch("bp-stale");
@@ -5823,7 +5846,7 @@ mod tests {
         std::fs::create_dir_all(long.parent().unwrap()).unwrap();
         let err = bind_private(&long).unwrap_err().to_string();
         assert!(
-            err.contains("too long") && err.contains("limit 107"),
+            err.contains("too long") && err.contains(&format!("limit {}", super::SUN_PATH_MAX)),
             "{err}"
         );
         assert!(no_temp_dirs(long.parent().unwrap()));
@@ -5832,17 +5855,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A temporary path of exactly 107 bytes binds; one more is refused.
+    /// A temporary path of exactly `SUN_PATH_MAX` bytes (107 on Linux, 103
+    /// on the BSDs) binds; one more is refused.
     #[test]
     fn bind_private_accepts_the_longest_socket_path_that_fits() {
         let dir = scratch("bp-edge");
         // tmp = parent + "/" + ".yc" + 16 hex + "/s" = parent + 22 bytes.
         let base = dir.as_os_str().len();
         let pad = |total: usize| dir.join("p".repeat(total - base - 1));
-        let ok = pad(107 - 22);
+        let max = super::SUN_PATH_MAX;
+        let ok = pad(max - 22);
         std::fs::create_dir(&ok).unwrap();
         assert!(bind_private(&ok.join("ctl")).is_ok());
-        let over = pad(107 - 22 + 1);
+        let over = pad(max - 22 + 1);
         std::fs::create_dir(&over).unwrap();
         let err = bind_private(&over.join("ctl")).unwrap_err().to_string();
         assert!(err.contains("too long"), "{err}");
@@ -6150,6 +6175,7 @@ mod tests {
             mesh_ipv4: None,
             relays: Vec::new(),
             netmap_key: None,
+            exit_routes: Vec::new(),
             nat: None,
             exits: Vec::new(),
             routes_not_installed: Vec::new(),
@@ -6182,6 +6208,7 @@ mod tests {
             mesh_ipv4: None,
             relays: Vec::new(),
             netmap_key: None,
+            exit_routes: Vec::new(),
             nat: None,
             exits: Vec::new(),
             routes_not_installed: Vec::new(),
@@ -6226,6 +6253,7 @@ mod tests {
             mesh_ipv4: None,
             relays: Vec::new(),
             netmap_key: None,
+            exit_routes: Vec::new(),
             nat: None,
             exits: Vec::new(),
             routes_not_installed: Vec::new(),
@@ -6240,6 +6268,48 @@ mod tests {
             format_cli_status(&resp_not_ok),
             Err("daemon reported status error")
         );
+    }
+
+    /// `status` shows each exit route a BSD refused (#415).
+    #[test]
+    fn status_shows_each_refused_exit_route() {
+        let with = |exit_routes: Vec<String>| {
+            format_cli_status(&ControlResponse::Status {
+                ok: true,
+                version: "0.1.0".into(),
+                node_addr: "fd00::1".into(),
+                device: "yip0".into(),
+                public_key: "".into(),
+                listen_port: 0,
+                network_id: "".into(),
+                peers_count: 0,
+                uptime_secs: 1,
+                ca_status: None,
+                spsc_queue_drops: 0,
+                mesh_ipv4: None,
+                relays: Vec::new(),
+                netmap_key: None,
+                exit_routes,
+                nat: None,
+                exits: Vec::new(),
+                routes_not_installed: Vec::new(),
+                route_warnings: Vec::new(),
+                device_name: None,
+                network_name: None,
+                dns_suffix: None,
+                dns_enabled: None,
+                dns_served: None,
+            })
+            .unwrap()
+        };
+        assert!(!with(Vec::new()).contains("Exit:"));
+        let line = "0.0.0.0/0 refused on this system: exit is NOT active; traffic leaves by the normal route, outside the tunnel.";
+        let text = with(vec![line.into(), "::/0 refused".into()]);
+        assert!(
+            text.contains(&format!("  Exit:       \x1b[33m{line}\x1b[0m\n")),
+            "{text}"
+        );
+        assert!(text.contains("\x1b[33m::/0 refused\x1b[0m"), "{text}");
     }
 
     #[test]
@@ -6259,6 +6329,7 @@ mod tests {
                 spsc_queue_drops: 0,
                 mesh_ipv4: None,
                 relays: Vec::new(),
+                exit_routes: Vec::new(),
                 netmap_key,
                 nat: None,
                 exits: Vec::new(),
@@ -6305,6 +6376,7 @@ mod tests {
                 mesh_ipv4: None,
                 relays: Vec::new(),
                 netmap_key: None,
+                exit_routes: Vec::new(),
                 nat: None,
                 exits: Vec::new(),
                 routes_not_installed: routes
@@ -6767,7 +6839,7 @@ mod tests {
     fn test_lookup_group_gid_root() {
         #[cfg(unix)]
         {
-            let gid = lookup_group_gid("root");
+            let gid = lookup_group_gid(ROOT_GROUP);
             assert_eq!(gid, Some(0));
             assert_eq!(lookup_group_gid("nonexistent_test_group_xyz"), None);
         }
@@ -9000,6 +9072,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn bert_control_formatting_dispatch_and_poll_budget() {
         // dispatch_cmd BertStart converts duration_secs * 1000
@@ -9590,6 +9663,7 @@ mod tests {
             mesh_ipv4: None,
             relays: Vec::new(),
             netmap_key: None,
+            exit_routes: Vec::new(),
             device_name: Some("workstation".into()),
             network_name: Some("corp".into()),
             dns_suffix: Some("internal".into()),

@@ -1,3 +1,6 @@
+// Multi-queue TUN (`IFF_MULTI_QUEUE`) is Linux-only.
+#![cfg(target_os = "linux")]
+
 use yip_device::{DeviceKind, TunTap};
 
 fn is_root() -> bool {
