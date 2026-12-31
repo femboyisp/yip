@@ -509,11 +509,6 @@ pub fn run(mut config: Config) -> io::Result<()> {
         .node_ipv4
         .or_else(|| config.cert.as_ref().and_then(|c| c.node_ipv4()));
     let control_handle = crate::control::ControlHandle::open_configured(&config)?;
-    manager.set_control(
-        control_handle,
-        config.device.clone(),
-        std::time::Instant::now(),
-    );
     let metrics_registry = manager.metrics();
     let reg_for_stats = std::sync::Arc::clone(&metrics_registry);
     let _metrics_server = match config.metrics_listen {
@@ -550,6 +545,11 @@ pub fn run(mut config: Config) -> io::Result<()> {
     let want_vnet_hdr = wants_vnet_hdr(use_uring, config.transport);
     tun = TunTap::create(&config.device, device_kind, want_vnet_hdr).map_err(io::Error::other)?;
     config.device = tun.name().to_owned();
+    manager.set_control(
+        control_handle,
+        config.device.clone(),
+        std::time::Instant::now(),
+    );
     #[cfg(target_os = "freebsd")]
     if let Some(name) = tun.destroyed_on_close() {
         destroy_on_term(name.to_owned());

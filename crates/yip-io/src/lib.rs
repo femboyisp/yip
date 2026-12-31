@@ -460,7 +460,8 @@ pub(crate) unsafe fn sendmmsg(
     vlen: MmsgLen,
     flags: libc::c_int,
 ) -> libc::c_int {
-    let count = usize::try_from(vlen).unwrap_or(0);
+    let max = usize::try_from(libc::c_int::MAX).unwrap_or(usize::MAX);
+    let count = usize::try_from(vlen).unwrap_or(0).min(max);
     let mut sent: libc::c_int = 0;
     for i in 0..count {
         // SAFETY: `i < vlen` and caller guarantees `msgvec` has `vlen` valid entries.
@@ -509,7 +510,8 @@ pub(crate) unsafe fn recvmmsg(
     flags: libc::c_int,
     _timeout: *mut libc::timespec,
 ) -> libc::c_int {
-    let count = usize::try_from(vlen).unwrap_or(0);
+    let max = usize::try_from(libc::c_int::MAX).unwrap_or(usize::MAX);
+    let count = usize::try_from(vlen).unwrap_or(0).min(max);
     let mut recvd: libc::c_int = 0;
     for i in 0..count {
         // SAFETY: `i < vlen` and caller guarantees `msgvec` has `vlen` valid entries.
@@ -553,9 +555,23 @@ pub(crate) fn pipe_nonblock_cloexec() -> std::io::Result<[std::os::fd::RawFd; 2]
         for &fd in &fds {
             // SAFETY: `fd` is a newly opened pipe descriptor.
             let cloexec_rc = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            if cloexec_rc < 0 {
+                let err = std::io::Error::last_os_error();
+                // SAFETY: `fds[0]` is owned here and closed once on failure.
+                unsafe { libc::close(fds[0]) };
+                // SAFETY: `fds[1]` is owned here and closed once on failure.
+                unsafe { libc::close(fds[1]) };
+                return Err(err);
+            }
             // SAFETY: `fd` is a newly opened pipe descriptor.
-            let nonblock_rc = unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) };
-            if cloexec_rc < 0 || nonblock_rc < 0 {
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            let nonblock_rc = if flags < 0 {
+                -1
+            } else {
+                // SAFETY: `fd` is a newly opened pipe descriptor.
+                unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) }
+            };
+            if nonblock_rc < 0 {
                 let err = std::io::Error::last_os_error();
                 // SAFETY: `fds[0]` is owned here and closed once on failure.
                 unsafe { libc::close(fds[0]) };

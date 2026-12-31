@@ -1,8 +1,9 @@
 #!/bin/sh
 # Two-node macOS utun tunnel smoke test (#571).
 # Runs two yipd instances on loopback with kernel-assigned utun devices,
-# verifies control-socket LOCAL_PEERCRED auth (`yipctl status` / `peers`),
-# and confirms a handshake + tunnel ping complete between them.
+# verifies control-socket LOCAL_PEERCRED auth (`yipd status` / `peers`),
+# injects a packet into utunA to trigger the Noise handshake across loopback
+# UDP, and confirms `yipd ping` succeeds through the tunnel.
 #
 # Usage: sudo sh scripts/macos-smoke.sh target/debug/yipd
 set -eu
@@ -10,7 +11,8 @@ set -eu
 YIPD="${1:-target/debug/yipd}"
 [ -x "$YIPD" ] || { echo "missing executable: $YIPD" >&2; exit 1; }
 
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/yip-macos-smoke.XXXXXX")"
+# Use /tmp directly so Unix socket paths stay well under macOS's 104-byte sun_path limit.
+TMP="$(mktemp -d /tmp/yip-macos-smoke.XXXXXX)"
 PID_A=""
 PID_B=""
 
@@ -33,20 +35,23 @@ SOCK_B="$TMP/b.sock"
 LOG_A="$TMP/a.log"
 LOG_B="$TMP/b.log"
 
+# Use /32 host addresses so both utun interfaces do not collide on a shared /24
+# route in the single macOS routing table, and route a non-local address
+# (10.201.1.2/32) through utunA to deterministically trigger a Noise handshake.
 cat >"$TMP/a.conf" <<EOF
 local_private=$(field a private)
 local_public=$(field a public)
 device=utun
 device_kind=tun
 listen=127.0.0.1:41511
-ipv4=10.201.0.1/24
+ipv4=10.201.0.1/32
 control_socket=$SOCK_A
 
 [peer]
 public_key=$(field b public)
 pq_public_key=$(field b pq_public)
 endpoint=127.0.0.1:41512
-allowed_ips=10.201.0.2/32
+allowed_ips=10.201.1.2/32
 EOF
 
 cat >"$TMP/b.conf" <<EOF
@@ -55,7 +60,7 @@ local_public=$(field b public)
 device=utun
 device_kind=tun
 listen=127.0.0.1:41512
-ipv4=10.201.0.2/24
+ipv4=10.201.0.2/32
 control_socket=$SOCK_B
 
 [peer]
@@ -85,14 +90,18 @@ if [ ! -S "$SOCK_A" ] || [ ! -S "$SOCK_B" ]; then
     exit 1
 fi
 
-# Verify LOCAL_PEERCRED control socket auth works for yipctl.
+# Verify LOCAL_PEERCRED control socket auth and auto-assigned utunN reporting.
 "$YIPD" status -c "$SOCK_A"
 "$YIPD" status -c "$SOCK_B"
 
-# Wait up to 15 s for the Noise handshake to complete.
+# Trigger handshake by sending traffic into utunA (routed via allowed_ips=10.201.1.2/32)
+# and wait up to 15 s for Established.
 i=0
 ESTABLISHED=0
 while [ "$i" -lt 75 ]; do
+    if [ $((i % 5)) -eq 0 ]; then
+        ping -c 1 -t 1 10.201.1.2 >/dev/null 2>&1 || true
+    fi
     if "$YIPD" peers -c "$SOCK_A" | grep -qi 'established'; then
         ESTABLISHED=1
         break

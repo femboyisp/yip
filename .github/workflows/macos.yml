@@ -48,7 +48,9 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Unit tests
-        run: cargo test --workspace --locked --no-fail-fast
+        run: |
+          sudo sysctl -w kern.ipc.maxsockbuf=67108864
+          cargo test --workspace --locked --no-fail-fast
 
       - name: Two-node utun tunnel smoke test
         run: sudo sh scripts/macos-smoke.sh target/debug/yipd

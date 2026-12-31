@@ -396,8 +396,6 @@ impl Teardown {
 impl Drop for Teardown {
     fn drop(&mut self) {
         af_frame::unregister(self.fd);
-        #[cfg(target_os = "macos")]
-        assert_eq!(SIOCSIFMTU, 0x8020_6934);
         #[cfg(target_os = "freebsd")]
         if let Some(name) = self.destroy.take() {
             destroy(&name);
