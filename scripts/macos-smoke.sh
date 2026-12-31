@@ -41,6 +41,7 @@ LOG_B="$TMP/b.log"
 cat >"$TMP/a.conf" <<EOF
 local_private=$(field a private)
 local_public=$(field a public)
+local_pq_seed=$(field a local_pq_seed)
 device=utun
 device_kind=tun
 listen=127.0.0.1:41511
@@ -57,6 +58,7 @@ EOF
 cat >"$TMP/b.conf" <<EOF
 local_private=$(field b private)
 local_public=$(field b public)
+local_pq_seed=$(field b local_pq_seed)
 device=utun
 device_kind=tun
 listen=127.0.0.1:41512
