@@ -99,15 +99,18 @@ OpenBSD)
 	ifconfig pair90 create
 	ifconfig pair90 inet 10.99.0.1/24 up
 	ifconfig pair91 create
-	ifconfig pair91 rdomain 1 inet 10.99.0.2/24 up
+	ifconfig pair91 rdomain 1
+	ifconfig pair91 inet 10.99.0.2/24 up
 	ifconfig pair90 patch pair91
 	ifconfig lo1 create 2>/dev/null || true
-	ifconfig lo1 rdomain 1 inet 127.0.0.1/8 up 2>/dev/null || true
+	ifconfig lo1 rdomain 1 2>/dev/null || true
+	ifconfig lo1 inet 127.0.0.1/8 up 2>/dev/null || true
 	# Only /dev/tun0-3 exist by default.
 	(cd /dev && sh MAKEDEV tun90 tun91)
 	# Created in their domains first: yipd opens /dev/tunN as it is.
 	ifconfig tun90 create
-	ifconfig tun91 create rdomain 1
+	ifconfig tun91 create
+	ifconfig tun91 rdomain 1
 	IN_B="route -T 1 exec"
 	PING_A="ping -V 0"
 	;;

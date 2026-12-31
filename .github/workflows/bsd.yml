@@ -106,6 +106,9 @@ jobs:
             cd /dev && sh MAKEDEV tun90 tun91 tun97
           run: |
             set -e
+            # OpenBSD's default open-file limit (512) is too low for the
+            # 1,000-node controller integration test and parallel CLI tests.
+            ulimit -n 4096
             uname -a
             rustc --version
             LIBCLANG_PATH=$(dirname "$(find /usr/local/lib /usr/local/llvm* -name 'libclang.so*' 2>/dev/null | head -1)")
