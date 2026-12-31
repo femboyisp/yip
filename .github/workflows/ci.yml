@@ -301,8 +301,8 @@ jobs:
           $keysA = (& $exe --genkey) -join "`n"
           $keysB = (& $exe --genkey) -join "`n"
           function Get-Key($txt, $k) { ([regex]::Match($txt, "(?m)^${k}=([0-9a-fA-F]+)$")).Groups[1].Value }
-          $privA = Get-Key $keysA "local_private"; $pubA = Get-Key $keysA "local_public"; $pqSeedA = Get-Key $keysA "local_pq_seed"; $pqPubA = Get-Key $keysA "pq_public"
-          $privB = Get-Key $keysB "local_private"; $pubB = Get-Key $keysB "local_public"; $pqSeedB = Get-Key $keysB "local_pq_seed"; $pqPubB = Get-Key $keysB "pq_public"
+          $privA = Get-Key $keysA "private"; $pubA = Get-Key $keysA "public"; $pqSeedA = Get-Key $keysA "local_pq_seed"; $pqPubA = Get-Key $keysA "pq_public"
+          $privB = Get-Key $keysB "private"; $pubB = Get-Key $keysB "public"; $pqSeedB = Get-Key $keysB "local_pq_seed"; $pqPubB = Get-Key $keysB "pq_public"
 
           $cfgA = "$env:RUNNER_TEMP\yipd-a.conf"
           $cfgB = "$env:RUNNER_TEMP\yipd-b.conf"
@@ -340,21 +340,21 @@ jobs:
           try {
             for ($i = 0; $i -lt 150 -and -not ((Test-Path '\\.\pipe\yipciA') -and (Test-Path '\\.\pipe\yipciB')); $i++) { Start-Sleep -Milliseconds 200 }
             $env:YIP_DAEMON_SID = $null
-            $refused = (& $exe -c '\\.\pipe\yipciA' status 2>&1 | Out-String)
+            $refused = (& $exe status -c '\\.\pipe\yipciA' 2>&1 | Out-String)
             if ($refused -notmatch "not yipd's") { throw "untrusted server accepted: $refused" }
             $env:YIP_DAEMON_SID = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-            $status = (& $exe -c '\\.\pipe\yipciA' status 2>&1 | Out-String)
+            $status = (& $exe status -c '\\.\pipe\yipciA' 2>&1 | Out-String)
             if ($status -notmatch 'yipciA') { throw "unexpected status: $status" }
             $established = $false
             for ($i = 0; $i -lt 75; $i++) {
               if (($i % 5) -eq 0) { ping -n 1 -w 500 10.99.43.2 | Out-Null }
-              $peers = (& $exe -c '\\.\pipe\yipciA' peers 2>&1 | Out-String)
+              $peers = (& $exe peers -c '\\.\pipe\yipciA' 2>&1 | Out-String)
               if ($peers -match '(?i)established') { $established = $true; break }
               Start-Sleep -Milliseconds 200
             }
             Write-Host $peers
             if (-not $established) { throw "peer did not reach Established: $peers" }
-            & $exe -c '\\.\pipe\yipciA' ping $pubB --count 2
+            & $exe ping -c '\\.\pipe\yipciA' $pubB --count 2
             if ($LASTEXITCODE -ne 0) { throw "yipd ping failed with exit code $LASTEXITCODE" }
             $env:YIP_DAEMON_SID = $null
             if ($pA.HasExited) { throw "yipd-a exited: $($pA.ExitCode)" }
