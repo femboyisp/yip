@@ -16,6 +16,7 @@
 
 pub mod dll;
 pub mod group;
+pub mod netcfg;
 pub mod sddl;
 pub mod trust;
 
@@ -23,5 +24,7 @@ pub mod trust;
 pub mod device;
 #[cfg(windows)]
 pub mod pipe;
+#[cfg(windows)]
+pub mod service;
 #[cfg(windows)]
 pub mod sid;

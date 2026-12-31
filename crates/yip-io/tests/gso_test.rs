@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use std::net::UdpSocket;
 use yip_io::batch::{send_gso_superpacket, set_udp_gso_segment, BatchUdpSocket, BATCH_SIZE};
 

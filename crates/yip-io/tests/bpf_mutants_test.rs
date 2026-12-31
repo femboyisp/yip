@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 //! The XDP redirect programs run over synthetic frames in a small eBPF
 //! interpreter (only the opcodes the assemblers emit), so every frame the
 //! data path should take or pass is checked without loading anything into

@@ -96,6 +96,7 @@ fn create_reuseport_socket(addr: SocketAddr) -> io::Result<socket2::Socket> {
     };
     let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, None)?;
     yip_io::mark_underlay(&sock);
+    #[cfg(unix)]
     sock.set_reuse_port(true)?;
     sock.set_nonblocking(true)?;
     Ok(sock)

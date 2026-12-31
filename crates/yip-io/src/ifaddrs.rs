@@ -252,7 +252,7 @@ pub(crate) fn sockaddr_ip(sa: *const libc::sockaddr) -> Option<IpAddr> {
         .map(|a| a.ip())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

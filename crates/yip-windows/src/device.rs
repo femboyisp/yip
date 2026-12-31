@@ -483,9 +483,42 @@ impl WintunDevice {
         self.adapter.get_adapter_index().map_err(err)
     }
 
+    /// Cloneable handle to the active Wintun packet ring for a reader thread.
+    pub fn reader(&self) -> WintunReader {
+        WintunReader {
+            session: Arc::clone(&self.session),
+        }
+    }
+
+    /// Write one IP packet into the Wintun adapter's send ring.
+    pub fn send_packet(&self, bytes: &[u8]) -> io::Result<()> {
+        let len = u16::try_from(bytes.len()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "packet exceeds 65535 bytes")
+        })?;
+        let mut pkt = self.session.allocate_send_packet(len).map_err(err)?;
+        pkt.bytes_mut().copy_from_slice(bytes);
+        self.session.send_packet(pkt);
+        Ok(())
+    }
+
     /// Stop the session; reads in progress return.
     pub fn shutdown(&self) -> io::Result<()> {
         self.session.shutdown().map_err(err)
+    }
+}
+
+/// Reader half of a [`WintunDevice`] suitable for moving onto a dedicated
+/// blocking reader thread.
+pub struct WintunReader {
+    session: Arc<wintun::Session>,
+}
+
+impl WintunReader {
+    /// Block until the Windows TCP/IP stack delivers one IP packet to the
+    /// Wintun adapter, or until [`WintunDevice::shutdown`] is called.
+    pub fn receive_blocking(&self) -> io::Result<Vec<u8>> {
+        let pkt = self.session.receive_blocking().map_err(err)?;
+        Ok(pkt.bytes().to_vec())
     }
 }
 

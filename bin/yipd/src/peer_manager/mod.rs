@@ -6936,6 +6936,7 @@ impl Dispatch for PeerManager {
         }
     }
 
+    #[cfg(unix)]
     fn prepare_inbound_batch(&mut self, batch: &mut yip_io::pipeline::Batch) {
         use crate::pipeline_work::{InboundResult, InboundWorkItem, PipelineBatchWork};
 
@@ -6984,6 +6985,7 @@ impl Dispatch for PeerManager {
         }
     }
 
+    #[cfg(unix)]
     fn on_udp_batch_item(
         &mut self,
         src: SocketAddr,
@@ -7066,6 +7068,7 @@ impl Dispatch for PeerManager {
         Dispatch::on_udp(self, src, batch.packet(index), now_ms, out)
     }
 
+    #[cfg(unix)]
     fn prepare_outbound_batch(&mut self, batch: &mut yip_io::pipeline::Batch, now_ms: u64) {
         use crate::pipeline_work::PipelineBatchWork;
 

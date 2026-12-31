@@ -8,7 +8,6 @@
 #![allow(dead_code)]
 
 use std::io::{BufRead, BufReader, Read, Write};
-#[cfg(unix)]
 use std::net::SocketAddr;
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -20,12 +19,11 @@ use std::thread;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use crate::config::ControlPrincipal;
 use crate::config::ControlRolesSpec;
-#[cfg(unix)]
-use crate::config::{ControlPrincipal, PeerConfig};
-#[cfg(unix)]
-use crate::peer_manager::PeerManager;
-use yip_proto::PeerStats;
+use crate::config::PeerConfig;
+use crate::peer_manager::{PeerManager, PeerStats};
 
 pub use yip_proto::control::*;
 
@@ -261,7 +259,6 @@ impl SplitTunnelState {
 }
 
 /// Runtime eBPF XDP and zero-copy packet telemetry state (#186).
-#[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XdpState {
     pub interface: Option<String>,
@@ -294,7 +291,6 @@ pub struct XdpState {
     pub zero_copy_refused: Option<String>,
 }
 
-#[cfg(unix)]
 impl Default for XdpState {
     fn default() -> Self {
         Self {
@@ -308,7 +304,10 @@ impl Default for XdpState {
             queues_count: 1,
             hardware_offload_queues: Vec::new(),
             umem_slabs: 0,
+            #[cfg(unix)]
             umem_chunk_size: yip_io::af_xdp::UMEM_CHUNK_SIZE,
+            #[cfg(not(unix))]
+            umem_chunk_size: 4096,
             umem_total_chunks: 0,
             umem_free_chunks: None,
             fill_ring_drops: 0,
@@ -325,7 +324,6 @@ impl Default for XdpState {
     }
 }
 
-#[cfg(unix)]
 impl XdpState {
     pub fn new() -> Self {
         Self::default()
@@ -694,7 +692,7 @@ impl ControlHandle {
     /// `spec` does now (a name since moved to another uid, say).
     #[cfg(test)]
     pub(crate) fn resolved_at_start_as(mut self, spec: &ControlRolesSpec) -> Self {
-        self.roles = std::sync::Arc::new(Roles::resolve(spec, &self.access));
+        self.roles = std::sync::Arc::new(ControlRoles::resolve(spec, &self.access));
         self
     }
 
@@ -721,6 +719,11 @@ impl ControlHandle {
             }
         }
     }
+}
+
+#[cfg(windows)]
+impl ControlHandle {
+    pub(crate) fn publish_metrics(&self, _pm: &PeerManager) {}
 }
 
 #[cfg(unix)]
@@ -1566,7 +1569,6 @@ fn send_response(writer: &mut impl Write, resp: &ControlResponse) -> std::io::Re
     writer.flush()
 }
 
-#[cfg(unix)]
 /// Synchronously process a command against `PeerManager`.
 pub fn dispatch_cmd(
     pm: &mut PeerManager,
@@ -2262,6 +2264,11 @@ pub fn resolve_server_user(arg: &str) -> Result<u32, String> {
     lookup_user_uid(arg).ok_or_else(|| format!("--server-user: no such user '{arg}'"))
 }
 
+#[cfg(not(unix))]
+pub fn resolve_server_user(_arg: &str) -> Result<u32, String> {
+    Err("--server-user is only supported on Unix (Windows uses YIP_DAEMON_SID)".into())
+}
+
 /// Refuse a control socket served by anyone but root, the caller, or the
 /// `--server-user` given (#567). The kernel's `SO_PEERCRED` says who
 /// listens; the socket file's owner and mode are not consulted.
@@ -2315,18 +2322,13 @@ pub fn client_wait(cmd: &ControlCmd) -> std::time::Duration {
         ControlCmd::PingPeer {
             count, timeout_ms, ..
         } => {
-            #[cfg(unix)]
-            let budget_ms = crate::peer_manager::ping::ping_budget_ms(*count, *timeout_ms);
-            #[cfg(not(unix))]
-            let budget_ms = u64::from((*count).clamp(1, 20)) * (*timeout_ms).clamp(100, 10_000);
-            base + std::time::Duration::from_millis(budget_ms)
+            base + std::time::Duration::from_millis(crate::peer_manager::ping::ping_budget_ms(
+                *count,
+                *timeout_ms,
+            ))
         }
         ControlCmd::TracePath { .. } => {
-            #[cfg(unix)]
-            let trace_ms = crate::peer_manager::ping::TRACE_TIMEOUT_MS;
-            #[cfg(not(unix))]
-            let trace_ms = 3_000;
-            base + std::time::Duration::from_millis(trace_ms)
+            base + std::time::Duration::from_millis(crate::peer_manager::ping::TRACE_TIMEOUT_MS)
         }
         ControlCmd::SetXdpMode { .. } => XDP_SET_TIMEOUT,
         _ => base,
@@ -2382,6 +2384,15 @@ pub fn client_query(socket_path: &Path, cmd: ControlCmd) -> Result<ControlRespon
 
 /// [`client_query`], also trusting a server that runs as `server_user`
 /// (`yipctl --server-user`).
+#[cfg(not(unix))]
+pub fn client_query_as(
+    socket_path: &Path,
+    _server_user: Option<u32>,
+    cmd: ControlCmd,
+) -> Result<ControlResponse, String> {
+    client_query(socket_path, cmd)
+}
+
 #[cfg(unix)]
 pub fn client_query_as(
     socket_path: &Path,

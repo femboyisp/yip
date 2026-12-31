@@ -235,6 +235,109 @@ jobs:
           # A main build's artifacts are only a check; keep them a week.
           retention-days: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 7 || 90 }}
 
+  # Static-CRT Windows release zip (#555): yipd.exe, yipctl.exe, pinned signed
+  # wintun.dll, licences, README, and example.config.
+  build-windows:
+    name: build (x86_64-pc-windows-msvc)
+    needs: [resolve]
+    runs-on: windows-2025
+    outputs:
+      sums-x86_64-pc-windows-msvc: ${{ steps.sums.outputs.sums }}
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-D warnings -C target-feature=+crt-static"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build static-CRT yipd.exe
+        run: cargo build --release --locked -p yipd --bin yipd --target x86_64-pc-windows-msvc
+
+      - name: Verify no dynamic VC++ CRT imports
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem -Path "$vs\VC\Tools\MSVC" -Filter dumpbin.exe -Recurse | Where-Object { $_.FullName -match 'Hostx64\\x64' } | Select-Object -First 1 -ExpandProperty FullName
+          $deps = (& $dumpbin /dependents target\x86_64-pc-windows-msvc\release\yipd.exe) -join "`n"
+          Write-Host $deps
+          if ($deps -match 'VCRUNTIME|MSVCP|api-ms-win-crt-') {
+            throw "yipd.exe imports dynamic VC++ CRT DLLs"
+          }
+
+      - name: Resolve release tag
+        id: vars
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $tag = $env:INPUT_TAG
+          if (-not $tag) {
+            if ($env:REF -like 'refs/tags/*') {
+              $tag = $env:REF_NAME
+            } else {
+              $tag = 'v99.0.0'
+            }
+          }
+          if (-not $tag.StartsWith('v')) { $tag = "v$tag" }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Package Windows release zip with pinned wintun.dll
+        shell: pwsh
+        env:
+          TAG: ${{ steps.vars.outputs.tag }}
+        run: |
+          $ver = $env:TAG.TrimStart('v')
+          $zipIn = "$env:RUNNER_TEMP\wintun.zip"
+          Invoke-WebRequest https://www.wintun.net/builds/wintun-0.14.1.zip -OutFile $zipIn
+          $hash = (Get-FileHash $zipIn -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51") {
+            throw "wintun.zip checksum mismatch: $hash"
+          }
+          Expand-Archive $zipIn -DestinationPath "$env:RUNNER_TEMP\wintun"
+          $stage = "dist\yip-v$ver-x86_64-pc-windows-msvc"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\yipd.exe "$stage\yipd.exe"
+          Copy-Item target\x86_64-pc-windows-msvc\release\yipd.exe "$stage\yipctl.exe"
+          Copy-Item "$env:RUNNER_TEMP\wintun\wintun\bin\amd64\wintun.dll" "$stage\wintun.dll"
+          Copy-Item "$env:RUNNER_TEMP\wintun\wintun\LICENSE.txt" "$stage\wintun-LICENSE.txt"
+          Copy-Item LICENSE "$stage\LICENSE"
+          Copy-Item README.md "$stage\README.md"
+          Copy-Item example.config "$stage\example.config"
+          Compress-Archive -Path "$stage\*" -DestinationPath "dist\yip-v$ver-x86_64-pc-windows-msvc.zip" -Force
+          Remove-Item -Recurse -Force $stage
+
+      - name: Record the release hashes
+        id: sums
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Path dist -File | Sort-Object Name
+          $lines = foreach ($f in $files) {
+            $h = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower()
+            "$h  $($f.Name)"
+          }
+          $text = ($lines -join "`n") + "`n"
+          Write-Host $text
+          $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($text))
+          "sums=$b64" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-x86_64-pc-windows-msvc
+          path: dist/yip-*-x86_64-pc-windows-msvc.zip
+          if-no-files-found: error
+          retention-days: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 7 || 90 }}
+
   # Signed APT and DNF repositories (packaging/repo/), for the install tests.
   # Every run signs them with a throwaway key generated here, so the tests
   # check real signatures; the release key is never used outside sign-repos,
@@ -823,7 +926,7 @@ jobs:
   # it.
   publish-release:
     name: publish
-    needs: [resolve, build-release, install-sh, test-packages, openwrt, void, oci]
+    needs: [resolve, build-release, build-windows, install-sh, test-packages, openwrt, void, oci]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -847,7 +950,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           names=()
-          for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf; do
+          for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf x86_64-pc-windows-msvc; do
             names+=(-n "release-$t")
           done
           for sdk in x86-64 armsr-armv8 mediatek-filogic bcm27xx-bcm2711 ipq40xx-generic mvebu-cortexa9; do
@@ -868,13 +971,14 @@ jobs:
       - name: Check the files against the build's hashes
         env:
           OUTS: ${{ toJSON(needs.build-release.outputs) }}
+          OUTS_WINDOWS: ${{ toJSON(needs.build-windows.outputs) }}
           OUTS_OPENWRT: ${{ toJSON(needs.openwrt.outputs) }}
         run: |
           python3 - <<'PY' > build-sums
           import base64, json, os, sys
-          want = ["sums-" + t for t in ("x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "armv7-unknown-linux-musleabihf")]
+          want = ["sums-" + t for t in ("x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "armv7-unknown-linux-musleabihf", "x86_64-pc-windows-msvc")]
           want += [f"sums-{sdk}-{rel}" for sdk in ("x86-64", "armsr-armv8", "mediatek-filogic", "bcm27xx-bcm2711", "ipq40xx-generic", "mvebu-cortexa9") for rel in ("24_10_5", "25_12_0")]
-          outs = {**json.loads(os.environ["OUTS"]), **json.loads(os.environ["OUTS_OPENWRT"])}
+          outs = {**json.loads(os.environ["OUTS"]), **json.loads(os.environ["OUTS_WINDOWS"]), **json.loads(os.environ["OUTS_OPENWRT"])}
           for k in want:
               if not outs.get(k):
                   sys.exit(f"no hashes recorded as {k}")
@@ -932,7 +1036,7 @@ jobs:
             [ -e "$f" ] || continue
             mv -- "$f" "${f//\~/-}"
           done
-          sha256sum yip-*.tar.gz *.deb *.rpm *.apk *.ipk > SHA256SUMS
+          sha256sum yip-*.tar.gz yip-*.zip *.deb *.rpm *.apk *.ipk > SHA256SUMS
 
       - name: Render the AUR PKGBUILD (yip-bin)
         env:
@@ -964,6 +1068,7 @@ jobs:
           make_latest: ${{ steps.channel.outputs.latest == 'true' && 'true' || 'false' }}
           files: |
             dist/yip-*.tar.gz
+            dist/yip-*.zip
             dist/*.deb
             dist/*.rpm
             dist/*.apk

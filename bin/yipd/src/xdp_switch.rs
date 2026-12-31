@@ -122,6 +122,7 @@ pub(crate) const OPEN_BUDGET: Duration = Duration::from_secs(1);
 /// close returns): 25 tries 20 ms apart per bind mode, and none after
 /// [`OPEN_BUDGET`]. The rollback calls this again, so it always gets its own
 /// share. A stop ends it early.
+#[cfg(unix)]
 pub(crate) fn busy_retry(now: Instant) -> yip_io::af_xdp::BusyRetry {
     yip_io::af_xdp::BusyRetry {
         tries: 25,
@@ -130,12 +131,7 @@ pub(crate) fn busy_retry(now: Instant) -> yip_io::af_xdp::BusyRetry {
     }
 }
 
-/// The longest a switch can take before it answers: every shard's release
-/// ([`RELEASE_WAIT`]), the new mode's open and the rollback's (each
-/// [`OPEN_BUDGET`], plus one bind that started just before its deadline and
-/// the pause after it), and every shard taking its sockets
-/// ([`RELEASE_WAIT`]). Detaching, attaching and the netlink setup take
-/// milliseconds and are covered by the margin the test asks for.
+#[cfg(unix)]
 pub(crate) fn worst_case_switch() -> Duration {
     let one_open = OPEN_BUDGET + busy_retry(Instant::now()).pause * 2;
     RELEASE_WAIT * 2 + one_open * 2
@@ -600,6 +596,7 @@ pub(crate) fn check_due(last: Option<Instant>, now: Instant) -> bool {
 /// An interface that is gone (`ENODEV`) has no program. Any other error
 /// says nothing new: a program found gone stays gone (its id is not shown
 /// again), anything else is unknown.
+#[cfg(unix)]
 pub(crate) fn program_state(prev: u8, ours: Option<u32>, seen: &io::Result<Vec<u32>>) -> u8 {
     use yip_io::af_xdp::{PROGRAM_ATTACHED, PROGRAM_GONE, PROGRAM_UNKNOWN};
     match (ours, seen) {
