@@ -202,6 +202,10 @@ impl BatchUdpSocket {
     ///
     /// Returns an [`io::Error`] if the underlying `recvmmsg` syscall fails with an error
     /// that does not leave the socket usable ([`RecvErrors::soft`]).
+    #[expect(
+        clippy::expect_used,
+        reason = "sockaddr_storage size, batch const N, and non-negative recvmmsg lengths fit libc/usize types"
+    )]
     pub fn recvmmsg_batch<const N: usize>(
         &mut self,
         buffers: &mut [[u8; MAX_WIRE_DATAGRAM]; N],
@@ -301,6 +305,10 @@ impl BatchUdpSocket {
     /// # Errors
     ///
     /// Returns an [`io::Error`] if the underlying `sendmmsg` syscall fails with an unrecoverable error.
+    #[expect(
+        clippy::expect_used,
+        reason = "batch count <= N and non-negative sendmmsg return fit u32/usize"
+    )]
     pub fn sendmmsg_burst<const N: usize>(
         &mut self,
         packets: &[(&[u8], SocketAddr)],
@@ -381,6 +389,10 @@ impl BatchUdpSocket {
     /// # Errors
     ///
     /// Returns an [`io::Error`] if the underlying `sendmmsg` syscall fails with an unrecoverable error.
+    #[expect(
+        clippy::expect_used,
+        reason = "batch count <= N and non-negative sendmmsg return fit u32/usize"
+    )]
     pub fn sendmmsg_datagrams_burst<const N: usize>(
         &mut self,
         dgs: &[crate::poll::EgressDatagram],

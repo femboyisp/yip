@@ -154,7 +154,9 @@ impl EnrollLimiter {
             inner.windows.insert(ip, (window, 0));
             inner.order.push_back(ip);
         }
-        let entry = inner.windows.get_mut(&ip).expect("inserted above");
+        let Some(entry) = inner.windows.get_mut(&ip) else {
+            return false;
+        };
         if entry.0 != window {
             *entry = (window, 0);
         }
@@ -862,14 +864,15 @@ async fn handle_connection(
             if let Err((st, m)) = check_admin_auth(&req.headers, &state.admin_token) {
                 return write_error(&mut stream, st, &m).await;
             }
-            let create: CreateTicketRequest = if req.body.is_empty() {
-                serde_json::from_str("{}").unwrap()
+            let body = if req.body.is_empty() {
+                &b"{}"[..]
             } else {
-                match serde_json::from_slice(&req.body) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        return write_error(&mut stream, 400, &format!("invalid json: {e}")).await;
-                    }
+                &req.body
+            };
+            let create: CreateTicketRequest = match serde_json::from_slice(body) {
+                Ok(v) => v,
+                Err(e) => {
+                    return write_error(&mut stream, 400, &format!("invalid json: {e}")).await;
                 }
             };
             match state

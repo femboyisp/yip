@@ -66,6 +66,10 @@ pub fn sockaddr_to_std(
 
 /// Convert a [`SocketAddr`] into a `sockaddr_storage` + length suitable for
 /// `sendto`/`sendmsg`'s `msg_name`/`msg_namelen`.
+#[expect(
+    clippy::expect_used,
+    reason = "AF_INET/AF_INET6 and sockaddr struct sizes are compile-time constants fitting sa_family_t/socklen_t"
+)]
 pub fn std_to_sockaddr(addr: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
     // SAFETY: `sockaddr_storage` is a plain-old-data struct of integers and
     // byte arrays; the all-zero bit pattern is a valid value for all of them.
