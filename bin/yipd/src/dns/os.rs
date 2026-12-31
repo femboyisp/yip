@@ -3942,4 +3942,24 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(5));
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_executable_file_checks_unix_exec_bits() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("yipd-exec-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let non_exec = dir.join("plain");
+        fs::write(&non_exec, b"data").unwrap();
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!RealOsDnsOps::is_executable_file(&non_exec));
+
+        let exec = dir.join("run.sh");
+        fs::write(&exec, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&exec, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(RealOsDnsOps::is_executable_file(&exec));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

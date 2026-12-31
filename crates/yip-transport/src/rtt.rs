@@ -99,28 +99,37 @@ impl RttEstimator {
     /// Take a sample from a report whose highest seen counter is `high_counter`.
     ///
     /// Only a report that advances `high_counter` is a sample: one that repeats
-    /// it says nothing about when the counter arrived.
-    pub fn on_feedback(&mut self, high_counter: u64, now_ms: u64) {
+    /// it says nothing about when the counter arrived. Returns the measured
+    /// sample in milliseconds when one was accepted.
+    pub fn on_feedback(&mut self, high_counter: u64, now_ms: u64) -> Option<u64> {
         // A peer that has received nothing yet reports 0 as well, and keeps
         // reporting, as a keepalive. Taken as a sample, a report arriving right
         // after counter 0 left would pass for a round trip of a millisecond or two
         // and stay the minimum for its window. A genuine report of counter 0 is
         // one sample lost.
         if high_counter == 0 {
-            return;
+            return None;
         }
         if self.last_high.is_some_and(|last| high_counter <= last) {
-            return;
+            return None;
         }
         self.last_high = Some(high_counter);
         let idx = self
             .send_times
             .partition_point(|&(counter, _)| counter <= high_counter);
-        let Some(&(_, sent_ms)) = idx.checked_sub(1).and_then(|i| self.send_times.get(i)) else {
-            return;
-        };
+        let &(_, sent_ms) = idx.checked_sub(1).and_then(|i| self.send_times.get(i))?;
         self.send_times.drain(..idx - 1);
         let sample = now_ms.saturating_sub(sent_ms);
+        if sample > MAX_SAMPLE_MS {
+            return None;
+        }
+        self.observe_sample(sample, now_ms);
+        Some(sample)
+    }
+
+    /// Feed a round-trip sample directly (e.g. measured by another shard on
+    /// the same path) without consulting this shard's send-time history (#625).
+    pub fn observe_sample(&mut self, sample: u64, now_ms: u64) {
         if sample > MAX_SAMPLE_MS {
             return;
         }
