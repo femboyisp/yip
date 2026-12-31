@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 use yip_io::tun_offload::{
     read_vnet_hdr, split_gro, Coalescer, F_NEEDS_CSUM, GSO_NONE, GSO_UDP_L4, MAX_GSO_SEGMENTS,
     MAX_UDP_GSO_PAYLOAD, VNET_HDR_LEN,

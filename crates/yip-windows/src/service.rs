@@ -23,6 +23,7 @@ static STATUS_HANDLE: AtomicUsize = AtomicUsize::new(0);
 
 type ServiceBody = Box<dyn FnOnce() -> io::Result<()> + Send + 'static>;
 static SERVICE_BODY: Mutex<Option<ServiceBody>> = Mutex::new(None);
+static SERVICE_NAME: Mutex<Option<String>> = Mutex::new(None);
 static SERVICE_RESULT: Mutex<Option<io::Result<()>>> = Mutex::new(None);
 
 /// True once Ctrl-C, console close, or SCM `SERVICE_CONTROL_STOP` has been received.
@@ -96,12 +97,17 @@ unsafe extern "system" fn service_ctrl_handler(
             NO_ERROR
         }
         SERVICE_CONTROL_INTERROGATE => NO_ERROR,
-        _ => NO_ERROR,
+        _ => windows_sys::Win32::Foundation::ERROR_CALL_NOT_IMPLEMENTED,
     }
 }
 
 unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
-    let name: Vec<u16> = "yipd\0".encode_utf16().collect();
+    let svc_name = SERVICE_NAME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+        .unwrap_or_else(|| "yipd".to_owned());
+    let name: Vec<u16> = svc_name.encode_utf16().chain(std::iter::once(0)).collect();
     // SAFETY: `name` is NUL-terminated UTF-16 and `service_ctrl_handler` has
     // the `LPHANDLER_FUNCTION_EX` ABI.
     let handle = unsafe {
@@ -123,7 +129,10 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
     let res = match body {
-        Some(f) => f(),
+        Some(f) => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+            Ok(r) => r,
+            Err(_) => Err(io::Error::other("yipd service panicked")),
+        },
         None => Ok(()),
     };
     let exit_code = if res.is_ok() { NO_ERROR } else { 1 };
@@ -139,6 +148,9 @@ pub fn run_as_service(
     service_name: &str,
     body: impl FnOnce() -> io::Result<()> + Send + 'static,
 ) -> io::Result<()> {
+    *SERVICE_NAME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(service_name.to_owned());
     *SERVICE_BODY
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(body));
@@ -159,7 +171,12 @@ pub fn run_as_service(
     // SAFETY: `table` is a valid two-entry null-terminated `SERVICE_TABLE_ENTRYW`
     // array pointing to live `wide_name` and `service_main`.
     if unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) } == 0 {
-        return Err(io::Error::last_os_error());
+        let err = io::Error::last_os_error();
+        let _ = SERVICE_BODY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        return Err(err);
     }
     SERVICE_RESULT
         .lock()

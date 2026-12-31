@@ -1036,7 +1036,7 @@ jobs:
             [ -e "$f" ] || continue
             mv -- "$f" "${f//\~/-}"
           done
-          sha256sum yip-*.tar.gz yip-*.zip *.deb *.rpm *.apk *.ipk > SHA256SUMS 2>/dev/null || sha256sum yip-*.tar.gz *.deb *.rpm *.apk *.ipk > SHA256SUMS
+          sha256sum yip-*.tar.gz yip-*.zip *.deb *.rpm *.apk *.ipk > SHA256SUMS
 
       - name: Render the AUR PKGBUILD (yip-bin)
         env:

@@ -948,6 +948,8 @@ fn run_client_subcommand(subcmd: &str, args: impl Iterator<Item = String>) -> st
     // kills the client as usual.
     if subcmd == "bert" {
         let _ = yip_io::signal::install();
+        #[cfg(windows)]
+        let _ = yip_windows::service::install_ctrl_c_handler();
     }
     let (server_user, args) = take_server_user(args)?;
     client_subcommand(
@@ -962,6 +964,10 @@ fn run_client_subcommand(subcmd: &str, args: impl Iterator<Item = String>) -> st
             let end = std::time::Instant::now() + interval;
             loop {
                 if yip_io::signal::stop_requested() {
+                    return false;
+                }
+                #[cfg(windows)]
+                if yip_windows::service::stop_requested() {
                     return false;
                 }
                 let left = end.saturating_duration_since(std::time::Instant::now());
@@ -2290,7 +2296,7 @@ fn run() -> std::io::Result<()> {
                     false,
                     &yipd::ctrl_client::enroll_with_controller,
                 )?;
-                if std::env::var_os("YIP_WINDOWS_SERVICE").is_some() {
+                if std::env::var_os("YIP_WINDOWS_SERVICE").is_some_and(|v| v == "1") {
                     yipd::windows::start_service(config)
                 } else {
                     yipd::windows::start(config)

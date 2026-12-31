@@ -927,7 +927,7 @@ pub fn select_backend(socket: UdpSocket) -> Box<dyn DataPlaneIo> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     #[test]
     fn set_no_fragment_on_v4_and_dual_stack_sockets() {

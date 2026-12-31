@@ -2266,7 +2266,7 @@ pub fn resolve_server_user(arg: &str) -> Result<u32, String> {
 
 #[cfg(not(unix))]
 pub fn resolve_server_user(_arg: &str) -> Result<u32, String> {
-    Err("--server-user is only supported on Unix (Windows uses YIP_CONTROL_SERVER_SID)".into())
+    Err("--server-user is only supported on Unix (Windows uses YIP_DAEMON_SID)".into())
 }
 
 /// Refuse a control socket served by anyone but root, the caller, or the

@@ -114,8 +114,31 @@ pub fn delete_route_args(if_index: u32, net: IpAddr, prefix: u8) -> Vec<String> 
     ]
 }
 
+#[cfg(windows)]
+fn netsh_path() -> io::Result<std::path::PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut buf = [0u16; 260];
+    // SAFETY: `buf` is a live writable UTF-16 buffer of `buf.len()` code units.
+    let n =
+        unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), u32::try_from(buf.len()).unwrap_or(260)) };
+    if n == 0 || usize::try_from(n).unwrap_or(usize::MAX) >= buf.len() {
+        return Err(io::Error::last_os_error());
+    }
+    let dir = OsString::from_wide(&buf[..n as usize]);
+    Ok(std::path::PathBuf::from(dir).join("netsh.exe"))
+}
+
+#[cfg(not(windows))]
+fn netsh_path() -> io::Result<std::path::PathBuf> {
+    Ok(std::path::PathBuf::from("netsh"))
+}
+
 fn run_netsh(args: &[String]) -> io::Result<()> {
-    let out = Command::new("netsh").args(args).output()?;
+    let exe = netsh_path()?;
+    let out = Command::new(&exe).args(args).output()?;
     if out.status.success() {
         return Ok(());
     }
@@ -134,32 +157,30 @@ fn run_netsh(args: &[String]) -> io::Result<()> {
 }
 
 /// Assign MTU, mesh IPv6 `/128`, optional mesh IPv4, and static/mesh routes
-/// to Wintun adapter `if_index`.
+/// to Wintun adapter `if_index`. Primary address assignment failures are
+/// returned; non-fatal MTU or duplicate-route warnings are logged.
 pub fn configure_adapter(
     if_index: u32,
     mtu: u16,
     v6: Ipv6Addr,
     v4: Option<(Ipv4Addr, u8)>,
     routes: &[(IpAddr, u8)],
-) {
+) -> io::Result<()> {
     for ipv6 in [true, false] {
         if let Err(e) = run_netsh(&set_mtu_args(if_index, mtu, ipv6)) {
             eprintln!("yipd: warning: {e}");
         }
     }
-    if let Err(e) = run_netsh(&add_addr_args(if_index, IpAddr::V6(v6), 128)) {
-        eprintln!("yipd: warning: {e}");
-    }
+    run_netsh(&add_addr_args(if_index, IpAddr::V6(v6), 128))?;
     if let Some((ip, pfx)) = v4 {
-        if let Err(e) = run_netsh(&add_addr_args(if_index, IpAddr::V4(ip), pfx)) {
-            eprintln!("yipd: warning: {e}");
-        }
+        run_netsh(&add_addr_args(if_index, IpAddr::V4(ip), pfx))?;
     }
     for &(net, pfx) in routes {
         if let Err(e) = run_netsh(&add_route_args(if_index, net, pfx)) {
             eprintln!("yipd: warning: {e}");
         }
     }
+    Ok(())
 }
 
 /// Add a single route over `if_index`.

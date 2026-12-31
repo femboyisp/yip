@@ -23,6 +23,9 @@ impl DropReason {
     }
 
     pub fn from_error(e: &io::Error) -> Self {
+        if e.raw_os_error() == Some(10040) {
+            return Self::TooBig;
+        }
         match e.kind() {
             io::ErrorKind::WouldBlock => Self::Buffer,
             _ => Self::Refused,

@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 //! The AF_XDP ring data path end to end over a veth pair (#531).
 //!
 //! Needs root (it makes network namespaces and attaches an XDP program), so it

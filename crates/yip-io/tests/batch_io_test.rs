@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use std::net::UdpSocket;
 use yip_io::batch::{BatchUdpSocket, BATCH_SIZE};
 

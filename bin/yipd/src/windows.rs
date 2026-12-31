@@ -158,6 +158,14 @@ fn build_manager(
     manager.set_running_config(config);
     manager.set_control(Some(control), config.device.clone(), Instant::now());
 
+    manager.set_ca_keys_configured(!config.ca_public.is_empty());
+    manager.set_exit_options(config.exit_local.clone(), config.require_exit);
+    manager.set_bert_policy(config.bert);
+    manager.set_mtu(config.mtu.unwrap_or(DEFAULT_TUN_MTU));
+    if let Some(fec) = config.fec {
+        manager.set_fec_config(fec);
+    }
+
     if let (Some(url), Some(mesh_id), Some(node_id), Some(sign_priv)) = (
         config.control_url.clone(),
         config.control_mesh_id.clone(),
@@ -291,7 +299,7 @@ pub fn run(mut config: Config) -> io::Result<()> {
         manager.local_addr(),
         local_ipv4,
         &routes,
-    );
+    )?;
 
     let metrics_registry = manager.metrics();
     let reg_for_stats = std::sync::Arc::clone(&metrics_registry);
@@ -316,7 +324,12 @@ pub fn run(mut config: Config) -> io::Result<()> {
                             // Drop under backpressure like a full TUN queue.
                         }
                     }
-                    Err(_) => break,
+                    Err(e) => {
+                        if !yip_windows::service::stop_requested() {
+                            eprintln!("yipd: wintun reader stopped: {e}");
+                        }
+                        break;
+                    }
                 }
             }
         })?;
@@ -334,7 +347,10 @@ pub fn run(mut config: Config) -> io::Result<()> {
     let mut recv_errors = yip_io::send_error::RecvErrors::new();
     let mut last_tick_ms: u64 = 0;
 
-    while !yip_windows::service::stop_requested() && !yip_io::signal::stop_requested() {
+    while !yip_windows::service::stop_requested()
+        && !yip_io::signal::stop_requested()
+        && !Dispatch::should_stop(&manager)
+    {
         let now_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         let mut did_work = false;
 
@@ -358,6 +374,7 @@ pub fn run(mut config: Config) -> io::Result<()> {
             }
         }
         flush_udp(&udp, &mut tx);
+        Dispatch::recycle(&mut manager, &mut tx);
 
         // 2. Drain outbound packets from Wintun reader thread.
         let mut tun_count = 0usize;
@@ -378,16 +395,28 @@ pub fn run(mut config: Config) -> io::Result<()> {
         if tun_count > 0 {
             Dispatch::finish_tun(&mut manager, now_ms, &mut tx);
             flush_udp(&udp, &mut tx);
+            Dispatch::recycle(&mut manager, &mut tx);
         }
 
-        // 3. Periodic tick (handshakes, rekeys, ARQ, ctrl_sync, named-pipe control).
-        if now_ms.saturating_sub(last_tick_ms) >= 10 || !did_work {
+        // 3. Flush any delayed copies/FEC packets due now.
+        if Dispatch::next_flush_ms(&manager, now_ms) == Some(0) {
+            did_work = true;
+            Dispatch::flush_due(&mut manager, now_ms, &mut tx);
+            flush_udp(&udp, &mut tx);
+            Dispatch::recycle(&mut manager, &mut tx);
+        }
+
+        // 4. Periodic tick (handshakes, rekeys, ARQ, ctrl_sync, named-pipe control).
+        if now_ms.saturating_sub(last_tick_ms) >= 10 {
             last_tick_ms = now_ms;
             Dispatch::tick(&mut manager, now_ms, &mut tx);
             flush_udp(&udp, &mut tx);
+            Dispatch::recycle(&mut manager, &mut tx);
             Dispatch::drain_tun(&mut manager, &mut tun_drain);
             for pkt in tun_drain.drain(..) {
-                let _ = device.send_packet(&pkt);
+                if let Err(e) = device.send_packet(&pkt) {
+                    eprintln!("yipd: wintun send error: {e}");
+                }
             }
         }
 
