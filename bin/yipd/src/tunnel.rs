@@ -1101,15 +1101,14 @@ pub(crate) fn needs_dataplane_udp(
 /// last close, so the default action is kept.
 #[cfg(target_os = "freebsd")]
 fn destroy_on_term(name: String) {
-    static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if let Err(e) = yip_io::signal::stop_on_term(&STOP) {
+    if let Err(e) = yip_io::signal::install() {
         eprintln!("yipd: cannot handle SIGTERM ({e}); a signal will leave {name} behind");
         return;
     }
     let spawned = std::thread::Builder::new()
         .name("yipd-term".into())
         .spawn(move || {
-            while !STOP.load(std::sync::atomic::Ordering::Relaxed) {
+            while !yip_io::signal::stop_requested() {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
             eprintln!("yipd: stopping: destroying {name}");
