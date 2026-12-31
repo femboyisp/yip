@@ -10,9 +10,9 @@ type IoctlReq = libc::c_int;
 #[cfg(all(target_os = "linux", not(target_env = "musl")))]
 type IoctlReq = libc::c_ulong;
 
-#[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+#[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "macos"))]
 mod bsd;
-#[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+#[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "macos"))]
 pub use bsd::af_frame;
 
 /// Destroy the interface `name` (FreeBSD), best effort: for a process ending
@@ -84,7 +84,7 @@ fn encode_ifname(name: &str) -> Result<[u8; libc::IFNAMSIZ], DeviceError> {
 }
 
 /// Decode a NUL-padded `IFNAMSIZ` buffer into a `String`.
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 fn decode_ifname(buf: &[u8; libc::IFNAMSIZ]) -> Result<String, DeviceError> {
     let nul_pos = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
     let s = std::str::from_utf8(&buf[..nul_pos])
@@ -320,7 +320,7 @@ struct IfReq {
 /// A TUN (L3) or TAP (L2) tunnel device.
 pub struct TunTap {
     /// Undone before `file` closes (fields drop in order).
-    #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+    #[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "macos"))]
     teardown: bsd::Teardown,
     file: std::fs::File,
     kind: DeviceKind,
@@ -703,7 +703,7 @@ impl TunTap {
     }
 }
 
-#[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+#[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "macos"))]
 impl TunTap {
     /// Create the L3 tunnel device `name`. Requires root. There is no
     /// virtio-net offload here, so `want_vnet_hdr` is ignored and
@@ -812,14 +812,14 @@ impl TunTap {
 
 /// The read half of a split [`TunTap`].
 pub struct TunReader {
-    #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+    #[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "macos"))]
     _teardown: bsd::Teardown,
     file: std::fs::File,
 }
 
 /// The write half of a split [`TunTap`].
 pub struct TunWriter {
-    #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+    #[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "macos"))]
     _teardown: bsd::Teardown,
     file: std::fs::File,
 }
@@ -839,14 +839,14 @@ fn write_device(file: &mut std::fs::File, frame: &[u8]) -> io::Result<usize> {
 }
 
 /// Read one packet from the device file, without its address family.
-#[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+#[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "macos"))]
 fn read_device(file: &mut std::fs::File, buf: &mut [u8]) -> io::Result<usize> {
     let n = af_frame::read(file.as_raw_fd(), buf);
     usize::try_from(n).map_err(|_| io::Error::last_os_error())
 }
 
 /// Write one packet to the device file, behind its address family.
-#[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+#[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "macos"))]
 fn write_device(file: &mut std::fs::File, frame: &[u8]) -> io::Result<usize> {
     let n = af_frame::write(file.as_raw_fd(), frame);
     usize::try_from(n).map_err(|_| io::Error::last_os_error())
@@ -890,12 +890,12 @@ impl TunTap {
         // SAFETY: `dup` is a fresh, valid, exclusively-owned fd from `dup`.
         let dup_file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(dup) });
         let reader = TunReader {
-            #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+            #[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "macos"))]
             _teardown: bsd::Teardown::dup(dup)?,
             file: dup_file,
         };
         let writer = TunWriter {
-            #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+            #[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "macos"))]
             _teardown: self.teardown,
             file: self.file,
         };

@@ -16,15 +16,15 @@ pub struct Waker {
     parked: AtomicBool,
 }
 
-#[cfg(target_os = "openbsd")]
+#[cfg(any(target_os = "openbsd", target_os = "macos"))]
 #[path = "waker_pipe.rs"]
 mod pipe;
-#[cfg(target_os = "openbsd")]
+#[cfg(any(target_os = "openbsd", target_os = "macos"))]
 use pipe::{drain, wake_fds};
 
 /// A non-blocking, close-on-exec eventfd, as `(read, write)`: one fd, so
 /// no separate write end.
-#[cfg(not(target_os = "openbsd"))]
+#[cfg(not(any(target_os = "openbsd", target_os = "macos")))]
 fn wake_fds() -> io::Result<(OwnedFd, Option<OwnedFd>)> {
     use std::os::fd::FromRawFd;
     // SAFETY: plain eventfd(2) call with no pointers.
@@ -115,7 +115,7 @@ impl Waker {
 }
 
 /// Empty the eventfd: one read.
-#[cfg(not(target_os = "openbsd"))]
+#[cfg(not(any(target_os = "openbsd", target_os = "macos")))]
 fn drain(fd: std::os::fd::RawFd) {
     let mut buf: u64 = 0;
     // SAFETY: reads 8 bytes into a live u64 from our own nonblocking

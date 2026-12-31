@@ -45,6 +45,7 @@ pub(crate) enum Os {
     Linux,
     FreeBsd,
     OpenBsd,
+    Darwin,
 }
 
 impl Os {
@@ -53,6 +54,8 @@ impl Os {
         Os::FreeBsd
     } else if cfg!(target_os = "openbsd") {
         Os::OpenBsd
+    } else if cfg!(target_os = "macos") {
+        Os::Darwin
     } else {
         Os::Linux
     };
@@ -121,6 +124,19 @@ pub(crate) fn add_addr(os: Os, dev: &str, addr: IpAddr, prefix: u8) -> Vec<Cmd> 
             dev,
         ])],
         (_, IpAddr::V6(_)) => vec![argv(&["ifconfig", dev, "inet6", &cidr, "alias"])],
+        (Os::Darwin, IpAddr::V4(_)) => {
+            let a = addr.to_string();
+            vec![argv(&[
+                "ifconfig",
+                dev,
+                "inet",
+                &a,
+                &a,
+                "netmask",
+                "255.255.255.255",
+                "alias",
+            ])]
+        }
         (_, IpAddr::V4(_)) => {
             let host = format!("{addr}/32");
             let a = addr.to_string();
@@ -916,5 +932,77 @@ destination: fd00::
         );
         assert!(is_link_local(ip("fe80::1")));
         assert!(!is_link_local(a));
+    }
+
+    #[test]
+    fn macos_addr_and_route_commands() {
+        assert_eq!(
+            add_addr(Os::Darwin, "utun4", ip("10.99.0.1"), 24),
+            vec![argv(&[
+                "ifconfig",
+                "utun4",
+                "inet",
+                "10.99.0.1",
+                "10.99.0.1",
+                "netmask",
+                "255.255.255.255",
+                "alias",
+            ])]
+        );
+        assert_eq!(
+            add_addr(Os::Darwin, "utun4", ip(V6), 64),
+            vec![argv(&[
+                "ifconfig",
+                "utun4",
+                "inet6",
+                &format!("{V6}/64"),
+                "alias",
+            ])]
+        );
+        assert_eq!(
+            subnet_route(Os::Darwin, ip("10.99.0.1"), 24),
+            Some((ip("10.99.0.0"), 24))
+        );
+        assert_eq!(
+            install_cmd(
+                Os::Darwin,
+                "utun4",
+                ip("10.99.0.0"),
+                24,
+                None,
+                &Existing::Nothing
+            ),
+            Ok(argv(&[
+                "route",
+                "-n",
+                "-q",
+                "add",
+                "-inet",
+                "10.99.0.0/24",
+                "-interface",
+                "utun4",
+            ]))
+        );
+        assert_eq!(
+            remove_cmd(
+                Os::Darwin,
+                "utun4",
+                ip("10.99.0.0"),
+                24,
+                None,
+                &Existing::OnDevice
+            ),
+            Ok(Some(argv(&[
+                "route",
+                "-n",
+                "-q",
+                "delete",
+                "-inet",
+                "10.99.0.0/24",
+                "-interface",
+                "utun4",
+            ])))
+        );
+        assert_eq!(local_of(Os::Darwin, "lo0", ip(V6)), None);
     }
 }

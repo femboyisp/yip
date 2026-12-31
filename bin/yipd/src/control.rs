@@ -958,11 +958,21 @@ fn run_listener(
         let Ok(stream) = stream else {
             break;
         };
-        // Credentials are read on Linux, FreeBSD and OpenBSD; elsewhere, or
+        // Credentials are read on Linux, FreeBSD, OpenBSD, and macOS; elsewhere, or
         // when they cannot be read, every peer is refused.
-        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "macos"
+        ))]
         let cred = yip_io::get_unix_peer_cred(&stream).ok();
-        #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")))]
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "macos"
+        )))]
         let cred: Option<yip_io::PeerCred> = None;
         let _ = stream.set_write_timeout(Some(CLIENT_TIMEOUT));
         let Some(grant) = roles.grant(cred.as_ref(), daemon_uid) else {
@@ -2167,7 +2177,12 @@ fn check_server(
     me: u32,
     server_user: Option<u32>,
 ) -> Result<(), String> {
-    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "macos"
+    ))]
     {
         let cred = yip_io::get_unix_peer_cred(stream).map_err(|e| {
             format!(
@@ -2189,7 +2204,12 @@ fn check_server(
     }
     // Without peer credentials there is no telling who serves the socket,
     // so yipctl does not use it.
-    #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "macos"
+    )))]
     {
         let _ = (stream, me, server_user);
         Err(format!(

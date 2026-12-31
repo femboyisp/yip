@@ -95,7 +95,7 @@ pub(crate) fn set_socket_buffers(fd: std::os::fd::RawFd, size: i32) -> io::Resul
 /// The largest socket buffer FreeBSD grants: `kern.ipc.maxsockbuf` less
 /// the mbuf overhead it reserves (`sb_max_adj = maxsockbuf * MCLBYTES /
 /// (MSIZE + MCLBYTES)`, about 89%).
-#[cfg(target_os = "freebsd")]
+#[cfg(any(target_os = "freebsd", target_os = "macos"))]
 fn usable_max() -> Option<i32> {
     // A `u_long`: 8 bytes, or 4 written into the zeroed low half on a
     // little-endian 32-bit kernel.
@@ -108,6 +108,9 @@ fn usable_max() -> Option<i32> {
             c"kern.ipc.maxsockbuf".as_ptr(),
             std::ptr::from_mut(&mut max).cast::<libc::c_void>(),
             &raw mut len,
+            #[cfg(target_os = "macos")]
+            std::ptr::null_mut(),
+            #[cfg(not(target_os = "macos"))]
             std::ptr::null(),
             0,
         )
@@ -119,14 +122,14 @@ fn usable_max() -> Option<i32> {
 }
 
 /// FreeBSD's `sb_max_adj` for a `kern.ipc.maxsockbuf` of `max` bytes.
-#[cfg(target_os = "freebsd")]
+#[cfg(any(target_os = "freebsd", target_os = "macos"))]
 fn usable_of(max: u64) -> Option<i32> {
     const MCLBYTES: u64 = 2048;
     const MSIZE: u64 = 256;
     i32::try_from(max.checked_mul(MCLBYTES)? / (MSIZE + MCLBYTES)).ok()
 }
 
-#[cfg(not(target_os = "freebsd"))]
+#[cfg(not(any(target_os = "freebsd", target_os = "macos")))]
 fn usable_max() -> Option<i32> {
     None
 }
@@ -134,7 +137,7 @@ fn usable_max() -> Option<i32> {
 /// What to tell the operator when a socket buffer came out at `got` bytes,
 /// or `None` when that is the platform's fixed ceiling and nothing raises it.
 fn cut_advice(got: i32) -> Option<&'static str> {
-    if cfg!(target_os = "freebsd") {
+    if cfg!(any(target_os = "freebsd", target_os = "macos")) {
         Some(
             "raise kern.ipc.maxsockbuf: about 89% of it is usable, so \
              `sysctl kern.ipc.maxsockbuf=8388608` allows 4 MiB",
@@ -174,7 +177,7 @@ mod tests {
 
     #[test]
     fn a_cut_buffer_names_what_raises_the_limit() {
-        if cfg!(target_os = "freebsd") {
+        if cfg!(any(target_os = "freebsd", target_os = "macos")) {
             assert!(cut_advice(1 << 20).unwrap().contains("kern.ipc.maxsockbuf"));
             assert!(usable_max().unwrap() > 0);
         } else if cfg!(target_os = "openbsd") {

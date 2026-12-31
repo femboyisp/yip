@@ -29,6 +29,16 @@ async fn start_ca() -> Ca {
     start_ca_with(|p| p).await
 }
 
+/// Test helper: on platforms without per-page core-dump exclusion (macOS),
+/// `SignerPolicy::default()` fails closed on `locked_mem::exclude_from_dumps`,
+/// so integration tests explicitly opt into unlocked nonce memory there.
+fn test_signer_policy() -> SignerPolicy {
+    SignerPolicy {
+        allow_unlocked_memory: cfg!(target_os = "macos"),
+        ..SignerPolicy::default()
+    }
+}
+
 /// Starts a CA whose signers run `signer_policy(coordinator's policy)`.
 async fn start_ca_with(signer_policy: impl Fn(SignerPolicy) -> SignerPolicy) -> Ca {
     let (pubkey_package, key_packages) = dealer_generate(2, 3).unwrap();
@@ -41,7 +51,7 @@ async fn start_ca_with(signer_policy: impl Fn(SignerPolicy) -> SignerPolicy) -> 
     let admin = SigningKey::from_bytes(&[0x21; 32]);
     let policy = SignerPolicy {
         admin_provisioning_pubkey: Some(admin.verifying_key()),
-        ..SignerPolicy::default()
+        ..test_signer_policy()
     };
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -541,7 +551,7 @@ async fn signer_returns_when_told_to_stop_so_its_vault_is_wiped() {
         addr,
         kp,
         pubkey_package,
-        SignerPolicy::default(),
+        test_signer_policy(),
         async {
             let _ = stop_rx.await;
         },
@@ -567,7 +577,7 @@ async fn signer_returns_when_told_to_stop_so_its_vault_is_wiped() {
             silent.local_addr().unwrap(),
             kp,
             pubkey_package,
-            SignerPolicy::default(),
+            test_signer_policy(),
             std::future::ready(()),
         ),
     )
@@ -598,7 +608,7 @@ async fn a_stranger_cannot_take_a_signers_place() {
     // Real signer code with the same ids, but another CA's shares.
     let (other_group, strangers) = dealer_generate(2, 3).unwrap();
     for kp in strangers.into_values() {
-        let run = run_signer(ca.addr, kp, other_group.clone(), SignerPolicy::default());
+        let run = run_signer(ca.addr, kp, other_group.clone(), test_signer_policy());
         let err = tokio::time::timeout(Duration::from_secs(5), run)
             .await
             .expect("a stranger is turned away, not kept")
@@ -714,7 +724,7 @@ async fn signer_disconnect_and_reconnect_keeps_enrolling() {
     let admin = SigningKey::from_bytes(&[0x21; 32]);
     let policy = SignerPolicy {
         admin_provisioning_pubkey: Some(admin.verifying_key()),
-        ..SignerPolicy::default()
+        ..test_signer_policy()
     };
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -791,7 +801,7 @@ async fn client_flood_on_same_ip_does_not_starve_reconnecting_signer() {
     let admin = SigningKey::from_bytes(&[0x21; 32]);
     let policy = SignerPolicy {
         admin_provisioning_pubkey: Some(admin.verifying_key()),
-        ..SignerPolicy::default()
+        ..test_signer_policy()
     };
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

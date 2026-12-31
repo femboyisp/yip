@@ -603,7 +603,7 @@ pub(crate) fn tun_read_once(
 /// ~27 KB on the stack on every I/O burst.
 #[repr(C)]
 pub struct MmsgBatchArena {
-    pub msgs: [libc::mmsghdr; MAX_DATAGRAM_BATCH],
+    pub msgs: [crate::Mmsghdr; MAX_DATAGRAM_BATCH],
     pub iovecs: [libc::iovec; MAX_DATAGRAM_BATCH],
     pub storages: [libc::sockaddr_storage; MAX_DATAGRAM_BATCH],
     pub addrlens: [libc::socklen_t; MAX_DATAGRAM_BATCH],
@@ -946,7 +946,7 @@ pub fn send_mmsg(
     // Both `arena` and `datagrams` outlive the synchronous `libc::sendmmsg` syscall.
     // MSG_NOSIGNAL suppresses SIGPIPE on a closed peer socket.
     let ret = unsafe {
-        libc::sendmmsg(
+        crate::sendmmsg(
             udp_fd,
             arena.msgs.as_mut_ptr(),
             crate::MmsgLen::try_from(count).expect("count ≤ MAX_DATAGRAM_BATCH ≤ 128 fits vlen"),
@@ -1014,7 +1014,7 @@ pub fn send_mmsg_indexed(
     // Both `arena` and `tx` outlive the synchronous `libc::sendmmsg` syscall.
     // MSG_NOSIGNAL suppresses SIGPIPE on a closed peer socket.
     let ret = unsafe {
-        libc::sendmmsg(
+        crate::sendmmsg(
             udp_fd,
             arena.msgs.as_mut_ptr(),
             crate::MmsgLen::try_from(count).expect("count ≤ MAX_DATAGRAM_BATCH ≤ 128 fits vlen"),
@@ -1238,7 +1238,7 @@ pub fn recv_mmsg(
     // the kernel harvests the available queue burst without blocking past the first datagram.
     // Timeout pointer is null for non-blocking poll-driven operation.
     let ret = unsafe {
-        libc::recvmmsg(
+        crate::recvmmsg(
             udp_fd,
             arena.msgs.as_mut_ptr(),
             crate::MmsgLen::try_from(count).expect("count ≤ MAX_DATAGRAM_BATCH ≤ 128 fits vlen"),
@@ -2233,10 +2233,7 @@ mod tests {
         let udp_fd = sock.into_raw_fd();
         // A pipe stands in for the TUN device, holding more than one wakeup
         // reads (256 reads of up to `MAX_WIRE_DATAGRAM`).
-        let mut fds = [0 as libc::c_int; 2];
-        // SAFETY: `fds` is a valid 2-element array.
-        let made = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK) };
-        assert_eq!(made, 0);
+        let fds = crate::pipe_nonblock_cloexec().expect("pipe");
         let (tun_rd, tun_wr) = (fds[0], fds[1]);
         #[cfg(target_os = "linux")]
         // SAFETY: `tun_wr` is an open pipe fd.
@@ -3262,9 +3259,7 @@ mod tests {
             use std::os::fd::IntoRawFd;
             let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
             let udp_fd = sock.into_raw_fd();
-            let mut fds = [0 as libc::c_int; 2];
-            // SAFETY: fds is a valid 2-element array; pipe2 creates non-blocking fds
-            unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK) };
+            let fds = crate::pipe_nonblock_cloexec().expect("pipe");
             let (tun_rd, tun_wr) = (fds[0], fds[1]);
             let byte = [42u8];
             // SAFETY: tun_wr is open
@@ -3288,14 +3283,10 @@ mod tests {
             use std::os::fd::IntoRawFd;
             let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
             let udp_fd = sock.into_raw_fd();
-            let mut tun_fds = [0 as libc::c_int; 2];
-            // SAFETY: valid non-blocking pipe
-            unsafe { libc::pipe2(tun_fds.as_mut_ptr(), libc::O_NONBLOCK) };
+            let tun_fds = crate::pipe_nonblock_cloexec().expect("pipe");
             let (tun_rd, tun_wr) = (tun_fds[0], tun_fds[1]);
 
-            let mut xsk_fds = [0 as libc::c_int; 2];
-            // SAFETY: valid non-blocking pipe
-            unsafe { libc::pipe2(xsk_fds.as_mut_ptr(), libc::O_NONBLOCK) };
+            let xsk_fds = crate::pipe_nonblock_cloexec().expect("pipe");
             let (xsk_rd, xsk_wr) = (xsk_fds[0], xsk_fds[1]);
 
             // Write 1 byte to xsk pipe so epoll wakes up immediately with ready_fd == xsk_rd
@@ -3331,10 +3322,7 @@ mod tests {
 
     #[test]
     fn tun_read_once_covers_eof_dry_err_and_early_stop() {
-        let mut fds = [0 as RawFd; 2];
-        // SAFETY: `fds` is a valid 2-element fd array.
-        let pipe_rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK) };
-        assert_eq!(pipe_rc, 0);
+        let fds = crate::pipe_nonblock_cloexec().expect("pipe");
         let (rd, wr) = (fds[0], fds[1]);
         let mut buf = [0u8; 256];
         let mut split_out = Vec::new();

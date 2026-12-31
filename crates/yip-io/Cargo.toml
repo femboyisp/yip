@@ -22,7 +22,7 @@ rustc-hash = "2"
 socket2 = { version = "0.5", features = ["all"] }
 
 # TUN fds there carry an address-family header: `yip_device::af_frame`.
-[target.'cfg(any(target_os = "freebsd", target_os = "openbsd"))'.dependencies]
+[target.'cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "macos"))'.dependencies]
 yip-device = { workspace = true }
 
 [target.'cfg(loom)'.dependencies]

@@ -163,13 +163,13 @@ pub(crate) unsafe fn epoll_wait(
     n
 }
 
-#[cfg(target_os = "freebsd")]
+#[cfg(any(target_os = "freebsd", target_os = "macos"))]
 fn errno() -> *mut c_int {
     // SAFETY: this thread's errno location.
     unsafe { libc::__error() }
 }
 
-#[cfg(not(target_os = "freebsd"))]
+#[cfg(not(any(target_os = "freebsd", target_os = "macos")))]
 fn errno() -> *mut c_int {
     // SAFETY: this thread's errno location.
     unsafe { libc::__errno() }

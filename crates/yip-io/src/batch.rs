@@ -249,7 +249,7 @@ impl BatchUdpSocket {
             // valid throughout the syscall. `MSG_DONTWAIT` ensures the call returns immediately
             // if no packets are queued.
             let ret = unsafe {
-                libc::recvmmsg(
+                crate::recvmmsg(
                     self.fd,
                     msgs.as_mut_ptr(),
                     crate::MmsgLen::try_from(N).expect("N fits vlen"),
@@ -347,7 +347,7 @@ impl BatchUdpSocket {
             // are borrowed from `packets` and remain valid for the duration of the call.
             // `MSG_NOSIGNAL` suppresses SIGPIPE if a peer connection is reset.
             let ret = unsafe {
-                libc::sendmmsg(
+                crate::sendmmsg(
                     self.fd,
                     msgs.as_mut_ptr(),
                     crate::MmsgLen::try_from(count).expect("count fits vlen"),
@@ -427,7 +427,7 @@ impl BatchUdpSocket {
             // are borrowed from `dgs` and remain valid for the duration of the call.
             // `MSG_NOSIGNAL` suppresses SIGPIPE if a peer connection is reset.
             let ret = unsafe {
-                libc::sendmmsg(
+                crate::sendmmsg(
                     self.fd,
                     msgs.as_mut_ptr(),
                     crate::MmsgLen::try_from(count).expect("count fits vlen"),

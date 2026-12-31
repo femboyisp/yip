@@ -8,12 +8,8 @@ use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 
 /// A non-blocking, close-on-exec pipe, as `(read, write)`.
 pub(super) fn wake_fds() -> io::Result<(OwnedFd, Option<OwnedFd>)> {
-    let mut fds = [0; 2];
-    // SAFETY: `fds` has room for the two fds pipe2(2) writes.
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: pipe2(2) just returned these two fds and nothing else owns them.
+    let fds = crate::pipe_nonblock_cloexec()?;
+    // SAFETY: `pipe_nonblock_cloexec` just returned these two fds and nothing else owns them.
     let r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
     // SAFETY: as above, the write end.
     let w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
