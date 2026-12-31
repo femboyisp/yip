@@ -588,6 +588,33 @@ pub(crate) struct ControlHeard {
     pub(crate) path_ack: Option<u16>,
 }
 
+/// Minimum interval between path RTT/loss hints broadcast from one shard to
+/// the other shards on the same peer epoch (#625).
+const PATH_HINT_MIN_INTERVAL_MS: u64 = 100;
+
+/// How long a shard's own feedback stays fresh before it accepts another
+/// shard's loss hint into its FEC controllers (#625).
+const OWN_FEEDBACK_FRESH_MS: u64 = 200;
+
+/// Path RTT and loss summary measured by one shard and shared with other
+/// shards on the same peer epoch (#625).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathHint {
+    /// Peer address this hint was measured on, so a pre-roam hint cannot
+    /// poison a sibling shard that already moved to a new path (#625).
+    pub peer_addr: SocketAddr,
+    /// Newly measured feedback round trip in milliseconds, if any.
+    pub rtt_sample_ms: Option<u64>,
+    /// Observed channel/bulk loss fraction in parts per million (`0..=1_000_000`),
+    /// when the report carried send/loss evidence for the sending shard.
+    pub loss_ppm: Option<u32>,
+    /// Unprotected (bare) bulk packets lost and sent in the sending shard's window.
+    pub bare_lost: u32,
+    pub bare_sent: u32,
+    /// Whether the sending shard observed any new loss in this report.
+    pub saw_loss: bool,
+}
+
 /// Mutex-free, I/O-free data-plane state machine.
 ///
 /// Owns the AEAD [`yip_crypto::Session`], the FEC [`Transport`], the
@@ -690,6 +717,12 @@ pub struct DataPlane {
     fallback_cipher: FallbackCipher,
     /// Counter of a control packet opened here that other shards need.
     opened_control: Option<u64>,
+    /// Path RTT/loss hint just measured here for other shards (#625).
+    pending_path_hint: Option<PathHint>,
+    /// When this shard last emitted a `PathHint` (#625).
+    last_path_hint_ms: Option<u64>,
+    /// When this shard last processed feedback for its own counters (#625).
+    last_own_feedback_ms: Option<u64>,
     /// When this epoch began, on the clock its key steps follow (see
     /// [`Self::set_clock_offset`]). Unset (no stepping) until the epoch is
     /// installed as current.
@@ -1169,6 +1202,9 @@ impl DataPlane {
             caps_reply_due: false,
             fallback_cipher: None,
             opened_control: None,
+            pending_path_hint: None,
+            last_path_hint_ms: None,
+            last_own_feedback_ms: None,
             created_ms: None,
             clock_offset_ms: 0,
             next_key_event: 0,
@@ -1304,6 +1340,9 @@ impl DataPlane {
                 self.rtt.reset();
                 self.detector.set_retry_ms(NACK_RETRY_DEFAULT_MS);
                 self.detector.reset_reorder();
+                self.pending_path_hint = None;
+                self.last_path_hint_ms = None;
+                self.last_own_feedback_ms = None;
             }
             self.peer_addr = addr;
             self.refresh_egress_df_clear();
@@ -1452,6 +1491,8 @@ impl DataPlane {
         // Another address, another path: from a relay to direct, say.
         if old.peer_addr == self.peer_addr {
             self.rtt = old.rtt.for_new_counters();
+            self.last_own_feedback_ms = old.last_own_feedback_ms;
+            self.last_path_hint_ms = old.last_path_hint_ms;
         }
         self.detector.adopt_reorder_from(&old.detector);
         self.transport.adopt_controllers_from(&old.transport);
@@ -2801,6 +2842,42 @@ impl DataPlane {
         Some((counter, caps.encode()))
     }
 
+    /// Take a path RTT/loss hint measured here for other shards (#625).
+    pub fn take_path_hint(&mut self) -> Option<PathHint> {
+        self.pending_path_hint.take()
+    }
+
+    /// Apply a path RTT/loss hint measured by another shard on this epoch (#625).
+    ///
+    /// Keeps idle shards warmed up with the path's round-trip time, proactive
+    /// protection, and loss estimates so a new flow hashing onto an idle shard
+    /// starts protected instead of exiting slow start on the first drop.
+    pub fn on_shared_path_hint(&mut self, hint: &PathHint, now_ms: u64) {
+        if hint.peer_addr != self.peer_addr {
+            return;
+        }
+        if let Some(sample_ms) = hint.rtt_sample_ms {
+            self.rtt.observe_sample(sample_ms, now_ms);
+            self.apply_rtt_tuning();
+        }
+        if hint.saw_loss {
+            self.last_loss_seen_ms = Some(now_ms);
+        }
+        let own_fresh = self
+            .last_own_feedback_ms
+            .is_some_and(|t| now_ms.saturating_sub(t) < OWN_FEEDBACK_FRESH_MS);
+        if !own_fresh {
+            if let Some(loss_ppm) = hint.loss_ppm {
+                let loss = (loss_ppm as f32) / 1_000_000.0;
+                self.transport.observe_loss(FlowClass::Realtime, loss);
+                self.transport.observe_loss(FlowClass::Bulk, loss);
+                self.transport.observe_loss(FlowClass::Default, loss);
+            }
+            self.transport
+                .observe_unprotected(FlowClass::Bulk, hint.bare_lost, hint.bare_sent);
+        }
+    }
+
     /// Process a control packet that another shard opened.
     pub fn on_shared_control(&mut self, counter: u64, payload: &[u8], now_ms: u64) -> Outcome<'_> {
         self.refresh_egress_df_clear();
@@ -2855,18 +2932,30 @@ impl DataPlane {
                 // Reports reach every shard, but a counter only means
                 // something to the shard whose sequence it belongs to.
                 let own_high = self.is_own_counter(report.high_counter);
-                if own_high {
-                    self.on_feedback_rtt(report.high_counter, now_ms);
-                }
+                let rtt_sample_ms = if own_high {
+                    self.on_feedback_rtt(report.high_counter, now_ms)
+                } else {
+                    None
+                };
 
                 // Attribute missing counters to flow classes and size buckets via the sent-log.
+                // Only inspect counters belonging to this shard's stride (#625):
+                // another shard's missing counters are not in our sent_log and
+                // must not be counted as unmapped loss against our traffic.
                 let mut missing_rt: u32 = 0;
                 let mut missing_bulk: u32 = 0;
                 let mut missing_default: u32 = 0;
                 let mut unmapped_missing: u32 = 0;
                 let mut missing_bare: u32 = 0;
+                let mut own_missing_any = false;
+                let mut own_missing_counters = Vec::new();
 
                 for &c in &report.missing {
+                    if !self.is_own_counter(c) {
+                        continue;
+                    }
+                    own_missing_any = true;
+                    own_missing_counters.push(c);
                     // A repeated NACK asks again; it is not new loss.
                     if !self.reported_missing.insert(c) {
                         continue;
@@ -2897,6 +2986,16 @@ impl DataPlane {
                         unmapped_missing = unmapped_missing.saturating_add(1);
                     }
                 }
+
+                // Ignore reports that neither advance this shard's high counter
+                // (excluding high_counter == 0 keepalives and stale repeats
+                // from an idle shard) nor name any missing counter from our
+                // stride (#625).
+                let advanced_high = own_high && report.high_counter > self.last_loss_report_high;
+                if !advanced_high && !own_missing_any {
+                    return Outcome::None;
+                }
+                self.last_own_feedback_ms = Some(now_ms);
 
                 while self.reported_missing.len() > SENT_LOG_CAPACITY {
                     self.reported_missing.pop_first();
@@ -2975,7 +3074,7 @@ impl DataPlane {
                 let frac_bulk = compute_frac(missing_bulk, sent_bulk);
                 let frac_default = compute_frac(missing_default, sent_default);
 
-                if !report.missing.is_empty() {
+                if own_missing_any {
                     self.last_loss_seen_ms = Some(now_ms);
                 }
                 if sent_rt > 0 || missing_rt > 0 || channel_loss > 0.0 {
@@ -2999,6 +3098,32 @@ impl DataPlane {
                 self.transport
                     .observe_unprotected(FlowClass::Bulk, lost, sent_bare);
 
+                // Share fresh path RTT and loss evidence with idle sibling
+                // shards so a new flow hashing onto one starts protected (#625).
+                if self.session.stride() > 1 {
+                    let saw_new_loss = total_missing > 0;
+                    let loss_ppm = if (advanced_high && total_sent > 0) || saw_new_loss {
+                        let bulk_or_chan = frac_bulk.max(channel_loss).clamp(0.0, 1.0);
+                        Some((bulk_or_chan * 1_000_000.0).round() as u32)
+                    } else {
+                        None
+                    };
+                    let due = self
+                        .last_path_hint_ms
+                        .is_none_or(|t| now_ms.saturating_sub(t) >= PATH_HINT_MIN_INTERVAL_MS);
+                    if (rtt_sample_ms.is_some() || loss_ppm.is_some()) && (due || saw_new_loss) {
+                        self.last_path_hint_ms = Some(now_ms);
+                        self.pending_path_hint = Some(PathHint {
+                            peer_addr: self.peer_addr,
+                            rtt_sample_ms,
+                            loss_ppm,
+                            bare_lost: lost,
+                            bare_sent: sent_bare,
+                            saw_loss: saw_new_loss,
+                        });
+                    }
+                }
+
                 // ARQ: for each missing counter reported by the peer,
                 // generate fresh repair symbols if the entry is still in the
                 // retransmit buffer and the class has ARQ enabled.
@@ -3010,15 +3135,13 @@ impl DataPlane {
 
                 // How long the peer's loss runs are sets how far copies
                 // are spaced from their packets.
-                if own_high {
-                    self.copy_line
-                        .observe_missing(&report.missing, self.session.stride());
-                }
+                self.copy_line
+                    .observe_missing(&own_missing_counters, self.session.stride());
                 // Copies already due go now, so only those still ahead of
                 // their time hold a NACK back.
                 self.release_copies(now_ms);
 
-                for &missing_counter in &report.missing {
+                for &missing_counter in &own_missing_counters {
                     if self
                         .retx
                         .recently_retransmitted(missing_counter, now_ms, min_gap_ms)
@@ -4034,9 +4157,16 @@ impl DataPlane {
 
     /// Take a round-trip sample, then retune the NACK retry timer, the loss
     /// detector's reordering grace and whether to protect bulk traffic ahead
-    /// of loss.
-    fn on_feedback_rtt(&mut self, high_counter: u64, now_ms: u64) {
-        self.rtt.on_feedback(high_counter, now_ms);
+    /// of loss. Returns the measured sample in milliseconds if one was taken.
+    fn on_feedback_rtt(&mut self, high_counter: u64, now_ms: u64) -> Option<u64> {
+        let sample = self.rtt.on_feedback(high_counter, now_ms);
+        self.apply_rtt_tuning();
+        sample
+    }
+
+    /// Apply current `self.rtt` estimates to the loss detector and FEC
+    /// controller (shared by own feedback and cross-shard `PathHint`s, #625).
+    fn apply_rtt_tuning(&mut self) {
         if let Some(upper) = self.rtt.upper_ms() {
             self.detector.set_retry_ms(upper.max(NACK_RETRY_MIN_MS));
         }
@@ -9575,5 +9705,273 @@ mod tests {
                 "symbol {symbol}: QUIC_YIP_OVERHEAD is larger than needed"
             );
         }
+    }
+
+    #[test]
+    fn shared_feedback_for_other_shard_does_not_poison_idle_shard_loss() {
+        let (mut shard0, _b0) = dataplane_pair(TunnelMode::L3Tun, false);
+        let (mut shard1, _b1) = dataplane_pair(TunnelMode::L3Tun, false);
+        shard0.set_shard(0, 4);
+        shard1.set_shard(1, 4);
+
+        let before = shard1.transport.bulk_repair_ratio();
+        let report = yip_transport::LossReport {
+            delivered_count: 100,
+            high_counter: 400, // belongs to shard 0 (400 % 4 == 0)
+            missing: vec![392, 396],
+        };
+        let payload = ControlFrame::Feedback(report).encode();
+        let _ = shard1.on_shared_control(1, &payload, 500);
+
+        assert_eq!(
+            shard1.transport.bulk_repair_ratio(),
+            before,
+            "another shard's missing counters must not poison idle shard loss"
+        );
+        assert_eq!(shard1.last_loss_seen_ms, None);
+        assert_eq!(shard1.take_path_hint(), None);
+    }
+
+    #[test]
+    fn path_hint_warms_idle_shard_rtt_proactive_and_loss() {
+        let (mut shard0, _b0) = dataplane_pair(TunnelMode::L3Tun, false);
+        let (mut shard1, _b1) = dataplane_pair(TunnelMode::L3Tun, false);
+        shard0.set_shard(0, 4);
+        shard1.set_shard(1, 4);
+
+        // Shard 0 sends bulk packets on a 55 ms path (counters 0, 4, 8, ...).
+        let mut pkt = vec![0u8; 1200];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&1200u16.to_be_bytes());
+        pkt[9] = 6; // TCP -> Bulk
+        let mut high = 0u64;
+        for _ in 0..20 {
+            let item = shard0.prepare_outbound_item(&pkt, 0, 1_000).unwrap();
+            high = item.wire_counter;
+        }
+        // Peer reports 55 ms RTT with one missing counter from shard 0's stride.
+        let missing_c = high.saturating_sub(4);
+        let report = yip_transport::LossReport {
+            delivered_count: 19,
+            high_counter: high,
+            missing: vec![missing_c],
+        };
+        let payload = ControlFrame::Feedback(report).encode();
+        let _ = shard0.on_shared_control(1, &payload, 1_055);
+
+        let hint = shard0
+            .take_path_hint()
+            .expect("active shard emits PathHint on RTT/loss feedback");
+        assert_eq!(hint.rtt_sample_ms, Some(55));
+        assert!(hint.saw_loss);
+        assert!(hint.loss_ppm.is_some_and(|p| p > 0));
+
+        // Before receiving the hint, idle shard 1 knows neither RTT nor loss.
+        assert_eq!(shard1.rtt.min_ms(), None);
+        let before_ratio = shard1.transport.bulk_repair_ratio();
+
+        // After applying the shared PathHint, shard 1 has RTT, proactive mode,
+        // and non-zero loss awareness ready for its first flow.
+        shard1.on_shared_path_hint(&hint, 1_056);
+        assert_eq!(shard1.rtt.min_ms(), Some(55));
+        assert!(shard1.rtt.has_headroom());
+        assert!(
+            shard1.transport.bulk_repair_ratio() > before_ratio,
+            "idle shard should adopt path loss estimate before sending"
+        );
+        assert_eq!(shard1.last_loss_seen_ms, Some(1_056));
+
+        // Once shard 1 has its own fresh feedback, a peer shard's PathHint still
+        // updates RTT but does not double-count into shard 1's active loss window.
+        shard1.last_own_feedback_ms = Some(1_050);
+        let ratio_before_fresh = shard1.transport.bulk_repair_ratio();
+        let heavy_hint = PathHint {
+            peer_addr: shard1.peer_addr,
+            rtt_sample_ms: Some(50),
+            loss_ppm: Some(500_000),
+            bare_lost: 5,
+            bare_sent: 10,
+            saw_loss: false,
+        };
+        shard1.on_shared_path_hint(&heavy_hint, 1_050 + OWN_FEEDBACK_FRESH_MS - 1);
+        assert_eq!(shard1.rtt.min_ms(), Some(50));
+        assert_eq!(
+            shard1.transport.bulk_repair_ratio(),
+            ratio_before_fresh,
+            "active shard with fresh own feedback must not double-count sibling loss"
+        );
+        // After OWN_FEEDBACK_FRESH_MS elapses, sibling loss is accepted again.
+        shard1.on_shared_path_hint(&heavy_hint, 1_050 + OWN_FEEDBACK_FRESH_MS);
+        assert!(shard1.transport.bulk_repair_ratio() > ratio_before_fresh);
+
+        // A pre-roam PathHint for a different peer_addr is ignored.
+        let stale_addr_hint = PathHint {
+            peer_addr: "198.51.100.99:9999".parse().unwrap(),
+            rtt_sample_ms: Some(5),
+            loss_ppm: Some(0),
+            bare_lost: 0,
+            bare_sent: 0,
+            saw_loss: false,
+        };
+        shard1.on_shared_path_hint(&stale_addr_hint, 1_300);
+        assert_eq!(shard1.rtt.min_ms(), Some(50));
+    }
+
+    #[test]
+    fn single_shard_emits_no_path_hint_and_stale_high_counter_is_ignored() {
+        let (mut single, _b) = dataplane_pair(TunnelMode::L3Tun, false);
+        let mut pkt = vec![0u8; 1200];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&1200u16.to_be_bytes());
+        pkt[9] = 6;
+        let _ = single.prepare_outbound_item(&pkt, 0, 1_000).unwrap();
+        let item = single.prepare_outbound_item(&pkt, 0, 1_000).unwrap();
+        assert!(item.wire_counter > 0);
+        let report = yip_transport::LossReport {
+            delivered_count: 2,
+            high_counter: item.wire_counter,
+            missing: vec![],
+        };
+        let _ = single.on_shared_control(1, &ControlFrame::Feedback(report).encode(), 1_055);
+        assert_eq!(single.take_path_hint(), None);
+
+        // Multi-shard idle shard receiving a repeated/stale high_counter must
+        // not refresh last_own_feedback_ms or emit a bogus 0% loss PathHint.
+        let (mut shard0, _b0) = dataplane_pair(TunnelMode::L3Tun, false);
+        shard0.set_shard(0, 4);
+        let mut high = 0u64;
+        for _ in 0..4 {
+            high = shard0
+                .prepare_outbound_item(&pkt, 0, 1_000)
+                .unwrap()
+                .wire_counter;
+        }
+        let first_report = yip_transport::LossReport {
+            delivered_count: 4,
+            high_counter: high,
+            missing: vec![],
+        };
+        let _ = shard0.on_shared_control(
+            1,
+            &ControlFrame::Feedback(first_report.clone()).encode(),
+            1_055,
+        );
+        let hint = shard0
+            .take_path_hint()
+            .expect("clean delivery on active shard emits PathHint");
+        assert!(!hint.saw_loss);
+        assert_eq!(hint.loss_ppm, Some(0));
+        assert_eq!(shard0.last_own_feedback_ms, Some(1_055));
+
+        // Repeated report with same high_counter at t=1500: ignored cleanly.
+        let _ = shard0.on_shared_control(2, &ControlFrame::Feedback(first_report).encode(), 1_500);
+        assert_eq!(shard0.last_own_feedback_ms, Some(1_055));
+        assert_eq!(shard0.take_path_hint(), None);
+
+        // Clean feedback arriving before PATH_HINT_MIN_INTERVAL_MS is throttled;
+        // once the interval elapses, a new PathHint is emitted.
+        let high2 = shard0
+            .prepare_outbound_item(&pkt, 0, 1_060)
+            .unwrap()
+            .wire_counter;
+        let report_early = yip_transport::LossReport {
+            delivered_count: 1,
+            high_counter: high2,
+            missing: vec![],
+        };
+        let _ = shard0.on_shared_control(
+            3,
+            &ControlFrame::Feedback(report_early).encode(),
+            1_055 + PATH_HINT_MIN_INTERVAL_MS - 1,
+        );
+        assert_eq!(
+            shard0.take_path_hint(),
+            None,
+            "clean PathHint must be throttled before PATH_HINT_MIN_INTERVAL_MS"
+        );
+
+        let high3 = shard0
+            .prepare_outbound_item(&pkt, 0, 1_100)
+            .unwrap()
+            .wire_counter;
+        let report_due = yip_transport::LossReport {
+            delivered_count: 1,
+            high_counter: high3,
+            missing: vec![],
+        };
+        let _ = shard0.on_shared_control(
+            4,
+            &ControlFrame::Feedback(report_due).encode(),
+            1_055 + PATH_HINT_MIN_INTERVAL_MS,
+        );
+        assert!(
+            shard0.take_path_hint().is_some(),
+            "clean PathHint must be emitted once PATH_HINT_MIN_INTERVAL_MS elapses"
+        );
+
+        // Loss-only feedback (high_counter == 0 -> no RTT sample, only own
+        // missing counter -> loss_ppm is Some) still emits a PathHint immediately.
+        let report_loss_only = yip_transport::LossReport {
+            delivered_count: 0,
+            high_counter: 0,
+            missing: vec![high3],
+        };
+        let _ = shard0.on_shared_control(
+            5,
+            &ControlFrame::Feedback(report_loss_only).encode(),
+            1_055 + PATH_HINT_MIN_INTERVAL_MS + 1,
+        );
+        let loss_only_hint = shard0
+            .take_path_hint()
+            .expect("loss-only feedback without RTT sample still emits PathHint");
+        assert_eq!(loss_only_hint.rtt_sample_ms, None);
+        assert!(loss_only_hint.saw_loss);
+        assert!(loss_only_hint.loss_ppm.is_some());
+
+        // A repeated NACK for the same already-reported counter without
+        // advancing high_counter must not broadcast a bogus 0% loss PathHint.
+        let report_repeat_nack = yip_transport::LossReport {
+            delivered_count: 0,
+            high_counter: 0,
+            missing: vec![high3],
+        };
+        let _ = shard0.on_shared_control(
+            6,
+            &ControlFrame::Feedback(report_repeat_nack).encode(),
+            1_055 + 3 * PATH_HINT_MIN_INTERVAL_MS,
+        );
+        assert_eq!(
+            shard0.take_path_hint(),
+            None,
+            "repeated NACK with no new delivery or new loss must not emit a 0% loss hint"
+        );
+
+        // Advancing high_counter past last_acked_counter when sent_log has no
+        // packets in that range (total_sent == 0, saw_new_loss == false) must
+        // not emit a bogus 0% loss PathHint.
+        let report_empty_window = yip_transport::LossReport {
+            delivered_count: 0,
+            high_counter: high3 + 4,
+            missing: vec![],
+        };
+        let _ = shard0.on_shared_control(
+            7,
+            &ControlFrame::Feedback(report_empty_window).encode(),
+            1_055 + 4 * PATH_HINT_MIN_INTERVAL_MS,
+        );
+        let empty_window_hint = shard0
+            .take_path_hint()
+            .expect("RTT sample still emits PathHint");
+        assert_eq!(
+            empty_window_hint.loss_ppm, None,
+            "advancing high_counter with total_sent == 0 and no new loss must leave loss_ppm None"
+        );
+
+        // Changing peer_addr on roam clears pending hint and feedback/hint timestamps.
+        shard0.pending_path_hint = Some(loss_only_hint);
+        shard0.set_peer_addr("198.51.100.77:51820".parse().unwrap());
+        assert_eq!(shard0.take_path_hint(), None);
+        assert_eq!(shard0.last_path_hint_ms, None);
+        assert_eq!(shard0.last_own_feedback_ms, None);
     }
 }

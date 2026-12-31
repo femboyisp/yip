@@ -1057,6 +1057,10 @@ pub enum ShardMsg {
     HandshakeForward(Vec<u8>, std::net::SocketAddr),
     /// Control packet opened by another shard, for this one to act on as well.
     SharedControl(SharedControlMsg),
+    /// Path RTT and loss hint measured by another shard on this epoch (#625),
+    /// so idle shards start new flows with accurate proactive protection and
+    /// retry timing.
+    PathHint(PathHintMsg),
     /// Another shard saw the peer use a rekey's new epoch: switch to it.
     EpochConfirmed {
         peer_pk: [u8; 32],
@@ -1285,6 +1289,15 @@ pub struct SharedControlMsg {
     pub counter: u64,
     pub payload: Vec<u8>,
     pub src: std::net::SocketAddr,
+}
+
+/// Path RTT and loss observations measured by one shard and shared with the
+/// other shards on the same peer epoch (#625).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathHintMsg {
+    pub peer_pk: [u8; 32],
+    pub conn_tag: u64,
+    pub hint: crate::dataplane::PathHint,
 }
 
 /// Backwards-compatible alias for cross-shard packet messages.
@@ -1678,6 +1691,7 @@ pub(crate) fn share_with_shards<const CAP: usize>(
                 | ShardMsg::PeerDatagram(..)
                 | ShardMsg::HandshakeForward(..)
                 | ShardMsg::SharedControl(_)
+                | ShardMsg::PathHint(_)
                 // Said again while data keeps coming from there.
                 | ShardMsg::DataFrom { .. }
                 | ShardMsg::ForceRekey { .. } => {
@@ -1921,6 +1935,7 @@ pub(crate) fn apply_peer_msg(
         | ShardMsg::PeerDatagram(..)
         | ShardMsg::HandshakeForward(..)
         | ShardMsg::SharedControl(_)
+        | ShardMsg::PathHint(_)
         | ShardMsg::DataFrom { .. }
         | ShardMsg::ForceRekey { .. } => {}
     }
@@ -3368,6 +3383,9 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                             &mut udp_scratch,
                                         );
                                         share_with_shards(&mut manager, &tx_channels);
+                                    }
+                                    ShardMsg::PathHint(msg) => {
+                                        manager.on_shared_path_hint(msg, cached_now_ms);
                                     }
                                     ShardMsg::PeerRemoval(_)
                                     | ShardMsg::RemovePeer(_)

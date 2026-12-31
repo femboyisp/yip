@@ -745,6 +745,16 @@ impl RendezvousServer {
             .flatten()
     }
 
+    /// The network ID of the live registration at `addr`, if one is known
+    /// (for choosing that member's per-network obfuscation key, #628).
+    pub fn network_for_addr(&self, addr: SocketAddr, now_ms: u64) -> Option<[u8; 16]> {
+        let key = self.addr_index.get(&addr)?;
+        let reg = self.regs.get(key)?;
+        (reg.addr == addr && reg.expiry_ms > now_ms)
+            .then_some(key.0)
+            .flatten()
+    }
+
     /// Evict expired registrations. Call on a timer from the socket loop.
     pub fn sweep(&mut self, now_ms: u64) {
         let counts = &mut self.counts;
@@ -5144,5 +5154,22 @@ mod tests {
             s.sweep(now);
             assert!(s.register_if_fresh_udp_signed((Some(NET_A), [3; 16]), 1, src(3), now));
         }
+    }
+
+    #[test]
+    fn network_for_addr_tracks_live_registration_and_expiry_boundary() {
+        let mut s = RendezvousServer::new(1_000);
+        let src_a = addr("198.51.100.10:5000");
+        let src_other = addr("198.51.100.11:5000");
+        assert_eq!(s.network_for_addr(src_a, 0), None);
+
+        assert!(s.register_if_fresh_udp_signed((Some(NET_A), [1; 16]), 1, src_a, 100));
+        // Live strictly before expiry (100 + REG_TTL_MS).
+        assert_eq!(s.network_for_addr(src_a, 100), Some(NET_A));
+        assert_eq!(s.network_for_addr(src_a, 100 + REG_TTL_MS - 1), Some(NET_A));
+        assert_eq!(s.network_for_addr(src_other, 100), None);
+        // Expired at exact expiry and after.
+        assert_eq!(s.network_for_addr(src_a, 100 + REG_TTL_MS), None);
+        assert_eq!(s.network_for_addr(src_a, 100 + REG_TTL_MS + 100), None);
     }
 }

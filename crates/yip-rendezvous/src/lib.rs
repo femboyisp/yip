@@ -5,6 +5,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 pub mod ctrl_pull;
+pub mod obf_keys;
 pub mod proto;
 pub mod roots_dir;
 pub mod server;
