@@ -47,6 +47,20 @@ pub struct BusyRetry {
     pub deadline: Option<std::time::Instant>,
 }
 
+impl BusyRetry {
+    /// Startup: about a second per queue.
+    pub const STARTUP: Self = Self {
+        tries: 10,
+        pause: std::time::Duration::from_millis(100),
+        deadline: None,
+    };
+
+    /// The same with one call only.
+    pub fn once(&self) -> Self {
+        Self { tries: 1, ..*self }
+    }
+}
+
 /// Why a TX ring stalled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TxStallCause {

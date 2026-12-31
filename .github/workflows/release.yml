@@ -272,7 +272,7 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Build and package in FreeBSD VM
-        uses: vmactions/freebsd-vm@v1
+        uses: vmactions/freebsd-vm@6039daf7922cbb2e6f15e364505b13e777a06c45 # v1
         env:
           TAG: ${{ steps.vars.outputs.tag }}
           RUSTUP_TOOLCHAIN: '1.100'
@@ -353,7 +353,7 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Build and package in OpenBSD VM
-        uses: vmactions/openbsd-vm@v1
+        uses: vmactions/openbsd-vm@e134fcc94e49365caeaf8934e490b79381d4b1b4 # v1
         env:
           TAG: ${{ steps.vars.outputs.tag }}
           CARGO_INCREMENTAL: '0'
