@@ -1699,4 +1699,31 @@ mod name_lookup_tests {
             None
         );
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn enable_udp_gro_sets_socket_option_on_linux() {
+        use std::os::fd::AsRawFd;
+
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        super::enable_udp_gro(&sock).unwrap();
+
+        const SOL_UDP: libc::c_int = 17;
+        const UDP_GRO: libc::c_int = 104;
+        let mut val: libc::c_int = 0;
+        let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>()).unwrap();
+        // SAFETY: `sock` is a valid open UDP socket; `val` and `len` are valid out-params.
+        let ret = unsafe {
+            libc::getsockopt(
+                sock.as_raw_fd(),
+                SOL_UDP,
+                UDP_GRO,
+                std::ptr::addr_of_mut!(val).cast::<libc::c_void>(),
+                &raw mut len,
+            )
+        };
+        if ret == 0 {
+            assert_eq!(val, 1, "enable_udp_gro must enable UDP_GRO on Linux");
+        }
+    }
 }

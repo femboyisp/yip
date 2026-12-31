@@ -2296,7 +2296,7 @@ fn run() -> std::io::Result<()> {
                     false,
                     &yipd::ctrl_client::enroll_with_controller,
                 )?;
-                if std::env::var_os("YIP_WINDOWS_SERVICE").is_some_and(|v| v == "1") {
+                if is_windows_service_env() {
                     yipd::windows::start_service(config)
                 } else {
                     yipd::windows::start(config)
@@ -2322,6 +2322,11 @@ fn run() -> std::io::Result<()> {
             ))
         }
     }
+}
+
+#[cfg(windows)]
+fn is_windows_service_env() -> bool {
+    std::env::var_os("YIP_WINDOWS_SERVICE").is_some_and(|v| v == "1")
 }
 
 #[cfg(test)]
