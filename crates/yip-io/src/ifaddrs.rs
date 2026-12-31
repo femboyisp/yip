@@ -365,6 +365,9 @@ mod tests {
             lo.all_addrs.contains(&IpAddr::V4(Ipv4Addr::LOCALHOST)),
             "loopback should include 127.0.0.1: {lo:?}"
         );
+        #[cfg(target_os = "openbsd")]
+        assert_eq!(lo.ipv4, Some((Ipv4Addr::LOCALHOST, Ipv4Addr::BROADCAST)));
+        #[cfg(not(target_os = "openbsd"))]
         assert_eq!(
             lo.ipv4,
             Some((Ipv4Addr::LOCALHOST, Ipv4Addr::new(255, 0, 0, 0)))

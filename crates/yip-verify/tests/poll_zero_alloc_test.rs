@@ -260,15 +260,23 @@ fn test_mmsg_batch_arena_steady_state_zero_alloc() {
         });
 
         assert_no_alloc!({
-            let recvd = recv_mmsg(
-                rx.as_raw_fd(),
-                &mut bufs[..],
-                &mut lens,
-                &mut srcs,
-                &mut arena,
-            )
-            .expect("recv_mmsg");
-            assert_eq!(recvd, 2);
+            let mut total = 0usize;
+            for _ in 0..10_000 {
+                let recvd = recv_mmsg(
+                    rx.as_raw_fd(),
+                    &mut bufs[..],
+                    &mut lens,
+                    &mut srcs,
+                    &mut arena,
+                )
+                .expect("recv_mmsg");
+                total += recvd;
+                if total >= 2 {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+            assert_eq!(total, 2);
         });
     }
 }

@@ -1527,6 +1527,7 @@ mod tests {
     use super::*;
     use std::net::UdpSocket;
     use std::os::fd::AsRawFd;
+    use std::time::Duration;
 
     /// A minimal [`Dispatch`] that records received UDP payloads and counts
     /// calls.
@@ -1642,20 +1643,26 @@ mod tests {
         let mut tx = Vec::new();
         let mut gso = GsoScratch::new();
         let mut coalescer = crate::tun_offload::Coalescer::new(false);
-        drain_udp(
-            b.as_raw_fd(),
-            null_fd,
-            &mut d,
-            0,
-            &mut bufs,
-            &mut lens,
-            &mut srcs,
-            &mut tx,
-            &mut gso,
-            false,
-            &mut coalescer,
-        )
-        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while d.call_count < 3 && Instant::now() < deadline {
+            drain_udp(
+                b.as_raw_fd(),
+                null_fd,
+                &mut d,
+                0,
+                &mut bufs,
+                &mut lens,
+                &mut srcs,
+                &mut tx,
+                &mut gso,
+                false,
+                &mut coalescer,
+            )
+            .unwrap();
+            if d.call_count < 3 {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
 
         assert_eq!(d.call_count, 3);
     }
@@ -1745,26 +1752,39 @@ mod tests {
         let mut tx = Vec::new();
         let mut gso = GsoScratch::new();
         let mut coalescer = crate::tun_offload::Coalescer::new(false);
-        drain_udp(
-            b.as_raw_fd(),
-            null_fd,
-            &mut d,
-            0,
-            &mut bufs,
-            &mut lens,
-            &mut srcs,
-            &mut tx,
-            &mut gso,
-            false,
-            &mut coalescer,
-        )
-        .unwrap();
-
-        // The forwarded datagram must now be readable on `a`.
+        // OpenBSD delivers loopback UDP asynchronously via softnet; retry
+        // briefly until `trigger` lands and `ForwardDispatch` emits the reply.
+        let deadline = Instant::now() + Duration::from_secs(2);
         let mut recv_buf = [0u8; 64];
-        let n = a
-            .recv(&mut recv_buf)
-            .expect("forwarded datagram must arrive on peer socket");
+        a.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        let n = loop {
+            drain_udp(
+                b.as_raw_fd(),
+                null_fd,
+                &mut d,
+                0,
+                &mut bufs,
+                &mut lens,
+                &mut srcs,
+                &mut tx,
+                &mut gso,
+                false,
+                &mut coalescer,
+            )
+            .unwrap();
+            match a.recv(&mut recv_buf) {
+                Ok(n) => break n,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(e) => panic!("forwarded datagram must arrive on peer socket: {e:?}"),
+            }
+        };
         assert_eq!(&recv_buf[..n], b"forwarded");
     }
 

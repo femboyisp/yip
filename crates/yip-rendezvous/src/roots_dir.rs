@@ -355,6 +355,9 @@ mod tests {
 
     /// Write `name` the way operators must: temp file, then rename.
     fn put(dir: &Path, name: &str, contents: &str) {
+        // OpenBSD FFS updates directory mtime at hz=100 (10 ms) granularity.
+        #[cfg(target_os = "openbsd")]
+        std::thread::sleep(std::time::Duration::from_millis(15));
         let tmp = dir.join(format!(".{name}.tmp"));
         std::fs::write(&tmp, contents).unwrap();
         std::fs::rename(&tmp, dir.join(name)).unwrap();

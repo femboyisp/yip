@@ -1587,6 +1587,9 @@ mod tests {
         }
     }
 
+    // OpenBSD kevent timeouts are quantized to hz=100 (10 ms), so a 2 ms
+    // deadline cannot be distinguished from the 10 ms tick cadence there.
+    #[cfg(not(target_os = "openbsd"))]
     #[test]
     fn a_deadline_set_by_tick_is_kept() {
         let rig = Rig::new();
@@ -1742,6 +1745,9 @@ mod tests {
 
     /// A copy due on time alone wakes the loop for `flush_due`, on time, and
     /// not for a full tick: ticks keep their 10 ms cadence.
+    // OpenBSD kevent timeouts are quantized to hz=100 (10 ms), so 3 ms flushes
+    // coalesce with the 10 ms tick cadence there.
+    #[cfg(not(target_os = "openbsd"))]
     #[test]
     fn a_timed_copy_wakes_flush_due_not_tick() {
         let rig = Rig::new();
