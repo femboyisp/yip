@@ -404,11 +404,17 @@ pub struct UpdateRelayRequest {
     pub asn: Option<u32>,
 }
 
-/// Set the trusted CA root chain for a mesh network.
+/// Set the trusted CA root chain (and optional per-network relay obfuscation
+/// PSKs, #628) for a mesh network.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PutMeshRootsRequest {
     pub network_id: String,
     pub roots_hex: String,
+    /// Optional 1–2 hex-encoded 32-byte obfuscation PSKs for this network
+    /// (primary, plus optional grace key for rotation). Omitted or empty
+    /// clears per-network relay obfuscation keys.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub obf_psks_hex: Vec<String>,
 }
 
 /// Pin a mesh to explicit relay ids; `None` clears the pin.
@@ -437,12 +443,16 @@ pub struct MeshRelaysResponse {
     pub note: Option<String>,
 }
 
-/// Root chain for one network id as delivered to a relay.
+/// Root chain (and optional per-network obfuscation PSKs, #628) for one
+/// network id as delivered to a relay.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RootsEntry {
     pub network_id: String,
     /// Chain links, oldest first.
     pub chain_hex: Vec<String>,
+    /// Optional 1–2 hex-encoded 32-byte obfuscation PSKs for this network.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub obf_psks_hex: Vec<String>,
 }
 
 /// Roots manifest the controller serves to one relay.
@@ -568,6 +578,15 @@ pub fn manifest_signing_bytes(m: &RelayManifest) -> Vec<u8> {
     out.extend_from_slice(&u32_len(m.removals.len()));
     for r in &m.removals {
         put_u16_str(&mut out, r);
+    }
+    if m.upserts.iter().any(|u| !u.obf_psks_hex.is_empty()) {
+        out.push(1);
+        for u in &m.upserts {
+            out.extend_from_slice(&u16_len(u.obf_psks_hex.len()));
+            for psk in &u.obf_psks_hex {
+                put_u16_str(&mut out, psk);
+            }
+        }
     }
     out
 }
@@ -783,6 +802,7 @@ mod tests {
             upserts: vec![RootsEntry {
                 network_id: "ab".into(),
                 chain_hex: vec!["c0ff".into(), "e".into()],
+                obf_psks_hex: Vec::new(),
             }],
             removals: vec!["cd".into()],
         };
@@ -1289,6 +1309,7 @@ mod tests {
             upserts: vec![RootsEntry {
                 network_id: "net".into(),
                 chain_hex: vec!["aa".into(), "bb".into()],
+                obf_psks_hex: Vec::new(),
             }],
             removals: vec!["gone".into()],
         }
@@ -1338,6 +1359,12 @@ mod tests {
         m.upserts[0].chain_hex.push("cc".into());
         variants.push(m);
         let mut m = sample_manifest();
+        m.upserts[0].obf_psks_hex.push("11".repeat(32));
+        variants.push(m);
+        let mut m = sample_manifest();
+        m.upserts[0].obf_psks_hex = vec!["11".repeat(32), "22".repeat(32)];
+        variants.push(m);
+        let mut m = sample_manifest();
         m.upserts.clear();
         variants.push(m);
         let mut m = sample_manifest();
@@ -1366,6 +1393,7 @@ mod tests {
             upserts: vec![RootsEntry {
                 network_id: net.into(),
                 chain_hex: chain.iter().map(|s| s.to_string()).collect(),
+                obf_psks_hex: Vec::new(),
             }],
             removals: vec![],
         };
