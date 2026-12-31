@@ -47,10 +47,18 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Unit tests
+      - name: Unit tests and two-node utun tunnel smoke test
         run: |
+          set -e
           sudo sysctl -w kern.ipc.maxsockbuf=16777216 || true
-          cargo test --workspace --locked --no-fail-fast
-
-      - name: Two-node utun tunnel smoke test
-        run: sudo sh scripts/macos-smoke.sh target/debug/yipd
+          limited() {
+            "$@" & pid=$!
+            ( sleep 1500; echo "::error::still running after 25 min, stopped: $*"; pkill -P "$pid" 2>/dev/null || true; kill "$pid" 2>/dev/null || true ) & dog=$!
+            wait "$pid"; st=$?
+            kill "$dog" 2>/dev/null || true
+            return $st
+          }
+          rc=0
+          limited cargo test --workspace --locked --no-fail-fast || { echo "::error::cargo test failed"; rc=1; }
+          sudo sh scripts/macos-smoke.sh target/debug/yipd || { echo "::error::macos smoke test failed"; rc=1; }
+          exit $rc

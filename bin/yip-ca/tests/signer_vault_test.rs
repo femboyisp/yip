@@ -102,6 +102,13 @@ fn tbs_for(node_sign: &ed25519_dalek::SigningKey) -> CertTbs {
     }
 }
 
+fn test_signer_policy() -> SignerPolicy {
+    SignerPolicy {
+        allow_unlocked_memory: cfg!(target_os = "macos"),
+        ..SignerPolicy::default()
+    }
+}
+
 #[test]
 fn a_signer_signs_a_request_with_a_valid_token() {
     let (pubkey_package, key_packages) = dealer_generate(2, 3).unwrap();
@@ -111,7 +118,7 @@ fn a_signer_signs_a_request_with_a_valid_token() {
     let admin = ed25519_dalek::SigningKey::from_bytes(&[0x21; 32]);
     let policy = SignerPolicy {
         admin_provisioning_pubkey: Some(admin.verifying_key()),
-        ..SignerPolicy::default()
+        ..test_signer_policy()
     };
     let signer = SignerState::new(kp.clone(), pubkey_package, policy).unwrap();
     let node_sign = ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]);
@@ -162,7 +169,7 @@ fn a_signer_refuses_a_placeholder_credential() {
     let mut kp_iter = key_packages.values();
     let kp = kp_iter.next().unwrap().clone();
     let kp2 = kp_iter.next().unwrap().clone();
-    let signer = SignerState::new(kp.clone(), pubkey_package, SignerPolicy::default()).unwrap();
+    let signer = SignerState::new(kp.clone(), pubkey_package, test_signer_policy()).unwrap();
     let node_sign = ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]);
 
     let req = sign_request(
@@ -216,7 +223,7 @@ fn a_signer_refuses_a_forged_token_and_an_oversized_request() {
     let admin = ed25519_dalek::SigningKey::from_bytes(&[0x21; 32]);
     let policy = SignerPolicy {
         admin_provisioning_pubkey: Some(admin.verifying_key()),
-        ..SignerPolicy::default()
+        ..test_signer_policy()
     };
     let signer = SignerState::new(kp.clone(), pubkey_package, policy).unwrap();
     let node_sign = ed25519_dalek::SigningKey::from_bytes(&[0x31; 32]);
