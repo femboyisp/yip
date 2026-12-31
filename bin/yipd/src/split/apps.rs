@@ -2212,7 +2212,9 @@ mod linux_tests {
         assert!(ops.0.lock().unwrap().nft_text.contains("10.0.0.1/32"));
 
         policy.mesh = vec![("10.0.0.2".parse().unwrap(), 32)];
-        kernel.apply(&mut ops, Some(&policy)).unwrap();
+        // Exercise `converge` directly (not `apply`'s same-mode/same-apps fast path)
+        // so changing only `policy.mesh` reloads nft when `nft` and `hosts` are unchanged.
+        kernel.converge(&mut ops, &policy, false).unwrap();
         let nft = ops.0.lock().unwrap().nft_text.clone();
         assert!(nft.contains("10.0.0.2/32"), "{nft}");
         assert!(!nft.contains("10.0.0.1/32"), "{nft}");
