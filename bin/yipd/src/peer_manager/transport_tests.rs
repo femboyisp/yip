@@ -1156,3 +1156,56 @@ fn unconfigured_member_init_rejected_on_costume_carrier_but_admitted_on_raw_udp(
     assert!(!matches!(out, DispatchOut::None));
     assert!(pm.index_of_pubkey(&member_kp.public).is_some());
 }
+
+#[test]
+fn deliver_pending_tls_rewrites_reply_dst_from_ephemeral_to_peer_endpoint() {
+    let mut nodes = mesh(2);
+    nodes.sort_by_key(|n| n.public);
+    let client = 0;
+    let server = 1;
+    let client_ep = nodes[client].ep;
+
+    let s_idx = idx_of(&nodes[server], &nodes[client]);
+    nodes[server]
+        .pm
+        .init_peer_transport(s_idx, TransportMode::Tls)
+        .unwrap();
+    let c_idx = idx_of(&nodes[client], &nodes[server]);
+    nodes[client]
+        .pm
+        .init_peer_transport(c_idx, TransportMode::Tls)
+        .unwrap();
+
+    // Drive client dial + server TLS accept until `deliver_pending_tls` receives
+    // the client's HandshakeInit and emits HandshakeResp.
+    let mut now_ms = 1_000u64;
+    let mut saw_rewritten_reply = false;
+    for _ in 0..200 {
+        let mut client_out = Vec::new();
+        nodes[client].pm.carrier_poll(now_ms, &mut client_out);
+
+        let mut wire = Vec::new();
+        if let Some(c) = nodes[server].pm.carriers.as_mut() {
+            c.poll(std::time::Instant::now(), &mut wire);
+        }
+        let mut server_out = Vec::new();
+        let mut server_tun = Vec::new();
+        nodes[server]
+            .pm
+            .deliver_pending_tls(now_ms, &mut server_out, &mut server_tun);
+        if !server_out.is_empty() {
+            assert!(
+                server_out.iter().all(|dg| dg.dst == client_ep),
+                "expected reply dst rewritten from ephemeral TCP port to {client_ep}, got {server_out:?}"
+            );
+            saw_rewritten_reply = true;
+            break;
+        }
+        now_ms += 10;
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(
+        saw_rewritten_reply,
+        "server never received pending TLS HandshakeInit"
+    );
+}

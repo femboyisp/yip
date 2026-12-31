@@ -418,7 +418,7 @@ impl PeerManager {
     /// Every accepted TLS stream stays unassigned
     /// until the ordinary inner protocol proves its sender. Send challenges
     /// back down the same stream, never to its ephemeral port over UDP.
-    fn deliver_pending_tls(
+    pub(super) fn deliver_pending_tls(
         &mut self,
         now_ms: u64,
         out: &mut Vec<EgressDatagram>,
