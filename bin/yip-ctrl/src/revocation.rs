@@ -412,6 +412,18 @@ mod tests {
                 notices: Arc::clone(&notices),
             }),
         };
+        // `State::cached` uses `Instant::now()` and must return the cached `Arc`
+        // when `checked >= requested` (or within the 1s window when `!check_grant`).
+        assert!(Arc::ptr_eq(
+            &notices,
+            &state.cached(checked, true).expect("cached hit at checked")
+        ));
+        assert!(Arc::ptr_eq(
+            &notices,
+            &state
+                .cached(checked, false)
+                .expect("cached hit within window")
+        ));
         // A refresh that completed at or after `requested` satisfies even `check_grant = true`.
         assert!(state.cached_at(checked, checked, true).is_some());
         // A newer request with `check_grant = true` must bypass the 1s batch window.
