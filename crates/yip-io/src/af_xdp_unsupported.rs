@@ -26,6 +26,8 @@ pub const UMEM_CHUNK_SIZE: usize = 2048;
 /// Headroom left before each received frame, as on Linux.
 pub const XSK_FRAME_HEADROOM: usize = 256;
 
+/// A shard's free-chunk gauge before its open path has published (#564).
+pub const FREE_UNPUBLISHED: u64 = u64::MAX;
 /// [`XdpCounters::program_state`]: not checked yet.
 pub const PROGRAM_UNKNOWN: u8 = 0;
 /// [`XdpCounters::program_state`]: the open program is attached.
@@ -221,6 +223,10 @@ pub struct XdpCounters {
     pub tx_errors: AtomicU64,
     /// Per shard, the kernel's [`XdpStatistics`] in field order.
     pub kernel: Vec<[AtomicU64; 6]>,
+    /// Counters from sockets closed during a mode switch.
+    pub kernel_closed: [AtomicU64; 6],
+    /// Free UMEM chunks per shard (gauge).
+    pub free_chunks: Vec<AtomicU64>,
     /// Whether the open XDP program is still attached.
     program: AtomicU8,
 }
@@ -230,6 +236,9 @@ impl XdpCounters {
     pub fn new(shards: usize) -> Self {
         Self {
             kernel: (0..shards).map(|_| Default::default()).collect(),
+            free_chunks: (0..shards)
+                .map(|_| AtomicU64::new(FREE_UNPUBLISHED))
+                .collect(),
             ..Default::default()
         }
     }
@@ -333,7 +342,7 @@ impl XdpPath {
     }
 
     /// Copy the kernel's counters into [`XdpCounters`].
-    pub fn publish_kernel_stats(&self) {
+    pub fn publish_kernel_stats(&mut self) {
         match self.never {}
     }
 

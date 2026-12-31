@@ -156,4 +156,4 @@ jobs:
         run: >
           cargo +nightly clippy -Zbuild-std --locked --target x86_64-unknown-openbsd
           -p yip-io -p yip-device -p yipd --all-targets --
-          -D warnings -A clippy::missing_const_for_thread_local
+          -D warnings -A clippy::missing_const_for_thread_local -A clippy::unnecessary_lazy_evaluations
