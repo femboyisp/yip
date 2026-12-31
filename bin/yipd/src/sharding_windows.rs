@@ -35,12 +35,20 @@ pub fn is_peer_control(payload: &[u8]) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathHintMsg {
+    pub peer_pk: [u8; 32],
+    pub conn_tag: u64,
+    pub hint: crate::dataplane::PathHint,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShardMsg {
     Packet(Vec<u8>),
     SessionEpoch(Box<SessionEpochMsg>),
     PeerDatagram(Vec<u8>, std::net::SocketAddr),
     HandshakeForward(Vec<u8>, std::net::SocketAddr),
     SharedControl(SharedControlMsg),
+    PathHint(PathHintMsg),
     EpochConfirmed {
         peer_pk: [u8; 32],
         conn_tag: u64,
