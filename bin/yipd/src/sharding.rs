@@ -28,9 +28,14 @@ pub fn shard_for_addr(addr: Ipv6Addr, num_shards: usize) -> usize {
     }
     let octets = addr.octets();
     let hash = if octets[0] == 0xfd {
-        u64::from_be_bytes(octets[1..9].try_into().expect("slice has length 8"))
+        u64::from_be_bytes([
+            octets[1], octets[2], octets[3], octets[4], octets[5], octets[6], octets[7], octets[8],
+        ])
     } else {
-        u64::from_be_bytes(octets[8..16].try_into().expect("slice has length 8"))
+        u64::from_be_bytes([
+            octets[8], octets[9], octets[10], octets[11], octets[12], octets[13], octets[14],
+            octets[15],
+        ])
     };
     (hash % num_shards as u64) as usize
 }
@@ -100,8 +105,10 @@ pub fn shard_for_wire_header(header: &[u8], num_shards: usize) -> usize {
     if num_shards <= 1 || header.len() < 10 {
         return 0;
     }
-    let conn_tag = u64::from_be_bytes(header[0..8].try_into().expect("slice has length 8"));
-    let object_id = u16::from_be_bytes(header[8..10].try_into().expect("slice has length 2"));
+    let conn_tag = u64::from_be_bytes([
+        header[0], header[1], header[2], header[3], header[4], header[5], header[6], header[7],
+    ]);
+    let object_id = u16::from_be_bytes([header[8], header[9]]);
     shard_for_fec_symbol(conn_tag, object_id, num_shards)
 }
 
@@ -6495,5 +6502,15 @@ mod tests {
                 .count();
             assert_eq!((routes, epochs), if again { (0, 1) } else { (1, 0) });
         }
+    }
+
+    #[test]
+    fn shard_for_addr_hashes_fd00_and_non_fd_distinctly() {
+        // fd00::/8 hashes octets[1..9] (low byte = octet[8] = 1 -> shard 1);
+        // non-fd00 hashes octets[8..16] (low byte = octet[15] = 2 -> shard 2).
+        let mesh = Ipv6Addr::new(0xfd00, 0, 0, 0, 0x0100, 0, 0, 0x0002);
+        let non_mesh = Ipv6Addr::new(0xfe80, 0, 0, 0, 0x0100, 0, 0, 0x0002);
+        assert_eq!(shard_for_addr(mesh, 4), 1);
+        assert_eq!(shard_for_addr(non_mesh, 4), 2);
     }
 }

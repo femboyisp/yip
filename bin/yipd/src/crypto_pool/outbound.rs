@@ -84,6 +84,10 @@ impl OutboundCryptoPool {
             worker_rx.push(rx_done);
 
             let flag = Arc::clone(&shutdown_flag);
+            #[expect(
+                clippy::expect_used,
+                reason = "worker thread spawn failure is unrecoverable at startup"
+            )]
             let handle = Builder::new()
                 .name(format!("yipd-crypto-tx-{worker_id}"))
                 .spawn(move || {

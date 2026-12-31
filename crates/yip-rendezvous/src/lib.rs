@@ -2,6 +2,7 @@
 //! `yip-rendezvous` server: node-id derivation, the wire `Message` codec, and
 //! the pure server state machine.
 #![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 pub mod ctrl_pull;
 pub mod obf_keys;

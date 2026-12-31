@@ -147,6 +147,10 @@ impl BootstrapToken {
     /// The token's wire form, as `yip-ca issue-token` prints it (hex, after
     /// `token=`) and as `yip-ca enroll --token` and a controller ticket's
     /// `--bootstrap-token` carry it: postcard.
+    #[expect(
+        clippy::expect_used,
+        reason = "BootstrapToken contains only primitive/Vec fields that always serialize"
+    )]
     pub fn encode(&self) -> Vec<u8> {
         postcard::to_allocvec(self).expect("a bootstrap token always encodes")
     }

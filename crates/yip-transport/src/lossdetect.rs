@@ -394,7 +394,7 @@ impl LossDetector {
         if self.stride <= 1 {
             0
         } else {
-            (counter % self.stride) as usize
+            usize::try_from(counter % self.stride).unwrap_or(0)
         }
     }
 
