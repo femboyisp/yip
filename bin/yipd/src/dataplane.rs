@@ -9603,7 +9603,11 @@ mod tests {
         let c2 = Arc::clone(&b.recv_cipher);
 
         // Step-1 cipher must remain accepted as the single-step previous worker cipher.
-        assert!(b.accepts_worker_packet(&c1, 10, 0));
+        // Passing a timestamp past PHASE_GRACE_MS while `!b.ratcheting()` also verifies
+        // `accepts_worker_packet` does not invoke `step_keys` when ratcheting is disabled
+        // (which would otherwise drop `previous_worker_cipher`).
+        assert!(!b.ratcheting());
+        assert!(b.accepts_worker_packet(&c1, 10, PHASE_GRACE_MS + 1));
         // Retired step-0 cipher must be rejected even with an unseen counter.
         assert!(!b.accepts_worker_packet(&c0, 10, 0));
         // Current cipher must be rejected once the counter is already committed.
