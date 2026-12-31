@@ -3608,6 +3608,7 @@ mod tests {
         assert!(Config::parse(&text_invalid).is_err());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn parse_config_shards_and_threads() {
         let base = "device=yip0\nlisten=0.0.0.0:443\n\
@@ -6372,6 +6373,7 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
         assert!(Config::parse(&outside_peer).is_err());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn auto_does_not_change_on_a_pinned_thread() {
         let read = || {

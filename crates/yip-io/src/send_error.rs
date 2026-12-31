@@ -319,7 +319,7 @@ pub(crate) fn full_socket() -> (std::net::TcpStream, std::net::TcpStream) {
 /// Make `sock` send without a UDP checksum (or with one again), which
 /// `UDP_SEGMENT` refuses (`EINVAL`) and a plain send does not: a socket
 /// without GSO.
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn refuse_gso(sock: &std::net::UdpSocket, refuse: bool) {
     #[cfg(target_os = "linux")]
     {
@@ -380,7 +380,9 @@ pub(crate) fn make_sends_fail(fd: RawFd) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
     use std::net::UdpSocket;
+    #[cfg(target_os = "linux")]
     use std::os::fd::AsRawFd;
 
     #[test]
@@ -531,6 +533,7 @@ mod tests {
         assert!(after >= before + 20, "{before} then {after}");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_plain_probe_tells_the_destination_from_gso() {
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();

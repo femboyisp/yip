@@ -1072,6 +1072,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn negative_failure_cache_hits_expires_and_evicts() {
         let mut cache = forward::NegativeFailureCache::new(2, Duration::from_secs(5));

@@ -130,6 +130,7 @@ conf() { # name dev listen v4 peer peer_endpoint peer_v4 [extra allowed_ips]
 	cat >"$WORK/$1.conf" <<EOF
 local_private=$(field "$1" private)
 local_public=$(field "$1" public)
+local_pq_seed=$(field "$1" local_pq_seed)
 listen=$3:$PORT
 device=$2
 device_kind=tun

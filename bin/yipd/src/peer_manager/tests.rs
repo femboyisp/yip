@@ -4834,6 +4834,7 @@ fn legacy_cover_traffic_reloads_and_daita_off_stops_it() {
 
 /// #560 review: a reload took a changed `obf_psk`, `transport` or `mtu`
 /// as done; they are read at start only.
+#[cfg(target_os = "linux")]
 #[test]
 fn reload_lists_obf_psk_transport_and_mtu_as_restart_required() {
     let (mut pm, dir, reload) = reloadable("reload-start-values");
@@ -7706,6 +7707,7 @@ fn reload_applies_the_names_and_reports_a_removed_device_name() {
 
 /// Every key a running node cannot apply is reported, security keys
 /// first, and the reply does not claim a full reload (#567 review).
+#[cfg(target_os = "linux")]
 #[test]
 fn reload_reports_every_key_it_cannot_apply() {
     let pbk = "aa".repeat(32);
@@ -13000,6 +13002,7 @@ fn reload_flags_dns_enabled_changes_as_restart_required() {
 
 /// #510's exit-node DNS warning: a default route counts only on shard 0, which
 /// installs routes; a worker with `dns_mode=none` never warns.
+#[cfg(target_os = "linux")]
 #[test]
 fn only_an_installed_default_route_draws_the_exit_dns_warning() {
     use crate::config::DnsMode;
@@ -13037,6 +13040,7 @@ fn only_an_installed_default_route_draws_the_exit_dns_warning() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn peer_manager_dns_handle_exit_routes_sync_and_reload_mode() {
     use crate::config::{DnsMode, IpCidr};

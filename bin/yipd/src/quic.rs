@@ -1858,6 +1858,7 @@ mod tests {
 
     /// An earlier send's error does not end the receive, an unusable socket
     /// does, and a packet that cannot be sent is counted.
+    #[cfg(target_os = "linux")]
     #[test]
     fn udp_errors_of_the_quic_loop() {
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();

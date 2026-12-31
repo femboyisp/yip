@@ -146,6 +146,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn peer_manager_bert_policy_bind_shard_guards_and_direct_endpoint() {
         let (mut pm, _local, peer_kp, _tag) = established_relay_pm(100);

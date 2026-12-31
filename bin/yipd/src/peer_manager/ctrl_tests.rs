@@ -614,6 +614,7 @@ fn known_peers_have_their_own_route_beside_the_mesh_prefix() {
 }
 
 /// On a device that does not exist: `ip` changes nothing.
+#[cfg(target_os = "linux")]
 #[test]
 fn the_route_thread_starts_with_the_real_ip_too() {
     let mut pm = plain_pm();
@@ -624,6 +625,7 @@ fn the_route_thread_starts_with_the_real_ip_too() {
 
 /// An older version's default route on a persistent device: status must not
 /// leave it out.
+#[cfg(target_os = "linux")]
 #[test]
 fn status_knows_a_default_route_left_on_the_device() {
     let mut pm = plain_pm();
@@ -673,6 +675,7 @@ fn the_half_that_vetting_leaves_of_a_full_tunnel_is_withheld() {
 
 /// From the config, from the controller, and gone again, on a host where it
 /// can go in.
+#[cfg(target_os = "linux")]
 #[test]
 fn an_exit_goes_in_from_every_source() {
     let mut pm = plain_pm();
@@ -711,6 +714,7 @@ fn an_exit_goes_in_from_every_source() {
 /// Static, reloaded or offered by the controller: where an exit cannot be (the
 /// device is down here), none of it reaches the main table. The mesh stays up,
 /// and the peer may still send from any address.
+#[cfg(target_os = "linux")]
 #[test]
 fn an_exit_that_cannot_be_stays_out_of_the_main_table() {
     let mut pm = plain_pm();
