@@ -10473,4 +10473,51 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn on_rlnc_repair_fast_path_checks_rlc_reserved_byte() {
+        let (_a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        b.fec_offer = FecCodec::Rlnc;
+        b.caps.codec = FecCodec::Rlnc;
+        let now_ms = 5_000;
+        // Populate all members of the RLC repair window in `rlnc_rx` so
+        // `on_rlnc_repair` takes the fast path (all source symbols already delivered).
+        b.rlnc_rx.keep(0, false, 0, &[0xaa; 16], true, 0);
+        b.rlnc_rx.keep(1, false, 0, &[0xbb; 16], true, 0);
+        b.rx_newest = 1;
+        assert!(!b.rlnc_rx.is_active(now_ms));
+
+        let header = yip_transport::rlnc_window::RepairHeader::new(1, 0b1, 1, 7)
+            .unwrap()
+            .prefer_rlc();
+        assert!(header.is_rlc());
+        let (object_id, payload_id) = header.to_wire();
+        let wire_counter = rlnc_glue::with_phase(1, false);
+
+        // Non-zero reserved high byte in `object_size` must NOT mark `rlnc_rx` active.
+        let bad = yip_transport::Symbol {
+            object_id,
+            object_size: 1u32 << 24,
+            payload_id,
+            data: vec![0x11; 16],
+        };
+        let _ = b.on_rlnc_repair(&bad, wire_counter, now_ms);
+        assert!(
+            !b.rlnc_rx.is_active(now_ms),
+            "RLC repair with non-zero reserved object_size byte must not mark rlnc_rx active"
+        );
+
+        // Zero reserved high byte must mark `rlnc_rx` active.
+        let good = yip_transport::Symbol {
+            object_id,
+            object_size: 16,
+            payload_id,
+            data: vec![0x11; 16],
+        };
+        let _ = b.on_rlnc_repair(&good, wire_counter, now_ms);
+        assert!(
+            b.rlnc_rx.is_active(now_ms),
+            "valid RLC repair on fast path must mark rlnc_rx active"
+        );
+    }
 }
