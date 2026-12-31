@@ -512,3 +512,30 @@ fn set_lan_discovery_clears_pending_only_when_disabled() {
     a.set_lan_discovery(false);
     assert!(a.nat.peers[&b.local_pub].lan.pending.is_none());
 }
+
+#[test]
+fn nat_note_seen_rejected_observation_clears_only_for_primary_relay() {
+    let (mut a, b, now) = pair();
+    let primary: SocketAddr = "198.51.100.1:4100".parse().unwrap();
+    let secondary: SocketAddr = "198.51.100.2:4100".parse().unwrap();
+    a.rdv_server_addrs = vec![primary, secondary];
+
+    let public_seen = SocketAddr::new(PUBLIC.into(), 42000);
+    a.nat_note_seen(0, primary, public_seen, now);
+    assert_eq!(
+        a.nat.peers[&b.local_pub].lan.primary,
+        Some((primary, public_seen))
+    );
+
+    // A rejected (private) observation from a non-primary relay must NOT clear primary.
+    let private_seen: SocketAddr = "10.1.2.3:42000".parse().unwrap();
+    a.nat_note_seen(0, secondary, private_seen, now + 1);
+    assert_eq!(
+        a.nat.peers[&b.local_pub].lan.primary,
+        Some((primary, public_seen))
+    );
+
+    // A rejected observation from the primary relay MUST clear primary.
+    a.nat_note_seen(0, primary, private_seen, now + 2);
+    assert_eq!(a.nat.peers[&b.local_pub].lan.primary, None);
+}
