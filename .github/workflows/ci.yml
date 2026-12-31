@@ -134,10 +134,17 @@ jobs:
           key: ${{ runner.os }}-ci-build-test-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-ci-build-test-
+      - name: Cache cargo-nextest binary
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-nextest
+          key: ${{ runner.os }}-cargo-bin-nextest-0.9.154
       - name: Install build prerequisites (BoringSSL needs cmake + libclang)
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake clang libclang-dev pkg-config
+      - name: Install cargo-nextest (if not cached)
+        run: command -v cargo-nextest >/dev/null 2>&1 || cargo install cargo-nextest --version 0.9.154 --locked
       - name: Format check
         run: cargo fmt --all -- --check
       - name: Verify benchmark graphs and wire-format diagram are up-to-date
@@ -179,9 +186,13 @@ jobs:
         # root-gated netns/netem integration tests must skip here (they have
         # dedicated privileged jobs in integration.yml). YIP_SKIP_PRIVILEGED_TESTS
         # forces them to skip; it is unset in the privileged jobs and locally.
+        # nextest parallelizes across test binaries (and fails by default when 0
+        # tests run); doctests still run via `cargo test --doc`.
         env:
           YIP_SKIP_PRIVILEGED_TESTS: "1"
-        run: scripts/require-tests.sh -- cargo test --workspace
+        run: |
+          cargo nextest run --profile ci --workspace
+          cargo test --workspace --doc
       # The shipped binaries are release builds, and the optimizer is what can
       # turn a constant-time comparison back into an early exit: run the
       # constant-time tests in release too.
@@ -479,8 +490,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cargo/bin/cargo-deny
-          key: ${{ runner.os }}-cargo-bin-deny-v1
+          key: ${{ runner.os }}-cargo-bin-deny-0.19.9
       - name: Install cargo-deny
-        run: command -v cargo-deny >/dev/null 2>&1 || cargo install cargo-deny --locked
+        run: command -v cargo-deny >/dev/null 2>&1 || cargo install cargo-deny --version 0.19.9 --locked
       - name: License + advisory check
         run: cargo deny check

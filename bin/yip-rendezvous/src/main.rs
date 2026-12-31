@@ -2,6 +2,7 @@
 //! pure `RendezvousServer` state machine, and sweeps expired registrations on a
 //! read-timeout cadence. No TUN, no tunnel keys, no unsafe.
 #![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod conn;
 mod conn_tunnel;
@@ -63,6 +64,10 @@ fn wrap_reply(obf_key: Option<&[u8; 16]>, reply: &Message) -> Vec<u8> {
         OBF_PAD_MAX
     };
     match obf_key {
+        #[expect(
+            clippy::expect_used,
+            reason = "rendezvous reply body is a small fixed-shape Message, always fits u16"
+        )]
         Some(key) => yip_obf::obfuscate(key, yip_obf::RDV_TYPE, &out, random_pad(pad_max))
             .expect("rendezvous reply body is a small fixed-shape Message, always fits u16"),
         None => out,
@@ -79,6 +84,10 @@ pub(crate) const TLS_FRAME_CAP: usize = yip_rendezvous::MAX_MESSAGE;
 pub(crate) fn frame_obf(obf_key: &[u8; 16], msg: &Message) -> Vec<u8> {
     let mut plain = Vec::new();
     encode(msg, &mut plain);
+    #[expect(
+        clippy::expect_used,
+        reason = "rendezvous message body is a small fixed-shape Message, always fits u16"
+    )]
     let env = yip_obf::obfuscate(obf_key, yip_obf::RDV_TYPE, &plain, random_pad(OBF_PAD_MAX))
         .expect("rendezvous message body is a small fixed-shape Message, always fits u16");
     let mut out = Vec::with_capacity(2 + env.len());
@@ -101,6 +110,7 @@ fn random_pad(max: usize) -> usize {
         return 0;
     }
     let mut b = [0u8; 8];
+    #[expect(clippy::expect_used, reason = "OS CSPRNG failure is unrecoverable")]
     getrandom::fill(&mut b).expect("OS RNG");
     let v = u64::from_le_bytes(b);
     let span = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);

@@ -2247,6 +2247,10 @@ pub(crate) mod fake {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::mem_forget,
+    reason = "crash-recovery tests intentionally skip Drop to simulate SIGKILL"
+)]
 mod tests {
     use super::fake::{FakeHost, Host};
     use super::*;

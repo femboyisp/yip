@@ -99,6 +99,10 @@ impl Counter {
 }
 
 /// Build the framed `[u16 len][obf(RDV_TYPE, RegisterAuth{node,counter,mac})]` bytes.
+#[expect(
+    clippy::expect_used,
+    reason = "RegisterAuth envelope is fixed small size well within u16 and frame cap"
+)]
 pub(crate) fn build_register(obf_key: &[u8; 16], node: NodeId, counter: u64) -> Vec<u8> {
     let mac = yip_rendezvous::compute_register_auth_mac(obf_key, &node, counter);
     let mut plain = Vec::new();
@@ -112,6 +116,10 @@ pub(crate) fn build_register(obf_key: &[u8; 16], node: NodeId, counter: u64) -> 
 
 /// Build the framed `[u16 len][obf(RDV_TYPE, RegChallengeReq)]` bytes to begin
 /// a v0.3.0 signed TLS relay registration.
+#[expect(
+    clippy::expect_used,
+    reason = "RegChallengeReq envelope is fixed small size well within u16 and frame cap"
+)]
 pub(crate) fn build_reg_challenge_req(obf_key: &[u8; 16]) -> Vec<u8> {
     let mut plain = Vec::new();
     encode(&Message::RegChallengeReq, &mut plain);

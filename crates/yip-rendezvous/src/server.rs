@@ -296,7 +296,9 @@ impl RendezvousServer {
     pub fn new(_now_ms: u64) -> Self {
         let mut relay_id = [0u8; 32];
         let mut challenge_secret = [0u8; 32];
+        #[expect(clippy::expect_used, reason = "OS CSPRNG failure is unrecoverable")]
         getrandom::fill(&mut relay_id).expect("OS RNG unavailable for relay_id");
+        #[expect(clippy::expect_used, reason = "OS CSPRNG failure is unrecoverable")]
         getrandom::fill(&mut challenge_secret).expect("OS RNG unavailable for challenge_secret");
         Self {
             relay_id,
@@ -352,6 +354,10 @@ impl RendezvousServer {
         hasher.update(CHALLENGE_NONCE_CONTEXT);
         hasher.update(&self.relay_id);
         hasher.update(&[transport]);
+        #[expect(
+            clippy::expect_used,
+            reason = "transport binding is at most 32 bytes and always fits u32"
+        )]
         let binding_len = u32::try_from(binding.len()).expect("binding fits u32");
         hasher.update(&binding_len.to_be_bytes());
         hasher.update(binding);

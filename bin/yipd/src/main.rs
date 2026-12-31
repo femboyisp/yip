@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![allow(dead_code)]
 
 //! The yip daemon. M6 wires device <-> transport <-> crypto <-> wire <-> io
@@ -857,7 +858,8 @@ fn cert_renew(
             ..
         } => {
             if json {
-                writeln!(out, "{}", serde_json::to_string_pretty(&resp).unwrap())?;
+                let s = serde_json::to_string_pretty(&resp).map_err(std::io::Error::other)?;
+                writeln!(out, "{s}")?;
             } else {
                 writeln!(out, "\x1b[1;32m✓\x1b[0m {message}")?;
                 if let Some(na) = new_not_after {
@@ -871,7 +873,8 @@ fn cert_renew(
         ControlResponse::Err { error, .. } if error.contains("already in progress") => {}
         ControlResponse::Err { error, .. } => {
             if json {
-                writeln!(out, "{}", serde_json::to_string_pretty(&resp).unwrap())?;
+                let s = serde_json::to_string_pretty(&resp).map_err(std::io::Error::other)?;
+                writeln!(out, "{s}")?;
             } else {
                 writeln!(err, "\x1b[1;31m✗\x1b[0m Error: {error}")?;
             }
@@ -915,7 +918,8 @@ fn cert_renew(
             continue;
         }
         if json {
-            writeln!(out, "{}", serde_json::to_string_pretty(&status).unwrap())?;
+            let s = serde_json::to_string_pretty(&status).map_err(std::io::Error::other)?;
+            writeln!(out, "{s}")?;
         }
         if renewals > before {
             if !json {
@@ -1739,7 +1743,8 @@ fn print_cert_status(
     err: &mut dyn std::io::Write,
 ) -> std::io::Result<()> {
     if json {
-        writeln!(out, "{}", serde_json::to_string_pretty(resp).unwrap())?;
+        let s = serde_json::to_string_pretty(resp).map_err(std::io::Error::other)?;
+        writeln!(out, "{s}")?;
     } else if let control::ControlResponse::CertStatus {
         not_before,
         not_after,

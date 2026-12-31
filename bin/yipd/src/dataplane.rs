@@ -353,6 +353,7 @@ const MIN_IDLE_KEEPALIVE_MS: u64 = 20_000;
 const EARLY_KEEPALIVE_ROLL_MS: u64 = 1_000;
 
 /// A value drawn uniformly from `lo..=hi` (`lo <= hi`) with the OS RNG.
+#[expect(clippy::expect_used, reason = "OS RNG failure is unrecoverable")]
 fn random_in(lo: u64, hi: u64) -> u64 {
     let mut b = [0u8; 8];
     getrandom::fill(&mut b).expect("OS RNG");
@@ -2766,7 +2767,7 @@ impl DataPlane {
                     return Outcome::None;
                 }
                 let wire_counter =
-                    u64::from_be_bytes(dg[1..9].try_into().expect("exactly 8 bytes"));
+                    u64::from_be_bytes([dg[1], dg[2], dg[3], dg[4], dg[5], dg[6], dg[7], dg[8]]);
                 let (counter, phase) = split_wire_counter(wire_counter);
                 let ct = &dg[9..];
 
@@ -4366,11 +4367,17 @@ fn commit_stepped(
 /// Derive the per-session `conn_tag` from the first 8 bytes of
 /// `auth_key || hp_key`.  Both peers compute the same keys from the Noise
 /// channel binding, so they end up with the same tag.
-pub fn conn_tag_from_keys(auth_key: &[u8; 16], hp_key: &[u8; 16]) -> u64 {
-    let mut combined = [0u8; 32];
-    combined[..16].copy_from_slice(auth_key);
-    combined[16..].copy_from_slice(hp_key);
-    u64::from_be_bytes(combined[..8].try_into().expect("8 bytes"))
+pub fn conn_tag_from_keys(auth_key: &[u8; 16], _hp_key: &[u8; 16]) -> u64 {
+    u64::from_be_bytes([
+        auth_key[0],
+        auth_key[1],
+        auth_key[2],
+        auth_key[3],
+        auth_key[4],
+        auth_key[5],
+        auth_key[6],
+        auth_key[7],
+    ])
 }
 
 /// Compute `numerator / denominator` as an `f32` loss fraction ∈ [0.0, 1.0].
@@ -4471,6 +4478,7 @@ impl yip_io::poll::Dispatch for DataPlane {
 /// Build two [`DataPlane`]s whose sessions can talk to each other, by
 /// running a full in-process Noise-IK handshake.
 #[cfg_attr(not(test), expect(dead_code, reason = "integration test helper"))]
+#[expect(clippy::unwrap_used, reason = "integration test helper")]
 pub fn test_dataplane_pair(mode: crate::mode::TunnelMode, obf_on: bool) -> (DataPlane, DataPlane) {
     let resp_kp = yip_crypto::generate_keypair();
     let init_kp = yip_crypto::generate_keypair();

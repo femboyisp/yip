@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![allow(dead_code)]
 #![allow(unfulfilled_lint_expectations)]
 //! On Windows only the config, the control server (on a named pipe, #408)

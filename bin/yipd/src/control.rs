@@ -1695,8 +1695,11 @@ pub fn dispatch_cmd(
             let pk = match crate::config::hex_to_32(&public_key) {
                 Ok(k) => k,
                 Err(_) => {
-                    if let Some(idx) = pm.find_peer_by_alias(&public_key) {
-                        pm.peer_pubkey(idx).expect("peer exists")
+                    if let Some(pk) = pm
+                        .find_peer_by_alias(&public_key)
+                        .and_then(|idx| pm.peer_pubkey(idx))
+                    {
+                        pk
                     } else {
                         return ControlResponse::err(
                             "invalid public_key hex or unknown peer alias",
@@ -5731,6 +5734,7 @@ mod tests {
         assert!(warnings[0].contains("control_admin") && warnings[0].contains("no such user yip"));
     }
 
+    #[expect(clippy::unwrap_used, clippy::expect_used)]
     fn subscribed_session(interval_ms: u64) -> (super::Session, super::MetricsSlot, Instant) {
         use super::{Grant, Session, TelemetrySource};
         use yip_proto::control::ControlTier::Read;
@@ -5854,6 +5858,7 @@ mod tests {
         }
     }
 
+    #[expect(clippy::unwrap_used)]
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("yip-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -5861,6 +5866,7 @@ mod tests {
         dir
     }
 
+    #[expect(clippy::unwrap_used)]
     fn no_temp_dirs(dir: &Path) -> bool {
         !std::fs::read_dir(dir)
             .unwrap()
