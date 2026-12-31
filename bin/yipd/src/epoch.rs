@@ -636,6 +636,25 @@ impl EpochSet {
         })
     }
 
+    /// A path RTT/loss hint just measured here that other shards can warm up
+    /// from (#625), as `(conn_tag, hint)`.
+    pub fn take_path_hint(&mut self) -> Option<(u64, crate::dataplane::PathHint)> {
+        self.epochs_mut()
+            .find_map(|dp| dp.take_path_hint().map(|hint| (dp.conn_tag(), hint)))
+    }
+
+    /// Apply a path RTT/loss hint measured by another shard under `conn_tag` (#625).
+    pub fn inbound_shared_path_hint(
+        &mut self,
+        conn_tag: u64,
+        hint: &crate::dataplane::PathHint,
+        now_ms: u64,
+    ) {
+        if let Some(dp) = self.epochs_mut().find(|dp| dp.conn_tag() == conn_tag) {
+            dp.on_shared_path_hint(hint, now_ms);
+        }
+    }
+
     /// Process a control packet another shard opened under the epoch `conn_tag`.
     pub fn inbound_shared_control(
         &mut self,

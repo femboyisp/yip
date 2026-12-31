@@ -1066,6 +1066,16 @@ impl PeerManager {
         self.finish_wrapped(tun, tun_batch, udp, now_ms)
     }
 
+    /// Apply a path RTT/loss hint measured by another shard (#625).
+    pub fn on_shared_path_hint(&mut self, msg: &crate::sharding::PathHintMsg, now_ms: u64) {
+        let Some(idx) = self.index_of_pubkey(&msg.peer_pk) else {
+            return;
+        };
+        if let PeerSessionState::Established(epochs) = &mut self.peers[idx].state {
+            epochs.inbound_shared_path_hint(msg.conn_tag, &msg.hint, now_ms);
+        }
+    }
+
     /// Tell the other shards what they need to know after `epochs` of peer `idx`
     /// processed a datagram.
     fn share_with_shards(&mut self, idx: usize, src: SocketAddr, promoted: bool) {
@@ -1096,6 +1106,14 @@ impl PeerManager {
                     counter,
                     payload,
                     src,
+                }));
+        }
+        for (conn_tag, hint) in std::iter::from_fn(|| epochs.take_path_hint()).take(3) {
+            self.shard_msgs
+                .push(ShardMsg::PathHint(crate::sharding::PathHintMsg {
+                    peer_pk,
+                    conn_tag,
+                    hint,
                 }));
         }
     }
