@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod ctrl_pull;
+pub mod obf_keys;
 pub mod proto;
 pub mod roots_dir;
 pub mod server;
