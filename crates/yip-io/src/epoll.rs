@@ -537,6 +537,7 @@ mod tests {
         assert!(write_fd(-1, b"fail").is_err());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn rearm_and_disarm_tolerate_the_state_they_leave() {
         let epoll = Epoll::create().expect("create epoll");

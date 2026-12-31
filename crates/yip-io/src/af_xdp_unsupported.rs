@@ -253,14 +253,23 @@ impl XdpCounters {
         self.program.store(state, Ordering::Relaxed);
     }
 
-    /// Total free UMEM chunks across shards (`None` off Linux).
+    /// Total free UMEM chunks across shards (`None` if any shard has not published).
     pub fn free_chunks_total(&self) -> Option<u64> {
-        None
+        if self.free_chunks.is_empty() {
+            return None;
+        }
+        self.free_chunks
+            .iter()
+            .map(|f| f.load(Ordering::Relaxed))
+            .try_fold(0u64, |sum, v| {
+                (v != FREE_UNPUBLISHED).then(|| sum.saturating_add(v))
+            })
     }
 
     /// The kernel counters summed over every shard.
     pub fn kernel_totals(&self) -> XdpStatistics {
-        let mut t = [0u64; 6];
+        let mut t: [u64; 6] =
+            std::array::from_fn(|i| self.kernel_closed[i].load(Ordering::Relaxed));
         for s in &self.kernel {
             for (acc, v) in t.iter_mut().zip(s.iter()) {
                 *acc += v.load(Ordering::Relaxed);

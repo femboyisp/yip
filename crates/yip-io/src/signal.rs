@@ -192,6 +192,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     #[cfg_attr(miri, ignore = "raises a signal and starts a process")]
     fn sighup_sets_the_flag_stays_installed_and_is_not_inherited() {

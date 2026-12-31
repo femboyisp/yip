@@ -5473,6 +5473,7 @@ mod tests {
     /// A reload compares the role entries as configured: the defaults stay
     /// the defaults even if their group appears later, the order does not
     /// count, and a different entry is a change even if it names nobody.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_reload_compares_the_configured_role_entries() {
         use super::{ControlHandle, SocketAccess};
@@ -5765,6 +5766,7 @@ mod tests {
             .unwrap_or(false)
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn bind_private_replaces_a_stale_socket_only() {
         let dir = scratch("bp-stale");
@@ -9090,6 +9092,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn bert_control_formatting_dispatch_and_poll_budget() {
         // dispatch_cmd BertStart converts duration_secs * 1000

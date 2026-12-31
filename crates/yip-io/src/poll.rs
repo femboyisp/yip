@@ -2162,8 +2162,10 @@ mod tests {
     /// Records every time it is handed, and ends `run_poll` at its first tick:
     /// it replaces the UDP socket with one that cannot send
     /// (`send_error::make_sends_fail`), then queues a datagram.
+    #[cfg(target_os = "linux")]
     struct OneWakeup(SlowStamps, RawFd);
 
+    #[cfg(target_os = "linux")]
     impl Dispatch for OneWakeup {
         fn on_udp(
             &mut self,
@@ -2198,6 +2200,7 @@ mod tests {
 
     /// The UDP and TUN drains of one wakeup: the second starts from the time
     /// the first ended at, not from the wakeup's, so times never go back.
+    #[cfg(target_os = "linux")]
     #[test]
     fn run_poll_times_never_go_back_across_one_wakeup() {
         use std::os::fd::IntoRawFd;
@@ -2699,6 +2702,7 @@ mod tests {
     }
 
     /// First bytes of the datagrams waiting on `rx`, in order.
+    #[cfg(target_os = "linux")]
     fn first_bytes(rx: &std::net::UdpSocket) -> Vec<u8> {
         rx.set_nonblocking(true).unwrap();
         let mut buf = [0u8; 2048];
@@ -2711,6 +2715,7 @@ mod tests {
 
     /// Datagrams to addresses the kernel refuses cost only themselves: the
     /// rest of the batch goes, in order, and GSO stays on.
+    #[cfg(target_os = "linux")]
     #[test]
     fn flush_tx_skips_refused_destinations() {
         for gso_on in [false, true] {
@@ -2760,6 +2765,7 @@ mod tests {
 
     /// A socket that cannot do GSO still turns it off, and the run it was
     /// found out with goes out whole.
+    #[cfg(target_os = "linux")]
     #[test]
     fn flush_tx_turns_gso_off_when_the_socket_refuses_it() {
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -2774,6 +2780,7 @@ mod tests {
 
     /// A refusal that is over when the run is retried leaves GSO on, and so
     /// does a run too large for the interface.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_passing_gso_refusal_keeps_gso_on() {
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -2826,6 +2833,7 @@ mod tests {
 
     /// One failed call goes past every datagram to the refused destination at
     /// the front, and no further.
+    #[cfg(target_os = "linux")]
     #[test]
     fn send_mmsg_goes_past_refused_datagrams() {
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -2861,6 +2869,7 @@ mod tests {
 
     /// An earlier send's error, reported by the next receive, does not end
     /// the loop.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_reported_send_error_does_not_fail_the_receive() {
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();

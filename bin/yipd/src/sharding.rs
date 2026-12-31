@@ -5077,6 +5077,7 @@ mod tests {
     /// The sharded start-up wiring (#567): shard 0 reloads on `SIGHUP` and
     /// reports a changed `rendezvous` against what it started with; the
     /// worker shards follow shard 0's reload and do not take the signal.
+    #[cfg(target_os = "linux")]
     #[test]
     fn create_peer_manager_wires_reload_on_shard0_only() {
         let text =

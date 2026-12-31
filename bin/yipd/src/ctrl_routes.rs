@@ -3037,6 +3037,7 @@ pub(crate) mod tests {
         drop(sync);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn one_lock_for_one_holder_at_one_path() {
         let dir = std::env::temp_dir().join(format!("yip-exit-lock-{}", std::process::id()));
@@ -3652,6 +3653,7 @@ table inet yip_exit {\n\
         assert!(ip.0.lock().unwrap().nft.is_none());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_host_is_read_through_proc() {
         let mut ip = IpCommand::default();
@@ -3674,6 +3676,7 @@ table inet yip_exit {\n\
         assert!(ip.lock.is_none());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_watcher_runs_until_its_child_ends() {
         // Also without `ip` installed.
