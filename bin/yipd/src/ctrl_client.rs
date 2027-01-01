@@ -731,6 +731,11 @@ struct CacheSaver {
     save_failed: bool,
 }
 
+/// Sets `flag`; whether it was unset: an error to log only once.
+fn first(flag: &mut bool) -> bool {
+    !std::mem::replace(flag, true)
+}
+
 impl CacheSaver {
     const EVERY: Duration = Duration::from_secs(1);
 
@@ -774,9 +779,8 @@ impl CacheSaver {
             .open(&f.path)
             .and_then(|file| file.set_modified(t));
         if let Err(e) = dated {
-            if e.kind() != std::io::ErrorKind::NotFound && !self.date_failed {
+            if e.kind() != std::io::ErrorKind::NotFound && first(&mut self.date_failed) {
                 eprintln!("yipd: dating the saved map {}: {e}", f.path.display());
-                self.date_failed = true;
             }
         }
     }
@@ -915,7 +919,7 @@ impl CacheSaver {
         if let Some(f) = &self.file {
             if let Err(e) = self.cache.save_dated(&f.path, &f.seal, self.confirmed) {
                 failed = true;
-                if !self.save_failed {
+                if first(&mut self.save_failed) {
                     eprintln!(
                         "yipd: saving the controller's map to {}: {e}",
                         f.path.display()
@@ -3449,6 +3453,25 @@ mod tests {
             &mut sync,
         );
         assert_eq!(t.join().unwrap(), 0);
+    }
+
+    #[test]
+    fn an_undatable_map_is_noted_once_and_a_missing_one_not_at_all() {
+        let mut flag = false;
+        assert!(first(&mut flag));
+        assert!(!first(&mut flag), "only once");
+        assert!(flag);
+
+        let dir = crate::ctrl_state::test_dir("date-failed");
+        let path = dir.join("n.netmap");
+        let mut saver = dated_saver(&path, SystemTime::now());
+        saver.date_file();
+        assert!(!saver.date_failed, "not saved yet");
+        std::fs::write(&path, b"x").unwrap();
+        saver.file.as_mut().unwrap().path = path.join("below-a-file");
+        saver.date_file();
+        assert!(saver.date_failed);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The disk is full when the controller removes a node: the file still
