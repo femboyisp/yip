@@ -602,6 +602,13 @@ fn keepalive_delta(rev: u64) -> NetmapDelta {
     }
 }
 
+/// A request path is canonical when it starts with `/` and has no empty
+/// segment (no `//`, no trailing `/`, and not the bare root).
+fn is_canonical_path(path: &str) -> bool {
+    path.strip_prefix('/')
+        .is_some_and(|rest| rest.split('/').all(|seg| !seg.is_empty()))
+}
+
 async fn handle_connection(
     mut stream: TcpStream,
     peer: SocketAddr,
@@ -623,7 +630,7 @@ async fn handle_connection(
     // (such as `//v1/admin/...`, `/v1//admin/...`, or trailing empty segments)
     // so reverse-proxy path-prefix ACLs on `/v1/admin` cannot be bypassed via
     // repeated slashes.
-    if !path.starts_with('/') || path.split('/').skip(1).any(str::is_empty) {
+    if !is_canonical_path(path) {
         return write_error(&mut stream, 404, "not found").await;
     }
     let segments: Vec<&str> = path.split('/').skip(1).collect();
@@ -1243,6 +1250,26 @@ mod tests {
         );
         assert_eq!(effective_endpoint(None, Some(0), seen), None);
         assert_eq!(effective_endpoint(None, None, seen), None);
+    }
+
+    #[test]
+    fn only_paths_without_empty_segments_are_canonical() {
+        for ok in ["/healthz", "/v1/enroll", "/v1/admin/meshes/abc"] {
+            assert!(is_canonical_path(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "/",
+            "healthz",
+            "v1/admin",
+            "//healthz",
+            "//v1/admin",
+            "/v1//admin",
+            "/v1/admin/",
+            "/v1/admin//",
+        ] {
+            assert!(!is_canonical_path(bad), "{bad:?}");
+        }
     }
 
     #[tokio::test]

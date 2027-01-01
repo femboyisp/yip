@@ -2445,6 +2445,40 @@ mod tests {
     }
 
     #[test]
+    fn a_map_older_than_max_age_is_ignored_and_younger_or_equal_is_kept() {
+        let dir = test_dir("max-age");
+        let (path, _) = sealed_sample(&dir);
+        let seal = seal_for(7, "m1", "n1");
+        let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(100))
+            .unwrap();
+        drop(f);
+        // No limit: kept, age reported.
+        let (m, age) = NetmapCache::load_with_max_age(&path, &seal, &unpinned(), None);
+        assert_eq!(m, sample_map());
+        assert!(age.unwrap() >= std::time::Duration::from_secs(100));
+        // Limit above the age: kept.
+        let (m, age) = NetmapCache::load_with_max_age(
+            &path,
+            &seal,
+            &unpinned(),
+            Some(std::time::Duration::from_secs(500)),
+        );
+        assert_eq!(m, sample_map());
+        assert!(age.is_some());
+        // Limit below the age: ignored, no age.
+        let (m, age) = NetmapCache::load_with_max_age(
+            &path,
+            &seal,
+            &unpinned(),
+            Some(std::time::Duration::from_secs(50)),
+        );
+        assert_eq!(m, NetmapCache::default());
+        assert_eq!(age, None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_sealed_map_round_trips_and_hides_its_contents() {
         let dir = test_dir("seal-rt");
         let (path, bytes) = sealed_sample(&dir);

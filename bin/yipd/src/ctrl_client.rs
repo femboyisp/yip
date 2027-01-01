@@ -474,7 +474,6 @@ impl CtrlSyncClient {
                 )
             })
             .unwrap_or_default();
-        let has_initial_peers = !cache.peers.is_empty();
         if !cache.peers.is_empty() || cache.relays.is_some() {
             // The relay list as last resolved, with no DNS lookup here
             // (#455): a slow or failing resolver must not hold up startup
@@ -513,7 +512,7 @@ impl CtrlSyncClient {
                     shown: shown_bg,
                     max_offline,
                     last_sync: initial_last_sync,
-                    offline_expired: !has_initial_peers && max_offline.is_some(),
+                    offline_expired: false,
                 };
                 sync_loop(
                     ep, node_id, sign_key, advertise, rev_bg, stop_bg, tx, &mut saver, &mut sync,
