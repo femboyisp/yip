@@ -1,0 +1,24 @@
+[package]
+name = "yip-windows-testutil"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Test helpers for yip's Windows control pipe: temporary local users and groups, restricted tokens, impersonation. Not published."
+publish = false
+
+[target.'cfg(windows)'.dependencies]
+getrandom = "0.4"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_NetManagement",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+[lints]
+workspace = true

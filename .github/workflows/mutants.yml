@@ -31,7 +31,7 @@ jobs:
       # and the diff-scoped PR mutation test (#482).
       MUTATED_PACKAGES: >-
         yip-wire yip-transport yip-crypto yip-obf yip-membership
-        yip-rendezvous yipd yip-io yip-ctrl yip-ca yip-proto yip-dns
+        yip-rendezvous yipd yip-io yip-ctrl yip-ca yip-proto yip-dns yip-windows
       # Strip DWARF debuginfo and link with mold so each mutant recompiles and
       # links ~2x faster without changing any runtime or test behavior.
       CARGO_PROFILE_TEST_DEBUG: "0"
@@ -101,6 +101,8 @@ jobs:
           # - yip-rendezvous-bin: thin CLI wrapper around yip-rendezvous
           # - yip-utls: BoringSSL FFI / TLS fingerprint parrot wrapper
           # - yip-verify: formal verification (Loom/Kani) harness crate
+          # - yip-windows-testutil: unpublished Windows test helpers (create
+          #   local users/groups), empty off Windows
           EXCLUDED=(
             yip-bench
             yip-device
@@ -108,6 +110,7 @@ jobs:
             yip-rendezvous-bin
             yip-utls
             yip-verify
+            yip-windows-testutil
           )
           overlap="$(comm -12 <(printf '%s\n' "${MUTATED[@]}" | sort) <(printf '%s\n' "${EXCLUDED[@]}" | sort))"
           if [ -n "$overlap" ]; then

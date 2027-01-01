@@ -674,6 +674,34 @@ exclude_re = [
     #     `available.min(max)` clamps `to_drain` to `max`; observable drained
     #     items and count are identical.
     "crates/yip-io/src/spsc\\.rs:.*replace < with <= in SpscConsumer<T, CAP>::drain_batch",
+    # 80. Windows-only code (#408): compiled out on this Linux runner, so no
+    #     test here can reach it, and every mutant would read as missed. It
+    #     is exercised by the `windows` job in ci.yml (a real pipe, real
+    #     tokens). The role mapping it relies on (control/pipe_roles.rs) and
+    #     the pipe's SDDL (yip-windows/src/sddl.rs) are platform-neutral and
+    #     stay mutated here.
+    #     The files themselves are in `exclude_globs` below (cargo-mutants
+    #     27 does not apply exclude_re to every kind of mutant, e.g.
+    #     "delete field").
+    #     And the Unix side of the stream trait the two transports share:
+    #     `set_write_timeout` only matters against a client that stops
+    #     reading for CLIENT_TIMEOUT (5 s); before #408 it was a direct
+    #     `let _ = stream.set_write_timeout(..)`, which no mutant touched.
+    "bin/yipd/src/control\\.rs:.*replace <impl ControlStream for UnixStream>::set_write_timeout",
+    # 81. #408: non-Unix fallback arms compiled out on Linux runners.
+    "bin/yip-ca/src/locked_mem\\.rs:.*(replace|in) (map_slab|unmap_slab|os_lock)",
+    "bin/yipd/src/control\\.rs:.*(replace|in) (client_wait|resolve_server_user|client_query_as)",
+    "bin/yipd/src/ctrl_routes\\.rs:.*(replace|in) (lock_path|take_lock|is_at)",
+]
+
+# Windows-only files (#408), see 80 above: compiled out on the Linux
+# mutants runner, exercised by the `windows` job in ci.yml.
+exclude_globs = [
+    "crates/yip-windows/src/pipe.rs",
+    "crates/yip-windows/src/sid.rs",
+    "crates/yip-windows/src/device.rs",
+    "bin/yipd/src/windows.rs",
+    "bin/yipd/src/control/windows.rs",
 ]
 
 skip_calls = ["reserve"]

@@ -48,7 +48,9 @@ guidelines](https://github.com/mullvad/mullvadvpn-app/blob/main/CODING_GUIDELINE
 - No `as` casts for numeric conversion — use `From`/`TryFrom`. (The one exception is the
   enum-discriminant idiom `PacketType::X as u8` for wire serialization.)
 - `#![forbid(unsafe_code)]` on every crate except `yip-io` (the packet-I/O layer), `yip-device`
-  (TUN ioctls), `yip-verify` (test harness), `yip-ca` and `yip-transport`. `yip-ca`'s
+  (TUN ioctls), `yip-verify` (test harness), `yip-ca`, `yip-transport`, `yip-windows` (Win32 named
+  pipes, ACLs, SIDs, and Wintun FFI), and `yip-windows-testutil` (Win32 user/group/token test
+  helpers). `yip-ca`'s
   library is `#![deny(unsafe_code)]` and only `locked_mem` (the locked memory for its secret
   keys) allows it; its binary is `#![forbid(unsafe_code)]`. `yip-transport` is
   `#![deny(unsafe_code)]`, and only its `rs_simd` module (the SIMD GF(256) kernels and their

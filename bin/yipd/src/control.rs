@@ -2,21 +2,78 @@
 //!
 //! Provides a non-blocking UNIX domain socket server speaking newline-delimited JSON
 //! for querying daemon status, listing peer telemetry, and dynamically adding/removing peers.
+//!
+//! On Windows the same protocol runs over a named pipe instead, see
+//! [`windows`] (#408); [`pipe_roles`] maps Windows identities to the roles.
 #![allow(dead_code)]
 
 use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(unix)]
 use std::net::SocketAddr;
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
-use std::thread::{self, JoinHandle};
+#[cfg(unix)]
+use std::thread;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::config::{ControlPrincipal, ControlRolesSpec, PeerConfig};
-use crate::peer_manager::{PeerManager, PeerStats};
+use crate::config::ControlRolesSpec;
+#[cfg(unix)]
+use crate::config::{ControlPrincipal, PeerConfig};
+#[cfg(unix)]
+use crate::peer_manager::PeerManager;
+use yip_proto::PeerStats;
 
 pub use yip_proto::control::*;
+
+pub mod pipe_roles;
+#[cfg(windows)]
+pub mod windows;
+#[cfg(windows)]
+pub use windows::{resolve_control_socket, top, DEFAULT_CONTROL_PIPE};
+
+/// Who holds which role: by uid and gid on Unix, by token on Windows.
+#[cfg(unix)]
+type Roles = ControlRoles;
+#[cfg(windows)]
+type Roles = pipe_roles::PipeRoles;
+
+/// A connected control client: a Unix socket, or on Windows the named
+/// pipe. Reads time out with `WouldBlock` or `TimedOut`, which a
+/// subscription uses to wake for its next frame.
+pub(crate) trait ControlStream: Read + Write + Sized + Send + 'static {
+    fn set_read_timeout(&self, t: Option<Duration>) -> std::io::Result<()>;
+    fn set_write_timeout(&self, t: Option<Duration>) -> std::io::Result<()>;
+    fn try_clone(&self) -> std::io::Result<Self>;
+    /// Once the connection is done and this is its last end, before it is
+    /// dropped. A Unix socket keeps what the client has not read yet after
+    /// it is closed; a named pipe instance does not, so the Windows end
+    /// waits (bounded) for the client to read and close.
+    fn finish(&mut self) {}
+    /// True when the peer has closed its end of the connection while we are
+    /// waiting for the event loop to answer (e.g. a cancelled ping, #558).
+    fn peer_hung_up(&self) -> bool;
+}
+
+#[cfg(unix)]
+impl ControlStream for UnixStream {
+    fn set_read_timeout(&self, t: Option<Duration>) -> std::io::Result<()> {
+        UnixStream::set_read_timeout(self, t)
+    }
+    fn set_write_timeout(&self, t: Option<Duration>) -> std::io::Result<()> {
+        UnixStream::set_write_timeout(self, t)
+    }
+    fn try_clone(&self) -> std::io::Result<Self> {
+        UnixStream::try_clone(self)
+    }
+    fn peer_hung_up(&self) -> bool {
+        use std::os::fd::AsRawFd;
+        yip_io::epoll::peer_hung_up(self.as_raw_fd())
+    }
+}
 
 pub trait DaitaPresetExt {
     fn to_defense_config(self) -> crate::config::TrafficDefenseConfig;
@@ -204,6 +261,7 @@ impl SplitTunnelState {
 }
 
 /// Runtime eBPF XDP and zero-copy packet telemetry state (#186).
+#[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XdpState {
     pub interface: Option<String>,
@@ -236,6 +294,7 @@ pub struct XdpState {
     pub zero_copy_refused: Option<String>,
 }
 
+#[cfg(unix)]
 impl Default for XdpState {
     fn default() -> Self {
         Self {
@@ -266,6 +325,7 @@ impl Default for XdpState {
     }
 }
 
+#[cfg(unix)]
 impl XdpState {
     pub fn new() -> Self {
         Self::default()
@@ -371,16 +431,21 @@ pub struct ControlHandle {
     socket_path: PathBuf,
     metrics: MetricsSlot,
     /// The roles the socket was bound with, resolved.
-    roles: std::sync::Arc<ControlRoles>,
+    roles: std::sync::Arc<Roles>,
     /// And as configured: what a reload compares.
+    #[cfg(unix)]
     spec: ControlRolesSpec,
     /// How to resolve a spec the same way.
     access: SocketAccess,
 }
 
+#[cfg(windows)]
+use windows::TelemetrySource;
+
 /// What the connection threads share to build telemetry frames without
 /// the event loop: the daemon's metrics, which it publishes once, and the
 /// serialized pieces of the latest frame, built once for every subscriber.
+#[cfg(unix)]
 #[derive(Default)]
 pub struct TelemetrySource {
     metrics: std::sync::RwLock<Option<std::sync::Arc<MetricsRegistry>>>,
@@ -388,6 +453,7 @@ pub struct TelemetrySource {
 }
 
 /// The serialized pieces of a telemetry frame.
+#[cfg(unix)]
 #[derive(Default)]
 struct FrameParts {
     snapshot_at: Option<Instant>,
@@ -400,8 +466,10 @@ struct FrameParts {
 
 /// How long a serialized snapshot serves every subscriber: half the
 /// shortest interval, so each frame still carries fresh counters.
+#[cfg(unix)]
 const SNAPSHOT_REUSE: Duration = Duration::from_millis(MIN_TELEMETRY_INTERVAL_MS / 2);
 
+#[cfg(unix)]
 impl TelemetrySource {
     /// The latest snapshot, the peer statistics and their generation, or
     /// `None` before the event loop has published its metrics.
@@ -433,15 +501,18 @@ impl TelemetrySource {
 
 type MetricsSlot = std::sync::Arc<TelemetrySource>;
 
+#[cfg(unix)]
 use crate::metrics::MetricsRegistry;
 
 impl ControlHandle {
+    #[cfg(unix)]
     /// Bind a new UNIX domain socket listener at `path` and spawn the
     /// background listener thread, with access from [`SocketAccess::from_env`].
     pub fn bind(path: impl AsRef<Path>) -> std::io::Result<Self> {
         Self::bind_with(path, &SocketAccess::from_env())
     }
 
+    #[cfg(unix)]
     /// [`bind`](Self::bind) with explicit access settings.
     ///
     /// The socket is chowned to the control group first and only then given
@@ -453,6 +524,7 @@ impl ControlHandle {
         Self::bind_with_roles(path, access, &ControlRolesSpec::default())
     }
 
+    #[cfg(unix)]
     /// [`bind`](Self::bind) for a daemon's config: the socket access from
     /// the environment, the roles from `control_read` / `control_operate` /
     /// `control_admin`.
@@ -468,6 +540,7 @@ impl ControlHandle {
     /// opened is logged and left out, so turning the socket on never stops
     /// the tunnel; one the operator named (`control_socket=`, `--control`)
     /// is an error.
+    #[cfg(unix)]
     pub fn open_configured(config: &crate::config::Config) -> std::io::Result<Option<Self>> {
         let Some(path) = &config.control_socket else {
             return Ok(None);
@@ -486,6 +559,7 @@ impl ControlHandle {
         }
     }
 
+    #[cfg(unix)]
     /// [`bind_with`](Self::bind_with) and the roles that say who may run
     /// what, see [`ControlRoles`].
     pub fn bind_with_roles(
@@ -572,48 +646,55 @@ impl ControlHandle {
     /// group that appeared or went while yipd runs (the `yip` group, made
     /// after it started), which resolving only the new spec made one.
     pub fn changes_roles(&self, spec: &ControlRolesSpec) -> bool {
-        fn now(list: &Option<Vec<ControlPrincipal>>) -> Option<Vec<ControlPrincipal>> {
-            list.as_ref().map(|l| {
-                l.iter()
-                    .map(|p| match p {
-                        ControlPrincipal::User(n) => {
-                            lookup_user_uid(n).map_or_else(|| p.clone(), ControlPrincipal::Uid)
-                        }
-                        ControlPrincipal::Group(n) => {
-                            lookup_group_gid(n).map_or_else(|| p.clone(), ControlPrincipal::Gid)
-                        }
-                        _ => p.clone(),
-                    })
-                    .collect()
-            })
+        #[cfg(not(unix))]
+        {
+            Roles::resolve(spec, &self.access) != *self.roles
         }
-        let same = |a: &Option<Vec<ControlPrincipal>>, b: &Option<Vec<ControlPrincipal>>| match (
-            now(a),
-            now(b),
-        ) {
-            (None, None) => true,
-            (Some(a), Some(b)) => {
-                a.iter().all(|p| b.contains(p)) && b.iter().all(|p| a.contains(p))
+        #[cfg(unix)]
+        {
+            fn now(list: &Option<Vec<ControlPrincipal>>) -> Option<Vec<ControlPrincipal>> {
+                list.as_ref().map(|l| {
+                    l.iter()
+                        .map(|p| match p {
+                            ControlPrincipal::User(n) => {
+                                lookup_user_uid(n).map_or_else(|| p.clone(), ControlPrincipal::Uid)
+                            }
+                            ControlPrincipal::Group(n) => {
+                                lookup_group_gid(n).map_or_else(|| p.clone(), ControlPrincipal::Gid)
+                            }
+                            _ => p.clone(),
+                        })
+                        .collect()
+                })
             }
-            _ => false,
-        };
-        !(same(&self.spec.read, &spec.read)
-            && same(&self.spec.operate, &spec.operate)
-            && same(&self.spec.admin, &spec.admin))
+            let same = |a: &Option<Vec<ControlPrincipal>>, b: &Option<Vec<ControlPrincipal>>| match (
+                now(a),
+                now(b),
+            ) {
+                (None, None) => true,
+                (Some(a), Some(b)) => {
+                    a.iter().all(|p| b.contains(p)) && b.iter().all(|p| a.contains(p))
+                }
+                _ => false,
+            };
+            !(same(&self.spec.read, &spec.read)
+                && same(&self.spec.operate, &spec.operate)
+                && same(&self.spec.admin, &spec.admin))
+        }
     }
 
     /// Whether `spec`, looked up now, names other users or groups than the
     /// socket was bound with: a group created, or given another gid, since
     /// the start. The socket keeps the start's until a restart.
     pub fn resolves_differently(&self, spec: &ControlRolesSpec) -> bool {
-        ControlRoles::resolve(spec, &self.access) != *self.roles
+        Roles::resolve(spec, &self.access) != *self.roles
     }
 
     /// Tests: the socket as if, at the start, its roles had resolved as
     /// `spec` does now (a name since moved to another uid, say).
     #[cfg(test)]
     pub(crate) fn resolved_at_start_as(mut self, spec: &ControlRolesSpec) -> Self {
-        self.roles = std::sync::Arc::new(ControlRoles::resolve(spec, &self.access));
+        self.roles = std::sync::Arc::new(Roles::resolve(spec, &self.access));
         self
     }
 
@@ -623,6 +704,7 @@ impl ControlHandle {
     }
 }
 
+#[cfg(unix)]
 impl ControlHandle {
     /// Let the connection threads see `pm`'s metrics: a read lock and a
     /// pointer compare each tick, a write only when the registry changes
@@ -641,12 +723,14 @@ impl ControlHandle {
     }
 }
 
+#[cfg(unix)]
 impl Drop for ControlHandle {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.socket_path);
     }
 }
 
+#[cfg(unix)]
 /// Bind a Unix socket at `path` that is owner-only (0600) from the moment it
 /// appears there, without touching the process umask (which other threads
 /// share). It is bound inside a fresh 0700 directory next to `path`, so no
@@ -697,6 +781,7 @@ fn bind_private(path: &Path) -> std::io::Result<UnixListener> {
     bind_via_private_dir(path, &mut random_dir_name)
 }
 
+#[cfg(unix)]
 /// A fresh name for the temporary directory: `.yc` and 64 random bits.
 fn random_dir_name() -> std::io::Result<String> {
     let mut rnd = [0u8; 8];
@@ -704,6 +789,7 @@ fn random_dir_name() -> std::io::Result<String> {
     Ok(format!(".yc{:016x}", u64::from_le_bytes(rnd)))
 }
 
+#[cfg(unix)]
 /// The bind itself, see [`bind_private`]: the temporary directory is
 /// `.yc` and 16 hex digits, the socket in it `s`.
 fn bind_via_private_dir(
@@ -758,6 +844,7 @@ fn bind_via_private_dir(
     result
 }
 
+#[cfg(unix)]
 /// The device and inode of the socket at `path`, without following a
 /// symlink; an error if it is not a socket.
 fn socket_identity(path: &Path) -> std::io::Result<(u64, u64)> {
@@ -789,6 +876,7 @@ pub const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 static ACTIVE_CLIENTS: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(unix)]
 /// The users and groups holding one control tier.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Principals {
@@ -796,6 +884,7 @@ pub struct Principals {
     pub gids: Vec<u32>,
 }
 
+#[cfg(unix)]
 impl Principals {
     /// Whether `cred` is one of these users or in one of these groups,
     /// primary or supplementary.
@@ -845,6 +934,7 @@ pub struct Grant {
     pub owner: bool,
 }
 
+#[cfg(unix)]
 /// Who holds each control tier. Root and the daemon's own user hold all
 /// three; a higher tier includes the lower ones.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -857,6 +947,7 @@ pub struct ControlRoles {
 /// The group whose members may operate the daemon by default.
 pub const DEFAULT_OPERATOR_GROUP: &str = "yip-operators";
 
+#[cfg(unix)]
 impl ControlRoles {
     /// The roles in `spec`, with its defaults: the control group (`yip`)
     /// reads, `yip-operators` operates, nobody else administers.
@@ -919,6 +1010,7 @@ impl ControlRoles {
     }
 }
 
+#[cfg(unix)]
 /// The uid of user `name`, through the system's user database.
 fn lookup_user_uid(name: &str) -> Option<u32> {
     yip_io::user_uid(name)
@@ -934,16 +1026,21 @@ fn command_name(cmd: &ControlCmd) -> String {
 
 /// Whether `cmd` names a file, which the daemon would open with its own
 /// rights: only root and the daemon's own user may do that.
+/// On Windows a `:` makes one too (`C:curl.exe` is relative to drive C's
+/// current directory); elsewhere it can be part of a process name.
 fn names_a_file(cmd: &ControlCmd) -> bool {
     match cmd {
         ControlCmd::Reload { path } => path.is_some(),
         ControlCmd::SetSplitTunnelConfig {
             apps: Some(apps), ..
-        } => apps.iter().any(|a| a.contains('/') || a.contains('\\')),
+        } => apps
+            .iter()
+            .any(|a| a.contains('/') || a.contains('\\') || (cfg!(windows) && a.contains(':'))),
         _ => false,
     }
 }
 
+#[cfg(unix)]
 /// Background thread loop accepting connections and servicing client requests.
 fn run_listener(
     listener: UnixListener,
@@ -964,24 +1061,14 @@ fn run_listener(
         let _ = stream.set_write_timeout(Some(CLIENT_TIMEOUT));
         let Some(grant) = roles.grant(cred.as_ref(), daemon_uid) else {
             let mut writer = stream;
-            let _ = send_response(
-                &mut writer,
-                &ControlResponse::err_with(
-                    ErrorCode::Forbidden,
-                    "permission denied: no control role (control_read, control_operate, control_admin) includes you",
-                ),
-            );
+            let _ = send_response(&mut writer, &no_role_response());
             continue;
         };
         let uid = cred.as_ref().map_or(0, |c| c.uid);
 
         let Some(slot) = ClientSlot::take(uid, grant) else {
             let mut writer = stream;
-            let err_resp = ControlResponse::err_with(
-                ErrorCode::Busy,
-                "server busy: max concurrent control clients exceeded",
-            );
-            let _ = send_response(&mut writer, &err_resp);
+            let _ = send_response(&mut writer, &busy_response());
             continue;
         };
 
@@ -992,6 +1079,22 @@ fn run_listener(
             handle_client(stream, tx, grant, metrics);
         });
     }
+}
+
+/// The answer to a client no control role includes, before it is dropped.
+fn no_role_response() -> ControlResponse {
+    ControlResponse::err_with(
+        ErrorCode::Forbidden,
+        "permission denied: no control role (control_read, control_operate, control_admin) includes you",
+    )
+}
+
+/// The answer to a client over the connection limits, before it is dropped.
+fn busy_response() -> ControlResponse {
+    ControlResponse::err_with(
+        ErrorCode::Busy,
+        "server busy: max concurrent control clients exceeded",
+    )
 }
 
 /// Connection slots kept for root and the daemon's own user, so other
@@ -1063,8 +1166,8 @@ impl Drop for ClientSlot {
 /// Read newline-delimited JSON commands from a client connection and write
 /// responses. A connection starts at protocol version 0 (unversioned) and
 /// moves to the version a `hello` settles on; it can say `hello` again.
-fn handle_client(
-    stream: UnixStream,
+fn handle_client<S: ControlStream>(
+    stream: S,
     req_tx: Sender<ControlRequest>,
     grant: Grant,
     metrics: MetricsSlot,
@@ -1072,8 +1175,13 @@ fn handle_client(
     let _ = stream.set_read_timeout(Some(CLIENT_TIMEOUT));
     let _ = stream.set_write_timeout(Some(CLIENT_TIMEOUT));
 
-    let Ok(mut reader) = stream.try_clone().map(BufReader::new) else {
-        return;
+    let mut reader = match stream.try_clone() {
+        Ok(clone) => BufReader::new(clone),
+        Err(_) => {
+            let mut stream = stream;
+            stream.finish();
+            return;
+        }
     };
     let mut writer = stream;
 
@@ -1158,6 +1266,9 @@ fn handle_client(
             }
         }
     }
+    // The writer is the last end now: let it see the last reply out.
+    drop(reader);
+    writer.finish();
 }
 
 /// One connection's protocol state.
@@ -1184,11 +1295,11 @@ struct Subscription {
 impl Session {
     /// Answer one request. `Err` is a refusal after which the connection
     /// closes (the event loop is gone).
-    fn answer(
+    fn answer<S: ControlStream>(
         &mut self,
         line: &str,
         req_tx: &Sender<ControlRequest>,
-        client: &UnixStream,
+        client: &S,
     ) -> Result<ControlResponse, Refusal> {
         let refused = |(code, msg): Refusal| ControlResponse::err_with(code, msg);
         let cmd = match parse_command(line) {
@@ -1414,12 +1525,11 @@ fn check_fields(cmd: &ControlCmd, version: u32) -> Result<Option<&'static str>, 
 /// response after which the connection should close. If `client` hangs up
 /// meanwhile (a ping cancelled with Ctrl-C), stop waiting: the event loop
 /// then drops the request (#558).
-fn run_on_event_loop(
+fn run_on_event_loop<S: ControlStream>(
     req_tx: &Sender<ControlRequest>,
     cmd: ControlCmd,
-    client: &UnixStream,
+    client: &S,
 ) -> Result<ControlResponse, Refusal> {
-    use std::os::fd::AsRawFd;
     let (resp_tx, resp_rx) = channel();
     let alive = std::sync::Arc::new(());
     let req = ControlRequest {
@@ -1434,7 +1544,7 @@ fn run_on_event_loop(
         match resp_rx.recv_timeout(std::time::Duration::from_millis(100)) {
             Ok(resp) => return Ok(resp),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if yip_io::epoll::peer_hung_up(client.as_raw_fd()) {
+                if client.peer_hung_up() {
                     drop(alive);
                     return Err((ErrorCode::ShuttingDown, "client went away".into()));
                 }
@@ -1449,13 +1559,14 @@ fn run_on_event_loop(
     }
 }
 
-fn send_response(writer: &mut UnixStream, resp: &ControlResponse) -> std::io::Result<()> {
+fn send_response(writer: &mut impl Write, resp: &ControlResponse) -> std::io::Result<()> {
     let mut json = serde_json::to_string(resp).map_err(|e| std::io::Error::other(e.to_string()))?;
     json.push('\n');
     writer.write_all(json.as_bytes())?;
     writer.flush()
 }
 
+#[cfg(unix)]
 /// Synchronously process a command against `PeerManager`.
 pub fn dispatch_cmd(
     pm: &mut PeerManager,
@@ -2132,6 +2243,7 @@ pub const DEFAULT_CONTROL_SOCKET: &str = "/run/yipd/yip.sock";
 /// The control socket `yipctl` talks to: `-c <path>`, or
 /// `/run/yipd/yip.sock`. There is no `/tmp` fallback (#567); a daemon on
 /// another path is reached with `-c`.
+#[cfg(unix)]
 pub fn resolve_control_socket(override_path: Option<&Path>) -> PathBuf {
     override_path.map_or_else(|| PathBuf::from(DEFAULT_CONTROL_SOCKET), Path::to_path_buf)
 }
@@ -2145,6 +2257,7 @@ pub fn server_is_trusted(server_uid: u32, caller_uid: u32, server_user: Option<u
 
 /// The uid `yipctl --server-user <name|uid>` names: a number is taken as
 /// a uid, anything else is looked up in the user database.
+#[cfg(unix)]
 pub fn resolve_server_user(arg: &str) -> Result<u32, String> {
     if let Ok(uid) = arg.parse::<u32>() {
         return Ok(uid);
@@ -2155,6 +2268,7 @@ pub fn resolve_server_user(arg: &str) -> Result<u32, String> {
 /// Refuse a control socket served by anyone but root, the caller, or the
 /// `--server-user` given (#567). The kernel's `SO_PEERCRED` says who
 /// listens; the socket file's owner and mode are not consulted.
+#[cfg(unix)]
 fn check_server(
     socket_path: &Path,
     stream: &UnixStream,
@@ -2204,13 +2318,18 @@ pub fn client_wait(cmd: &ControlCmd) -> std::time::Duration {
         ControlCmd::PingPeer {
             count, timeout_ms, ..
         } => {
-            base + std::time::Duration::from_millis(crate::peer_manager::ping::ping_budget_ms(
-                *count,
-                *timeout_ms,
-            ))
+            #[cfg(unix)]
+            let budget_ms = crate::peer_manager::ping::ping_budget_ms(*count, *timeout_ms);
+            #[cfg(not(unix))]
+            let budget_ms = u64::from((*count).clamp(1, 20)) * (*timeout_ms).clamp(100, 10_000);
+            base + std::time::Duration::from_millis(budget_ms)
         }
         ControlCmd::TracePath { .. } => {
-            base + std::time::Duration::from_millis(crate::peer_manager::ping::TRACE_TIMEOUT_MS)
+            #[cfg(unix)]
+            let trace_ms = crate::peer_manager::ping::TRACE_TIMEOUT_MS;
+            #[cfg(not(unix))]
+            let trace_ms = 3_000;
+            base + std::time::Duration::from_millis(trace_ms)
         }
         ControlCmd::SetXdpMode { .. } => XDP_SET_TIMEOUT,
         _ => base,
@@ -2222,11 +2341,51 @@ pub const XDP_SET_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Connect to a running yipd daemon over UNIX domain socket and send a control command.
 pub fn client_query(socket_path: &Path, cmd: ControlCmd) -> Result<ControlResponse, String> {
-    client_query_as(socket_path, None, cmd)
+    #[cfg(unix)]
+    {
+        client_query_as(socket_path, None, cmd)
+    }
+    #[cfg(windows)]
+    {
+        let connect_err = |e: std::io::Error| {
+            format!(
+                "failed to connect to yipd control socket at {}: {e}",
+                socket_path.display()
+            )
+        };
+        let stream =
+            yip_windows::pipe::connect(&socket_path.to_string_lossy()).map_err(connect_err)?;
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .map_err(|e| e.to_string())?;
+        stream
+            .set_write_timeout(Some(std::time::Duration::from_secs(3)))
+            .map_err(|e| e.to_string())?;
+
+        let mut writer = stream.try_clone().map_err(|e| e.to_string())?;
+        let mut reader = BufReader::new(stream);
+
+        let mut req_str = serde_json::to_string(&cmd).map_err(|e| e.to_string())?;
+        req_str.push('\n');
+        writer
+            .write_all(req_str.as_bytes())
+            .map_err(|e| e.to_string())?;
+        writer.flush().map_err(|e| e.to_string())?;
+
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+        if n == 0 || line.trim().is_empty() {
+            return Err("empty response received from yipd daemon".into());
+        }
+
+        serde_json::from_str(line.trim())
+            .map_err(|e| format!("failed to parse daemon response: {e}"))
+    }
 }
 
 /// [`client_query`], also trusting a server that runs as `server_user`
 /// (`yipctl --server-user`).
+#[cfg(unix)]
 pub fn client_query_as(
     socket_path: &Path,
     server_user: Option<u32>,
@@ -2236,6 +2395,7 @@ pub fn client_query_as(
 }
 
 /// Why yipctl could not reach the socket at `path`, and what to do.
+#[cfg(unix)]
 fn connect_error(path: &Path, e: &std::io::Error) -> String {
     if e.kind() == std::io::ErrorKind::PermissionDenied {
         return format!(
@@ -2256,6 +2416,7 @@ fn connect_error(path: &Path, e: &std::io::Error) -> String {
 }
 
 /// [`client_query_as`] for a caller running as `me`.
+#[cfg(unix)]
 fn query_as_uid(
     socket_path: &Path,
     me: u32,
@@ -4553,6 +4714,7 @@ fn cert_colored(status: &str) -> String {
     format!("\x1b[{colour}m{status}\x1b[0m")
 }
 
+#[cfg(unix)]
 #[expect(clippy::too_many_arguments)]
 pub fn render_top_dashboard(
     device: &str,
@@ -4698,6 +4860,7 @@ pub fn render_top_dashboard(
     out
 }
 
+#[cfg(unix)]
 /// Run real-time ANSI terminal top dashboard.
 pub fn run_cli_top(socket_path: &Path, interval_ms: u64) -> Result<(), CliError> {
     top(
@@ -4711,6 +4874,7 @@ pub fn run_cli_top(socket_path: &Path, interval_ms: u64) -> Result<(), CliError>
     )
 }
 
+#[cfg(unix)]
 /// [`run_cli_top`] with the daemon behind `query`, drawing to `out`.
 /// Between frames `pause` waits out the interval and says whether to draw
 /// another; [`run_cli_top`]'s always does, so it runs until it is killed or
@@ -4727,6 +4891,7 @@ pub fn top(
     wr(result)
 }
 
+#[cfg(unix)]
 fn top_frames(
     query: &mut Query<'_>,
     interval_ms: u64,
@@ -5163,7 +5328,7 @@ pub fn show_config(query: &mut Query<'_>, json: bool, out: &mut dyn Write) -> st
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     #[test]
     fn xdp_set_waits_longer_than_a_query() {
@@ -5569,6 +5734,7 @@ mod tests {
         assert!(warnings[0].contains("control_admin") && warnings[0].contains("no such user yip"));
     }
 
+    #[expect(clippy::unwrap_used, clippy::expect_used)]
     fn subscribed_session(interval_ms: u64) -> (super::Session, super::MetricsSlot, Instant) {
         use super::{Grant, Session, TelemetrySource};
         use yip_proto::control::ControlTier::Read;
@@ -5692,6 +5858,7 @@ mod tests {
         }
     }
 
+    #[expect(clippy::unwrap_used)]
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("yip-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -5699,6 +5866,7 @@ mod tests {
         dir
     }
 
+    #[expect(clippy::unwrap_used)]
     fn no_temp_dirs(dir: &Path) -> bool {
         !std::fs::read_dir(dir)
             .unwrap()
@@ -6007,6 +6175,9 @@ mod tests {
         assert!(!names_a_file(&ControlCmd::Reload { path: None }));
         assert!(names_a_file(&split(&["firefox", "/usr/bin/curl"])));
         assert!(names_a_file(&split(&["C:\\curl.exe"])));
+        // A `:` names a file only on Windows (`C:curl.exe`); here it is
+        // part of a process name.
+        assert!(!names_a_file(&split(&["gmain:1"])));
         assert!(!names_a_file(&split(&["firefox"])));
         assert!(!names_a_file(&ControlCmd::Status));
         assert_eq!(

@@ -6,7 +6,7 @@
 //! and loads a static 2-peer config from a key=value file.
 
 use yipd::config::Config;
-use yipd::{addr, config, control, tunnel};
+use yipd::{addr, config, control};
 
 fn banner() -> String {
     format!("yipd {}", env!("CARGO_PKG_VERSION"))
@@ -950,14 +950,26 @@ fn run_client_subcommand(subcmd: &str, args: impl Iterator<Item = String>) -> st
     // `yipctl bert`: the first Ctrl-C ends the wait, and the client then
     // stops the test on the daemon (and so at the peer); a second one
     // kills the client as usual.
+    #[cfg(unix)]
     if subcmd == "bert" {
         let _ = yip_io::signal::install();
     }
     let (server_user, args) = take_server_user(args)?;
+    #[cfg(not(unix))]
+    let _ = server_user;
     client_subcommand(
         subcmd,
         args.into_iter(),
-        &mut |path, cmd| control::client_query_as(path, server_user, cmd),
+        &mut |path, cmd| {
+            #[cfg(unix)]
+            {
+                control::client_query_as(path, server_user, cmd)
+            }
+            #[cfg(not(unix))]
+            {
+                control::client_query(path, cmd)
+            }
+        },
         &mut std::io::stdout(),
         &mut std::io::stderr(),
         // Wait in 50 ms steps, so Ctrl-C is seen at once (a second one
@@ -965,6 +977,7 @@ fn run_client_subcommand(subcmd: &str, args: impl Iterator<Item = String>) -> st
         &mut |interval| {
             let end = std::time::Instant::now() + interval;
             loop {
+                #[cfg(unix)]
                 if yip_io::signal::stop_requested() {
                     return false;
                 }
@@ -1021,7 +1034,10 @@ fn control_socket_override_note(
 fn take_server_user(
     mut args: impl Iterator<Item = String>,
 ) -> std::io::Result<(Option<u32>, Vec<String>)> {
+    #[cfg(unix)]
     let mut server_user = None;
+    #[cfg(not(unix))]
+    let server_user: Option<u32> = None;
     let mut rest = Vec::new();
     while let Some(arg) = args.next() {
         if arg == "--server-user" {
@@ -1031,9 +1047,20 @@ fn take_server_user(
                     "--server-user requires a user name or uid",
                 )
             })?;
-            let uid = control::resolve_server_user(&name)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-            server_user = Some(uid);
+            #[cfg(unix)]
+            {
+                let uid = control::resolve_server_user(&name)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+                server_user = Some(uid);
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = name;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "--server-user is only supported on Unix",
+                ));
+            }
         } else {
             rest.push(arg);
         }
@@ -2114,13 +2141,35 @@ fn exit_code(result: std::io::Result<()>, err: &mut dyn std::io::Write) -> std::
 /// Installed before the file is first read: a `SIGHUP` during start is
 /// held for the first tick.
 fn install_sighup() {
+    #[cfg(unix)]
     if let Err(e) = yipd::peer_manager::install_sighup() {
         eprintln!("yipd: warning: cannot handle SIGHUP ({e}); a SIGHUP will stop yipd");
     }
 }
 
 fn main() -> std::process::ExitCode {
+    #[cfg(windows)]
+    if let Err(e) = yipd::windows::harden_process() {
+        return exit_code(Err(e), &mut std::io::stderr());
+    }
     exit_code(run(), &mut std::io::stderr())
+}
+
+/// Whether the binary was run as `yipctl` (a link or copy of `yipd`
+/// under that name). On Windows that is `yipctl.exe`, in any case, as
+/// file names are; elsewhere exactly `yipctl`.
+fn invoked_as_yipctl(prog: &str) -> bool {
+    let path = std::path::Path::new(prog);
+    #[cfg(windows)]
+    {
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("yipctl"))
+    }
+    #[cfg(not(windows))]
+    {
+        path.file_name().is_some_and(|f| f == "yipctl")
+    }
 }
 
 fn run() -> std::io::Result<()> {
@@ -2128,11 +2177,7 @@ fn run() -> std::io::Result<()> {
     let mut args = std::env::args();
     let prog_name = args.next();
 
-    let is_yipctl = prog_name
-        .as_deref()
-        .and_then(|p| std::path::Path::new(p).file_name())
-        .map(|f| f == "yipctl")
-        .unwrap_or(false);
+    let is_yipctl = prog_name.as_deref().is_some_and(invoked_as_yipctl);
 
     if is_yipctl {
         let mut args = hoist_leading_options(args.collect()).into_iter();
@@ -2204,6 +2249,11 @@ fn run() -> std::io::Result<()> {
         Some("config") => run_client_subcommand("config", args),
         Some("--version") | Some("-V") => print_version(&mut out),
         Some("--help") | Some("-h") => write_daemon_usage(&mut out),
+        #[cfg(windows)]
+        Some("--control") => Err(yipd::windows::unsupported(
+            "--control (enrolling with a controller)",
+        )),
+        #[cfg(unix)]
         Some("--control") => {
             install_sighup();
             let url = args.next().ok_or_else(|| {
@@ -2216,7 +2266,7 @@ fn run() -> std::io::Result<()> {
             yipd::dns::os::recover_at_start();
             let config =
                 yipd::ctrl_state::cli_config(&cli, &yipd::ctrl_client::enroll_with_controller)?;
-            tunnel::run(config)
+            yipd::tunnel::run(config)
         }
         Some("--genkey") => genkey_cmd(&mut args, &mut out),
         Some(name @ "--addr") => print_addr(name, args.next(), &mut out),
@@ -2234,6 +2284,7 @@ fn run() -> std::io::Result<()> {
             let overrides = parse_daemon_flags(&mut args)?;
             // Before the config is read: a crashed run may have left the
             // host without a working resolver, also if DNS is off now.
+            #[cfg(unix)]
             yipd::dns::os::recover_at_start();
 
             let text = std::fs::read_to_string(path)?;
@@ -2265,13 +2316,19 @@ fn run() -> std::io::Result<()> {
             if overrides.accept_dns {
                 config.set_accept_dns()?;
             }
-            yipd::ctrl_state::prepare(
-                &mut config,
-                None,
-                false,
-                &yipd::ctrl_client::enroll_with_controller,
-            )?;
-            tunnel::run(config)
+            #[cfg(windows)]
+            let result = yipd::windows::start(config);
+            #[cfg(unix)]
+            let result = {
+                yipd::ctrl_state::prepare(
+                    &mut config,
+                    None,
+                    false,
+                    &yipd::ctrl_client::enroll_with_controller,
+                )?;
+                yipd::tunnel::run(config)
+            };
+            result
         }
         None => {
             let _ = write_daemon_usage(&mut out);
@@ -2285,6 +2342,30 @@ fn run() -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[cfg(windows)]
+    fn yipctl_exe_is_yipctl_in_any_case() {
+        use super::invoked_as_yipctl;
+        assert!(invoked_as_yipctl("yipctl.exe"));
+        assert!(invoked_as_yipctl("YIPCTL.EXE"));
+        assert!(invoked_as_yipctl(r"C:\Program Files\yip\yipctl.exe"));
+        assert!(invoked_as_yipctl("yipctl"));
+        assert!(!invoked_as_yipctl("yipd.exe"));
+        assert!(!invoked_as_yipctl(r"C:\yipctl\yipd.exe"));
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn only_exactly_yipctl_is_yipctl_off_windows() {
+        use super::invoked_as_yipctl;
+        assert!(invoked_as_yipctl("yipctl"));
+        assert!(invoked_as_yipctl("/usr/local/bin/yipctl"));
+        assert!(!invoked_as_yipctl("yipctl.exe"));
+        assert!(!invoked_as_yipctl("YIPCTL"));
+        assert!(!invoked_as_yipctl("/usr/bin/yipd"));
+        assert!(!invoked_as_yipctl("/yipctl/yipd"));
+    }
+
     use super::*;
 
     /// `yipd cert renew` against a scripted daemon: `renew` answers the
@@ -2440,6 +2521,7 @@ mod tests {
 
     /// The CLI waits a little longer than the daemon lets a renewal run.
     #[test]
+    #[cfg(unix)]
     fn cert_renew_outwaits_the_daemons_limit() {
         let margin = CLI_RENEW_WAIT
             .checked_sub(yipd::peer_manager::RENEWAL_TIMEOUT)
@@ -3900,6 +3982,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn top_draws_a_frame_per_pause_until_told_to_stop() {
         let mut pauses = Vec::new();
         let r = cli_by(
@@ -3925,6 +4008,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn top_shows_errors_and_odd_replies() {
         let mut pauses = Vec::new();
         let r = cli_by("top", &["-c", SOCK], |_| Err("down".into()), 1, &mut pauses);
@@ -4024,6 +4108,10 @@ mod tests {
             &["config", "--json"],
             &["status", "--help"],
         ] {
+            // No `top` on Windows: it fails before writing anything.
+            if cfg!(windows) && args[0] == "top" {
+                continue;
+            }
             let e = closed(args[0], &args[1..]).unwrap_err();
             assert!(e.to_string().contains("broken pipe"), "{args:?}: {e}");
         }
