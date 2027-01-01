@@ -357,6 +357,7 @@ pub(crate) fn sum_16(data: &[u8]) -> u32 {
 
 /// Fold a 32-bit accumulated sum down to 16 bits and invert (one's complement).
 #[inline]
+#[expect(clippy::expect_used, reason = "sum masked with 0xFFFF always fits u16")]
 pub(crate) fn fold_csum(mut sum: u32) -> u16 {
     while (sum >> 16) != 0 {
         sum = (sum & 0xFFFF) + (sum >> 16);
@@ -394,6 +395,7 @@ pub(crate) fn ipv4_checksum(hdr: &mut [u8]) {
     hdr[10..12].copy_from_slice(&ck.to_be_bytes());
 }
 
+#[expect(clippy::expect_used, reason = "IPv4 TCP packet length fits u32")]
 pub(crate) fn tcp_checksum(pkt: &mut [u8], ip_hdr_len: usize) {
     let total = pkt.len();
     let tcp_off = ip_hdr_len;
@@ -413,6 +415,7 @@ pub(crate) fn tcp_checksum(pkt: &mut [u8], ip_hdr_len: usize) {
     pkt[tcp_off + 16..tcp_off + 18].copy_from_slice(&ck.to_be_bytes());
 }
 
+#[expect(clippy::expect_used, reason = "IPv6 TCP packet length fits u32")]
 pub(crate) fn ipv6_tcp_checksum(pkt: &mut [u8]) {
     if pkt.len() < 60 {
         return;
@@ -444,6 +447,7 @@ pub(crate) fn ipv6_tcp_checksum(pkt: &mut [u8]) {
         reason = "kept for tests and reference checksum verification"
     )
 )]
+#[expect(clippy::expect_used, reason = "IPv4 UDP packet length fits u32")]
 pub(crate) fn udp_checksum(pkt: &mut [u8], ip_hdr_len: usize) {
     if pkt.len() < ip_hdr_len + 8 {
         return;
@@ -476,6 +480,7 @@ pub(crate) fn udp_checksum(pkt: &mut [u8], ip_hdr_len: usize) {
         reason = "kept for tests and reference checksum verification"
     )
 )]
+#[expect(clippy::expect_used, reason = "IPv6 UDP packet length fits u32")]
 pub(crate) fn ipv6_udp_checksum(pkt: &mut [u8]) {
     if pkt.len() < 48 {
         return;
@@ -505,6 +510,7 @@ pub(crate) fn ipv6_udp_checksum(pkt: &mut [u8]) {
 
 /// Compute the uncomplemented 16-bit one's-complement pseudo-header checksum sum
 /// over IPv4/IPv6 source, destination, protocol number (`proto`), and upper-layer length (`l4_len`).
+#[expect(clippy::expect_used, reason = "sum masked with 0xFFFF always fits u16")]
 pub(crate) fn pseudo_header_checksum(key: &FlowKey, proto: u8, l4_len: u32) -> u16 {
     let mut sum: u32 = 0;
     match key {
@@ -726,6 +732,7 @@ fn complete_partial_csum(pkt: &mut [u8], csum_start: usize, csum_offset: usize) 
     while (sum >> 16) != 0 {
         sum = (sum & 0xFFFF) + (sum >> 16);
     }
+    #[expect(clippy::expect_used, reason = "sum masked with 0xFFFF always fits u16")]
     let mut ck = !u16::try_from(sum & 0xFFFF).expect("folded sum fits u16");
     let is_udp = (pkt.first().map(|&b| b >> 4) == Some(4) && pkt.get(9) == Some(&17))
         || (pkt.first().map(|&b| b >> 4) == Some(6) && pkt.get(6) == Some(&17));
@@ -735,6 +742,10 @@ fn complete_partial_csum(pkt: &mut [u8], csum_start: usize, csum_offset: usize) 
     pkt[field..field + 2].copy_from_slice(&ck.to_be_bytes());
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "GSO split segment lengths are bounded by u16 gso_size + IP/L4 header and fit u16/u32"
+)]
 pub fn split_gro(frame: &[u8], out: &mut Vec<u8>, offsets: &mut Vec<(usize, usize)>) -> bool {
     out.clear();
     offsets.clear();
@@ -1045,6 +1056,10 @@ impl Coalescer {
                     let h = VnetHdr::default();
                     write_vnet_hdr(&h, &mut self.pending[..VNET_HDR_LEN]);
                 } else {
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "coalesced UDP payload is bounded by MAX_GSO_PAYLOAD <= u16::MAX"
+                    )]
                     let udp_len =
                         u16::try_from(l3_len - self.ip_hdr_len).expect("udp_len fits u16");
                     let csum = udp_pseudo_header_checksum(&self.key, udp_len);

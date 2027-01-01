@@ -137,7 +137,9 @@ impl Membership {
         if !state.recent.is_empty() && now_ms >= state.next_push_ms {
             state.next_push_ms = now_ms.saturating_add(250);
             for _ in 0..state.recent.len().min(8) {
-                let (notice, remaining) = state.recent.pop_front().expect("queued notice");
+                let Some((notice, remaining)) = state.recent.pop_front() else {
+                    break;
+                };
                 out.push(GossipMsg::Revocation(Box::new(notice.clone())));
                 if remaining > 1 {
                     state.recent.push_back((notice, remaining - 1));

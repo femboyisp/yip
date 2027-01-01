@@ -22,6 +22,7 @@ impl HelloWriter {
         self.buf.extend_from_slice(b);
     }
 
+    #[expect(clippy::expect_used, reason = "TLS ClientHello sections fit u16")]
     pub fn u16_prefixed(&mut self, f: impl FnOnce(&mut Self)) {
         let at = self.buf.len();
         self.u16(0);
@@ -30,6 +31,7 @@ impl HelloWriter {
         self.buf[at..at + 2].copy_from_slice(&len.to_be_bytes());
     }
 
+    #[expect(clippy::expect_used, reason = "TLS u8-prefixed sub-fields fit u8")]
     pub fn u8_prefixed(&mut self, f: impl FnOnce(&mut Self)) {
         let at = self.buf.len();
         self.u8(0);

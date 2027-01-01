@@ -231,7 +231,8 @@ impl Revocations {
     pub fn read_journal(reader: impl std::io::Read) -> std::io::Result<Vec<u8>> {
         use std::io::Read;
         let mut bytes = Vec::new();
-        let limit = u64::try_from(MAX_JOURNAL_BYTES).expect("bounded journal");
+        // 4096 notices, well below 2^32, so the widening cast cannot truncate.
+        let limit = MAX_JOURNAL_BYTES as u64;
         reader
             .take(limit.saturating_add(1))
             .read_to_end(&mut bytes)?;
@@ -256,7 +257,10 @@ impl Revocations {
             return Err("invalid revocation journal length");
         }
         for row in rows {
-            let seen = u64::from_be_bytes(row[..8].try_into().expect("complete receipt"));
+            let Ok(seen_bytes) = <[u8; 8]>::try_from(&row[..8]) else {
+                return Err("invalid revocation journal receipt");
+            };
+            let seen = u64::from_be_bytes(seen_bytes);
             let entry = Revocation::decode(&row[8..]).ok_or("invalid revocation entry")?;
             // Receipt may be on another host. Bound all future timestamps
             // against this clock too, so the grant and cutoff cannot gain

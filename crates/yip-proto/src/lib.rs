@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 //! OS-agnostic wire, IPC, ticket, and overlay address protocol definitions for yip.
 

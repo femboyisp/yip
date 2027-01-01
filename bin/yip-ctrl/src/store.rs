@@ -748,6 +748,7 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("relays", "report_cursor", "TEXT"),
     ("relays", "report_cycle_full", "INTEGER NOT NULL DEFAULT 0"),
     ("relay_failures", "seen", "INTEGER NOT NULL DEFAULT 1"),
+    ("mesh_roots", "obf_psks_json", "TEXT NOT NULL DEFAULT '[]'"),
 ];
 
 fn add_missing_columns(conn: &Connection) -> Result<(), StoreError> {
@@ -876,6 +877,7 @@ fn create_tables(conn: &Connection) -> Result<(), StoreError> {
             mesh_id TEXT PRIMARY KEY REFERENCES meshes(id) ON DELETE CASCADE,
             network_id TEXT NOT NULL,
             chain_json TEXT NOT NULL,
+            obf_psks_json TEXT NOT NULL DEFAULT '[]',
             updated_at INTEGER NOT NULL
         );
         CREATE UNIQUE INDEX IF NOT EXISTS mesh_roots_network ON mesh_roots(network_id);

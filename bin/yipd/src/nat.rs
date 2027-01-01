@@ -879,14 +879,17 @@ impl NatProber {
                 .windows(2)
                 .map(|w| i32::from(w[1].port()) - i32::from(w[0].port()))
                 .collect();
-            let d = *steps.last().expect("two or more samples");
-            let one_ip = fresh.iter().all(|a| a.ip() == fresh[0].ip());
-            let ok = fresh.len() >= 3
-                && one_ip
-                && steps.iter().all(|s| *s == d)
-                && d != 0
-                && d.abs() <= MAX_PREDICT_DELTA;
-            (Some(d), ok)
+            if let Some(&d) = steps.last() {
+                let one_ip = fresh.iter().all(|a| a.ip() == fresh[0].ip());
+                let ok = fresh.len() >= 3
+                    && one_ip
+                    && steps.iter().all(|s| *s == d)
+                    && d != 0
+                    && d.abs() <= MAX_PREDICT_DELTA;
+                (Some(d), ok)
+            } else {
+                (None, false)
+            }
         } else {
             (None, false)
         };

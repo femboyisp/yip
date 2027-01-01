@@ -22,6 +22,10 @@ pub(super) struct JournalWriter {
 }
 
 impl JournalWriter {
+    #[expect(
+        clippy::expect_used,
+        reason = "a poisoned journal queue means the writer thread already panicked"
+    )]
     pub(super) fn spawn(
         retry: Duration,
         mut save: impl FnMut(&[u8]) -> io::Result<()> + Send + 'static,
@@ -73,6 +77,10 @@ impl JournalWriter {
         })
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "a poisoned journal queue means the writer thread already panicked"
+    )]
     pub(super) fn queue(&self, set: &Arc<Revocations>) {
         let (queue, wake) = &*self.shared;
         queue.lock().expect("journal queue").latest = Some(Arc::clone(set));
@@ -81,6 +89,10 @@ impl JournalWriter {
 }
 
 impl Drop for JournalWriter {
+    #[expect(
+        clippy::expect_used,
+        reason = "a poisoned journal queue means the writer thread already panicked"
+    )]
     fn drop(&mut self) {
         let (queue, wake) = &*self.shared;
         queue.lock().expect("journal queue").stopping = true;

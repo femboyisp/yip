@@ -2,6 +2,7 @@
 //! pure `RendezvousServer` state machine, and sweeps expired registrations on a
 //! read-timeout cadence. No TUN, no tunnel keys, no unsafe.
 #![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod conn;
 mod conn_tunnel;
@@ -21,8 +22,10 @@ use tokio::sync::Mutex;
 
 use tls_front::RealityCfg;
 use yip_membership::RootSet;
+#[cfg(test)]
+use yip_rendezvous::decode;
 use yip_rendezvous::roots_dir::{self, RootsDir};
-use yip_rendezvous::{decode, encode, Limits, Message, NatCaps, RendezvousServer};
+use yip_rendezvous::{encode, Limits, Message, NatCaps, RendezvousServer};
 
 const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 /// How often `--roots-dir` is rescanned for added, changed or removed networks.
@@ -33,6 +36,7 @@ const ROOTS_RESCAN_INTERVAL: Duration = Duration::from_secs(10);
 /// `yip_obf::RDV_TYPE`, then decode — a wrong key / wrong ptype / garbage
 /// datagram ⇒ `None` (fail-closed, no panic). Obf off: decode the plain bytes,
 /// byte-identical to the pre-Task-4 path.
+#[cfg(test)]
 fn decode_inbound(obf_key: Option<&[u8; 16]>, dg: &[u8]) -> Option<Message> {
     match obf_key {
         Some(key) => yip_obf::deobfuscate(key, dg).and_then(|(pt, body)| {
@@ -60,6 +64,10 @@ fn wrap_reply(obf_key: Option<&[u8; 16]>, reply: &Message) -> Vec<u8> {
         OBF_PAD_MAX
     };
     match obf_key {
+        #[expect(
+            clippy::expect_used,
+            reason = "rendezvous reply body is a small fixed-shape Message, always fits u16"
+        )]
         Some(key) => yip_obf::obfuscate(key, yip_obf::RDV_TYPE, &out, random_pad(pad_max))
             .expect("rendezvous reply body is a small fixed-shape Message, always fits u16"),
         None => out,
@@ -76,6 +84,10 @@ pub(crate) const TLS_FRAME_CAP: usize = yip_rendezvous::MAX_MESSAGE;
 pub(crate) fn frame_obf(obf_key: &[u8; 16], msg: &Message) -> Vec<u8> {
     let mut plain = Vec::new();
     encode(msg, &mut plain);
+    #[expect(
+        clippy::expect_used,
+        reason = "rendezvous message body is a small fixed-shape Message, always fits u16"
+    )]
     let env = yip_obf::obfuscate(obf_key, yip_obf::RDV_TYPE, &plain, random_pad(OBF_PAD_MAX))
         .expect("rendezvous message body is a small fixed-shape Message, always fits u16");
     let mut out = Vec::with_capacity(2 + env.len());
@@ -98,6 +110,7 @@ fn random_pad(max: usize) -> usize {
         return 0;
     }
     let mut b = [0u8; 8];
+    #[expect(clippy::expect_used, reason = "OS CSPRNG failure is unrecoverable")]
     getrandom::fill(&mut b).expect("OS RNG");
     let v = u64::from_le_bytes(b);
     let span = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
@@ -795,6 +808,8 @@ async fn main() -> std::io::Result<()> {
         }
     }
     .with_limits(limits);
+    // Shared per-network + global obfuscation key ring (#628).
+    let obf_keys = tls_front::shared_obf_keys(obf_key);
     // TLS-front delivery routes, shared with the `--roots-dir` reload task so
     // removing a network also closes its members' tunnels.
     let routes: tls_front::Routes = Arc::new(Mutex::new(HashMap::new()));
@@ -804,12 +819,22 @@ async fn main() -> std::io::Result<()> {
                 eprintln!("failed to read --roots-dir {}: {e}", rd.path().display());
                 std::process::exit(2);
             });
-            let refused = apply_roots_diff(&mut server, &diff, &mut Vec::new(), true);
+            let refused = {
+                let mut ring = obf_keys
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                apply_roots_diff(&mut server, &mut ring, &diff, &mut Vec::new(), true)
+            };
             rd.commit(&diff, &refused);
+            let obf_nets = obf_keys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .network_count();
             eprintln!(
-                "yip-rendezvous: multi-network mode, {} network{} from {} ({} file{} read)",
+                "yip-rendezvous: multi-network mode, {} network{} ({} with per-network obf key) from {} ({} file{} read)",
                 rd.applied().len(),
                 if rd.applied().len() == 1 { "" } else { "s" },
+                obf_nets,
                 rd.path().display(),
                 stats.parsed,
                 if stats.parsed == 1 { "" } else { "s" },
@@ -822,6 +847,7 @@ async fn main() -> std::io::Result<()> {
     // Held by the rescan and the pull while they change the roots directory
     // and the server, so neither applies a view older than the other's.
     let roots_gate = Arc::new(Mutex::new(()));
+    let has_roots_dir = roots_dir.is_some();
     if let Some(rd) = roots_dir {
         if let Some((settings, token, connector)) = pull {
             if let Some(w) = ctrl_pull_loop::cleartext_warning(&settings.url) {
@@ -846,13 +872,15 @@ async fn main() -> std::io::Result<()> {
                 Arc::clone(&server),
                 Arc::clone(&routes),
                 Arc::clone(&roots_gate),
-            );
+            )
+            .with_obf_keys(Arc::clone(&obf_keys));
             tokio::spawn(puller.run());
         }
         tokio::spawn(rescan_roots_dir(
             rd,
             Arc::clone(&server),
             Arc::clone(&routes),
+            Arc::clone(&obf_keys),
             roots_gate,
         ));
     }
@@ -890,10 +918,12 @@ async fn main() -> std::io::Result<()> {
     // `tokio_boring::accept(&acceptor, ..)` fallback in `run_tls_front`, and a
     // throwaway self-signed cert is fine for that.
     if let Some(tcp_addr) = listen_tcp {
-        let Some(obf_key) = obf_key else {
-            eprintln!("--listen-tcp requires --obf-psk (it is the tunnel discriminator)");
+        if obf_key.is_none() && !has_roots_dir {
+            eprintln!(
+                "--listen-tcp requires --obf-psk or --roots-dir (for per-network .obf-psk keys)"
+            );
             std::process::exit(2);
-        };
+        }
         let acceptor = match (tls_cert.as_deref(), tls_key.as_deref()) {
             (Some(cert), Some(key)) => tls_front::build_acceptor(cert, key).unwrap_or_else(|e| {
                 eprintln!("tls cert/key error: {e}");
@@ -918,7 +948,7 @@ async fn main() -> std::io::Result<()> {
         let forwarded = server.lock().await.forwarded_handle();
         let cfg = Arc::new(tls_front::TlsFrontCfg {
             server: Arc::clone(&server),
-            obf_key,
+            obf_keys: Arc::clone(&obf_keys),
             decoy: decoy_addr,
             base,
             routes: Arc::clone(&routes),
@@ -938,7 +968,7 @@ async fn main() -> std::io::Result<()> {
             alt_ip: nat_alt_ip,
         },
         Arc::clone(&server),
-        obf_key,
+        obf_keys,
         base,
     )
     .await
@@ -1036,6 +1066,7 @@ async fn answer_reflect(
 /// summary).
 fn apply_roots_diff(
     srv: &mut RendezvousServer,
+    obf_keys: &mut yip_rendezvous::obf_keys::ObfKeyRing,
     diff: &roots_dir::RootsDiff,
     last_errors: &mut Vec<String>,
     startup: bool,
@@ -1069,6 +1100,7 @@ fn apply_roots_diff(
         );
     }
     for network_id in &diff.remove {
+        obf_keys.remove_network_keys(network_id);
         // Already removed (by the yip-ctrl pull).
         if srv.network_roots(network_id).is_none() {
             continue;
@@ -1079,6 +1111,38 @@ fn apply_roots_diff(
             roots_dir::hex16(network_id),
             if evicted == 1 { "" } else { "s" }
         );
+    }
+    for (network_id, keys) in &diff.obf_upsert {
+        if refused.contains(network_id) {
+            continue;
+        }
+        if srv.network_roots(network_id).is_none() {
+            // Keep pending in RootsDir until the corresponding .roots file loads.
+            refused.insert(*network_id);
+            continue;
+        }
+        let existed = obf_keys.network_keys(network_id).is_some();
+        if obf_keys.network_keys(network_id) != Some(keys.as_slice()) {
+            obf_keys.set_network_keys(*network_id, keys.clone());
+            if !startup {
+                let verb = if existed { "updated" } else { "loaded" };
+                eprintln!(
+                    "yip-rendezvous: {verb} per-network obf key for {}",
+                    roots_dir::hex16(network_id)
+                );
+            }
+        }
+    }
+    for network_id in &diff.obf_remove {
+        if obf_keys.network_keys(network_id).is_some() {
+            obf_keys.remove_network_keys(network_id);
+            if !startup {
+                eprintln!(
+                    "yip-rendezvous: removed per-network obf key for {}",
+                    roots_dir::hex16(network_id)
+                );
+            }
+        }
     }
     if diff.errors != *last_errors {
         for e in &diff.errors {
@@ -1095,6 +1159,7 @@ async fn rescan_roots_dir(
     mut rd: RootsDir,
     server: Arc<Mutex<RendezvousServer>>,
     routes: tls_front::Routes,
+    obf_keys: tls_front::SharedObfKeys,
     gate: Arc<Mutex<()>>,
 ) {
     let mut tick = tokio::time::interval_at(
@@ -1104,12 +1169,26 @@ async fn rescan_roots_dir(
     let mut last_errors: Vec<String> = Vec::new();
     loop {
         tick.tick().await;
-        let Some(back) = rescan_once(rd, &server, &routes, &gate, &mut last_errors).await else {
+        let Some(back) =
+            rescan_once_with_obf(rd, &server, &routes, &obf_keys, &gate, &mut last_errors).await
+        else {
             eprintln!("warning: --roots-dir rescan task failed; stopping rescans");
             return;
         };
         rd = back;
     }
+}
+
+#[cfg(test)]
+async fn rescan_once(
+    rd: RootsDir,
+    server: &Arc<Mutex<RendezvousServer>>,
+    routes: &tls_front::Routes,
+    gate: &Arc<Mutex<()>>,
+    last_errors: &mut Vec<String>,
+) -> Option<RootsDir> {
+    let obf_keys = tls_front::shared_obf_keys(None);
+    rescan_once_with_obf(rd, server, routes, &obf_keys, gate, last_errors).await
 }
 
 /// One `--roots-dir` rescan. Reading and verifying happen on a blocking
@@ -1118,10 +1197,11 @@ async fn rescan_roots_dir(
 /// registrations and closes its TLS tunnels. `gate` is held throughout, so
 /// a yip-ctrl pull cannot land between this scan and its apply. `None`:
 /// the scan task failed and the scanner is lost.
-async fn rescan_once(
+async fn rescan_once_with_obf(
     rd: RootsDir,
     server: &Arc<Mutex<RendezvousServer>>,
     routes: &tls_front::Routes,
+    obf_keys: &tls_front::SharedObfKeys,
     gate: &Arc<Mutex<()>>,
     last_errors: &mut Vec<String>,
 ) -> Option<RootsDir> {
@@ -1145,22 +1225,42 @@ async fn rescan_once(
             return Some(rd);
         }
     };
-    if diff.upsert.is_empty() && diff.remove.is_empty() {
+    if diff.upsert.is_empty()
+        && diff.remove.is_empty()
+        && diff.obf_upsert.is_empty()
+        && diff.obf_remove.is_empty()
+    {
         if diff.errors != *last_errors {
-            apply_roots_diff(&mut *server.lock().await, &diff, last_errors, false);
+            let mut srv = server.lock().await;
+            let mut ring = obf_keys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            apply_roots_diff(&mut srv, &mut ring, &diff, last_errors, false);
         }
         return Some(rd);
     }
     let refused = {
         let mut srv = server.lock().await;
-        apply_roots_diff(&mut srv, &diff, last_errors, false)
+        let mut ring = obf_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        apply_roots_diff(&mut srv, &mut ring, &diff, last_errors, false)
     };
     rd.commit(&diff, &refused);
-    if !diff.remove.is_empty() {
-        routes
-            .lock()
-            .await
-            .retain(|key, _| key.0.is_none_or(|n| !diff.remove.contains(&n)));
+    if !diff.remove.is_empty() || !diff.obf_upsert.is_empty() || !diff.obf_remove.is_empty() {
+        let mut r = routes.lock().await;
+        if !diff.remove.is_empty() {
+            r.retain(|key, _| key.0.is_none_or(|n| !diff.remove.contains(&n)));
+        }
+        if !diff.obf_upsert.is_empty() || !diff.obf_remove.is_empty() {
+            let ring = obf_keys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            r.retain(|key, route| {
+                key.0
+                    .is_none_or(|net| ring.key_allowed_for_network(&net, Some(&route.obf_key)))
+            });
+        }
     }
     Some(rd)
 }
@@ -1265,7 +1365,7 @@ async fn send_udp(
 async fn run_udp(
     front: UdpFront,
     server: Arc<Mutex<RendezvousServer>>,
-    obf_key: Option<[u8; 16]>,
+    obf_keys: tls_front::SharedObfKeys,
     base: Instant,
 ) -> std::io::Result<()> {
     let now_ms =
@@ -1300,31 +1400,98 @@ async fn run_udp(
         tokio::select! {
             r = recv_udp(&sock, &mut rx) => {
                 let (n, src, local) = r?;
-                // Obf on: unwrap the rendezvous envelope first (wrong key /
-                // wrong ptype ⇒ drop, fail-closed, no panic). Obf off: decode
-                // the plain bytes exactly as before Task 4.
-                let inbound = decode_inbound(obf_key.as_ref(), &rx[..n]);
-                if let Some(Message::Reflect { txid, change }) = inbound {
-                    let now = now_ms(base);
-                    answer_reflect(&front, &server, obf_key.as_ref(), (src, local, false), (txid, change), now).await;
-                } else if let Some(msg) = inbound {
-                    let now = now_ms(base);
+                let now = now_ms(base);
+                let known_net = {
+                    let s = server.lock().await;
+                    s.network_for_addr(src, now)
+                };
+                let decoded = {
+                    let mut ring = obf_keys
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    ring.deobfuscate_udp(src, known_net, &rx[..n], now)
+                };
+                let Some(decoded) = decoded else {
+                    continue;
+                };
+                let msg = decoded.msg;
+                let used_key = decoded.used_key;
+                // Enforce per-network key isolation across all message types (#628):
+                // - Signed registrations must use a key allowed for their cert's network.
+                // - Unsigned `Register` may only use the global key (or plaintext), never
+                //   a private per-network key.
+                // - Packets from an already-registered source are already bound to
+                //   `known_net` above; double-check under `server.lock()` below before
+                //   calling `handle_on` or caching `src`.
+                let key_ok = {
+                    let ring = obf_keys
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match &msg {
+                        Message::RegisterSigned { record } => {
+                            let net = record.cert.network_id;
+                            ring.key_allowed_for_network(&net, used_key.as_ref())
+                        }
+                        Message::RegisterSignedV2 { record, .. } => {
+                            let net = record.cert.network_id;
+                            ring.key_allowed_for_network(&net, used_key.as_ref())
+                        }
+                        Message::Register { .. } => used_key == ring.global_key(),
+                        _ => true,
+                    }
+                };
+                if !key_ok {
+                    continue;
+                }
+                if let Message::Reflect { txid, change } = msg {
+                    answer_reflect(&front, &server, used_key.as_ref(), (src, local, false), (txid, change), now).await;
+                } else {
                     // Each datagram leaves from the address its client sent
-                    // to (#394): a reply from the one this request arrived
-                    // on, one for another client (a relayed packet, a punch
-                    // hint) from the one that client registered on.
+                    // to (#394) and under that recipient's obfuscation key (#628):
+                    // direct replies use `used_key`, while relayed packets and
+                    // punch hints use the destination member's key.
                     let replies: Vec<_> = {
                         let mut s = server.lock().await;
+                        let current_net = s.network_for_addr(src, now);
+                        let mut ring = obf_keys
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if let Some(net_id) = current_net {
+                            if !ring.key_allowed_for_network(&net_id, used_key.as_ref()) {
+                                continue;
+                            }
+                        }
                         let out = s.handle_on(src, local, msg, now, now_secs());
+                        // Cache `src`'s obfuscation key strictly from the
+                        // server's verified registration table AFTER `handle_on`
+                        // succeeds, so rejected/replayed registrations cannot
+                        // fill `src_cache`.
+                        if let Some(k) = used_key {
+                            if let Some(net_id) = s.network_for_addr(src, now) {
+                                if ring.key_allowed_for_network(&net_id, Some(&k)) {
+                                    ring.remember_src(src, k, Some(net_id), now);
+                                }
+                            } else if !s.is_rooted() && ring.global_key() == Some(k) {
+                                ring.remember_src(src, k, None, now);
+                            }
+                        }
                         out.into_iter()
                             .map(|(dst, reply)| {
-                                let from = if dst == src { local } else { s.local_addr_for(dst, now) };
-                                (dst, reply, from)
+                                let (from, out_key) = if dst == src {
+                                    (local, used_key)
+                                } else {
+                                    let dst_net = s.network_for_addr(dst, now);
+                                    (
+                                        s.local_addr_for(dst, now),
+                                        ring.outbound_key_for(dst, dst_net.as_ref()),
+                                    )
+                                };
+                                (dst, reply, from, out_key)
                             })
                             .collect()
                     };
-                    for (dst, reply, from) in replies {
-                        let wire = wrap_reply(obf_key.as_ref(), &reply);
+                    for (dst, reply, from, out_key) in replies {
+                        let wire = wrap_reply(out_key.as_ref(), &reply);
                         // Best-effort; drop on error.
                         let _ = send_udp(&sock, &wire, dst, from).await;
                     }
@@ -1332,17 +1499,29 @@ async fn run_udp(
             }
             r = recv_alt(front.alt.as_deref(), &mut alt_rx) => {
                 let (n, src, local) = r?;
-                // The other port answers NAT probes and nothing else: a
-                // registration or relay there would move the client's
-                // registration to a mapping its peers cannot reach.
-                if let Some(Message::Reflect { txid, change }) = decode_inbound(obf_key.as_ref(), &alt_rx[..n]) {
-                    let now = now_ms(base);
-                    answer_reflect(&front, &server, obf_key.as_ref(), (src, local, true), (txid, change), now).await;
+                let now = now_ms(base);
+                let decoded = {
+                    let mut ring = obf_keys
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    ring.deobfuscate_udp(src, None, &alt_rx[..n], now)
+                };
+                if let Some(decoded) = decoded {
+                    if let Message::Reflect { txid, change } = decoded.msg {
+                        answer_reflect(&front, &server, decoded.used_key.as_ref(), (src, local, true), (txid, change), now).await;
+                    }
                 }
             }
             _ = sweep.tick() => {
+                let now = now_ms(base);
+                {
+                    let mut ring = obf_keys
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    ring.sweep(now);
+                }
                 let mut s = server.lock().await;
-                s.sweep(now_ms(base));
+                s.sweep(now);
                 // Lets the netns money tests (and operators) grep stderr for the
                 // final relay-forward count to assert *which path* carried
                 // traffic, without needing any extra IPC/metrics surface.
