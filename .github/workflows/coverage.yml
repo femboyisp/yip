@@ -65,18 +65,22 @@ jobs:
           key: ${{ runner.os }}-coverage-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-coverage-
-      - name: Cache cargo-llvm-cov binary
+      - name: Cache cargo-llvm-cov and cargo-nextest binaries
         uses: actions/cache@v4
         with:
-          path: ~/.cargo/bin/cargo-llvm-cov
-          key: ${{ runner.os }}-cargo-bin-llvm-cov-v1
+          path: |
+            ~/.cargo/bin/cargo-llvm-cov
+            ~/.cargo/bin/cargo-nextest
+          key: ${{ runner.os }}-cargo-bin-llvm-cov-0.9.4-nextest-0.9.154
       - name: Install build prerequisites (BoringSSL needs cmake + libclang)
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake clang libclang-dev pkg-config
       # taiki-e/install-action is not mirrored on this Forgejo instance.
-      - name: Install cargo-llvm-cov
-        run: command -v cargo-llvm-cov >/dev/null 2>&1 || cargo install cargo-llvm-cov --locked
+      - name: Install cargo-llvm-cov and cargo-nextest
+        run: |
+          command -v cargo-llvm-cov >/dev/null 2>&1 || cargo install cargo-llvm-cov --version 0.9.4 --locked
+          command -v cargo-nextest >/dev/null 2>&1 || cargo install cargo-nextest --version 0.9.154 --locked
       - name: Coverage (logic crates + yipd control plane; root/netns files regex-excluded)
         # Same reason as the `build-test` job in ci.yml: this job runs as root in
         # a container with no netns/`ip` tooling, so `is_root()` returns true and
@@ -91,7 +95,7 @@ jobs:
         env:
           YIP_SKIP_PRIVILEGED_TESTS: "1"
         run: >
-          cargo llvm-cov
+          cargo llvm-cov nextest --profile ci
           --package yip-wire --package yip-transport --package yip-crypto
           --package yip-obf --package yip-membership --package yip-rendezvous
           --package yipd

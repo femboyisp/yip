@@ -144,14 +144,13 @@ impl StageWork for PipelineStageWork {
         match dir {
             Direction::Inbound => process_inbound(batch.bufs.as_mut(), &batch.lens, work),
             Direction::Outbound => {
-                // Split borrows: `bufs` is read-only, `egress` and `spare` are written,
-                // `work_state` is already mutably borrowed via `work`? No, `batch.work_state`
-                // borrows `batch` mutably, so take `work_state` temporarily or use spare.
-                let mut state = batch.work_state.take().expect("checked above");
-                if let Some(work) = state.downcast_mut::<PipelineBatchWork>() {
-                    process_outbound(batch, work);
+                // Split borrows: `bufs` is read-only, `egress` and `spare` are written.
+                if let Some(mut state) = batch.work_state.take() {
+                    if let Some(work) = state.downcast_mut::<PipelineBatchWork>() {
+                        process_outbound(batch, work);
+                    }
+                    batch.work_state = Some(state);
                 }
-                batch.work_state = Some(state);
             }
         }
     }

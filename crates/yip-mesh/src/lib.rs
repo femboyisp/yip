@@ -25,6 +25,7 @@
 //! - `full`: Activates all available features above.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 /// Compiles and runs the README's examples as doctests.

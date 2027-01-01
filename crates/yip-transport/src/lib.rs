@@ -2,6 +2,15 @@
 //! redundancy controller, and thin ARQ. Implemented across M5; this
 //! milestone fixes the public surface and the flow taxonomy.
 #![deny(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap
+    )
+)]
 
 // The only module that may use `unsafe` (#569): the SIMD GF(256) kernels and
 // their runtime-feature dispatch. It overrides the deny above with an inner
@@ -340,7 +349,10 @@ impl Transport {
 
     /// Reconfigure shard start object id and stride increment for multi-core scaling.
     pub fn set_shard(&mut self, shard_id: usize, num_shards: usize) {
-        self.encoder.set_shard(shard_id as u16, num_shards as u16);
+        self.encoder.set_shard(
+            u16::try_from(shard_id).unwrap_or(0),
+            u16::try_from(num_shards).unwrap_or(1),
+        );
     }
 
     /// Set the symbol size for future encodes. Decoding does not depend on it:
@@ -630,7 +642,7 @@ impl Transport {
     ) -> Option<Vec<u8>> {
         let params = self.params_for(class);
         let idx = class_index(class);
-        let deadline_ms = params.deadline.as_millis() as u64;
+        let deadline_ms = u64::try_from(params.deadline.as_millis()).unwrap_or(u64::MAX);
         self.reassemblers[idx]
             .get_or_insert_with(|| FecReassembler::new(params.symbol_size, 256))
             .push(object_key, symbol, now_ms, deadline_ms)
@@ -647,7 +659,7 @@ impl Transport {
     ) -> Option<&[u8]> {
         let params = self.params_for(class);
         let idx = class_index(class);
-        let deadline_ms = params.deadline.as_millis() as u64;
+        let deadline_ms = u64::try_from(params.deadline.as_millis()).unwrap_or(u64::MAX);
         self.reassemblers[idx]
             .get_or_insert_with(|| FecReassembler::new(params.symbol_size, 256))
             .push_borrowed(object_key, symbol, now_ms, deadline_ms)
@@ -665,7 +677,7 @@ impl Transport {
     ) -> Option<&'a [u8]> {
         let params = self.params_for(class);
         let idx = class_index(class);
-        let deadline_ms = params.deadline.as_millis() as u64;
+        let deadline_ms = u64::try_from(params.deadline.as_millis()).unwrap_or(u64::MAX);
         self.reassemblers[idx]
             .get_or_insert_with(|| FecReassembler::new(params.symbol_size, 256))
             .push_zero_copy(object_key, symbol, now_ms, deadline_ms)

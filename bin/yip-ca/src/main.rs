@@ -3,6 +3,7 @@
 //! is never linked into `yipd`; it is a one-shot operator tool whose output
 //! (certs, signed root sets) is loaded by mesh nodes via config.
 #![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

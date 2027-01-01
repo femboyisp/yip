@@ -10,6 +10,10 @@ use crate::rlnc_window::MAX_WINDOW;
 
 /// RFC 8681 section 3.6, m=8, DT=15. The low byte of each draw is used in
 /// source order. A zero consumes a draw but never a source position.
+#[expect(
+    clippy::expect_used,
+    reason = "32 draws hold 16 nonzero weights for every key"
+)]
 pub(crate) fn coefficients(key: u16, count: usize) -> [u8; MAX_WINDOW] {
     let mut generator = TinyMt32::new(key);
     let mut result = [0; MAX_WINDOW];
@@ -33,6 +37,7 @@ const TMAT: u32 = 0x3793_fdff;
 struct TinyMt32([u32; 4]);
 
 impl TinyMt32 {
+    #[expect(clippy::expect_used, reason = "a remainder of 4 fits usize")]
     fn new(key: u16) -> Self {
         let mut previous = u32::from(key);
         let mut state = [previous, MAT1, MAT2, TMAT];

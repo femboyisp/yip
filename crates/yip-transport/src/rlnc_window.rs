@@ -194,6 +194,10 @@ impl RepairHeader {
 
     /// The `(object_id, payload_id)` that carry this header.
     #[must_use]
+    #[expect(
+        clippy::expect_used,
+        reason = "a window holds at most MAX_WINDOW members"
+    )]
     pub fn to_wire(&self) -> (u16, [u8; 4]) {
         if self.rlc {
             let n = u8::try_from(self.len()).expect("bounded window");
@@ -224,6 +228,7 @@ impl RepairHeader {
 
     /// How many members the repair covers (1..=[`MAX_WINDOW`]).
     #[must_use]
+    #[expect(clippy::expect_used, reason = "the mask has at most 24 bits")]
     pub fn len(&self) -> usize {
         usize::try_from(self.mask.count_ones()).expect("mask has at most 24 bits") + 1
     }
@@ -253,6 +258,7 @@ impl RepairHeader {
     /// The members' coefficients, oldest first, all nonzero. RLC uses
     /// the repair key alone. RLNC mixes the seed with the whole window.
     #[must_use]
+    #[expect(clippy::expect_used, reason = "a remainder of 255 fits u8")]
     pub fn coefficients(&self) -> [u8; MAX_WINDOW] {
         if self.rlc {
             return crate::rlc::coefficients(self.seed, self.len());
@@ -635,6 +641,10 @@ impl WindowDecoder {
 
     /// The column standing for `counter`, allocated if new. When all are
     /// taken, the oldest unknown not in `keep` goes, with its equations.
+    #[expect(
+        clippy::expect_used,
+        reason = "keep holds fewer counters than there are columns"
+    )]
     fn column_for(&mut self, counter: u64, keep: &[(u64, u8)]) -> usize {
         if let Some(col) = self.cols.iter().position(|&c| c == Some(counter)) {
             return col;
@@ -724,6 +734,7 @@ impl WindowDecoder {
 
     /// Consume the oldest contributing repair first so newer ones retain
     /// their full lifetime even when a partial solution reduces the rank.
+    #[expect(clippy::expect_used, reason = "an independent row has an input")]
     fn oldest_contributor(&self, i: usize) -> usize {
         self.inputs
             .iter()
@@ -758,6 +769,10 @@ impl WindowDecoder {
 
     /// Drop equations older than [`ROW_TTL_MS`], including during periods
     /// without incoming repairs. Release their unused columns immediately.
+    #[expect(
+        clippy::expect_used,
+        reason = "every pending input contributes to a row"
+    )]
     pub fn expire(&mut self, now_ms: u64) {
         let before = self.rows.len();
         let expired = |r: &Input| now_ms.saturating_sub(r.born_ms) > ROW_TTL_MS;
