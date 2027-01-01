@@ -649,14 +649,15 @@ exclude_re = [
     "bin/yipd/src/ctrl_conn\\.rs:.*replace CtrlConn::confirm with \\(\\)",
     "bin/yipd/src/ctrl_routes\\.rs:.*replace < with <= in keep",
     "bin/yipd/src/ctrl_routes\\.rs:.*replace \\|\\| with && in keep",
-    # 76. #618:
-    #     - `rekey_init_core` `local_pub > pubkey` -> `>=`: a node is never its
-    #       own peer.
-    #     - `drive_rekey_schedule` no longer compares `n < MAX_INIT_REFRESHES`.
-    #       That count lives in `refresh_init_if_due` as `n == MAX_INIT_REFRESHES`.
-    #       The `<` still in this function is the retransmit gap, which a `<=`
-    #       mutant delays by one tick, so it is not excluded.
-    "bin/yipd/src/peer_manager/rekey\\.rs:.*replace > with >= in PeerManager::rekey_init_core",
+    # 76. #618: `admit_member` returns when `pubkey == local_pub`, so these
+    #     two comparisons are the same under `<=` and `>=`. The retransmit
+    #     gap in `drive_rekey_schedule` and the cached-reply age in
+    #     `rekey_init_core` stay visible: `<=` waits one extra millisecond,
+    #     and `>=` drops a reply that is still inside the window.
+    #     `record_next_epoch` returns immediately for one shard, so the old
+    #     `num_shards > 1` guard in `rekey_init_core` is gone.
+    "bin/yipd/src/peer_manager/rekey\\.rs:.*replace < with <= in PeerManager::smaller_key_initiates",
+    "bin/yipd/src/peer_manager/rekey\\.rs:.*replace > with >= in PeerManager::larger_key_yields",
     # 77. #547:
     #     - `schedule` `self.next_id += 1` -> `*=`: every copy gets the same id,
     #       and taking due copies off the line spins until the 120 s timeout.
