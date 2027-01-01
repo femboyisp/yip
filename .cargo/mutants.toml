@@ -681,6 +681,13 @@ exclude_re = [
     #     `available.min(max)` clamps `to_drain` to `max`; observable drained
     #     items and count are identical.
     "crates/yip-io/src/spsc\\.rs:.*replace < with <= in SpscConsumer<T, CAP>::drain_batch",
+    # 80. Equivalent mutant in `checked_compression_target` (#611):
+    #     `(((hi & 0x3F) as u16) << 8) | (lo as u16)`. The left operand only
+    #     sets bits 8..13 and the right operand only sets bits 0..7; the two
+    #     operands are disjoint for every `(hi, lo)` pair, so `|` and `^` are
+    #     identical. Kept in shift/or form to stay on Anneal Profile v1 (the
+    #     verified `dns-compression-ptr` proof unit).
+    "crates/yip-dns/src/name_ptr\\.rs:.*replace \\| with \\^ in checked_compression_target",
 ]
 
 skip_calls = ["reserve"]
