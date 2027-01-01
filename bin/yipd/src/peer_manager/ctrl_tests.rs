@@ -189,6 +189,35 @@ fn a_rejected_or_missing_netmap_does_not_fail_open() {
 }
 
 #[test]
+fn a_partial_update_does_not_open_a_closed_worker() {
+    let mut packet = vec![0u8; 20];
+    packet[0] = 0x45;
+    packet[3] = 20;
+    packet[9] = 17;
+    packet[12..16].copy_from_slice(&[10, 55, 0, 2]);
+    packet[16..20].copy_from_slice(&[10, 55, 0, 1]);
+    let mut owner = plain_pm();
+    owner.set_num_shards(2);
+    let mut worker = plain_pm();
+    worker.set_num_shards(2);
+    worker.set_shard_id(1);
+    owner.close_ingress_until_policy();
+    worker.close_ingress_until_policy();
+    // Not a full snapshot and it names no grants. Shard 0 forwards
+    // `full_snapshot: false`, so only `policy_known` can open the worker.
+    owner.apply_netmap_delta(&delta(false, vec![], vec![]));
+    assert!(owner.ingress_closed);
+    for msg in owner.drain_shard_msgs() {
+        crate::sharding::apply_peer_msg(&mut worker, &msg, 0);
+    }
+    assert!(
+        worker.ingress_closed,
+        "a partial update is not a verified map"
+    );
+    assert!(!worker.verify_ingress_ip(0, &packet));
+}
+
+#[test]
 fn a_controller_peer_gets_its_lease_as_a_host_route() {
     let mut pm = plain_pm();
     let b = generate_keypair().public;
