@@ -2100,6 +2100,8 @@ curl -X PUT -H "Authorization: Bearer $ADMIN_TOKEN" \
 
 - `PUT /v1/admin/meshes/{mesh_id}/visibility` **replaces the entire visibility list** for the mesh (any existing pairs not included in `pairs` are removed).
 - Each pair `["viewer", "target"]` is **directed** (`viewer` receives `target` in its netmap); list **both directions** (`[A, B]` and `[B, A]`) for two nodes to connect to each other.
+- Visibility decides which peers `yip-ctrl` sends to a node. It is not a firewall: nodes that list each other in their own `[peer]` blocks still connect.
+- `--allow-all` takes only `true` or `false`. Any other value is refused, and no mesh is created.
 
 ### `yip-rendezvous`: TLS, decoy and REALITY options
 

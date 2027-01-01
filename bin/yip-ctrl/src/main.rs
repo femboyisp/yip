@@ -60,6 +60,17 @@ fn num_flag<T: std::str::FromStr>(flags: &HashMap<String, String>, name: &str, d
     }
 }
 
+/// A `--flag <true|false>`, or `default` when absent. Anything else is an error,
+/// so a misspelt `--allow-all no` can't create an open mesh.
+fn bool_flag(flags: &HashMap<String, String>, name: &str, default: bool) -> Result<bool, String> {
+    match flags.get(name).map(String::as_str) {
+        None => Ok(default),
+        Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        Some(other) => Err(format!("--{name} must be true or false, not '{other}'")),
+    }
+}
+
 /// A `--flag <path>`'s path, `None` when absent; exits when it has none.
 fn path_flag(flags: &HashMap<String, String>, name: &str) -> Option<PathBuf> {
     flags.get(name).map(|p| {
@@ -319,7 +330,10 @@ async fn main() {
                         .collect()
                 })
                 .unwrap_or_default();
-            let allow_all = flags.get("allow-all").map(|s| s != "false").unwrap_or(true);
+            let allow_all = bool_flag(&flags, "allow-all", true).unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(2);
+            });
             let store =
                 StoreHandle::open(&db, Arc::new(PresenceHub::new()), Arc::new(RelayHub::new()))
                     .unwrap_or_else(|e| {
@@ -411,6 +425,23 @@ mod tests {
 
     fn flags(args: &[&str]) -> HashMap<String, String> {
         parse_flags(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn bool_flags_accept_only_true_and_false() {
+        let read = |args: &[&str], default| bool_flag(&flags(args), "allow-all", default);
+        assert_eq!(read(&[], true), Ok(true));
+        assert_eq!(read(&[], false), Ok(false));
+        assert_eq!(read(&["--allow-all"], false), Ok(true));
+        assert_eq!(read(&["--allow-all", "true"], false), Ok(true));
+        assert_eq!(read(&["--allow-all", "false"], true), Ok(false));
+        assert_eq!(read(&["--allow-all=false"], true), Ok(false));
+        for bad in ["no", "0", "False", ""] {
+            assert_eq!(
+                read(&["--allow-all", bad], true),
+                Err(format!("--allow-all must be true or false, not '{bad}'"))
+            );
+        }
     }
 
     #[test]
