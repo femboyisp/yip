@@ -47,7 +47,6 @@ pub const MDNS_TYPE_NSEC: u16 = 47;
 const DNS_HEADER_LEN: usize = 12;
 const MAX_LABEL_LEN: usize = 63;
 const MAX_NAME_WIRE_LEN: usize = 255;
-const MAX_POINTER_JUMPS: usize = 16;
 const CLASS_IN: u16 = 1;
 const CLASS_ANY: u16 = 255;
 const LOCAL_NAME_TTL_SECS: u32 = 60;
@@ -1276,17 +1275,18 @@ fn parse_mdns_name(buf: &[u8], start: usize) -> Option<(String, usize)> {
 
         if tag == 0xC0 {
             let low = *buf.get(pos + 1)?;
-            let ptr = (usize::from(len_byte & 0x3F) << 8) | usize::from(low);
+            let pos_u16 = u16::try_from(pos).ok()?;
+            let jumps_u8 = u8::try_from(jumps).ok()?;
+            let ptr = usize::from(crate::name_ptr::checked_compression_target(
+                len_byte, low, pos_u16, jumps_u8,
+            ));
+            if ptr == 0 {
+                return None;
+            }
             if end_offset.is_none() {
                 end_offset = Some(pos + 2);
             }
             jumps += 1;
-            if jumps > MAX_POINTER_JUMPS {
-                return None;
-            }
-            if ptr < DNS_HEADER_LEN || ptr >= pos {
-                return None;
-            }
             pos = ptr;
             continue;
         }
