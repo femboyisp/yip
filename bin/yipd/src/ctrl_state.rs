@@ -1041,22 +1041,41 @@ impl NetmapCache {
         observed > limit
     }
 
+    /// How old a map dated `modified` is at `now`. `None`: it is dated more
+    /// than a minute ahead (a clock that was set back, or is not set yet).
+    fn age_at(
+        modified: std::time::SystemTime,
+        now: std::time::SystemTime,
+    ) -> Option<std::time::Duration> {
+        const SKEW: std::time::Duration = std::time::Duration::from_secs(60);
+        match now.duration_since(modified) {
+            Ok(age) => Some(age),
+            Err(ahead) => (ahead.duration() <= SKEW).then_some(std::time::Duration::ZERO),
+        }
+    }
+
     /// [`Self::load`] with an optional `max_age` ceiling (`control_max_offline=`).
-    /// If `max_age` is set and `path`'s modification time is older than
-    /// `max_age`, logs once and returns an empty map so stale cached peers are
-    /// not loaded after a long outage. Also returns the file's observed age
-    /// when a non-empty map was loaded, so the sync loop can preserve the
-    /// remaining offline budget across restarts.
+    /// The file's modification time is when the controller last confirmed the
+    /// map. If that is longer ago than `max_age`, or cannot be told, logs once
+    /// and returns an empty map so stale cached peers are not loaded after a
+    /// long outage. Also returns the file's age, so the sync client can carry
+    /// the remaining offline budget across restarts.
     pub fn load_with_max_age(
         path: &Path,
         seal: &NetmapSeal,
         trust: &NetmapTrust,
         max_age: Option<std::time::Duration>,
     ) -> (Self, Option<std::time::Duration>) {
-        let age = std::fs::metadata(path)
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|mtime| std::time::SystemTime::now().duration_since(mtime).ok());
+        let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        let age = modified.and_then(|t| Self::age_at(t, std::time::SystemTime::now()));
+        if max_age.is_some() && modified.is_some() && age.is_none() {
+            eprintln!(
+                "yipd: ignoring cached controller map {} (it is dated in the future, so \
+                 control_max_offline cannot be checked)",
+                path.display()
+            );
+            return (Self::default(), None);
+        }
         if let (Some(limit), Some(observed)) = (max_age, age) {
             if Self::exceeds_max_age(observed, limit) {
                 eprintln!(
@@ -2488,6 +2507,29 @@ mod tests {
             limit + std::time::Duration::from_nanos(1),
             limit
         ));
+        // Dated ahead: a little is clock skew; more, and its age is unknown.
+        let now = std::time::SystemTime::now();
+        assert_eq!(NetmapCache::age_at(now - limit, now), Some(limit));
+        assert_eq!(
+            NetmapCache::age_at(now + limit, now),
+            Some(std::time::Duration::ZERO)
+        );
+        assert_eq!(
+            NetmapCache::age_at(now + limit + std::time::Duration::from_nanos(1), now),
+            None
+        );
+        let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.set_modified(now + std::time::Duration::from_secs(3_600))
+            .unwrap();
+        drop(f);
+        let (m, age) = NetmapCache::load_with_max_age(&path, &seal, &unpinned(), Some(limit));
+        assert_eq!((m, age), (NetmapCache::default(), None));
+        let (m, _) = NetmapCache::load_with_max_age(&path, &seal, &unpinned(), None);
+        assert_eq!(m, sample_map(), "without a limit its date does not matter");
+        // No file is not an old file.
+        let gone = dir.join("none");
+        let (m, age) = NetmapCache::load_with_max_age(&gone, &seal, &unpinned(), Some(limit));
+        assert_eq!((m, age), (NetmapCache::default(), None));
         let _ = std::fs::remove_dir_all(dir);
     }
 

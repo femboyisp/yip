@@ -713,9 +713,10 @@ pub struct Config {
     pub control_state: Option<std::path::PathBuf>,
     /// Optional maximum time in seconds that controller-sourced peers stay
     /// active without a successful controller sync (`control_max_offline=`,
-    /// `0` = disabled, default `0`). When non-zero, a node offline longer than
-    /// this drops controller-sourced peers (and ignores a `<state>.netmap`
-    /// older than this on startup) until the next successful sync restores them.
+    /// `0` = disabled, default `0`, otherwise at least 60). When non-zero, a
+    /// node offline longer than this drops controller-sourced peers (and
+    /// ignores a `<state>.netmap` last confirmed longer ago than this on
+    /// startup) until the next successful sync restores them.
     pub control_max_offline: u64,
     /// Accept routes from the controller that cover `0.0.0.0/0` or `::/0`
     /// (exit nodes) (`control_allow_exit=`).
@@ -2721,6 +2722,17 @@ impl Config {
                             format!("invalid control_max_offline '{clean}': {e}"),
                         )
                     })?;
+                    // The controller speaks every 25 s on an idle stream, and
+                    // a reconnect can wait 30 s.
+                    if (1..60).contains(&control_max_offline) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "invalid control_max_offline '{clean}': use 0 (off) or at \
+                                 least 60 seconds"
+                            ),
+                        ));
+                    }
                 }
                 "control_endpoint" => {
                     let clean = unquote(val);
@@ -5602,6 +5614,17 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
         assert_eq!(c.control_public, None);
         assert!(!c.control_allow_unsigned_map);
         assert!(!c.control_require_signed_map, "off by default until 0.4.0");
+
+        // control_max_offline is off, or long enough for an idle controller.
+        for (given, ok) in [("0", true), ("1", false), ("59", false), ("60", true)] {
+            let c = Config::parse(&format!(
+                "{CTRL_BASE}control_url=https://c\ncontrol_max_offline={given}\n"
+            ));
+            match c {
+                Ok(c) => assert!(ok && c.control_max_offline.to_string() == given, "{given}"),
+                Err(e) => assert!(!ok && e.to_string().contains("at least 60"), "{given}: {e}"),
+            }
+        }
 
         // An empty control_url is no controller, so there are no peers.
         let err = Config::parse(&format!("{CTRL_BASE}control_url=\"\"\n")).unwrap_err();

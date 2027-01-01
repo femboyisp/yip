@@ -369,8 +369,9 @@ pub struct NetmapPin {
     pub require: bool,
     /// Optional maximum offline duration (`control_max_offline=`): drop
     /// controller-sourced peers if the controller has not delivered a verified
-    /// sync frame within this window, and ignore a `<state>.netmap` older than
-    /// this on startup. `None` (default) keeps cached peers indefinitely.
+    /// sync frame within this window, and ignore a `<state>.netmap` last
+    /// confirmed longer ago than this on startup. `None` (default) keeps
+    /// cached peers indefinitely.
     pub max_offline: Option<Duration>,
 }
 
@@ -383,6 +384,73 @@ pub struct CtrlSyncClient {
     pin: SharedPin,
     /// `control_require_signed_map`: with no pin, the map is refused.
     require: bool,
+    /// `control_max_offline`, when set.
+    offline: Option<Arc<OfflineClock>>,
+}
+
+/// The `control_max_offline=` clock. The sync thread notes each verified
+/// frame; the event loop drops the controller's peers once the limit passes,
+/// however long a read on the sync thread blocks. Times are [`offline_now`]'s.
+#[derive(Debug)]
+struct OfflineClock {
+    limit: Duration,
+    state: std::sync::Mutex<OfflineState>,
+}
+
+#[derive(Debug)]
+struct OfflineState {
+    /// When the controller's peers are dropped.
+    due: Duration,
+    /// They were dropped, and no full snapshot has come since.
+    lapsed: bool,
+}
+
+impl OfflineClock {
+    /// A clock whose last verified frame came `age` before `now`.
+    fn new(limit: Duration, age: Duration, now: Duration) -> Self {
+        Self {
+            limit,
+            state: std::sync::Mutex::new(OfflineState {
+                due: now.saturating_add(limit.saturating_sub(age)),
+                lapsed: false,
+            }),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, OfflineState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Notes a verified frame. `true`: the peers were dropped and this frame
+    /// does not bring them back, so a full snapshot has to be asked for.
+    fn synced(&self, full_snapshot: bool, now: Duration) -> bool {
+        let mut st = self.state();
+        st.due = now.saturating_add(self.limit);
+        st.lapsed &= !full_snapshot;
+        st.lapsed
+    }
+
+    /// Whether the limit passed just now: `true` once per outage.
+    fn lapse(&self, now: Duration) -> bool {
+        let mut st = self.state();
+        let fires = !st.lapsed && now >= st.due;
+        st.lapsed |= fires;
+        fires
+    }
+
+    fn lapsed(&self) -> bool {
+        self.state().lapsed
+    }
+}
+
+/// Time since this process first asked, counting time suspended: a laptop
+/// that slept past `control_max_offline` was offline all the same.
+fn offline_now() -> Duration {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .saturating_add(Duration::from_millis(yip_io::clock::suspended_ms()))
 }
 
 /// The pinned key, as the sync thread holds it (#464).
@@ -460,8 +528,8 @@ impl CtrlSyncClient {
         // Start from the saved map: peers are up before (or without) the
         // controller, and the stream resumes after its revision. Its frames
         // are verified again under the pinned key (#464). If
-        // `control_max_offline=` is set, a map older than that window is
-        // ignored and any fresh map carries its age into the offline clock.
+        // `control_max_offline=` is set, a map last confirmed before that
+        // window is ignored, and a younger one starts the clock at its age.
         let max_offline = pin.max_offline;
         let (cache, cache_age) = cache_file
             .as_ref()
@@ -492,12 +560,21 @@ impl CtrlSyncClient {
         let shown_bg = Arc::clone(&shown);
         let rev_bg = Arc::clone(&last_rev);
         let stop_bg = Arc::clone(&stop);
-        let initial_last_sync = match cache_age {
-            Some(age) => std::time::Instant::now()
-                .checked_sub(age)
-                .unwrap_or_else(std::time::Instant::now),
-            None => std::time::Instant::now(),
-        };
+        let offline = max_offline.map(|limit| {
+            Arc::new(OfflineClock::new(
+                limit,
+                cache_age.unwrap_or_default(),
+                offline_now(),
+            ))
+        });
+        let offline_bg = offline.clone();
+        // What the saved map's date goes back to if it is written again
+        // before the controller answers.
+        let confirmed = max_offline.map(|_| {
+            SystemTime::now()
+                .checked_sub(cache_age.unwrap_or_default())
+                .unwrap_or(UNIX_EPOCH)
+        });
 
         std::thread::Builder::new()
             .name("yipd-ctrl-sync".into())
@@ -505,14 +582,13 @@ impl CtrlSyncClient {
                 let _ = yip_io::unpin_current_thread();
                 let own = advertise.own_addr();
                 let mut saver = CacheSaver::new(cache_file, cache, resolve, own);
+                saver.confirmed = confirmed;
                 let mut sync = SyncState {
                     trust,
                     state: pin.state,
                     resync: false,
                     shown: shown_bg,
-                    max_offline,
-                    last_sync: initial_last_sync,
-                    offline_expired: false,
+                    offline: offline_bg,
                 };
                 sync_loop(
                     ep, node_id, sign_key, advertise, rev_bg, stop_bg, tx, &mut saver, &mut sync,
@@ -527,6 +603,7 @@ impl CtrlSyncClient {
             stop,
             pin: shown,
             require: pin_require,
+            offline,
         })
     }
 
@@ -548,11 +625,39 @@ impl CtrlSyncClient {
         self.last_rev.load(Ordering::Relaxed)
     }
 
-    /// Non-blocking drain of all pending [`NetmapDelta`] updates.
+    /// Non-blocking drain of all pending [`NetmapDelta`] updates. Past
+    /// `control_max_offline`, an empty snapshot drops the controller's peers.
     pub fn poll_deltas(&mut self) -> Vec<NetmapDelta> {
+        self.poll_deltas_at(offline_now())
+    }
+
+    fn poll_deltas_at(&mut self, now: Duration) -> Vec<NetmapDelta> {
         let mut out = Vec::new();
-        while let Ok(d) = self.rx.try_recv() {
+        while let Ok(mut d) = self.rx.try_recv() {
+            // Read after receiving: a snapshot ends the lapse before it is
+            // sent. Anything else from before or during it brings no peer back.
+            if self.offline.as_ref().is_some_and(|c| c.lapsed()) {
+                d.upsert_peers.clear();
+            }
             out.push(d);
+        }
+        if let Some(c) = self.offline.as_ref().filter(|c| c.lapse(now)) {
+            eprintln!(
+                "yipd: nothing from the controller for {}s (control_max_offline); \
+                 dropping its peers until it answers",
+                c.limit.as_secs()
+            );
+            out.push(NetmapDelta {
+                rev: self.last_rev(),
+                full_snapshot: true,
+                self_ipv4: None,
+                self_ipv6: None,
+                upsert_peers: Vec::new(),
+                remove_peers: Vec::new(),
+                keepalive: false,
+                relays: None,
+                dns: None,
+            });
         }
         out
     }
@@ -591,6 +696,10 @@ struct CacheSaver {
     local_ips: fn() -> Vec<std::net::IpAddr>,
     /// When the relay hostnames were last resolved again.
     last_resolve: Option<std::time::Instant>,
+    /// With `control_max_offline=`: when the controller last confirmed the
+    /// map. The saved file carries it as its modification time, whatever
+    /// else causes a write, so a restart knows the map's real age.
+    confirmed: Option<SystemTime>,
 }
 
 impl CacheSaver {
@@ -611,6 +720,31 @@ impl CacheSaver {
             own,
             local_ips: crate::relay_set::interface_ips,
             last_resolve: None,
+            confirmed: None,
+        }
+    }
+
+    /// Notes that the controller has just confirmed the map.
+    fn confirm(&mut self) {
+        if let Some(t) = &mut self.confirmed {
+            *t = SystemTime::now();
+        }
+    }
+
+    /// Dates the saved map with [`Self::confirmed`]. A map not saved yet has
+    /// nothing to date.
+    fn date_file(&self) {
+        let (Some(t), Some(f)) = (self.confirmed, &self.file) else {
+            return;
+        };
+        let dated = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&f.path)
+            .and_then(|file| file.set_modified(t));
+        if let Err(e) = dated {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("yipd: dating the saved map {}: {e}", f.path.display());
+            }
         }
     }
 
@@ -752,6 +886,7 @@ impl CacheSaver {
                 );
             }
         }
+        self.date_file();
         self.dirty = false;
         self.last_save = Some(now);
     }
@@ -782,68 +917,8 @@ struct SyncState {
     resync: bool,
     /// The pinned key, for status ([`CtrlSyncClient::netmap_key`]).
     shown: SharedPin,
-    /// Optional offline expiry window (`control_max_offline=`).
-    max_offline: Option<Duration>,
-    /// Last time a verified sync frame (or keepalive) arrived from the controller.
-    last_sync: std::time::Instant,
-    /// Whether controller-sourced peers have been cleared due to `max_offline`.
-    offline_expired: bool,
-}
-
-/// If `control_max_offline=` is configured and the controller has not delivered
-/// a verified frame within that window, clear controller-sourced peers by
-/// sending an empty `full_snapshot` delta and request a full resync (`since=0`)
-/// on the next successful connection. Returns `true` when expiry fired.
-fn maybe_expire_offline(
-    sync: &mut SyncState,
-    now: std::time::Instant,
-    rev: u64,
-    tx: &mpsc::Sender<NetmapDelta>,
-) -> bool {
-    let Some(limit) = sync.max_offline else {
-        return false;
-    };
-    if sync.offline_expired {
-        return false;
-    }
-    let elapsed = now.saturating_duration_since(sync.last_sync);
-    if elapsed < limit {
-        return false;
-    }
-    sync.offline_expired = true;
-    sync.resync = true;
-    eprintln!(
-        "yipd: controller unreachable for {}s (control_max_offline={}s); dropping \
-         controller-sourced peers until next sync",
-        elapsed.as_secs(),
-        limit.as_secs()
-    );
-    let _ = tx.send(NetmapDelta {
-        rev,
-        full_snapshot: true,
-        self_ipv4: None,
-        self_ipv6: None,
-        upsert_peers: Vec::new(),
-        remove_peers: Vec::new(),
-        keepalive: false,
-        relays: None,
-        dns: None,
-    });
-    true
-}
-
-/// Computes the reconnect sleep duration, clamping it so `control_max_offline`
-/// fires promptly instead of waiting out a full 30 s reconnect backoff.
-fn offline_aware_sleep_ms(sync: &SyncState, backoff_ms: u64, now: std::time::Instant) -> u64 {
-    let Some(limit) = sync.max_offline else {
-        return backoff_ms;
-    };
-    if sync.offline_expired {
-        return backoff_ms;
-    }
-    let remaining = limit.saturating_sub(now.saturating_duration_since(sync.last_sync));
-    let rem_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
-    backoff_ms.min(rem_ms.max(100))
+    /// `control_max_offline`, when set ([`CtrlSyncClient::poll_deltas`]).
+    offline: Option<Arc<OfflineClock>>,
 }
 
 impl SyncState {
@@ -924,24 +999,18 @@ fn sync_loop(
             // The server ended the stream cleanly: reconnect after the
             // minimum wait, never in a tight loop.
             Ok(()) => {
-                let now = std::time::Instant::now();
-                maybe_expire_offline(sync, now, last_rev.load(Ordering::Relaxed), &tx);
                 backoff_ms = MIN_RECONNECT_MS;
-                let wait_ms = offline_aware_sleep_ms(sync, MIN_RECONNECT_MS, now);
-                sleep_unless_stopped(&stop, wait_ms);
+                sleep_unless_stopped(&stop, MIN_RECONNECT_MS);
             }
             Err(e) => {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                let now = std::time::Instant::now();
-                maybe_expire_offline(sync, now, last_rev.load(Ordering::Relaxed), &tx);
                 eprintln!(
                     "yipd: ctrl sync disconnected (retrying in {} ms): {e}",
                     backoff_ms
                 );
-                let wait_ms = offline_aware_sleep_ms(sync, backoff_ms, now);
-                sleep_unless_stopped(&stop, wait_ms);
+                sleep_unless_stopped(&stop, backoff_ms);
                 backoff_ms = next_backoff(backoff_ms);
             }
         }
@@ -1112,12 +1181,11 @@ fn stream_sync_once(
             }
         };
         seq += 1;
-        sync.last_sync = std::time::Instant::now();
+        saver.confirm();
         rev = next_rev(rev, &frame.delta);
         last_rev.store(rev, Ordering::Relaxed);
         if frame.delta.full_snapshot {
             sync.resync = false;
-            sync.offline_expired = false;
         }
         if let Some(key) = rotated {
             sync.repin(key);
@@ -1125,12 +1193,20 @@ fn stream_sync_once(
             // this frame is a snapshot, which does.
             sync.resync = !frame.delta.full_snapshot;
         }
+        if sync
+            .offline
+            .as_ref()
+            .is_some_and(|c| c.synced(frame.delta.full_snapshot, offline_now()))
+        {
+            sync.resync = true;
+        }
         if frame.delta.keepalive {
             // Refresh controller presence lease on every 25 s server keepalive
             // (well inside the 90 s presence TTL).
             send_heartbeat(ep, &mesh_id, node_id, sign_key, advertise);
             saver.refresh_relays(tx);
             saver.flush();
+            saver.date_file();
             return !sync.resync;
         }
         // Cache the frame as sent (relay hostnames), use it resolved.
@@ -2668,9 +2744,7 @@ mod tests {
             state,
             resync: false,
             shown: Default::default(),
-            max_offline: None,
-            last_sync: std::time::Instant::now(),
-            offline_expired: false,
+            offline: None,
         };
         let result = stream_sync_once(
             &ep,
@@ -3008,9 +3082,7 @@ mod tests {
             state: None,
             resync: true,
             shown: Default::default(),
-            max_offline: None,
-            last_sync: std::time::Instant::now(),
-            offline_expired: false,
+            offline: None,
         };
         let stopper = Arc::clone(&stop);
         let t = std::thread::spawn(move || {
@@ -3032,82 +3104,226 @@ mod tests {
         assert_eq!(h.join().unwrap(), 0);
     }
 
+    const LIMIT: Duration = Duration::from_secs(60);
+
     #[test]
-    fn control_max_offline_expires_once_and_requests_resync() {
-        let (tx, rx) = mpsc::channel();
-        let t0 = std::time::Instant::now();
-        let mut sync = SyncState {
-            trust: unpinned(),
-            state: None,
-            resync: false,
-            shown: Default::default(),
-            max_offline: Some(Duration::from_secs(60)),
-            last_sync: t0,
-            offline_expired: false,
-        };
-
-        // Before the offline window elapses: nothing emitted.
-        assert!(!maybe_expire_offline(
-            &mut sync,
-            t0 + Duration::from_secs(59),
-            7,
-            &tx
-        ));
-        assert!(rx.try_recv().is_err());
-        assert!(!sync.offline_expired);
-        assert!(!sync.resync);
-
-        // Sleep is clamped to the remaining offline budget.
-        assert_eq!(
-            offline_aware_sleep_ms(&sync, 30_000, t0 + Duration::from_secs(59)),
-            1_000
-        );
-
-        // At/past the offline window: emits empty full_snapshot and sets resync.
-        assert!(maybe_expire_offline(
-            &mut sync,
-            t0 + Duration::from_secs(60),
-            7,
-            &tx
-        ));
-        assert!(sync.offline_expired);
-        assert!(sync.resync);
-        let delta = rx.try_recv().expect("empty snapshot delta");
-        assert!(delta.full_snapshot);
-        assert!(delta.upsert_peers.is_empty());
-        assert!(delta.relays.is_none());
-        assert_eq!(delta.rev, 7);
-
-        // Second check while still expired is a no-op.
-        assert!(!maybe_expire_offline(
-            &mut sync,
-            t0 + Duration::from_secs(120),
-            7,
-            &tx
-        ));
-        assert!(rx.try_recv().is_err());
+    fn the_offline_clock_lapses_once_and_only_a_snapshot_ends_it() {
+        let at = Duration::from_secs;
+        // The saved map was 20 s old.
+        let c = OfflineClock::new(LIMIT, at(20), at(100));
+        assert!(!c.lapse(at(139)));
+        assert!(!c.lapsed());
+        assert!(c.lapse(at(140)));
+        assert!(c.lapsed());
+        assert!(!c.lapse(at(500)), "once per outage");
+        // Frames that carry no whole map don't end it.
+        assert!(c.synced(false, at(500)));
+        assert!(c.lapsed());
+        assert!(!c.synced(true, at(510)));
+        assert!(!c.lapsed());
+        // Every later frame restarts the limit.
+        assert!(!c.synced(false, at(560)));
+        assert!(!c.lapse(at(619)));
+        assert!(c.lapse(at(620)));
+        // A map as old as the limit, or older, is due at once.
+        assert!(OfflineClock::new(LIMIT, at(60), at(7)).lapse(at(7)));
+        assert!(OfflineClock::new(LIMIT, at(61), at(7)).lapse(at(7)));
+        // An enormous limit is never due, and doesn't overflow.
+        let c = OfflineClock::new(Duration::MAX, at(0), at(1));
+        assert!(!c.synced(false, at(2)));
+        assert!(!c.lapse(at(u64::from(u32::MAX))));
     }
 
     #[test]
-    fn control_max_offline_disabled_never_expires() {
+    fn the_offline_time_runs() {
+        let a = offline_now();
+        std::thread::sleep(Duration::from_millis(20));
+        let passed = offline_now() - a;
+        assert!(passed >= Duration::from_millis(20), "{passed:?}");
+    }
+
+    /// A client fed by hand, its limit counted from 0.
+    fn client_with_limit(limit: Option<Duration>) -> (CtrlSyncClient, mpsc::Sender<NetmapDelta>) {
         let (tx, rx) = mpsc::channel();
-        let t0 = std::time::Instant::now();
+        let client = CtrlSyncClient {
+            rx,
+            last_rev: Arc::new(AtomicU64::new(7)),
+            stop: Default::default(),
+            pin: Default::default(),
+            require: false,
+            offline: limit.map(|l| Arc::new(OfflineClock::new(l, Duration::ZERO, Duration::ZERO))),
+        };
+        (client, tx)
+    }
+
+    #[test]
+    fn past_the_limit_the_controllers_peers_are_dropped_until_a_snapshot() {
+        let (mut client, tx) = client_with_limit(Some(LIMIT));
+        let before = Duration::from_secs(59);
+        tx.send(with_peer(delta(7, true), "a")).unwrap();
+        assert_eq!(client.poll_deltas_at(before)[0].upsert_peers.len(), 1);
+        assert!(client.poll_deltas_at(before).is_empty());
+
+        let dropped = client.poll_deltas_at(LIMIT);
+        assert_eq!(dropped, vec![delta(7, true)], "an empty snapshot");
+        assert!(client.poll_deltas_at(LIMIT * 2).is_empty(), "once");
+
+        // What was on its way from before the lapse brings no peer back, but
+        // what it takes away still goes.
+        let mut late = with_peer(delta(8, false), "b");
+        late.remove_peers.push("c".into());
+        tx.send(late).unwrap();
+        let got = client.poll_deltas_at(LIMIT * 2);
+        assert!(got[0].upsert_peers.is_empty());
+        assert_eq!(got[0].remove_peers, ["c"]);
+
+        // A fresh snapshot does.
+        let clock = client.offline.clone().unwrap();
+        assert!(!clock.synced(true, LIMIT * 2));
+        tx.send(with_peer(delta(9, true), "b")).unwrap();
+        let got = client.poll_deltas_at(LIMIT * 2);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].upsert_peers.len(), 1);
+    }
+
+    #[test]
+    fn without_a_limit_nothing_is_ever_dropped() {
+        let (mut client, _tx) = client_with_limit(None);
+        assert!(client.poll_deltas_at(Duration::MAX).is_empty());
+    }
+
+    /// The connection is up but silent, so the sync thread sits in a read.
+    #[test]
+    fn a_stalled_connection_does_not_hold_up_the_limit() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let mut client = CtrlSyncClient::start(
+            &url,
+            &CtrlOptions::default(),
+            "m".into(),
+            "n".into(),
+            SigningKey::from_bytes(&[1; 32]),
+            Advertise::default(),
+            None,
+            NetmapPin {
+                max_offline: Some(Duration::from_secs(1)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let dropped = loop {
+            let got = client.poll_deltas();
+            if !got.is_empty() || started.elapsed() > Duration::from_secs(10) {
+                break got;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(dropped, vec![delta(0, true)]);
+        assert!(started.elapsed() >= Duration::from_millis(900));
+    }
+
+    /// Runs one stream of `frames` into a saved map dated an hour ago, with
+    /// a lapsed clock. Returns the state after it and the file's new age.
+    fn stream_after_a_lapse(
+        name: &str,
+        frames: impl FnOnce(u64, &str) -> Vec<NetmapFrame> + Send + 'static,
+    ) -> (SyncState, Duration) {
+        let dir = crate::ctrl_state::test_dir(name);
+        let path = dir.join("n.netmap");
+        hostname_cache(&path, None);
+        let hour_ago = SystemTime::now() - Duration::from_secs(3_600);
+        let mut saver = dated_saver(&path, hour_ago);
+        saver.date_file();
+        let clock = Arc::new(OfflineClock::new(LIMIT, LIMIT, offline_now()));
+        assert!(clock.lapse(offline_now()));
         let mut sync = SyncState {
             trust: unpinned(),
             state: None,
             resync: false,
             shown: Default::default(),
-            max_offline: None,
-            last_sync: t0,
-            offline_expired: false,
+            offline: Some(clock),
         };
-        assert!(!maybe_expire_offline(
+        let (url, h) = fake_ctrl(frames);
+        let (tx, _rx) = mpsc::channel();
+        stream_sync_once(
+            &parse_ctrl_url(&url, &CtrlOptions::default()).unwrap(),
+            "n",
+            &SigningKey::from_bytes(&[1; 32]),
+            &Advertise::default(),
+            1,
+            &Arc::new(AtomicU64::new(1)),
+            &Arc::new(AtomicBool::new(false)),
+            &tx,
+            &mut saver,
             &mut sync,
-            t0 + Duration::from_secs(86_400),
-            3,
-            &tx
-        ));
-        assert!(rx.try_recv().is_err());
-        assert!(!sync.offline_expired);
+        )
+        .unwrap();
+        h.join().unwrap();
+        let age = file_age(&path);
+        let _ = std::fs::remove_dir_all(dir);
+        (sync, age)
+    }
+
+    fn dated_saver(path: &std::path::Path, confirmed: SystemTime) -> CacheSaver {
+        let cache = crate::ctrl_state::NetmapCache::load(path, &offline_seal(), &unpinned());
+        let file = crate::ctrl_state::NetmapFile {
+            path: path.to_path_buf(),
+            seal: offline_seal(),
+        };
+        let mut saver = CacheSaver::new(Some(file), cache, no_resolver(), None);
+        saver.confirmed = Some(confirmed);
+        saver
+    }
+
+    fn file_age(path: &std::path::Path) -> Duration {
+        let modified = std::fs::metadata(path).unwrap().modified().unwrap();
+        SystemTime::now()
+            .duration_since(modified)
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_keepalive_after_a_lapse_asks_for_a_snapshot_and_confirms_the_saved_map() {
+        let (sync, age) = stream_after_a_lapse("lapse-keepalive", |_, _| {
+            let mut ka = delta(1, false);
+            ka.keepalive = true;
+            vec![unsigned(ka)]
+        });
+        assert!(sync.resync);
+        assert!(sync.offline.unwrap().lapsed());
+        assert!(age < Duration::from_secs(600), "{age:?}");
+    }
+
+    #[test]
+    fn a_snapshot_after_a_lapse_ends_it() {
+        let (sync, age) =
+            stream_after_a_lapse("lapse-snapshot", |_, _| vec![unsigned(delta(2, true))]);
+        assert!(!sync.resync);
+        assert!(!sync.offline.unwrap().lapsed());
+        assert!(age < Duration::from_secs(600), "{age:?}");
+    }
+
+    /// A relay that moved is saved while the controller is away. That must
+    /// not make the map look fresh to the next start.
+    #[test]
+    fn saving_while_offline_keeps_the_maps_age() {
+        let dir = crate::ctrl_state::test_dir("offline-save-age");
+        let path = dir.join("n.netmap");
+        hostname_cache(&path, None);
+        let mut saver = dated_saver(&path, SystemTime::now() - Duration::from_secs(3_600));
+        saver.dirty = true;
+        saver.flush();
+        assert!(!saver.dirty);
+        let age = file_age(&path);
+        assert!(age >= Duration::from_secs(3_599), "{age:?}");
+        // Without the option the file's date is left alone.
+        saver.confirmed = None;
+        saver.confirm();
+        assert_eq!(saver.confirmed, None);
+        saver.dirty = true;
+        saver.flush();
+        assert!(file_age(&path) < Duration::from_secs(600));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
