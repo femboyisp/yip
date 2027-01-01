@@ -12,6 +12,7 @@ All notable changes to this project are documented here, following
 - **Faster `yipctl status` on large meshes (`bin/yipd`, #621).** The daemon counts peers directly without collecting statistics for each one.
 - **Faster sync in restricted meshes (`bin/yip-ctrl`, #622).** Full snapshots read only visible peers. A presence update checks visibility for the affected peer alone.
 - **Faster configuration loading (`bin/yipd`, #623).** Checking peer aliases for duplicates now takes one pass over the peers.
+- **[Long-path benchmark](crates/yip-bench/results/345/README.md) (#345).** The high-RTT harness can replay matched loss seeds and record TCP sender windows to compare repeated runs across builds. It checks the actual sender algorithm, transfer durations and iperf3 status, retaining failed attempts with null rates.
 
 ### Fixed
 - **Sharded Path RTT/Loss Sharing & Feedback Isolation (`bin/yipd`, `crates/yip-transport`, #625).** With `shards > 1`, `ControlFrame::Feedback` now filters missing counters by each shard's own counter stride so idle shards no longer count another shard's missing packets as unmapped loss, and active shards broadcast throttled `ShardMsg::PathHint` RTT/loss summaries so idle shards start new flows with accurate proactive protection and NACK retry timing.
