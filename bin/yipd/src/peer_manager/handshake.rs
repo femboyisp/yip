@@ -1727,6 +1727,52 @@ mod tests {
     }
 
     #[test]
+    fn direct_reply_accepts_exactly_the_maximum_own_certificate() {
+        use crate::handshake::{frame_member_init_payload, MAX_INIT_CERT_LEN};
+        use ed25519_dalek::Signer;
+        use yip_membership::cert::cert_signing_body;
+
+        let local = generate_keypair();
+        let root = generate_keypair();
+        let ca = test_ca();
+        let key = SigningKey::from_bytes(&[201; 32]);
+        let root_ep = "198.51.100.1:51820".parse().unwrap();
+        let payload = frame_member_init_payload(
+            yip_crypto::PqKemAlgorithm::MlKem768,
+            &vec![7; MAX_INIT_CERT_LEN],
+            None,
+        );
+        let (_, init) =
+            HandshakeState::start_initiator(&root.private, &local.public, &payload).unwrap();
+        for len in [MAX_INIT_CERT_LEN, MAX_INIT_CERT_LEN + 1] {
+            let mut cert = mk_cert(&ca, local.public, key.verifying_key().to_bytes());
+            let mut encoded = Vec::new();
+            cert.encode(&mut encoded);
+            cert.tags.push((0xfe, vec![0; len - encoded.len() - 3]));
+            cert.ca_sig = ca.sign(&cert_signing_body(&cert)).to_bytes();
+            let membership = Membership::new(
+                vec![ca.verifying_key().to_bytes()],
+                TEST_NET,
+                cert,
+                key.to_bytes(),
+                yip_membership::RootSet {
+                    roots: vec![(root.public, root_ep)],
+                    ..empty_roots()
+                },
+                vec![],
+            );
+            assert_eq!(membership.own_cert_bytes().len(), len);
+            let (mut pm, _) = pm_with_mock_rdv_and_membership(&local, &[], membership);
+            let out = pm.handshake_init_core(root_ep, &init, None, 1);
+            assert_eq!(
+                matches!(out, DispatchOut::Udp(_)),
+                len == MAX_INIT_CERT_LEN,
+                "own cert len {len}"
+            );
+        }
+    }
+
+    #[test]
     fn reply_budget_includes_masking_and_relay_headers() {
         use crate::handshake::{resp_pkt_len, MAX_INIT_CERT_LEN};
         let peer = peer_cfg(9, "10.0.0.9:9000");

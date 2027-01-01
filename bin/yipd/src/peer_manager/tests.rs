@@ -15013,11 +15013,32 @@ fn relayed_handshaking_retry_stays_at_base_interval_without_growth() {
     };
     let (mut pm, _sent) = pm_with_mock_rdv(&local, &[peer]);
     let _ = pm.begin_handshake(0, mock_server(), true, 1_000).unwrap();
+    // Case 1: pkts.len() > initial_packets, but init_refreshes() == 0 -> stays at base.
+    if let PeerSessionState::Handshaking(h) = &mut pm.peers[0].state {
+        h.initial_packets = 1;
+    }
     let _ = pm.tick(1_000 + HANDSHAKE_RETRY_MS);
-    let PeerSessionState::Handshaking(h) = &pm.peers[0].state else {
+    let PeerSessionState::Handshaking(h) = &mut pm.peers[0].state else {
         panic!("still handshaking");
     };
     assert_eq!(h.hs.init_refreshes(), 0);
+    assert_eq!(h.retry_ms, HANDSHAKE_RETRY_MS);
+
+    // Case 2: init_refreshes() > 0, but pkts.len() == initial_packets -> stays at base.
+    let frag_len = handshake_frag_len_for_path(pm.max_egress_len, true);
+    let t_refresh = 1_000 + INIT_REFRESH_FIRST_GAP_MS;
+    let _ = pm.tick(t_refresh);
+    let PeerSessionState::Handshaking(h) = &mut pm.peers[0].state else {
+        panic!("still handshaking after refresh");
+    };
+    assert!(h.hs.init_refreshes() > 0);
+    let refreshed_pkts = handshake_packets(&h.init_pkt, frag_len).len();
+    h.initial_packets = refreshed_pkts;
+    let next_retry = h.retry_ms;
+    let _ = pm.tick(t_refresh + next_retry);
+    let PeerSessionState::Handshaking(h) = &pm.peers[0].state else {
+        panic!("still handshaking after equal-packet retry");
+    };
     assert_eq!(h.retry_ms, HANDSHAKE_RETRY_MS);
 }
 

@@ -9595,6 +9595,11 @@ mod tests {
     fn worker_receive_step_and_accepts_worker_packet_boundaries() {
         let (_a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
         let c0 = Arc::clone(&b.recv_cipher);
+        // With ratcheting disabled, accepts_worker_packet must not step keys
+        // even when ratchet_clock(now_ms) >= next_key_event.
+        assert!(!b.ratcheting());
+        assert!(b.accepts_worker_packet(&c0, 1, 10_000));
+        assert!(Arc::ptr_eq(&b.recv_cipher, &c0));
 
         b.advance_worker_receive_step(1);
         let c1 = Arc::clone(&b.recv_cipher);

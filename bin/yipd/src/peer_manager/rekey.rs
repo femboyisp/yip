@@ -275,16 +275,11 @@ impl PeerManager {
             return;
         }
         rekey.last_sent_ms = now_ms;
-        let base_retry_ms = if rekey.via_relay && rekey.hs.init_refreshes() > 0 {
+        let packets = rekey.via_relay.then(|| {
             let limit = handshake_frag_len_for_path(self.max_egress_len, true);
-            if handshake_packet_count(rekey.init_pkt.len(), limit).is_some_and(|n| n > 2) {
-                2 * HANDSHAKE_RETRY_MS
-            } else {
-                HANDSHAKE_RETRY_MS
-            }
-        } else {
-            HANDSHAKE_RETRY_MS
-        };
+            handshake_packet_count(rekey.init_pkt.len(), limit)
+        });
+        let base_retry_ms = rekey_retry_base_ms(rekey.hs.init_refreshes(), packets.flatten());
         rekey.retry_ms = if self.obf_key.is_some() {
             jitter_ms(base_retry_ms)
         } else {
@@ -905,6 +900,17 @@ impl PeerManager {
         } else {
             DispatchOut::Udp(&self.egress)
         }
+    }
+}
+
+/// Base retransmit interval for an in-flight rekey Init. A relayed Init that
+/// was refreshed (it grew to fund a member reply) and now needs more than two
+/// relay datagrams is retried every other second.
+fn rekey_retry_base_ms(refreshes: usize, relay_packets: Option<u32>) -> u64 {
+    if refreshes > 0 && relay_packets.is_some_and(|n| n > 2) {
+        2 * HANDSHAKE_RETRY_MS
+    } else {
+        HANDSHAKE_RETRY_MS
     }
 }
 
@@ -1842,5 +1848,126 @@ mod tests {
         // Where the relay sees the peer will do too.
         pm.nat_note_seen(0, "198.51.100.1:443".parse().unwrap(), elsewhere, 0);
         assert!(pm.repeat_is_trusted(0, elsewhere, &[5; 12]));
+    }
+
+    #[test]
+    fn start_rekey_flight_relay_budget_uses_exact_init_length() {
+        let (mut pm, _, _) = established_pair_for_roaming();
+        let kem = pm.peers[0].kem;
+        let payload = crate::handshake::member_payload(
+            kem,
+            &[],
+            None,
+            pm.peers[0].admitted_cert_not_after.is_some(),
+        )
+        .unwrap();
+        let exact_len = 1 + kem.flight_1_base_len() + payload.len() + yip_wire::cookie::MAC1_LEN;
+        // `handshake_packet_count(len, limit)` chunks the `len - 1` bytes after
+        // the packet-type discriminant. Pick `frag_payload_cap` so `exact_len`
+        // needs 3 packets while `exact_len - 1` fits in 2 packets.
+        let frag_payload_cap = (exact_len - 2) / 2;
+        let relay_overhead = usize::try_from(super::relay::RELAY_SEND_OVERHEAD).unwrap();
+        let frag_hdr = yip_wire::fragment::FRAGMENT_HEADER_LEN;
+        pm.max_egress_len = Some(frag_payload_cap + frag_hdr + relay_overhead);
+        let limit = handshake_frag_len_for_path(pm.max_egress_len, true);
+        assert_eq!(handshake_packet_count(exact_len, limit), Some(3));
+        assert_eq!(handshake_packet_count(exact_len - 1, limit), Some(2));
+
+        // Leave exactly 2 packets of relay retry budget: 3 packets must return
+        // Ok(None), whereas any shorter-length mutant (<=2 packets) would start
+        // and any overflow mutant would return Err.
+        let now_ms = 5_000;
+        pm.lookup_window_start_ms = now_ms;
+        pm.server_retries_in_window = SERVER_RETRY_BUDGET_PER_SEC - 2;
+        let target = mock_server();
+        let res = pm.start_rekey_flight(0, target, true, now_ms);
+        assert!(
+            matches!(res, Ok(None)),
+            "expected Ok(None) when 3-packet rekey Init exceeds 2-packet budget"
+        );
+    }
+
+    #[test]
+    fn rekey_retry_base_doubles_only_when_refreshed_and_over_two_packets() {
+        assert_eq!(rekey_retry_base_ms(0, None), HANDSHAKE_RETRY_MS);
+        assert_eq!(rekey_retry_base_ms(1, None), HANDSHAKE_RETRY_MS);
+        assert_eq!(rekey_retry_base_ms(0, Some(3)), HANDSHAKE_RETRY_MS);
+        assert_eq!(rekey_retry_base_ms(1, Some(1)), HANDSHAKE_RETRY_MS);
+        assert_eq!(rekey_retry_base_ms(1, Some(2)), HANDSHAKE_RETRY_MS);
+        assert_eq!(rekey_retry_base_ms(1, Some(3)), 2 * HANDSHAKE_RETRY_MS);
+        assert_eq!(rekey_retry_base_ms(5, Some(9)), 2 * HANDSHAKE_RETRY_MS);
+    }
+
+    #[test]
+    fn drive_rekey_schedule_relay_retry_doubles_only_when_refreshed_and_over_two_packets() {
+        let local = generate_keypair();
+        let peer_kp = generate_keypair();
+        let (ek, _) =
+            yip_crypto::derive_pq_keypair(&peer_kp.private, yip_crypto::PqKemAlgorithm::MlKem768);
+        let mut peer = PeerConfig::new(peer_kp.public, Some("198.51.100.2:443".parse().unwrap()));
+        peer.pq_public_key = Some(ek.as_bytes().to_vec());
+        let (mut pm, _sent) = pm_with_mock_rdv(&local, &[peer]);
+        let (dp, _) = crate::dataplane::test_dataplane_pair(crate::mode::TunnelMode::L3Tun, false);
+        pm.peers[0].state =
+            PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(Box::new(dp), 0)));
+        pm.peers[0].relay = true;
+        let target = mock_server();
+        let t0 = 10_000;
+
+        // Helper: run one retry tick of drive_rekey_schedule with a specific
+        // max_egress_len and timestamp, returning the resulting retry_ms.
+        let run_case =
+            |pm: &mut PeerManager, max_egress: Option<usize>, now_ms: u64| -> (u32, bool, u64) {
+                pm.max_egress_len = max_egress;
+                pm.lookup_window_start_ms = 0;
+                pm.lookups_in_window = 0;
+                pm.server_retries_in_window = 0;
+                let mut rekey = pm.start_rekey_flight(0, target, true, t0).unwrap().unwrap();
+                let mut first_refused = None;
+                let PeerSessionState::Established(mut epochs) =
+                    std::mem::replace(&mut pm.peers[0].state, PeerSessionState::Idle)
+                else {
+                    panic!("expected Established");
+                };
+                rekey.last_sent_ms = now_ms.saturating_sub(rekey.retry_ms);
+                epochs.rekey = Some(rekey);
+                pm.drive_rekey_schedule(0, true, &mut epochs, now_ms, &mut first_refused);
+                let rk = epochs.rekey.as_ref().expect("rekey still in flight");
+                let limit = handshake_frag_len_for_path(pm.max_egress_len, true);
+                let pkts = handshake_packet_count(rk.init_pkt.len(), limit).unwrap();
+                let out = (pkts, rk.hs.init_refreshes() > 0, rk.retry_ms);
+                epochs.rekey = None;
+                pm.peers[0].state = PeerSessionState::Established(epochs);
+                out
+            };
+
+        // Sweep egress sizes so relayed Inits span 2, 3 and more packets, both
+        // before and after the first refresh. The retry doubles only when the
+        // Init was refreshed AND now needs more than 2 packets.
+        let mut seen = std::collections::BTreeSet::new();
+        for max_egress in (500..=1400).step_by(50) {
+            for (now_ms, _) in [
+                (t0 + HANDSHAKE_RETRY_MS, false),
+                (t0 + INIT_REFRESH_FIRST_GAP_MS, true),
+            ] {
+                let (pkts, refreshed, retry_ms) = run_case(&mut pm, Some(max_egress), now_ms);
+                let want = if refreshed && pkts > 2 {
+                    2 * HANDSHAKE_RETRY_MS
+                } else {
+                    HANDSHAKE_RETRY_MS
+                };
+                assert_eq!(
+                    retry_ms, want,
+                    "egress {max_egress}, {pkts} pkts, refreshed {refreshed}"
+                );
+                seen.insert((pkts.min(3), refreshed));
+            }
+        }
+        for key in [(3, true), (3, false)] {
+            assert!(
+                seen.contains(&key),
+                "sweep never produced {key:?}: {seen:?}"
+            );
+        }
     }
 }
