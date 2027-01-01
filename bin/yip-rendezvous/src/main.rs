@@ -1538,8 +1538,8 @@ async fn run_udp(
                     let delta = dropped - last_relay_rate_dropped;
                     last_relay_rate_dropped = dropped;
                     eprintln!(
-                        "yip-rendezvous: dropped {delta} relayed datagram(s) over per-source \
-                         rate limit ({}/s; total {dropped}; raise with --relay-rate-limit)",
+                        "yip-rendezvous: dropped {delta} relayed datagram(s) from registered \
+                         sources over the per-source rate limit ({}/s; total {dropped}; raise with --relay-rate-limit)",
                         s.relay_rate_limit()
                     );
                 }

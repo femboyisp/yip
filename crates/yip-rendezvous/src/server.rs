@@ -254,8 +254,9 @@ pub struct RendezvousServer {
     /// a cloned handle ([`forwarded_handle`](Self::forwarded_handle)) without
     /// acquiring the global `server` mutex per relayed frame (#68).
     forwarded: Arc<AtomicU64>,
-    /// Relayed datagrams (`Message::RelaySend`) dropped by the per-source rate
-    /// limiter (#656).
+    /// Registered sources' relayed datagrams (`Message::RelaySend`) dropped by
+    /// `max_relay_msgs_per_window` (#656). Unregistered sources are left out:
+    /// that limit does not apply to them, and anyone can send such datagrams.
     relay_rate_dropped: Arc<AtomicU64>,
     /// Per-window relayed-data cap for registered sources (`Message::RelaySend`).
     /// Defaults to [`MAX_MSGS_PER_WINDOW`] (64/s); self-hosted relays can raise
@@ -613,8 +614,8 @@ impl RendezvousServer {
         self.forwarded.load(Ordering::Relaxed)
     }
 
-    /// Number of `RelaySend` datagrams dropped by the per-source rate limit
-    /// since server start (#656).
+    /// Number of registered sources' `RelaySend` datagrams dropped by the
+    /// relayed-data limit since server start (#656).
     pub fn relay_rate_dropped_count(&self) -> u64 {
         self.relay_rate_dropped.load(Ordering::Relaxed)
     }
@@ -807,12 +808,8 @@ impl RendezvousServer {
         } else {
             &mut self.unreg_rates
         };
-        let ok = Self::check_rate(table, group, max_rates, MAX_MSGS_PER_WINDOW, now_ms)
-            && Self::check_rate(&mut self.rates, src, max_rates, MAX_MSGS_PER_WINDOW, now_ms);
-        if !ok && is_relay_send {
-            self.relay_rate_dropped.fetch_add(1, Ordering::Relaxed);
-        }
-        ok
+        Self::check_rate(table, group, max_rates, MAX_MSGS_PER_WINDOW, now_ms)
+            && Self::check_rate(&mut self.rates, src, max_rates, MAX_MSGS_PER_WINDOW, now_ms)
     }
 
     /// The local address the live registration at `addr` arrived on, if one
@@ -5437,9 +5434,11 @@ mod tests {
                 0,
             )
             .is_empty());
-        assert_eq!(s.relay_rate_dropped_count(), 2);
+        // Raising the relayed-data limit would not have let that one through,
+        // so it is not counted.
+        assert_eq!(s.relay_rate_dropped_count(), 1);
         // Shared lock-free handle observes the same drop count.
-        assert_eq!(s.relay_rate_dropped_handle().load(Ordering::Relaxed), 2);
+        assert_eq!(s.relay_rate_dropped_handle().load(Ordering::Relaxed), 1);
         // Zero limit clamps to 1.
         assert_eq!(
             RendezvousServer::new_unsigned(0)
@@ -5448,12 +5447,12 @@ mod tests {
             1
         );
 
-        // Unregistered non-relay rate-limit drops do not increment relay_rate_dropped.
+        // Nor are unregistered lookups over the limit.
         let unreg_lookup = addr("198.51.100.100:4000");
         for _ in 0..=MAX_MSGS_PER_WINDOW {
             let _ = s.handle(unreg_lookup, Message::Lookup { node: node_b }, 10, 0);
         }
-        assert_eq!(s.relay_rate_dropped_count(), 2);
+        assert_eq!(s.relay_rate_dropped_count(), 1);
 
         // Sweep keeps live relay_rates entries strictly before RATE_WINDOW_MS
         // and removes them at exact RATE_WINDOW_MS.
