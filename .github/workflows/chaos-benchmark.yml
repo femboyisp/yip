@@ -13,6 +13,7 @@ on:
       - 'crates/yip-bench/tests/run-chaos-compare.sh'
       - 'crates/yip-bench/tests/contenders-lib.sh'
       - 'crates/yip-bench/tests/measure-lib.sh'
+      - 'crates/yip-bench/tests/iperf_tcp.py'
       - 'crates/yip-bench/tests/warmup-lib.sh'
       - 'crates/yip-bench/tests/netem-lib.sh'
       - 'crates/yip-bench/tests/netem_probe.py'

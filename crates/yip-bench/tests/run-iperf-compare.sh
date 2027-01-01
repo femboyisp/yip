@@ -273,57 +273,6 @@ TCP_CC="${TCP_CC:-cubic}"
 IPERF_STREAMS="${IPERF_STREAMS:-1}"
 YIP_FAILED=false
 
-# ── helper: iperf3 UDP Mbit/s, loss %, CPU % and CPU efficiency; server in <ns_srv> bound to <srv_ip>,
-#    client in <ns_cli> -> <srv_ip>. echo "<mbps> <loss_pct> <cpu_pct> <cpu_eff>" ───────────
-measure_iperf_udp() {
-    local ns_srv="$1" srv_ip="$2" ns_cli="$3" v6_flag="" srv_pid out measured mbps loss cpu_pct cpu_eff
-    if [ -z "$srv_ip" ]; then
-        echo "N/A N/A N/A N/A"
-        return
-    fi
-    if [[ "$srv_ip" == *:* ]]; then
-        v6_flag="-6"
-    fi
-
-    for attempt in 1 2 3; do
-        ip netns exec "$ns_srv" killall -9 iperf3 2>/dev/null || true
-        ip netns exec "$ns_cli" killall -9 iperf3 2>/dev/null || true
-        for _ in $(seq 1 20); do
-            if ! ip netns exec "$ns_srv" ss -tlpn 2>/dev/null | grep -q ":5201 "; then
-                break
-            fi
-            sleep 0.05
-        done
-        ip netns exec "$ns_srv" iperf3 -s -B "$srv_ip" $v6_flag >/dev/null 2>&1 &
-        srv_pid=$!
-        for _ in $(seq 1 40); do
-            if ip netns exec "$ns_srv" ss -tlpn 2>/dev/null | grep -q ":5201 " && kill -0 "$srv_pid" 2>/dev/null; then
-                break
-            fi
-            sleep 0.05
-        done
-        sample_cpu_start
-        out="$(timeout 45 ip netns exec "$ns_cli" iperf3 -c "$srv_ip" $v6_flag -u \
-            -b "$UDP_RATE" -l "$UDP_LEN" --connect-timeout 20000 -t "${IPERF_DURATION:-8}" -J 2>/dev/null)" || out=""
-        read -r cpu_pct _ <<< "$(sample_cpu_end)"
-        kill -9 "$srv_pid" 2>/dev/null || true
-        wait "$srv_pid" 2>/dev/null || true
-        ip netns exec "$ns_srv" killall -9 iperf3 2>/dev/null || true
-        ip netns exec "$ns_cli" killall -9 iperf3 2>/dev/null || true
-
-        if [ -n "$out" ] && measured="$(python3 "$SCRIPT_DIR/iperf_udp.py" <<< "$out")"; then
-            read -r mbps loss <<< "$measured"
-            cpu_eff="$(calc_cpu_efficiency "$cpu_pct" "$mbps")"
-            echo "$mbps $loss $cpu_pct $cpu_eff"
-            return
-        fi
-        sleep 0.5
-    done
-
-    echo "N/A N/A N/A N/A"
-}
-measure_iperf_udp_v6() { measure_iperf_udp "$@"; }
-
 # ── helper: threshold evaluation ──────────────────────────────────────────────
 check_threshold() {
     local contender="$1" ip_ver="$2" metric="$3" val="$4" loss="$5"
@@ -350,7 +299,7 @@ check_threshold() {
     fi
 
     if [ "$val" = "N/A" ] || [ -z "$val" ]; then
-        if [[ "$metric" == udp_* ]]; then
+        if [[ "$metric" == udp_* || "$metric" == tcp_* ]]; then
             echo "[fail] threshold violation: $contender [$ip_ver] $metric at loss=${loss}% was N/A, cannot check ${thresh}"
             THRESHOLD_FAILED=true
         fi
@@ -388,7 +337,7 @@ measure_contender() {
         read -r M_UDP_MBPS M_UDP_LOSS M_CPU M_EFF <<< "$(measure_iperf_udp "$ns_srv" "$tun_ip4" "$ns_cli")"
         M_RAM="$(get_ns_ram_mb "$ns_srv")"
         M_RAM_EFF="$(calc_ram_efficiency "$M_RAM" "$M_UDP_MBPS")"
-        echo "[$tag] [ipv4] ping_loss=${M_LOSS}% rtt=${M_RTT}ms tcp=${M_TCP}Mbit/s tcp_loss=${M_TCP_LOSS}% udp=${M_UDP_MBPS}Mbit/s udp_loss=${M_UDP_LOSS}% cpu=${M_CPU}% eff=${M_EFF} ram=${M_RAM}MB ram_eff=${M_RAM_EFF}"
+        echo "[$tag] [ipv4] ping_loss=${M_LOSS}% rtt=${M_RTT}ms tcp=${M_TCP}Mbit/s tcp_retx=${M_TCP_LOSS}% udp=${M_UDP_MBPS}Mbit/s udp_loss=${M_UDP_LOSS}% cpu=${M_CPU}% eff=${M_EFF} ram=${M_RAM}MB ram_eff=${M_RAM_EFF}"
         check_threshold "$tag" "ipv4" "ping_max_loss" "$M_LOSS" "$loss"
         check_threshold "$tag" "ipv4" "tcp_min_mbps" "$M_TCP" "$loss"
         check_threshold "$tag" "ipv4" "tcp_max_loss" "$M_TCP_LOSS" "$loss"
@@ -403,7 +352,7 @@ measure_contender() {
         read -r M6_UDP_MBPS M6_UDP_LOSS M6_CPU M6_EFF <<< "$(measure_iperf_udp "$ns_srv" "$tun_ip6" "$ns_cli")"
         M6_RAM="$(get_ns_ram_mb "$ns_srv")"
         M6_RAM_EFF="$(calc_ram_efficiency "$M6_RAM" "$M6_UDP_MBPS")"
-        echo "[$tag] [ipv6] ping_loss=${M6_LOSS}% rtt=${M6_RTT}ms tcp=${M6_TCP}Mbit/s tcp_loss=${M6_TCP_LOSS}% udp=${M6_UDP_MBPS}Mbit/s udp_loss=${M6_UDP_LOSS}% cpu=${M6_CPU}% eff=${M6_EFF} ram=${M6_RAM}MB ram_eff=${M6_RAM_EFF}"
+        echo "[$tag] [ipv6] ping_loss=${M6_LOSS}% rtt=${M6_RTT}ms tcp=${M6_TCP}Mbit/s tcp_retx=${M6_TCP_LOSS}% udp=${M6_UDP_MBPS}Mbit/s udp_loss=${M6_UDP_LOSS}% cpu=${M6_CPU}% eff=${M6_EFF} ram=${M6_RAM}MB ram_eff=${M6_RAM_EFF}"
         check_threshold "$tag" "ipv6" "ping_max_loss" "$M6_LOSS" "$loss"
         check_threshold "$tag" "ipv6" "tcp_min_mbps" "$M6_TCP" "$loss"
         check_threshold "$tag" "ipv6" "tcp_max_loss" "$M6_TCP_LOSS" "$loss"
@@ -715,7 +664,7 @@ for LOSS in $LOSS_RATES; do
 
     echo ""
     echo "  --- IPv4 loss=${LOSS}% ---"
-    echo "  | contender    | eff_loss% | rtt_ms | tcp_Mbit/s | tcp_loss% | udp_Mbit/s | udp_loss% | cpu% | cpu_eff(%/Gbps) | ram_MB | ram_eff(MB/Gbps) |"
+    echo "  | contender    | eff_loss% | rtt_ms | tcp_Mbit/s | tcp_retx% | udp_Mbit/s | udp_loss% | cpu% | cpu_eff(%/Gbps) | ram_MB | ram_eff(MB/Gbps) |"
     echo "  |--------------|-----------|--------|------------|-----------|------------|-----------|------|-----------------|--------|------------------|"
     printf "  | %-12s | %-9s | %-6s | %-10s | %-9s | %-10s | %-9s | %-4s | %-15s | %-6s | %-16s |\n" "$YIP_LABEL" "$Y_LOSS" "$Y_RTT" "$Y_TCP" "$Y_TCP_LOSS" "$Y_UDP_MBPS" "$Y_UDP_LOSS" "$Y_CPU" "$Y_EFF" "$Y_RAM" "$Y_RAM_EFF"
     printf "  | %-12s | %-9s | %-6s | %-10s | %-9s | %-10s | %-9s | %-4s | %-15s | %-6s | %-16s |\n" "wireguard" "$W_LOSS" "$W_RTT" "$W_TCP" "$W_TCP_LOSS" "$W_UDP_MBPS" "$W_UDP_LOSS" "$W_CPU" "$W_EFF" "$W_RAM" "$W_RAM_EFF"
@@ -745,7 +694,7 @@ for LOSS in $LOSS_RATES; do
 
     echo ""
     echo "  --- IPv6 loss=${LOSS}% ---"
-    echo "  | contender    | eff_loss% | rtt_ms | tcp_Mbit/s | tcp_loss% | udp_Mbit/s | udp_loss% | cpu% | cpu_eff(%/Gbps) | ram_MB | ram_eff(MB/Gbps) |"
+    echo "  | contender    | eff_loss% | rtt_ms | tcp_Mbit/s | tcp_retx% | udp_Mbit/s | udp_loss% | cpu% | cpu_eff(%/Gbps) | ram_MB | ram_eff(MB/Gbps) |"
     echo "  |--------------|-----------|--------|------------|-----------|------------|-----------|------|-----------------|--------|------------------|"
     printf "  | %-12s | %-9s | %-6s | %-10s | %-9s | %-10s | %-9s | %-4s | %-15s | %-6s | %-16s |\n" "$YIP_LABEL" "$Y6_LOSS" "$Y6_RTT" "$Y6_TCP" "$Y6_TCP_LOSS" "$Y6_UDP_MBPS" "$Y6_UDP_LOSS" "$Y6_CPU" "$Y6_EFF" "$Y6_RAM" "$Y6_RAM_EFF"
     printf "  | %-12s | %-9s | %-6s | %-10s | %-9s | %-10s | %-9s | %-4s | %-15s | %-6s | %-16s |\n" "wireguard" "$W6_LOSS" "$W6_RTT" "$W6_TCP" "$W6_TCP_LOSS" "$W6_UDP_MBPS" "$W6_UDP_LOSS" "$W6_CPU" "$W6_EFF" "$W6_RAM" "$W6_RAM_EFF"
@@ -790,6 +739,7 @@ if [ -n "$OUTPUT_JSON" ]; then
   "benchmark": "iperf-netem",
   "timestamp": "$(date -u +"%Y-%m-%dT%H:%M:%SZ")",
   "streams": $IPERF_STREAMS,
+  "requested_tcp_cc": "$TCP_CC",
   "shards": "$YIP_SHARDS",
   "loss_rates": [$(echo "$LOSS_RATES" | sed 's/  */, /g')],
   "results": [
