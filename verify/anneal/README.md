@@ -8,7 +8,9 @@ This directory holds machine-checked Lean 4 / MIR formal verification proofs ver
 |---|---|---|---|
 | `gf256-add` | `crates/yip-transport/src/gf256.rs::add` | v1 | Exact `GF(2^8)` addition (`BitVec.xor`), total termination |
 | `pmtu-max-mss` | `crates/yip-transport/src/pmtu.rs::max_mss_for_mtu` | v2 | Exact saturating IPv4 (`mtu - 40`, floor `536`) and IPv6 (`mtu - 60`, floor `1220`) MSS clamp, frame-preserving |
+| `pmtu-csum-update` | `crates/yip-transport/src/pmtu.rs::update_csum_16` | v2 | Exact RFC 1624 Eq. 3 one's-complement incremental TCP checksum update (`mod 65535`, `-0` normalized to `0xFFFF`), frame-preserving |
 | `replay-window-bitmask` | `crates/yip-crypto/src/replay_math.rs::bit_mask` | v1 | Exact 64-bit replay window bitmask (`1 << (counter % 64)`), total termination |
+| `dns-compression-ptr` | `crates/yip-dns/src/name_ptr.rs::checked_compression_target` | v1 | Exact RFC 1035 §4.1.4 compression-pointer validation (tag `0xC0`, jump bound `< 16`, header protection `>= 12`, strict backward progress `< pos`), total termination |
 
 ## Running Locally
 
