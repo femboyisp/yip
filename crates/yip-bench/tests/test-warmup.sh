@@ -37,6 +37,7 @@ if [ "${PING_MEASURE:-ok}" = fail ]; then
     echo "20 packets transmitted, 0 received, 100% packet loss"
     exit 1
 fi
+echo "20 packets transmitted, 20 received, 0% packet loss"
 echo "rtt min/avg/max/mdev = 0.234/0.312/0.456/0.045 ms, pipe 2"
 SH
 # IPERF: ok, fail (exit status 1), or empty (success without a result).
@@ -78,6 +79,61 @@ run() {
 pings() { wc -l < "$TEMP_DIR/pings"; }
 # A script under the options the benchmarks use, so errexit applies to it.
 strict() { bash -c "set -euo pipefail; source '$TESTS_DIR/warmup-lib.sh'; $1"; }
+
+echo "==> iperf3 UDP receiver reports"
+udp_result() { python3 "$TESTS_DIR/iperf_udp.py" <<< "$1"; }
+valid='{"bits_per_second":123400000,"packets":10000,"lost_packets":0,"lost_percent":0}'
+small='{"bits_per_second":200000000,"packets":10000,"lost_packets":1,"lost_percent":0.01}'
+[ "$(udp_result "{\"end\":{\"sum\":$valid}}")" = "123.4 0.0" ] || fail "legacy UDP summary"
+[ "$(udp_result "{\"end\":{\"sum_received\":$small,\"sum\":$valid}}")" = "200.0 0.01" ] || fail "small UDP loss"
+
+# A modern report's aggregate can contain the sender rate and receiver loss.
+# Dropping just the receiver summary must invalidate the entire measurement.
+modern="{\"end\":{\"sum_sent\":$valid,\"sum\":$valid,\"sum_received\":$small}}"
+[ "$(udp_result "$modern")" = "200.0 0.01" ] || fail "modern UDP receiver summary"
+run udp_result "$(jq -c 'del(.end.sum_received)' <<<"$modern")"
+[ "$RC" != 0 ] && [ ! -s "$OUT" ] || fail "accepted modern UDP report without receiver"
+
+# Sender and aggregate values must never patch an invalid receiver.
+for edit in 'del(.lost_percent)' '.lost_percent=null' '.lost_percent=false' '.lost_percent="0"' \
+            '.lost_percent=-1' '.lost_percent=101' '.lost_packets=1' '.lost_packets=-1' \
+            '.lost_packets=10001' 'del(.lost_packets)' '.packets=0' '.packets=null' \
+            '.bits_per_second=0' '.sender=true' 'null'; do
+    invalid="$(jq -c "$edit" <<<"$valid")"
+    run udp_result "{\"end\":{\"sum_received\":$invalid,\"sum\":$valid,\"sum_sent\":$valid}}"
+    [ "$RC" != 0 ] && [ ! -s "$OUT" ] || fail "accepted bad UDP result ($edit)"
+done
+
+echo "==> high-RTT UDP summaries"
+# All unavailable, measured zero and a partial series must stay distinct.
+cat > "$TEMP_DIR/runs.json" <<'JSON'
+{"results":[
+    {"contender":"yip","tcp_mbps":"80.0","udp_mbps":"N/A"},
+    {"contender":"yip","tcp_mbps":"90.0","udp_mbps":null},
+    {"contender":"wireguard","tcp_mbps":"20.0","udp_mbps":0},
+    {"contender":"netmaker","tcp_mbps":"30.0"},
+    {"contender":"netmaker","tcp_mbps":"30.0","udp_mbps":"24.2"}
+]}
+JSON
+python3 "$TESTS_DIR/reduce_high_rtt.py" --input "100:$TEMP_DIR/runs.json" \
+    --csv "$TEMP_DIR/runs.csv" --md "$TEMP_DIR/runs.md" >/dev/null
+python3 - "$TEMP_DIR" <<'PY'
+import csv
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+with (root / "runs.csv").open() as f:
+    rows = {r["contender"]: r for r in csv.DictReader(f)}
+assert rows["yip"]["median_tcp_mbps"] == "85.0"
+assert rows["yip"]["median_udp_mbps"] == "N/A"
+assert rows["wireguard"]["median_udp_mbps"] == "0.0"
+assert rows["netmaker"]["median_udp_mbps"] == "24.2"
+md = (root / "runs.md").read_text()
+assert "| 80.0–90.0 | N/A |" in md
+assert "| 20.0–20.0 | 0.0 |" in md
+assert "| 30.0–30.0 | 24.2 |" in md
+PY
 
 echo "==> warm_tunnel"
 run strict 'warm_tunnel t ns 10.0.0.1; echo went on'
@@ -129,5 +185,46 @@ quic() { bash "$TESTS_DIR/run-quic-vs-raw.sh" "$TEMP_DIR/bin/yipd"; }
 PING_OK_AT=0 stops "did not answer a ping within 20 tries" quic
 PING_MEASURE=fail stops "RTT measurement failed in mode=raw" quic
 IPERF=fail stops "iperf3 measurement failed in mode=raw" quic
+
+echo "==> UDP loss reporting in the iperf and driver sweeps"
+# Fake the privileged setup, including the comparator's global cleanup.
+fake sysctl <<< $'#!/bin/sh\nexit 0'
+fake sleep <<< $'#!/bin/sh\nexit 0'
+fake id <<'SH'
+#!/usr/bin/env bash
+if [ "${DRIVER_TEST:-}" = yes ]; then echo 0; else echo "$UID"; fi
+SH
+cp "$TESTS_DIR"/{run-iperf-compare.sh,run-driver-matrix.sh,iperf_udp.py,netem-lib.sh,measure-lib.sh} "$TEMP_DIR/"
+cat > "$TEMP_DIR/contenders-lib.sh" <<'SH'
+source "$REAL_TESTS/contenders-lib.sh"
+stop_all_contenders() { :; }
+SH
+fake iperf3 <<'SH'
+#!/usr/bin/env bash
+[ "$1" = -s ] && exit 0
+case " $* " in
+    *" -u "*)
+        echo "$*" >> "$FAKE_DIR/udp-tries"
+        if [[ " $* " != *" -6 "* && -z "${DRIVER_TEST:-}" ]]; then
+            echo "$SMALL_LOSS"
+        else
+            echo '{"end":{"sum_received":{"bits_per_second":123400000,"packets":10000,"lost_packets":0}}}'
+        fi ;;
+    *) echo '{"end":{"sum_received":{"bits_per_second":1400000000},"sum_sent":{"retransmits":0,"bytes":10000}}}' ;;
+esac
+SH
+export CONTENDER_ISOLATION=true NETEM_WIRE=0 TMPDIR_TEST="$TEMP_DIR/matrix"
+export REAL_TESTS="$TESTS_DIR" LOSS_RATES=0 OUTPUT_JSON="$TEMP_DIR/udp.json"
+export SMALL_LOSS="{\"end\":{\"sum_received\":$small}}"
+CONTENDERS=yip ASSERT_THRESHOLDS=true THRESH_YIP_UDP_MAX_LOSS_0=0 THRESH_YIP_UDP_MIN_MBPS_0=1 \
+    run bash "$TEMP_DIR/run-iperf-compare.sh" "$TEMP_DIR/bin/yipd"
+[ "$RC" = 1 ] && grep -q "udp_max_loss at loss=0% was 0.01" "$OUT" || fail "small loss passed a zero threshold"
+grep -q "udp_max_loss at loss=0% was N/A" "$OUT" || fail "missing loss passed a zero threshold"
+[ "$(wc -l < "$TEMP_DIR/udp-tries")" = 4 ] || fail "expected one IPv4 measurement and three IPv6 attempts"
+jq -e '[.results[] | select(.contender | startswith("yip")) | [.tcp_mbps, .udp_mbps, .udp_loss_pct]] ==
+    [["1400.0","200.0","0.01"],["1400.0","N/A","N/A"]]' "$OUTPUT_JSON" >/dev/null || fail "invalid UDP affected TCP or appeared as zero"
+DRIVER_TEST=yes DRIVERS=epoll SHARD_COUNTS=1 run bash "$TEMP_DIR/run-driver-matrix.sh" "$TEMP_DIR/bin/yipd"
+[ "$RC" = 1 ] && jq -e '.results[0] | .udp_loss_percent == null and .udp_mbps == null and .tcp_mbps == 1400' \
+    "$OUTPUT_JSON" >/dev/null || fail "driver matrix accepted missing loss"
 
 echo "ALL TESTS PASSED!"

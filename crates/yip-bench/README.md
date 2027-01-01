@@ -318,9 +318,18 @@ When running `crates/yip-bench/tests/run-iperf-compare.sh`, any contender whose 
 
 ### Dual TCP and UDP-Under-Loss Evaluation
 
-The benchmark runner executes both TCP stream goodput and UDP loss recovery evaluation:
+The iperf comparison and driver matrix use Python 3 to read iperf3 UDP reports.
+They require positive throughput, packet counts and a loss percentage in the
+receiver summary. Only older reports without either `end.sum_sent` or
+`end.sum_received` can use `end.sum`. An invalid report triggers a retry.
+After three failed attempts both UDP fields show `N/A`,
+and a missing YIP result fails the sweep. Loss thresholds use the reported
+percentage without rounding small losses to zero. High-RTT CSV and Markdown
+summaries show `N/A` for UDP when the runs contain no valid UDP measurements.
+A measured zero remains `0.0`.
+
 ```sh
-# Standard sweep: ping (50 samples), TCP goodput (iperf3 -t 8), and UDP throughput/loss (50 Mbit/s offered):
+# Standard sweep: ping (50 samples), TCP goodput (iperf3 -t 8), and UDP throughput/loss (2 Gbit/s offered):
 sudo bash crates/yip-bench/tests/run-iperf-compare.sh
 
 # High-precision sweep with custom UDP offered rate:
