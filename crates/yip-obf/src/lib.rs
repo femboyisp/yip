@@ -5,6 +5,7 @@
 //! content secrecy/integrity remain the inner layer's job (Noise / AEAD /
 //! yip-wire tag), which fail-closed on a wrong key.
 #![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use siphasher::sip::SipHasher24;
 use std::hash::Hasher;
@@ -47,6 +48,10 @@ impl XorShift64 {
         }
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "OS RNG failure is unrecoverable when seeding PRNG"
+    )]
     pub fn from_getrandom() -> Self {
         let mut seed = [0u8; 8];
         getrandom::fill(&mut seed).expect("OS RNG");
@@ -126,6 +131,10 @@ fn keystream(key: &[u8; 16], nonce: &[u8; NONCE_LEN], n: usize) -> Vec<u8> {
     out
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "OS RNG failure is unrecoverable when drawing an obfuscation nonce"
+)]
 fn random_nonce() -> [u8; NONCE_LEN] {
     let mut n = [0u8; NONCE_LEN];
     getrandom::fill(&mut n).expect("OS RNG");

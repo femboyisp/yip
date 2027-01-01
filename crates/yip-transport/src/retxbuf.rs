@@ -246,7 +246,9 @@ impl RetxBuffer {
                 .get(front)
                 .is_none_or(|e| now_ms.saturating_sub(e.inserted_ms) > self.ttl_ms);
             if expired {
-                let k = self.order.pop_front().expect("front exists");
+                let Some(k) = self.order.pop_front() else {
+                    break;
+                };
                 if let Some(mut entry) = self.map.remove(&k) {
                     if entry.is_plaintext {
                         entry.ciphertext.zeroize();

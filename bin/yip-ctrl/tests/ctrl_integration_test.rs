@@ -1632,6 +1632,7 @@ async fn put_roots(addr: SocketAddr, mesh: &str, net: &str, roots_hex: String) -
         &serde_json::to_string(&PutMeshRootsRequest {
             network_id: net.into(),
             roots_hex,
+            obf_psks_hex: Vec::new(),
         })
         .unwrap(),
     )
@@ -1874,6 +1875,7 @@ async fn admin_relay_routes_require_admin_token() {
     let roots = serde_json::to_string(&PutMeshRootsRequest {
         network_id: "00".repeat(16),
         roots_hex: "00".into(),
+        obf_psks_hex: Vec::new(),
     })
     .unwrap();
     let routes = [

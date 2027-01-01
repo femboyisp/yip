@@ -64,6 +64,10 @@ mod imp {
                 level,
                 name,
                 std::ptr::from_ref(&v).cast::<libc::c_void>(),
+                #[expect(
+                    clippy::expect_used,
+                    reason = "size_of::<c_int>() is 4 and fits socklen_t"
+                )]
                 libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())
                     .expect("c_int size fits socklen_t"),
             )
@@ -133,7 +137,8 @@ mod tests {
     use std::time::Duration;
 
     fn pair(mode: Checksum, any: &str) -> Option<(UdpSocket, UdpSocket)> {
-        let a = match open(any.parse().unwrap(), mode) {
+        let addr: SocketAddr = any.parse().ok()?;
+        let a = match open(addr, mode) {
             Ok(s) => s,
             // UDP-Lite may be compiled out, or IPv6 off, in a CI kernel.
             Err(e) => {
@@ -141,7 +146,7 @@ mod tests {
                 return None;
             }
         };
-        let b = open(any.parse().unwrap(), mode).ok()?;
+        let b = open(addr, mode).ok()?;
         a.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
         b.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
         Some((a, b))

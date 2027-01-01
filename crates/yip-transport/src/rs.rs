@@ -80,6 +80,10 @@ pub fn repair_row_into(scheme: Scheme, k: usize, m: usize, dst: &mut [u8]) {
 
 /// Cauchy generator entry for repair row `m`, source column `i`, with `k` sources.
 /// `C[m][i] = inv(x_m ^ y_i)` where `x_m = k + m`, `y_i = i`.
+#[expect(
+    clippy::expect_used,
+    reason = "GF(256) RS callers enforce K + R <= 255 so k + m and i fit in u8"
+)]
 pub fn cauchy_coef(k: usize, m: usize, i: usize) -> u8 {
     let x = u8::try_from(k + m).expect("k+m < 256 (K+R <= 255)");
     let y = u8::try_from(i).expect("i < 256");

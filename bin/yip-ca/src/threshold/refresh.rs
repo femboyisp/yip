@@ -15,11 +15,9 @@ pub fn proactive_refresh(
     current_key_packages: &BTreeMap<Identifier, KeyPackage>,
     requested_threshold: u16,
 ) -> Result<BTreeMap<Identifier, KeyPackage>, ThresholdError> {
-    if current_key_packages.is_empty() {
+    let Some(first_kp) = current_key_packages.values().next() else {
         return Err(ThresholdError::InvalidParams("empty key package set"));
-    }
-
-    let first_kp = current_key_packages.values().next().unwrap();
+    };
     if requested_threshold != *first_kp.min_signers() {
         return Err(ThresholdError::InvalidParams(
             "requested threshold does not match active key package threshold (CVE-2025-58359 guard)",
