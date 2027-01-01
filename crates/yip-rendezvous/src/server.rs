@@ -5438,9 +5438,85 @@ mod tests {
             )
             .is_empty());
         assert_eq!(s.relay_rate_dropped_count(), 2);
+        // Shared lock-free handle observes the same drop count.
+        assert_eq!(s.relay_rate_dropped_handle().load(Ordering::Relaxed), 2);
+        // Zero limit clamps to 1.
+        assert_eq!(
+            RendezvousServer::new_unsigned(0)
+                .with_relay_rate_limit(0)
+                .relay_rate_limit(),
+            1
+        );
 
-        // Sweep removes expired relay_rates entries.
+        // Unregistered non-relay rate-limit drops do not increment relay_rate_dropped.
+        let unreg_lookup = addr("198.51.100.100:4000");
+        for _ in 0..=MAX_MSGS_PER_WINDOW {
+            let _ = s.handle(unreg_lookup, Message::Lookup { node: node_b }, 10, 0);
+        }
+        assert_eq!(s.relay_rate_dropped_count(), 2);
+
+        // Sweep keeps live relay_rates entries strictly before RATE_WINDOW_MS
+        // and removes them at exact RATE_WINDOW_MS.
+        s.sweep(10 + RATE_WINDOW_MS - 1);
+        assert!(
+            s.relay_rates.contains_key(&addr_a),
+            "live relay_rates entry must survive sweep before RATE_WINDOW_MS"
+        );
         s.sweep(10 + RATE_WINDOW_MS);
         assert!(s.relay_rates.is_empty());
+
+        // A freshly touched relay_rates entry whose registration has expired is
+        // still removed by sweep (`addr_index.contains_key(addr)`).
+        let _ = s.handle(
+            addr_a,
+            Message::RelaySend {
+                src: node_a,
+                dst: node_b,
+                payload: vec![7],
+            },
+            REG_TTL_MS - 10,
+            0,
+        );
+        assert!(s.relay_rates.contains_key(&addr_a));
+        s.sweep(REG_TTL_MS);
+        assert!(
+            s.relay_rates.is_empty(),
+            "expired registration must drop its relay_rates entry even within RATE_WINDOW_MS"
+        );
+    }
+
+    #[test]
+    fn remove_network_drops_relay_rates_only_for_removed_network() {
+        let mut s = RendezvousServer::new_multi_network(0, HashMap::new(), false);
+        let addr_a = addr("198.51.100.20:4000");
+        let addr_b = addr("198.51.100.21:4000");
+        assert!(s.register_if_fresh_udp_signed((Some(NET_A), [1u8; 16]), 1, addr_a, 0));
+        assert!(s.register_if_fresh_udp_signed((Some(NET_B), [2u8; 16]), 1, addr_b, 0));
+        let _ = s.handle(
+            addr_a,
+            Message::RelaySend {
+                src: [1u8; 16],
+                dst: [1u8; 16],
+                payload: vec![1],
+            },
+            10,
+            0,
+        );
+        let _ = s.handle(
+            addr_b,
+            Message::RelaySend {
+                src: [2u8; 16],
+                dst: [2u8; 16],
+                payload: vec![2],
+            },
+            10,
+            0,
+        );
+        assert!(s.relay_rates.contains_key(&addr_a));
+        assert!(s.relay_rates.contains_key(&addr_b));
+
+        s.remove_network(&NET_A);
+        assert!(!s.relay_rates.contains_key(&addr_a));
+        assert!(s.relay_rates.contains_key(&addr_b));
     }
 }
