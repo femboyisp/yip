@@ -936,6 +936,10 @@ impl PeerManager {
 
     /// Validate source ownership before applying the receiving node’s grants.
     pub(super) fn verify_ingress_ip(&self, idx: usize, inner: &[u8]) -> bool {
+        if self.ingress_closed {
+            self.metrics.record_ingress_denied();
+            return false;
+        }
         self.verify_ingress_ipv4(idx, inner)
             && self.verify_ingress_ipv6(idx, inner)
             && self.ingress.as_ref().is_none_or(|filter| {
