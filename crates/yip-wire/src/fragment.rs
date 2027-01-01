@@ -138,17 +138,25 @@ pub fn chunk_handshake_datagram(
     if frags_needed > 64 {
         return vec![full_datagram.to_vec()];
     }
-    let total_frags = frags_needed as u8;
+    let Ok(total_frags) = u8::try_from(frags_needed) else {
+        return vec![full_datagram.to_vec()];
+    };
 
-    let mut frags = Vec::with_capacity(total_frags as usize);
+    let mut frags = Vec::with_capacity(usize::from(total_frags));
     for (i, chunk) in payload.chunks(max_chunk_payload).enumerate() {
+        let Ok(frag_index) = u8::try_from(i) else {
+            return vec![full_datagram.to_vec()];
+        };
+        let Ok(offset) = u16::try_from(i.saturating_mul(max_chunk_payload)) else {
+            return vec![full_datagram.to_vec()];
+        };
         let frag = HandshakeFragment {
             target_packet_type,
             message_id,
-            frag_index: i as u8,
+            frag_index,
             total_frags,
             total_len,
-            offset: (i * max_chunk_payload) as u16,
+            offset,
             payload: chunk.to_vec(),
         };
         let mut encoded = Vec::with_capacity(FRAGMENT_HEADER_LEN + chunk.len());
@@ -309,7 +317,9 @@ impl HandshakeReassembler {
         }
 
         if entry.received_count == entry.total_frags {
-            let completed = self.sessions.remove(&key).unwrap();
+            let Some(completed) = self.sessions.remove(&key) else {
+                return Err(WireError::Malformed);
+            };
             let mut out = Vec::with_capacity(1 + completed.buffer.len());
             out.push(completed.target_packet_type);
             out.extend_from_slice(&completed.buffer);

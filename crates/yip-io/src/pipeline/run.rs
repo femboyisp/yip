@@ -182,9 +182,10 @@ impl TunOut {
     /// Hand the current slot to the TUN writer if it holds anything.
     fn flush(&mut self) -> io::Result<()> {
         if self.cur.as_ref().is_some_and(|b| b.count > 0) {
-            let b = self.cur.take().expect("slot held");
-            put(&self.to_writer, b, "TUN writer ring full")?;
-            self.writer_wake.wake();
+            if let Some(b) = self.cur.take() {
+                put(&self.to_writer, b, "TUN writer ring full")?;
+                self.writer_wake.wake();
+            }
         }
         Ok(())
     }
@@ -199,7 +200,9 @@ impl TunOut {
             b.clear();
             self.cur = Some(b);
         }
-        let b = self.cur.as_mut().expect("slot held");
+        let Some(b) = self.cur.as_mut() else {
+            return Ok(false);
+        };
         let pushed = b.push(pkt, UNSPECIFIED);
         debug_assert!(pushed, "a held slot has room and pkt fits");
         if b.count == BATCH_PACKETS {

@@ -701,6 +701,10 @@ pub fn bpf_prog_assemble_xdp_filtered(spec: &XdpFilterSpec) -> Vec<BpfInsn> {
         .map(|(idx, (insn, target))| match target {
             None => *insn,
             Some(l) => {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "static BPF program only jumps to labels defined in this function"
+                )]
                 let at = labels
                     .iter()
                     .find(|(name, _)| name == l)
@@ -865,6 +869,10 @@ pub fn bpf_prog_assemble_xdp_max_len(
         .map(|(idx, (insn, target))| match target {
             None => *insn,
             Some(l) => {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "static BPF program only jumps to labels defined in this function"
+                )]
                 let at = labels
                     .iter()
                     .find(|(name, _)| name == l)

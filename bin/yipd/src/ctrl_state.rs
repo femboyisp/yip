@@ -1239,6 +1239,10 @@ impl NetmapSeal {
     pub fn new(local_private: &[u8; 32], mesh_id: &str, node_id: &str) -> Self {
         use ring::{aead, hkdf};
         let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &[]).extract(local_private);
+        #[expect(
+            clippy::expect_used,
+            reason = "32-byte key is a valid HKDF-SHA256 output length"
+        )]
         let okm = prk
             .expand(&[NETMAP_KEY_INFO], &aead::CHACHA20_POLY1305)
             .expect("a 32-byte key is a valid HKDF-SHA256 output length");
@@ -1267,6 +1271,10 @@ impl NetmapSeal {
         out.extend_from_slice(&nonce);
         let header = out.len();
         out.extend_from_slice(plain);
+        #[expect(
+            clippy::expect_used,
+            reason = "network map payload is well below ChaCha20-Poly1305 length limit"
+        )]
         let tag = self
             .key
             .seal_in_place_separate_tag(
