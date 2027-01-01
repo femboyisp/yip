@@ -438,15 +438,9 @@ impl EpochSet {
         if !matches!(out, EpochInboundInto::None) {
             return out;
         }
-        if self.next.is_some() {
-            let out = Self::own(
-                self.next
-                    .as_mut()
-                    .expect("checked is_some")
-                    .dp
-                    .on_udp_datagram(dg, now_ms),
-            );
-            let opened = self.next.as_ref().is_some_and(|n| n.dp.last_opened());
+        if let Some(next) = self.next.as_mut() {
+            let out = Self::own(next.dp.on_udp_datagram(dg, now_ms));
+            let opened = next.dp.last_opened();
             self.unproven &= !opened;
             if !matches!(out, EpochInbound::None) {
                 if !opened {
@@ -475,15 +469,9 @@ impl EpochSet {
             return out;
         }
         // next (responder-side unconfirmed new epoch)
-        if self.next.is_some() {
-            let out = Self::own(
-                self.next
-                    .as_mut()
-                    .expect("checked is_some")
-                    .dp
-                    .on_udp_datagram(dg, now_ms),
-            );
-            let opened = self.next.as_ref().is_some_and(|n| n.dp.last_opened());
+        if let Some(next) = self.next.as_mut() {
+            let out = Self::own(next.dp.on_udp_datagram(dg, now_ms));
+            let opened = next.dp.last_opened();
             self.unproven &= !opened;
             if !matches!(out, EpochInbound::None) {
                 if !opened {
@@ -590,8 +578,14 @@ impl EpochSet {
         match (ready.len(), send) {
             (0, None) => EpochInbound::None,
             (0, Some(s)) => EpochInbound::Send(s),
-            (1, None) => EpochInbound::Tun(ready.pop().expect("one")),
-            (1, Some(s)) => EpochInbound::TunThenSend(ready.pop().expect("one"), s),
+            (1, None) => match ready.pop() {
+                Some(p) => EpochInbound::Tun(p),
+                None => EpochInbound::None,
+            },
+            (1, Some(s)) => match ready.pop() {
+                Some(p) => EpochInbound::TunThenSend(p, s),
+                None => EpochInbound::Send(s),
+            },
             (_, None) => EpochInbound::TunBatch(ready),
             (_, Some(s)) => EpochInbound::TunBatchThenSend(ready, s),
         }
@@ -634,6 +628,25 @@ impl EpochSet {
             let (counter, payload) = dp.take_opened_control()?;
             Some((dp.conn_tag(), counter, payload))
         })
+    }
+
+    /// A path RTT/loss hint just measured here that other shards can warm up
+    /// from (#625), as `(conn_tag, hint)`.
+    pub fn take_path_hint(&mut self) -> Option<(u64, crate::dataplane::PathHint)> {
+        self.epochs_mut()
+            .find_map(|dp| dp.take_path_hint().map(|hint| (dp.conn_tag(), hint)))
+    }
+
+    /// Apply a path RTT/loss hint measured by another shard under `conn_tag` (#625).
+    pub fn inbound_shared_path_hint(
+        &mut self,
+        conn_tag: u64,
+        hint: &crate::dataplane::PathHint,
+        now_ms: u64,
+    ) {
+        if let Some(dp) = self.epochs_mut().find(|dp| dp.conn_tag() == conn_tag) {
+            dp.on_shared_path_hint(hint, now_ms);
+        }
     }
 
     /// Process a control packet another shard opened under the epoch `conn_tag`.
@@ -701,12 +714,8 @@ impl EpochSet {
         }
 
         // next (responder unconfirmed new epoch)
-        if self.next.is_some() {
-            let next_res = Self::open_control(
-                &mut self.next.as_mut().expect("checked is_some").dp,
-                dg,
-                now_ms,
-            );
+        if let Some(next) = self.next.as_mut() {
+            let next_res = Self::open_control(&mut next.dp, dg, now_ms);
             if next_res.is_ok() {
                 // Confirmed: promote next -> current, old current -> previous
                 self.promote_next(now_ms);

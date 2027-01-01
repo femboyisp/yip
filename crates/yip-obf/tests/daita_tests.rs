@@ -1,5 +1,9 @@
 //! Unit tests for DAITA probabilistic state machines.
 #![forbid(unsafe_code)]
+#![expect(
+    clippy::mem_forget,
+    reason = "enum_map! macro expands to internal mem::forget"
+)]
 
 use enum_map::enum_map;
 use maybenot::action::Action;
