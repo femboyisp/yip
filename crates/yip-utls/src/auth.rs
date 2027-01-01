@@ -31,6 +31,10 @@ impl hkdf::KeyType for Aead32Key {
 const HKDF_INFO: &[u8] = b"yip-reality-v1";
 
 /// `HKDF-SHA256(salt=b"", ikm=shared, info="yip-reality-v1", len=32)`.
+#[expect(
+    clippy::expect_used,
+    reason = "32-byte HKDF-SHA256 output matches Aead32Key"
+)]
 fn derive_aead_key(shared: &[u8; 32]) -> [u8; 32] {
     let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, b"");
     let prk = salt.extract(shared);
@@ -65,6 +69,10 @@ const CERT_KEY_HKDF_INFO: &[u8] = b"yip-reality-cert-v1";
 /// `HKDF-SHA256(salt=b"", ikm=shared, info=info, len=48)`. 48 bytes (rather
 /// than 32) so the subsequent mod-`n` reduction to a P-256 scalar has
 /// negligible (< 2⁻¹²⁸) bias — see [`signing_key_from_wide`].
+#[expect(
+    clippy::expect_used,
+    reason = "48-byte HKDF-SHA256 output matches Okm48"
+)]
 fn hkdf_expand_48(shared: &[u8; 32], info: &[u8]) -> [u8; 48] {
     let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, b"");
     let prk = salt.extract(shared);
@@ -140,6 +148,10 @@ pub fn derive_cert_key(shared: &[u8; 32]) -> DerivedCertKey {
     let okm48 = hkdf_expand_48(shared, CERT_KEY_HKDF_INFO);
     let signing_key = signing_key_from_wide(&okm48);
 
+    #[expect(
+        clippy::expect_used,
+        reason = "freshly-built P-256 signing key always encodes to PKCS#8"
+    )]
     let pkcs8_der = signing_key
         .to_pkcs8_der()
         .expect("a freshly-built P-256 signing key always encodes to PKCS#8")
@@ -174,6 +186,10 @@ const SESSION_ID_LEN: usize = 32;
 /// Client-side REALITY auth seal: produce the 32-byte `legacy_session_id`
 /// that [`open`] accepts for the given `server_reality_pub`/`eph_priv` ECDH
 /// pair, `short_id`, and `ts_min`.
+#[expect(
+    clippy::expect_used,
+    reason = "fixed 32-byte key, 12-byte nonce, and 16-byte plaintext for ChaCha20Poly1305"
+)]
 pub fn seal(
     server_reality_pub: &[u8; 32],
     eph_priv: &[u8; 32],
@@ -253,10 +269,16 @@ pub fn open_recover_shared(
     let shared = secret.diffie_hellman(&PublicKey::from(*eph_pub));
     let aead_key = derive_aead_key(shared.as_bytes());
 
-    let cipher = ChaCha20Poly1305::new_from_slice(&aead_key)
-        .expect("aead_key is exactly 32 bytes, ChaCha20Poly1305's required key length");
     let nonce_bytes = client_random.get(..12)?;
-    let nonce = Nonce::try_from(nonce_bytes).expect("nonce_bytes is exactly 12 bytes");
+    #[expect(
+        clippy::expect_used,
+        reason = "aead_key is 32 bytes and nonce_bytes is 12 bytes"
+    )]
+    let (cipher, nonce) = (
+        ChaCha20Poly1305::new_from_slice(&aead_key)
+            .expect("aead_key is exactly 32 bytes, ChaCha20Poly1305's required key length"),
+        Nonce::try_from(nonce_bytes).expect("nonce_bytes is exactly 12 bytes"),
+    );
 
     let plaintext = cipher
         .decrypt(

@@ -573,6 +573,10 @@ pub(crate) fn tun_read_once(
     if n == 0 {
         return Ok(TunRead::Eof);
     }
+    #[expect(
+        clippy::expect_used,
+        reason = "non-negative read(2) return value always fits usize"
+    )]
     let n = usize::try_from(n).expect("non-negative read return fits usize");
     let mut go = true;
     if vnet_hdr {
@@ -938,6 +942,11 @@ pub fn send_mmsg(
         arena.msgs[i].msg_len = 0;
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "count <= MAX_DATAGRAM_BATCH (128) fits u32"
+    )]
+    let count_u32 = u32::try_from(count).expect("count ≤ MAX_DATAGRAM_BATCH ≤ 128 fits u32");
     // SAFETY: `arena.msgs[..count]` is fully initialised; each msg_iov and msg_name
     // points to disjoint elements in `arena.iovecs` and `arena.storages` within `arena`.
     // Both `arena` and `datagrams` outlive the synchronous `libc::sendmmsg` syscall.
@@ -946,7 +955,7 @@ pub fn send_mmsg(
         libc::sendmmsg(
             udp_fd,
             arena.msgs.as_mut_ptr(),
-            u32::try_from(count).expect("count ≤ MAX_DATAGRAM_BATCH ≤ 128 fits u32"),
+            count_u32,
             libc::MSG_NOSIGNAL as crate::MsgFlags,
         )
     };
@@ -971,6 +980,10 @@ pub fn send_mmsg(
         }
         return skip_refused(e, datagrams[..count].iter().map(|dg| dg.dst));
     }
+    #[expect(
+        clippy::expect_used,
+        reason = "non-negative sendmmsg return value fits usize"
+    )]
     Ok(usize::try_from(ret).expect("non-negative sendmmsg return fits usize"))
 }
 
@@ -1006,6 +1019,11 @@ pub fn send_mmsg_indexed(
         arena.msgs[k].msg_len = 0;
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "count <= MAX_DATAGRAM_BATCH (128) fits u32"
+    )]
+    let count_u32 = u32::try_from(count).expect("count ≤ MAX_DATAGRAM_BATCH ≤ 128 fits u32");
     // SAFETY: `arena.msgs[..count]` is fully initialised; each msg_iov and msg_name
     // points to disjoint elements in `arena.iovecs` and `arena.storages` within `arena`.
     // Both `arena` and `tx` outlive the synchronous `libc::sendmmsg` syscall.
@@ -1014,7 +1032,7 @@ pub fn send_mmsg_indexed(
         libc::sendmmsg(
             udp_fd,
             arena.msgs.as_mut_ptr(),
-            u32::try_from(count).expect("count ≤ MAX_DATAGRAM_BATCH ≤ 128 fits u32"),
+            count_u32,
             libc::MSG_NOSIGNAL as crate::MsgFlags,
         )
     };
@@ -1040,6 +1058,10 @@ pub fn send_mmsg_indexed(
         }
         return skip_refused(e, indices[..count].iter().map(|&i| tx[i].dst));
     }
+    #[expect(
+        clippy::expect_used,
+        reason = "non-negative sendmmsg return value fits usize"
+    )]
     Ok(usize::try_from(ret).expect("non-negative sendmmsg return fits usize"))
 }
 
@@ -1194,6 +1216,10 @@ pub fn recv_mmsg(
     if count == 0 {
         return Ok(0);
     }
+    #[expect(
+        clippy::expect_used,
+        reason = "size_of::<sockaddr_storage>() is a small constant fitting socklen_t"
+    )]
     let default_socklen = libc::socklen_t::try_from(std::mem::size_of::<libc::sockaddr_storage>())
         .expect("size fits socklen_t");
 
@@ -1221,6 +1247,11 @@ pub fn recv_mmsg(
     #[cfg(not(target_os = "linux"))]
     let flags = libc::MSG_DONTWAIT as crate::MsgFlags;
 
+    #[expect(
+        clippy::expect_used,
+        reason = "count <= MAX_DATAGRAM_BATCH (128) fits u32"
+    )]
+    let count_u32 = u32::try_from(count).expect("count ≤ MAX_DATAGRAM_BATCH ≤ 128 fits u32");
     // SAFETY: `arena.msgs[..count]` is fully initialised; msg_iov and msg_name point to
     // distinct disjoint buffers in `bufs` and `arena.storages`.
     // MSG_DONTWAIT guarantees non-blocking execution; on Linux, MSG_WAITFORONE ensures
@@ -1230,7 +1261,7 @@ pub fn recv_mmsg(
         libc::recvmmsg(
             udp_fd,
             arena.msgs.as_mut_ptr(),
-            u32::try_from(count).expect("count ≤ MAX_DATAGRAM_BATCH ≤ 128 fits u32"),
+            count_u32,
             flags,
             std::ptr::null_mut(),
         )
@@ -1245,9 +1276,19 @@ pub fn recv_mmsg(
         return Err(e);
     }
     arena.recv_errors.received();
+    #[expect(
+        clippy::expect_used,
+        reason = "non-negative recvmmsg return and msg_len always fit usize"
+    )]
     let received = usize::try_from(ret).expect("non-negative recvmmsg return fits usize");
     for i in 0..received {
-        lens[i] = usize::try_from(arena.msgs[i].msg_len).expect("msg_len fits usize");
+        #[expect(
+            clippy::expect_used,
+            reason = "u32 msg_len fits usize on 32/64-bit targets"
+        )]
+        {
+            lens[i] = usize::try_from(arena.msgs[i].msg_len).expect("msg_len fits usize");
+        }
         // recvmmsg writes the actual namelen back into each msg_hdr.
         srcs[i] = sockaddr_to_std(&arena.storages[i], arena.msgs[i].msg_hdr.msg_namelen)
             .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
@@ -1384,18 +1425,17 @@ pub fn run_poll<D: Dispatch>(
             None => 10,
         };
 
+        #[expect(
+            clippy::expect_used,
+            reason = "fixed 8-entry epoll_event array length fits c_int"
+        )]
+        let max_events = libc::c_int::try_from(events.len()).expect("event array len fits c_int");
         // SAFETY: `epoll_fd` is a valid epoll fd.  `events` is a valid
         // stack-allocated array; we pass its length as `maxevents`.
         // A timeout of 10 ms (or clamped to soonest scheduled micro-jitter delay)
         // ensures `tick` fires on cadence and jittered egress drains promptly.
-        let nfds = unsafe {
-            libc::epoll_wait(
-                epoll_fd,
-                events.as_mut_ptr(),
-                libc::c_int::try_from(events.len()).expect("event array len fits c_int"),
-                timeout_ms,
-            )
-        };
+        let nfds =
+            unsafe { libc::epoll_wait(epoll_fd, events.as_mut_ptr(), max_events, timeout_ms) };
 
         if nfds < 0 {
             let e = io::Error::last_os_error();
@@ -1408,7 +1448,12 @@ pub fn run_poll<D: Dispatch>(
             return Err(e);
         }
 
-        for ev in &events[..usize::try_from(nfds).expect("non-negative nfds fits usize")] {
+        #[expect(
+            clippy::expect_used,
+            reason = "non-negative epoll_wait return fits usize"
+        )]
+        let ready_count = usize::try_from(nfds).expect("non-negative nfds fits usize");
+        for ev in &events[..ready_count] {
             // Read per event: a drain can take tens of ms, and the next one
             // must not start from the time before it.
             let now_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
