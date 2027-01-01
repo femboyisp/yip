@@ -182,6 +182,7 @@ pub(super) fn not_applied(running: &Config, new: &Config) -> Vec<&'static str> {
         control_require_signed_map,
         control_endpoint,
         control_state,
+        control_max_offline,
         control_allow_exit,
         control_accept_v4,
         control_accept_v6,
@@ -315,6 +316,10 @@ pub(super) fn not_applied(running: &Config, new: &Config) -> Vec<&'static str> {
             || *control_node_id != r.control_node_id
             || *control_sign_private != r.control_sign_private,
         "control_state",
+    );
+    flag(
+        *control_max_offline != r.control_max_offline,
+        "control_max_offline",
     );
     out
 }

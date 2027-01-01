@@ -367,6 +367,11 @@ pub struct NetmapPin {
     /// With no `key`, refuse the map rather than take it unverified
     /// (`control_require_signed_map=`).
     pub require: bool,
+    /// Optional maximum offline duration (`control_max_offline=`): drop
+    /// controller-sourced peers if the controller has not delivered a verified
+    /// sync frame within this window, and ignore a `<state>.netmap` older than
+    /// this on startup. `None` (default) keeps cached peers indefinitely.
+    pub max_offline: Option<Duration>,
 }
 
 /// Handle to the background resumable sync thread (`yipd-ctrl-sync`).
@@ -454,11 +459,22 @@ impl CtrlSyncClient {
         let (tx, rx) = mpsc::channel();
         // Start from the saved map: peers are up before (or without) the
         // controller, and the stream resumes after its revision. Its frames
-        // are verified again under the pinned key (#464).
-        let cache = cache_file
+        // are verified again under the pinned key (#464). If
+        // `control_max_offline=` is set, a map older than that window is
+        // ignored and any fresh map carries its age into the offline clock.
+        let max_offline = pin.max_offline;
+        let (cache, cache_age) = cache_file
             .as_ref()
-            .map(|f| crate::ctrl_state::NetmapCache::load(&f.path, &f.seal, &trust))
+            .map(|f| {
+                crate::ctrl_state::NetmapCache::load_with_max_age(
+                    &f.path,
+                    &f.seal,
+                    &trust,
+                    max_offline,
+                )
+            })
             .unwrap_or_default();
+        let has_initial_peers = !cache.peers.is_empty();
         if !cache.peers.is_empty() || cache.relays.is_some() {
             // The relay list as last resolved, with no DNS lookup here
             // (#455): a slow or failing resolver must not hold up startup
@@ -477,6 +493,12 @@ impl CtrlSyncClient {
         let shown_bg = Arc::clone(&shown);
         let rev_bg = Arc::clone(&last_rev);
         let stop_bg = Arc::clone(&stop);
+        let initial_last_sync = match cache_age {
+            Some(age) => std::time::Instant::now()
+                .checked_sub(age)
+                .unwrap_or_else(std::time::Instant::now),
+            None => std::time::Instant::now(),
+        };
 
         std::thread::Builder::new()
             .name("yipd-ctrl-sync".into())
@@ -489,6 +511,9 @@ impl CtrlSyncClient {
                     state: pin.state,
                     resync: false,
                     shown: shown_bg,
+                    max_offline,
+                    last_sync: initial_last_sync,
+                    offline_expired: !has_initial_peers && max_offline.is_some(),
                 };
                 sync_loop(
                     ep, node_id, sign_key, advertise, rev_bg, stop_bg, tx, &mut saver, &mut sync,
@@ -758,6 +783,68 @@ struct SyncState {
     resync: bool,
     /// The pinned key, for status ([`CtrlSyncClient::netmap_key`]).
     shown: SharedPin,
+    /// Optional offline expiry window (`control_max_offline=`).
+    max_offline: Option<Duration>,
+    /// Last time a verified sync frame (or keepalive) arrived from the controller.
+    last_sync: std::time::Instant,
+    /// Whether controller-sourced peers have been cleared due to `max_offline`.
+    offline_expired: bool,
+}
+
+/// If `control_max_offline=` is configured and the controller has not delivered
+/// a verified frame within that window, clear controller-sourced peers by
+/// sending an empty `full_snapshot` delta and request a full resync (`since=0`)
+/// on the next successful connection. Returns `true` when expiry fired.
+fn maybe_expire_offline(
+    sync: &mut SyncState,
+    now: std::time::Instant,
+    rev: u64,
+    tx: &mpsc::Sender<NetmapDelta>,
+) -> bool {
+    let Some(limit) = sync.max_offline else {
+        return false;
+    };
+    if sync.offline_expired {
+        return false;
+    }
+    let elapsed = now.saturating_duration_since(sync.last_sync);
+    if elapsed < limit {
+        return false;
+    }
+    sync.offline_expired = true;
+    sync.resync = true;
+    eprintln!(
+        "yipd: controller unreachable for {}s (control_max_offline={}s); dropping \
+         controller-sourced peers until next sync",
+        elapsed.as_secs(),
+        limit.as_secs()
+    );
+    let _ = tx.send(NetmapDelta {
+        rev,
+        full_snapshot: true,
+        self_ipv4: None,
+        self_ipv6: None,
+        upsert_peers: Vec::new(),
+        remove_peers: Vec::new(),
+        keepalive: false,
+        relays: None,
+        dns: None,
+    });
+    true
+}
+
+/// Computes the reconnect sleep duration, clamping it so `control_max_offline`
+/// fires promptly instead of waiting out a full 30 s reconnect backoff.
+fn offline_aware_sleep_ms(sync: &SyncState, backoff_ms: u64, now: std::time::Instant) -> u64 {
+    let Some(limit) = sync.max_offline else {
+        return backoff_ms;
+    };
+    if sync.offline_expired {
+        return backoff_ms;
+    }
+    let remaining = limit.saturating_sub(now.saturating_duration_since(sync.last_sync));
+    let rem_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+    backoff_ms.min(rem_ms.max(100))
 }
 
 impl SyncState {
@@ -838,18 +925,24 @@ fn sync_loop(
             // The server ended the stream cleanly: reconnect after the
             // minimum wait, never in a tight loop.
             Ok(()) => {
+                let now = std::time::Instant::now();
+                maybe_expire_offline(sync, now, last_rev.load(Ordering::Relaxed), &tx);
                 backoff_ms = MIN_RECONNECT_MS;
-                sleep_unless_stopped(&stop, MIN_RECONNECT_MS);
+                let wait_ms = offline_aware_sleep_ms(sync, MIN_RECONNECT_MS, now);
+                sleep_unless_stopped(&stop, wait_ms);
             }
             Err(e) => {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
+                let now = std::time::Instant::now();
+                maybe_expire_offline(sync, now, last_rev.load(Ordering::Relaxed), &tx);
                 eprintln!(
                     "yipd: ctrl sync disconnected (retrying in {} ms): {e}",
                     backoff_ms
                 );
-                sleep_unless_stopped(&stop, backoff_ms);
+                let wait_ms = offline_aware_sleep_ms(sync, backoff_ms, now);
+                sleep_unless_stopped(&stop, wait_ms);
                 backoff_ms = next_backoff(backoff_ms);
             }
         }
@@ -1020,10 +1113,12 @@ fn stream_sync_once(
             }
         };
         seq += 1;
+        sync.last_sync = std::time::Instant::now();
         rev = next_rev(rev, &frame.delta);
         last_rev.store(rev, Ordering::Relaxed);
         if frame.delta.full_snapshot {
             sync.resync = false;
+            sync.offline_expired = false;
         }
         if let Some(key) = rotated {
             sync.repin(key);
@@ -2574,6 +2669,9 @@ mod tests {
             state,
             resync: false,
             shown: Default::default(),
+            max_offline: None,
+            last_sync: std::time::Instant::now(),
+            offline_expired: false,
         };
         let result = stream_sync_once(
             &ep,
@@ -2911,6 +3009,9 @@ mod tests {
             state: None,
             resync: true,
             shown: Default::default(),
+            max_offline: None,
+            last_sync: std::time::Instant::now(),
+            offline_expired: false,
         };
         let stopper = Arc::clone(&stop);
         let t = std::thread::spawn(move || {
@@ -2930,5 +3031,84 @@ mod tests {
         );
         t.join().unwrap();
         assert_eq!(h.join().unwrap(), 0);
+    }
+
+    #[test]
+    fn control_max_offline_expires_once_and_requests_resync() {
+        let (tx, rx) = mpsc::channel();
+        let t0 = std::time::Instant::now();
+        let mut sync = SyncState {
+            trust: unpinned(),
+            state: None,
+            resync: false,
+            shown: Default::default(),
+            max_offline: Some(Duration::from_secs(60)),
+            last_sync: t0,
+            offline_expired: false,
+        };
+
+        // Before the offline window elapses: nothing emitted.
+        assert!(!maybe_expire_offline(
+            &mut sync,
+            t0 + Duration::from_secs(59),
+            7,
+            &tx
+        ));
+        assert!(rx.try_recv().is_err());
+        assert!(!sync.offline_expired);
+        assert!(!sync.resync);
+
+        // Sleep is clamped to the remaining offline budget.
+        assert_eq!(
+            offline_aware_sleep_ms(&sync, 30_000, t0 + Duration::from_secs(59)),
+            1_000
+        );
+
+        // At/past the offline window: emits empty full_snapshot and sets resync.
+        assert!(maybe_expire_offline(
+            &mut sync,
+            t0 + Duration::from_secs(60),
+            7,
+            &tx
+        ));
+        assert!(sync.offline_expired);
+        assert!(sync.resync);
+        let delta = rx.try_recv().expect("empty snapshot delta");
+        assert!(delta.full_snapshot);
+        assert!(delta.upsert_peers.is_empty());
+        assert!(delta.relays.is_none());
+        assert_eq!(delta.rev, 7);
+
+        // Second check while still expired is a no-op.
+        assert!(!maybe_expire_offline(
+            &mut sync,
+            t0 + Duration::from_secs(120),
+            7,
+            &tx
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn control_max_offline_disabled_never_expires() {
+        let (tx, rx) = mpsc::channel();
+        let t0 = std::time::Instant::now();
+        let mut sync = SyncState {
+            trust: unpinned(),
+            state: None,
+            resync: false,
+            shown: Default::default(),
+            max_offline: None,
+            last_sync: t0,
+            offline_expired: false,
+        };
+        assert!(!maybe_expire_offline(
+            &mut sync,
+            t0 + Duration::from_secs(86_400),
+            3,
+            &tx
+        ));
+        assert!(rx.try_recv().is_err());
+        assert!(!sync.offline_expired);
     }
 }

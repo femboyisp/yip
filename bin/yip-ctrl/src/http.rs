@@ -619,7 +619,14 @@ async fn handle_connection(
     );
 
     let (path, query) = req.target.split_once('?').unwrap_or((&req.target, ""));
-    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    // GHSA-vjxm-8jjg-mm9m: reject non-canonical paths containing empty segments
+    // (such as `//v1/admin/...`, `/v1//admin/...`, or trailing empty segments)
+    // so reverse-proxy path-prefix ACLs on `/v1/admin` cannot be bypassed via
+    // repeated slashes.
+    if !path.starts_with('/') || path.split('/').skip(1).any(str::is_empty) {
+        return write_error(&mut stream, 404, "not found").await;
+    }
+    let segments: Vec<&str> = path.split('/').skip(1).collect();
 
     match (req.method.as_str(), segments.as_slice()) {
         ("GET", ["healthz"]) => {
@@ -1236,5 +1243,78 @@ mod tests {
         );
         assert_eq!(effective_endpoint(None, Some(0), seen), None);
         assert_eq!(effective_endpoint(None, None, seen), None);
+    }
+
+    #[tokio::test]
+    async fn empty_path_segments_are_rejected_with_404() {
+        let dir = std::env::temp_dir().join(format!(
+            "yip-ctrl-http-path-test-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("ctrl.db");
+        let presence = Arc::new(crate::presence::PresenceHub::new());
+        let relay_hub = Arc::new(RelayHub::new());
+        let store =
+            crate::store::StoreHandle::open(&db, presence, Arc::clone(&relay_hub)).expect("store");
+        let state = CtrlServerState {
+            store,
+            admin_token: Arc::new("test-admin-token-0123456789".to_string()),
+            enroll_limiter: Arc::new(EnrollLimiter::default()),
+            trusted_proxies: Arc::new(Vec::new()),
+            netmap_key: None,
+            relay_key: None,
+            relay_hub,
+            relay_nudge: Arc::new(Notify::new()),
+            relay_poll_hold: Duration::from_secs(1),
+            relay_clock: crate::clock::CtrlClock::monotonic(),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let (tx, rx) = watch::channel(false);
+        let srv = tokio::spawn(async move {
+            for _ in 0..5 {
+                let (stream, peer) = listener.accept().await.expect("accept");
+                let st = state.clone();
+                let r = rx.clone();
+                tokio::spawn(async move {
+                    let _ = handle_connection(stream, peer, st, r).await;
+                });
+            }
+        });
+
+        async fn send_get(addr: SocketAddr, target: &str) -> String {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut s = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            let req = format!(
+                "GET {target} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test-admin-token-0123456789\r\nConnection: close\r\n\r\n"
+            );
+            s.write_all(req.as_bytes()).await.expect("write");
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).await.expect("read");
+            resp
+        }
+
+        // Canonical path succeeds.
+        assert!(send_get(addr, "/healthz").await.starts_with("HTTP/1.1 200"));
+        // Non-canonical paths with empty segments must be rejected with 404.
+        for bad in [
+            "//healthz",
+            "//v1/admin/meshes",
+            "/v1//admin/meshes",
+            "/v1/admin/meshes/",
+        ] {
+            let resp = send_get(addr, bad).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 404"),
+                "expected 404 for {bad:?}, got {resp:?}"
+            );
+        }
+        let _ = tx.send(true);
+        let _ = srv.await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

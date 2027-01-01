@@ -1017,6 +1017,8 @@ pub(crate) fn configure_manager(
                     key: config.control_public,
                     state: config.control_state.clone(),
                     require: config.control_require_signed_map,
+                    max_offline: (config.control_max_offline > 0)
+                        .then(|| std::time::Duration::from_secs(config.control_max_offline)),
                 },
             ) {
                 Ok(client) => manager.set_ctrl_sync(Some(client)),

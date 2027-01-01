@@ -1032,12 +1032,43 @@ impl NetmapCache {
     /// from rev 0), and the next save replaces it. Every case but a missing
     /// file is logged once.
     pub fn load(path: &Path, seal: &NetmapSeal, trust: &NetmapTrust) -> Self {
-        Self::read(path, seal, trust).unwrap_or_else(|why| {
+        Self::load_with_max_age(path, seal, trust, None).0
+    }
+
+    /// [`Self::load`] with an optional `max_age` ceiling (`control_max_offline=`).
+    /// If `max_age` is set and `path`'s modification time is older than
+    /// `max_age`, logs once and returns an empty map so stale cached peers are
+    /// not loaded after a long outage. Also returns the file's observed age
+    /// when a non-empty map was loaded, so the sync loop can preserve the
+    /// remaining offline budget across restarts.
+    pub fn load_with_max_age(
+        path: &Path,
+        seal: &NetmapSeal,
+        trust: &NetmapTrust,
+        max_age: Option<std::time::Duration>,
+    ) -> (Self, Option<std::time::Duration>) {
+        let age = std::fs::metadata(path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|mtime| std::time::SystemTime::now().duration_since(mtime).ok());
+        if let (Some(limit), Some(observed)) = (max_age, age) {
+            if observed > limit {
+                eprintln!(
+                    "yipd: ignoring cached controller map {} (age {}s exceeds control_max_offline={}s)",
+                    path.display(),
+                    observed.as_secs(),
+                    limit.as_secs()
+                );
+                return (Self::default(), None);
+            }
+        }
+        let cache = Self::read(path, seal, trust).unwrap_or_else(|why| {
             if let Some(line) = why.message(path) {
                 eprintln!("{line}");
             }
             Self::default()
-        })
+        });
+        (cache, age)
     }
 
     /// Reads, opens and verifies a saved map, saying why one is not used.

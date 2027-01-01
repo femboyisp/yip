@@ -168,6 +168,7 @@ fn killing_yip_ctrl_leaves_peers_up_and_restarting_resumes_deltas() {
                 key: Some(pin),
                 state: None,
                 require: false,
+                max_offline: None,
             },
         )
         .expect("start sync")

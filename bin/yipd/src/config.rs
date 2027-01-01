@@ -711,6 +711,12 @@ pub struct Config {
     /// certificate and the last network map, so later starts skip enrolment
     /// and run while the controller is down.
     pub control_state: Option<std::path::PathBuf>,
+    /// Optional maximum time in seconds that controller-sourced peers stay
+    /// active without a successful controller sync (`control_max_offline=`,
+    /// `0` = disabled, default `0`). When non-zero, a node offline longer than
+    /// this drops controller-sourced peers (and ignores a `<state>.netmap`
+    /// older than this on startup) until the next successful sync restores them.
+    pub control_max_offline: u64,
     /// Accept routes from the controller that cover `0.0.0.0/0` or `::/0`
     /// (exit nodes) (`control_allow_exit=`).
     pub control_allow_exit: bool,
@@ -845,6 +851,7 @@ impl std::fmt::Debug for Config {
             )
             .field("control_public", &self.control_public)
             .field("control_state", &self.control_state)
+            .field("control_max_offline", &self.control_max_offline)
             .field("dns_enabled", &self.dns_enabled)
             .field("dns_listen", &self.dns_listen)
             .field("dns_mode", &self.dns_mode)
@@ -1984,6 +1991,7 @@ impl Config {
         let mut control_require_signed_map = false;
         let mut control_endpoint: Option<String> = None;
         let mut control_state: Option<std::path::PathBuf> = None;
+        let mut control_max_offline: u64 = 0;
         let mut control_allow_exit = false;
         let mut control_accept_v4 = Vec::new();
         let mut control_accept_v6 = Vec::new();
@@ -2705,6 +2713,15 @@ impl Config {
                         control_state = Some(std::path::PathBuf::from(clean));
                     }
                 }
+                "control_max_offline" => {
+                    let clean = unquote(val);
+                    control_max_offline = clean.parse::<u64>().map_err(|e| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid control_max_offline '{clean}': {e}"),
+                        )
+                    })?;
+                }
                 "control_endpoint" => {
                     let clean = unquote(val);
                     if !clean.is_empty() {
@@ -3287,6 +3304,7 @@ impl Config {
             control_require_signed_map,
             control_endpoint,
             control_state,
+            control_max_offline,
             control_allow_exit,
             control_accept_v4,
             control_accept_v6,
@@ -5521,6 +5539,7 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
              control_ticket = 'yip-tkt-1'\n\
              control_ca = \"/etc/yip/ca.pem\"\n\
              control_state = '/var/lib/yip/n.ctrl'\n\
+             control_max_offline = 300\n\
              control_insecure = yes\n\
              control_allow_exit = on\n\
              control_public = \"0101010101010101010101010101010101010101010101010101010101010101\"\n\
@@ -5541,6 +5560,7 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
             c.control_state,
             Some(std::path::PathBuf::from("/var/lib/yip/n.ctrl"))
         );
+        assert_eq!(c.control_max_offline, 300);
         assert!(c.control_insecure && c.control_allow_exit);
         assert!(!c.require_exit && c.exit_local.is_empty());
         assert_eq!(c.control_public, Some([1; 32]));
