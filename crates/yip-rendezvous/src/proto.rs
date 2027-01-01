@@ -352,6 +352,10 @@ pub enum Message {
 /// length-prefixes the embedded cert (`Record::decode` requires an exact
 /// slice, so a self-delimiting length prefix is required to embed one
 /// record inside another message).
+#[expect(
+    clippy::expect_used,
+    reason = "encoded directory records are bounded well below u16::MAX"
+)]
 fn put_record(out: &mut Vec<u8>, record: &Record) {
     let mut bytes = Vec::new();
     record.encode(&mut bytes);
@@ -491,6 +495,10 @@ pub fn encode(msg: &Message, out: &mut Vec<u8>) {
             }
             let mut cert = Vec::new();
             obs.cert.encode(&mut cert);
+            #[expect(
+                clippy::expect_used,
+                reason = "encoded certificates are bounded well below u16::MAX"
+            )]
             let len = u16::try_from(cert.len()).expect("cert fits in u16");
             out.extend_from_slice(&len.to_be_bytes());
             out.extend_from_slice(&cert);

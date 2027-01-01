@@ -217,6 +217,10 @@ pub fn send_df_clear(fd: std::os::fd::RawFd, bytes: &[u8], dst: SocketAddr) -> i
                     level,
                     name,
                     std::ptr::from_ref(&value).cast::<libc::c_void>(),
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "size_of::<c_int>() is 4 and fits socklen_t"
+                    )]
                     libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())
                         .expect("c_int size fits socklen_t"),
                 )

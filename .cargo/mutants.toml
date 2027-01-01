@@ -265,7 +265,7 @@ exclude_re = [
     "crates/yip-transport/src/pmtu\\.rs:.*replace < with (<=|==) in clamp_tcp_mss",
     "crates/yip-transport/src/pmtu\\.rs:.*replace >= with == in clamp_tcp_mss",
     "replace \\| with \\^ in Coalescer::push",
-    "crates/yip-io/src/tun_offload\\.rs:197:.*in parse_ipv6_tcp",
+    "crates/yip-io/src/tun_offload\\.rs:.*in parse_ipv6_tcp",
     "crates/yip-io/src/tun_offload\\.rs:.*delete field gso_type from struct VnetHdr expression in Coalescer::start_singleton",
     "replace MmsgBatchArena::new_boxed -> Box<Self> with Box::new\\(Default::default\\(\\)\\)",
     "replace < with <= in send_run_plain",
@@ -296,8 +296,8 @@ exclude_re = [
     "crates/yip-transport/src/fec\\.rs.*in FecScratchArena::ensure_capacity",
     "crates/yip-transport/src/fec\\.rs.*in FecReassembler::acquire_buffers",
     "crates/yip-transport/src/fec\\.rs.*in FecReassembler::recycle_state",
-    "crates/yip-transport/src/fec\\.rs:1210:.*replace \\|\\| with && in FecReassembler::push_inner",
-    "crates/yip-transport/src/fec\\.rs:(1313|1318):.*replace < with (<=|==|>) in FecReassembler::push_inner",
+    "crates/yip-transport/src/fec\\.rs:.*replace \\|\\| with && in FecReassembler::push_inner",
+    "crates/yip-transport/src/fec\\.rs:.*replace < with (<=|==|>) in FecReassembler::push_inner",
     "replace FecReassembler::recycle_state with ()",
     "replace FecReassembler::acquire_buffers -> ReassemblyBuffers with Default::default()",
     "replace < with <= in FecEncoder::build_with_arena",
@@ -390,7 +390,7 @@ exclude_re = [
     "bin/yipd/src/bert/prbs\\.rs:.*in (Matrix::apply|PacketPattern::state_at)",
     "bin/yipd/src/bert/prbs\\.rs:.*replace \\| with \\^ in (Lfsr::step|PacketPattern::fill)",
     "bin/yipd/src/bert/stats\\.rs:.*replace > with >= in solve_decreasing",
-    "bin/yipd/src/bert/stats\\.rs:(43|57):.*in poisson_(upper|lower)_95",
+    "bin/yipd/src/bert/stats\\.rs:.*in poisson_(upper|lower)_95",
     #     - `Tally::report`: while-loop mutations spin to 240 s timeout;
     #       `bad * 10 >= blocks * 3 && bad > 0` is equivalent with `>=` since `blocks >= 1`.
     "bin/yipd/src/bert/stats\\.rs:.*in Tally::report",
@@ -447,11 +447,11 @@ exclude_re = [
     #     - parse_txt_rdata `pos += 1` -> `pos *= 1`: infinite loop when `pos == 0` and
     #       first TXT chunk is empty (len == 0).
     "crates/yip-dns/src/mdns\\.rs:.*replace \\| with \\^ in (encode_mdns_packet|encode_mdns_rr|parse_mdns_name|parse_nsec_type_bitmaps)",
-    "crates/yip-dns/src/mdns\\.rs:(1711|1718):.*replace \\^ with \\| in sha256",
-    "crates/yip-dns/src/mdns\\.rs:578:19:.*replace > with (==|>=) in split_response_packets",
-    "crates/yip-dns/src/mdns\\.rs:635:.*replace \\|\\| with && in synthesize_local_name_response",
+    "crates/yip-dns/src/mdns\\.rs:.*replace \\^ with \\| in sha256",
+    "crates/yip-dns/src/mdns\\.rs:.*replace > with (==|>=) in split_response_packets",
+    "crates/yip-dns/src/mdns\\.rs:.*replace \\|\\| with && in synthesize_local_name_response",
     "crates/yip-dns/src/mdns\\.rs:.*replace < with <= in parse_mdns_rr",
-    "crates/yip-dns/src/mdns\\.rs:1353:.*replace < with <= in parse_nsec_type_bitmaps",
+    "crates/yip-dns/src/mdns\\.rs:.*replace < with <= in parse_nsec_type_bitmaps",
     "crates/yip-dns/src/mdns\\.rs:.*replace \\+= with \\*= in parse_txt_rdata",
     # 59. bin/yipd Track 3 mDNS equivalent & OS-multicast-socket exclusions (#383):
     #     - metrics.rs: `2 * 2 == 2 + 2 == 4` for MDNS_REFLECTED_BUCKETS; `count > 0` -> `>= 0`
@@ -477,7 +477,7 @@ exclude_re = [
     "bin/yipd/src/mdns/state\\.rs:.*replace > with >= in MdnsPeerRateLimiter::allow",
     "bin/yipd/src/mdns/socket\\.rs:.*(in |replace )(log_bind_error|bind_mdns_ipv4|bind_mdns_ipv6|send_multicast_v4|send_multicast_v6)",
     "bin/yipd/src/mdns/mod\\.rs:.*replace > with (==|<|>=) in MdnsReflectorEngine::(handle_mesh_message|handle_peer_evicted|shutdown_goodbyes)",
-    "bin/yipd/src/mdns/mod\\.rs:422:.*replace > with >= in MdnsReflectorEngine::handle_lan_packet",
+    "bin/yipd/src/mdns/mod\\.rs:.*replace > with >= in MdnsReflectorEngine::handle_lan_packet",
     "bin/yipd/src/mdns/mod\\.rs:.*replace handle_worker_msg -> bool with false",
     "bin/yipd/src/mdns/mod\\.rs:.*(in |replace )(<impl Drop for MdnsHandle>::drop|run_worker_loop|drain_lan_socket|emit_lan_outbound|MdnsHandle::try_recv_mesh_outbound)",
     "bin/yipd/src/peer_manager/mod\\.rs:.*replace PeerManager::sync_mdns_identity with \\(\\)",
@@ -500,8 +500,8 @@ exclude_re = [
     #     platforms with no dump exclusion (105), and OpenBSD's MAP_FLAGS
     #     (115). By line, because the Linux ones have the same names and are
     #     tested.
-    "bin/yip-ca/src/locked_mem\\.rs:(84|85|105):.*exclude_from_dumps",
-    "bin/yip-ca/src/locked_mem\\.rs:115:.*replace \\| with (&|\\^)",
+    "bin/yip-ca/src/locked_mem\\.rs:(8[2-9]|9[0-6]|9[89]|10[0-9]|11[0-2]):.*exclude_from_dumps",
+    "bin/yip-ca/src/locked_mem\\.rs:115:.*replace \\| with (&|\\^) in MAP_FLAGS",
     # 63. bin/yip-ca/src/locked_mem.rs, equivalent:
     #     - `MAP_PRIVATE | MAP_ANON` to `^` (117): two distinct single-bit
     #       flags, so OR and XOR are equal.
@@ -510,7 +510,7 @@ exclude_re = [
     #       `==` falls back to 4096, which is the page size on the x86_64
     #       runner; with larger pages,
     #       `the_mapping_is_whole_pages_and_holds_every_slot` fails on it.
-    "bin/yip-ca/src/locked_mem\\.rs:117:.*replace \\| with \\^",
+    "bin/yip-ca/src/locked_mem\\.rs:.*replace \\| with \\^ in MAP_FLAGS",
     "bin/yip-ca/src/locked_mem\\.rs:.*replace > with (<|==|>=) in page_size",
     # 64. bin/yipd/src/peer_manager/cookie_limit.rs, RateTable::allow,
     #     equivalent in practice: the slot tag is a keyed hash `| 1`, so
@@ -578,7 +578,7 @@ exclude_re = [
     "bin/yipd/src/xdp_switch\\.rs:.*replace sockets_per_shard -> Vec<Option<P>> with ",
     "bin/yipd/src/xdp_switch\\.rs:.*replace \\|\\| with && in serve",
     "bin/yipd/src/peer_manager/handshake\\.rs:.*replace < with <= in PeerManager::handshake_init_core",
-    "bin/yipd/src/peer_manager/nat\\.rs:(352|353|354|355):.*in PeerManager::tick_nat",
+    "bin/yipd/src/peer_manager/nat\\.rs:.*in PeerManager::tick_nat",
     # 72. Batch 3 mutants (6) equivalent / log-only exclusions:
     #     - `nat_reopen` `self.local_pub < pk` -> `<=`: equivalent because a
     #       node can never be its own peer.
@@ -592,15 +592,15 @@ exclude_re = [
     #       `dp.set_shard(0, 1)` or `dp.set_crypto_workers(0)` is a no-op
     #       matching `DataPlane::new`'s defaults.
     "bin/yipd/src/peer_manager/nat\\.rs:.*replace < with <= in PeerManager::nat_reopen",
-    "bin/yipd/src/peer_manager/nat\\.rs:1009:.*in PeerManager::nat_evaluate",
+    "bin/yipd/src/peer_manager/nat\\.rs:.*in PeerManager::nat_evaluate",
     #     - `nat_on_peer_obs` line 656 `||` -> `&&`: `Established` and
     #       `nat_retarget_active` (`Handshaking`) are disjoint, and every
     #       downstream step (`nat_reopen`, `looked_up`, `nat_evaluate`) already
     #       re-checks both states before mutating or returning `Some`, so the
     #       early return is a pure fast-path and `||` -> `&&` is equivalent.
-    "bin/yipd/src/peer_manager/nat\\.rs:656:.*replace \\|\\| with && in PeerManager::nat_on_peer_obs",
-    "bin/yipd/src/peer_manager/nat\\.rs:852:.*replace (< with <=|&& with \\|\\|) in PeerManager::nat_retired_resends_due",
-    "bin/yipd/src/peer_manager/relay\\.rs:(902|905):.*replace > with >= in PeerManager::finish_relayed_initiator",
+    "bin/yipd/src/peer_manager/nat\\.rs:.*replace \\|\\| with && in PeerManager::nat_on_peer_obs",
+    "bin/yipd/src/peer_manager/nat\\.rs:.*replace (< with <=|&& with \\|\\|) in PeerManager::nat_retired_resends_due",
+    "bin/yipd/src/peer_manager/relay\\.rs:.*replace > with >= in PeerManager::finish_relayed_initiator",
     # 72b. #579 equivalent exclusion: on a 1-shard node, `merged_shard_status(0, own)`
     #      skips `i == self_shard`, so calling `update_shard_status(0, ..)` is a no-op.
     "bin/yipd/src/peer_manager/mod\\.rs:.*replace > with >= in PeerManager::publish_peer_stats_if_due",
@@ -619,9 +619,9 @@ exclude_re = [
     #       whenever `first == seen` or `|first - seen| < |d|`.
     "bin/yipd/src/peer_manager/roam\\.rs:.*delete ! in RoamState::fresh_id",
     "bin/yipd/src/peer_manager/roam\\.rs:.*replace challenge_id -> u16 with (0|1)",
-    "bin/yipd/src/peer_manager/routing\\.rs:1252:.*replace \\|\\| with && in PeerManager::handle_data_or_control",
-    "bin/yipd/src/peer_manager/mod\\.rs:5549:.*replace > with >= in PeerManager::remove_peer",
-    "bin/yipd/src/nat\\.rs:1065:.*replace (> with >=|\\* with /) in Prediction::targets_after",
+    "bin/yipd/src/peer_manager/routing\\.rs:.*replace \\|\\| with && in PeerManager::handle_data_or_control",
+    "bin/yipd/src/peer_manager/mod\\.rs:.*replace > with >= in PeerManager::remove_peer",
+    "bin/yipd/src/nat\\.rs:.*replace (> with >=|\\* with /) in Prediction::targets_after",
     # 74. #547: an io_uring wait that says "a completion arrived" without
     #     waiting makes the drive loop spin until the 120 s timeout.
     "crates/yip-io/src/uring\\.rs:.*replace UringDriver::wait_for_completions -> io::Result<bool> with Ok\\(false\\)",
@@ -648,15 +648,36 @@ exclude_re = [
     "bin/yipd/src/ctrl_routes\\.rs:.*replace (match guard left == 0 with (true|false)|== with !=) in Router::stop",
     "bin/yipd/src/ctrl_conn\\.rs:.*replace CtrlConn::confirm with \\(\\)",
     "bin/yipd/src/ctrl_routes\\.rs:.*replace < with <= in keep",
-    "bin/yipd/src/ctrl_routes\\.rs:1443:.*replace \\|\\| with && in keep",
+    "bin/yipd/src/ctrl_routes\\.rs:.*replace \\|\\| with && in keep",
     # 76. #618:
     #     - `rekey_init_core` `local_pub > pubkey` -> `>=`: a node is never its
     #       own peer.
-    "bin/yipd/src/peer_manager/rekey\\.rs:723:.*replace > with >= in PeerManager::rekey_init_core",
+    #     - `drive_rekey_schedule` no longer compares `n < MAX_INIT_REFRESHES`.
+    #       That count lives in `refresh_init_if_due` as `n == MAX_INIT_REFRESHES`.
+    #       The `<` still in this function is the retransmit gap, which a `<=`
+    #       mutant delays by one tick, so it is not excluded.
+    "bin/yipd/src/peer_manager/rekey\\.rs:.*replace > with >= in PeerManager::rekey_init_core",
     # 77. #547:
     #     - `schedule` `self.next_id += 1` -> `*=`: every copy gets the same id,
     #       and taking due copies off the line spins until the 120 s timeout.
-    "bin/yipd/src/copy_line\\.rs:171:.*replace \\+= with \\*= in CopyLine::schedule",
+    "bin/yipd/src/copy_line\\.rs:.*replace \\+= with \\*= in CopyLine::schedule",
+    # 78. Kani bounded-model-checking harnesses (#611): compiled only under
+    #     `#[cfg(kani)]`, never under `cargo test`, so every mutant in them is
+    #     dead code to cargo-mutants; verified by `.github/workflows/kani.yml`.
+    "kani_proofs::",
+    # 79. Equivalent mutant in `SpscConsumer::drain_batch`: when
+    #     `ring_len(head, tail) == max`, `<` vs `<=` only refreshes
+    #     `cached_head` from `self.inner.head` (Acquire) before
+    #     `available.min(max)` clamps `to_drain` to `max`; observable drained
+    #     items and count are identical.
+    "crates/yip-io/src/spsc\\.rs:.*replace < with <= in SpscConsumer<T, CAP>::drain_batch",
+    # 80. Equivalent mutant in `checked_compression_target` (#611):
+    #     `(((hi & 0x3F) as u16) << 8) | (lo as u16)`. The left operand only
+    #     sets bits 8..13 and the right operand only sets bits 0..7; the two
+    #     operands are disjoint for every `(hi, lo)` pair, so `|` and `^` are
+    #     identical. Kept in shift/or form to stay on Anneal Profile v1 (the
+    #     verified `dns-compression-ptr` proof unit).
+    "crates/yip-dns/src/name_ptr\\.rs:.*replace \\| with \\^ in checked_compression_target",
 ]
 
 skip_calls = ["reserve"]

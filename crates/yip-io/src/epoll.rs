@@ -66,6 +66,10 @@ pub fn set_nonblocking(fd: RawFd) -> io::Result<()> {
 /// pull frames off a non-socket fd (e.g. a TUN/TAP device, which is not a
 /// `UdpSocket` and so has no std read method available through this crate's
 /// callers). A would-block condition surfaces as `io::ErrorKind::WouldBlock`.
+#[expect(
+    clippy::expect_used,
+    reason = "non-negative read(2) return value always fits usize"
+)]
 pub fn read_fd(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
     // SAFETY: `buf` is a valid, writable slice of length `buf.len()`; `fd` is a
     // valid open fd supplied by the caller. `read` writes at most `buf.len()`
@@ -81,6 +85,10 @@ pub fn read_fd(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
 ///
 /// The safe counterpart of [`read_fd`] for a non-socket fd (e.g. writing a
 /// decoded inner frame to a TUN/TAP device).
+#[expect(
+    clippy::expect_used,
+    reason = "non-negative write(2) return value always fits usize"
+)]
 pub fn write_fd(fd: RawFd, buf: &[u8]) -> io::Result<usize> {
     // SAFETY: `buf` is a valid, readable slice of length `buf.len()`; `fd` is a
     // valid open fd supplied by the caller. `write` reads at most `buf.len()`
@@ -177,6 +185,10 @@ impl Epoll {
     ///
     /// Clears `out` and appends all ready tokens. On timeout or `EINTR`, `out`
     /// is left empty and `Ok(())` is returned.
+    #[expect(
+        clippy::expect_used,
+        reason = "fixed 64-entry event array len fits c_int and non-negative epoll_wait return fits usize"
+    )]
     pub fn wait_tokens(&self, timeout_ms: i32, out: &mut Vec<u64>) -> io::Result<()> {
         out.clear();
         let mut events = [libc::epoll_event { events: 0, u64: 0 }; 64];
@@ -221,6 +233,10 @@ impl Epoll {
     /// milliseconds elapse (`-1` blocks indefinitely). Returns which fds are
     /// ready; an `EINTR` is reported as "nothing ready" so the caller retries
     /// its loop (running its timers) rather than erroring out.
+    #[expect(
+        clippy::expect_used,
+        reason = "registered fd count fits c_int and non-negative epoll_wait return fits usize"
+    )]
     pub fn wait(&self, timeout_ms: i32) -> io::Result<Ready> {
         // The UDP and TUN fds, plus any added with `add` (AF_XDP sockets, one
         // per RX queue the shard owns): room for an event from each, so a

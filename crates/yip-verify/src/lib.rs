@@ -2,6 +2,7 @@
 //! bounded-algorithmic-complexity, and lock-freedom verification in yip.
 
 #![deny(clippy::undocumented_unsafe_blocks)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 pub mod alloc;
 pub mod steps;

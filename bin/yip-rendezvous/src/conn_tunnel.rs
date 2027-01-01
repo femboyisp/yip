@@ -65,6 +65,7 @@ pub async fn run_tunnel<St>(
     cfg: Arc<TlsFrontCfg>,
     node: NodeId,
     network: Option<[u8; 16]>,
+    obf_key: [u8; 16],
     prefix: Vec<u8>,
 ) where
     St: AsyncRead + AsyncWrite + Unpin + Send,
@@ -73,7 +74,7 @@ pub async fn run_tunnel<St>(
     // The routes map holds the only `Sender`: if this entry is replaced (the
     // node reconnected) or removed (its network was dropped), `rx` closes and
     // this tunnel ends. `route_id` identifies our entry at exit.
-    let route = TunnelRoute::new(tx);
+    let route = TunnelRoute::new(tx, obf_key);
     let route_id = route.id;
     cfg.routes.lock().await.insert((network, node), route);
 
@@ -82,7 +83,7 @@ pub async fn run_tunnel<St>(
     // Drain any complete frame(s) already sitting in the prefix before ever
     // touching the socket — a client that pipelines Register + RelaySend in
     // one TLS write must not have the second frame silently dropped.
-    let mut ok = drain_frames(&mut read_buf, &cfg, network, &mut limiter).await;
+    let mut ok = drain_frames(&mut read_buf, &cfg, network, &obf_key, &mut limiter).await;
 
     let mut chunk = [0u8; 4096];
     while ok {
@@ -100,7 +101,7 @@ pub async fn run_tunnel<St>(
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     read_buf.extend_from_slice(&chunk[..n]);
-                    ok = drain_frames(&mut read_buf, &cfg, network, &mut limiter).await;
+                    ok = drain_frames(&mut read_buf, &cfg, network, &obf_key, &mut limiter).await;
                 }
             },
         }
@@ -125,6 +126,7 @@ async fn drain_frames(
     buf: &mut Vec<u8>,
     cfg: &TlsFrontCfg,
     self_network: Option<[u8; 16]>,
+    obf_key: &[u8; 16],
     limiter: &mut FrameRateLimiter,
 ) -> bool {
     loop {
@@ -140,7 +142,7 @@ async fn drain_frames(
         }
         let env: Vec<u8> = buf[2..2 + len].to_vec();
         buf.drain(..2 + len);
-        let Some((pt, body)) = yip_obf::deobfuscate(&cfg.obf_key, &env) else {
+        let Some((pt, body)) = yip_obf::deobfuscate(obf_key, &env) else {
             return false;
         };
         if pt != yip_obf::RDV_TYPE {
@@ -170,17 +172,14 @@ async fn route(msg: Message, cfg: &TlsFrontCfg, self_network: Option<[u8; 16]>) 
         // Prefer a TLS-connected destination; the framed delivery goes on its
         // channel. (UDP-connected destinations are served by the UDP task via
         // the shared RendezvousServer; a future refinement can bridge here.)
-        let frame = crate::frame_obf(&cfg.obf_key, &deliver);
-        // Clone the sender and drop the `routes` guard before touching it:
-        // holding the global routes mutex across delivery must never happen,
-        // or it wedges all routing and registration on this front.
-        let tx = cfg
+        let target = cfg
             .routes
             .lock()
             .await
             .get(&(self_network, dst))
-            .map(|r| r.tx.clone());
-        if let Some(tx) = tx {
+            .map(|r| (r.tx.clone(), r.obf_key));
+        if let Some((tx, dst_obf_key)) = target {
+            let frame = crate::frame_obf(&dst_obf_key, &deliver);
             // Best-effort, non-blocking delivery — matches the UDP path's
             // drop-on-full/errored `send_to`. This is a blind relay; the
             // inner Noise/ARQ session handles loss. Blocking here (`.send`)
@@ -228,7 +227,7 @@ mod tests {
         let forwarded = server.forwarded_handle();
         Arc::new(TlsFrontCfg {
             server: Arc::new(Mutex::new(server)),
-            obf_key,
+            obf_keys: crate::tls_front::shared_obf_keys(Some(obf_key)),
             decoy: None,
             base: Instant::now(),
             routes: Arc::new(Mutex::new(HashMap::new())),
@@ -256,7 +255,7 @@ mod tests {
         cfg.routes
             .lock()
             .await
-            .insert((None, b), TunnelRoute::new(tx));
+            .insert((None, b), TunnelRoute::new(tx, key));
 
         // A's RelaySend, pre-framed, sitting in the "prefix" buffer.
         let mut prefix = framed(
@@ -268,7 +267,7 @@ mod tests {
             },
         );
         let mut limiter = FrameRateLimiter::default();
-        assert!(drain_frames(&mut prefix, &cfg, None, &mut limiter).await);
+        assert!(drain_frames(&mut prefix, &cfg, None, &key, &mut limiter).await);
         assert!(prefix.is_empty(), "the complete frame must be consumed");
 
         let got_frame = rx.try_recv().expect("B's channel got a delivery");
@@ -326,7 +325,7 @@ mod tests {
         cfg.routes
             .lock()
             .await
-            .insert((None, b), TunnelRoute::new(tx));
+            .insert((None, b), TunnelRoute::new(tx, key));
 
         // Test with 0 replenish rate to test exact quota enforcement deterministically under high CPU load
         let mut limiter = FrameRateLimiter::new(1000.0, 0.0);
@@ -342,7 +341,7 @@ mod tests {
             buf.extend_from_slice(&frame);
         }
 
-        let ok = drain_frames(&mut buf, &cfg, None, &mut limiter).await;
+        let ok = drain_frames(&mut buf, &cfg, None, &key, &mut limiter).await;
         assert!(
             ok,
             "drain_frames should not fail-closed on first 200 excess frames"
@@ -367,7 +366,7 @@ mod tests {
         cfg.routes
             .lock()
             .await
-            .insert((None, b), TunnelRoute::new(tx));
+            .insert((None, b), TunnelRoute::new(tx, key));
 
         // FrameRateLimiter with no replenishment so violations accumulate deterministically
         let mut limiter = FrameRateLimiter::new(100.0, 0.0);
@@ -383,7 +382,7 @@ mod tests {
             buf.extend_from_slice(&frame);
         }
 
-        let ok = drain_frames(&mut buf, &cfg, None, &mut limiter).await;
+        let ok = drain_frames(&mut buf, &cfg, None, &key, &mut limiter).await;
         assert!(
             !ok,
             "sustained abuse (>2000 violations) must fail-closed disconnect"
@@ -404,7 +403,7 @@ mod tests {
         cfg.routes
             .lock()
             .await
-            .insert((None, x), TunnelRoute::new(tx1));
+            .insert((None, x), TunnelRoute::new(tx1, [0u8; 16]));
 
         // X reconnects: a new task registers a fresh sender, overwriting the
         // map entry before the old task's exit path runs.
@@ -412,7 +411,7 @@ mod tests {
         cfg.routes
             .lock()
             .await
-            .insert((None, x), TunnelRoute::new(tx2.clone()));
+            .insert((None, x), TunnelRoute::new(tx2.clone(), [0u8; 16]));
 
         // Simulate the OLD task's exit-removal logic: only remove if the map
         // still holds *our* sender.
@@ -555,11 +554,11 @@ mod tests {
         cfg.routes
             .lock()
             .await
-            .insert((Some(net_a), dst_a), TunnelRoute::new(tx_a));
+            .insert((Some(net_a), dst_a), TunnelRoute::new(tx_a, key));
         cfg.routes
             .lock()
             .await
-            .insert((Some(net_b), dst_b), TunnelRoute::new(tx_b));
+            .insert((Some(net_b), dst_b), TunnelRoute::new(tx_b, key));
 
         let send = |dst| Message::RelaySend {
             src: node_id(&[3u8; 32]),
@@ -584,10 +583,51 @@ mod tests {
         cfg.routes
             .lock()
             .await
-            .insert((Some(net_b), dst_a), TunnelRoute::new(tx_b2));
+            .insert((Some(net_b), dst_a), TunnelRoute::new(tx_b2, key));
         route(send(dst_a), &cfg, Some(net_a)).await;
         route(send(dst_a), &cfg, Some(net_b)).await;
         assert!(rx_a.try_recv().is_ok(), "A's member still reaches A's node");
         assert!(rx_b2.try_recv().is_ok(), "B's member reaches B's node");
+    }
+
+    #[tokio::test]
+    async fn tls_relay_wraps_delivery_under_destination_members_own_key() {
+        let key_primary = yip_obf::derive_key(&[0x11; 32]);
+        let key_grace = yip_obf::derive_key(&[0x22; 32]);
+        let cfg = test_cfg(key_primary);
+        let net_a = [0xaa; 16];
+        let src = node_id(&[1u8; 32]);
+        let dst = node_id(&[2u8; 32]);
+        let (tx_dst, mut rx_dst) = mpsc::channel(4);
+        // Destination registered under the grace key during rotation.
+        cfg.routes
+            .lock()
+            .await
+            .insert((Some(net_a), dst), TunnelRoute::new(tx_dst, key_grace));
+
+        route(
+            Message::RelaySend {
+                src,
+                dst,
+                payload: vec![42, 43],
+            },
+            &cfg,
+            Some(net_a),
+        )
+        .await;
+
+        let frame = rx_dst.try_recv().expect("delivery queued");
+        let len = usize::from(u16::from_be_bytes([frame[0], frame[1]]));
+        let env = &frame[2..2 + len];
+        assert!(yip_obf::deobfuscate(&key_primary, env).is_none());
+        let (pt, body) = yip_obf::deobfuscate(&key_grace, env).expect("encrypted under dst key");
+        assert_eq!(pt, yip_obf::RDV_TYPE);
+        assert_eq!(
+            decode(&body),
+            Some(Message::RelayDeliver {
+                src,
+                payload: vec![42, 43],
+            })
+        );
     }
 }

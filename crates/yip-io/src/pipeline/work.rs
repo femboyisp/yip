@@ -63,6 +63,10 @@ fn give(out: &Tx, b: Box<Batch>) -> io::Result<()> {
 
 /// Spawn worker `index`: pops batches from both input rings, runs `work` on
 /// each, pushes them back and wakes the ordered stage. Parks on `own` while idle.
+#[expect(
+    clippy::expect_used,
+    reason = "pipeline worker thread spawn failure is unrecoverable at startup"
+)]
 pub(crate) fn spawn_worker(
     index: usize,
     work: Arc<dyn StageWork>,
