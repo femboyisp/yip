@@ -13,7 +13,6 @@ pub const MAX_DNS_TCP_MSG: usize = 4096;
 const DNS_HEADER_LEN: usize = 12;
 const MAX_LABEL_LEN: usize = 63;
 const MAX_NAME_WIRE_LEN: usize = 255;
-const MAX_POINTER_JUMPS: usize = 16;
 const CLASS_IN: u16 = 1;
 const EDNS_OPT_EDE: u16 = 15;
 
@@ -541,21 +540,22 @@ fn parse_name(buf: &[u8], start: usize) -> Option<(Vec<u8>, Vec<String>, usize)>
 
         if tag == 0xC0 {
             let low = *buf.get(pos + 1)?;
-            let ptr = (usize::from(len_byte & 0x3F) << 8) | usize::from(low);
+            let pos_u16 = u16::try_from(pos).ok()?;
+            let jumps_u8 = u8::try_from(jumps).ok()?;
+            // Reject pointers into the 12-byte DNS header, self-referential,
+            // forward pointers, or > MAX_POINTER_JUMPS via the formally verified helper.
+            // Because `pos < buf.len()` holds from `buf.get(pos)?`, `ptr < pos`
+            // also guarantees `ptr < buf.len()`.
+            let ptr = usize::from(crate::name_ptr::checked_compression_target(
+                len_byte, low, pos_u16, jumps_u8,
+            ));
+            if ptr == 0 {
+                return None;
+            }
             if end_offset.is_none() {
                 end_offset = Some(pos + 2);
             }
             jumps += 1;
-            if jumps > MAX_POINTER_JUMPS {
-                return None;
-            }
-            // Reject pointers into the 12-byte DNS header, self-referential,
-            // or forward pointers. Because `pos < buf.len()` holds from
-            // `buf.get(pos)?`, `ptr < pos` also guarantees `ptr < buf.len()`.
-            // Any backward cycle is bounded and rejected by `MAX_POINTER_JUMPS`.
-            if ptr < DNS_HEADER_LEN || ptr >= pos {
-                return None;
-            }
             pos = ptr;
             continue;
         }
