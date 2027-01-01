@@ -1,9 +1,14 @@
 //! Shared fixtures for the yip hot-path micro-benchmarks.
 #![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use yip_crypto::{generate_keypair, Handshake, Session};
 
 /// Build an established initiator/responder session pair for sealing/opening benches.
+#[expect(
+    clippy::expect_used,
+    reason = "benchmark fixture helper; handshake failure aborts benchmark setup"
+)]
 pub fn established_pair() -> (Session, Session) {
     let rk = generate_keypair();
     let ik = generate_keypair();
@@ -23,6 +28,10 @@ pub fn established_pair() -> (Session, Session) {
 }
 
 /// Build an established initiator/responder raw key pair for sharded session benchmarks.
+#[expect(
+    clippy::expect_used,
+    reason = "benchmark fixture helper; handshake failure aborts benchmark setup"
+)]
 pub fn established_raw_keys() -> ([u8; 32], [u8; 32]) {
     let rk = generate_keypair();
     let ik = generate_keypair();

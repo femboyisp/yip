@@ -2,6 +2,7 @@
 //! Chrome-150 ClientHello carrying a REALITY auth seal and completes a TLS 1.3
 //! handshake to an application-data stream. Standalone — not wired into yipd.
 #![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 pub mod auth;
 pub mod error;

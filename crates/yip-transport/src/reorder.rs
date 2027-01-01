@@ -212,25 +212,25 @@ pub enum ReorderOutcome {
 /// Returns true if sequence number `s1` is strictly after `s2` in RFC 793 wrapping arithmetic.
 #[inline]
 pub fn seq_after(s1: u32, s2: u32) -> bool {
-    (s1.wrapping_sub(s2) as i32) > 0
+    s1.wrapping_sub(s2).cast_signed() > 0
 }
 
 /// Returns true if sequence number `s1` is strictly before `s2` in RFC 793 wrapping arithmetic.
 #[inline]
 pub fn seq_before(s1: u32, s2: u32) -> bool {
-    (s1.wrapping_sub(s2) as i32) < 0
+    s1.wrapping_sub(s2).cast_signed() < 0
 }
 
 /// Returns true if sequence number `s1` is greater than or equal to `s2`.
 #[inline]
 pub fn seq_geq(s1: u32, s2: u32) -> bool {
-    (s1.wrapping_sub(s2) as i32) >= 0
+    s1.wrapping_sub(s2).cast_signed() >= 0
 }
 
 /// Returns true if sequence number `s1` is less than or equal to `s2`.
 #[inline]
 pub fn seq_leq(s1: u32, s2: u32) -> bool {
-    (s1.wrapping_sub(s2) as i32) <= 0
+    s1.wrapping_sub(s2).cast_signed() <= 0
 }
 
 struct ParsedTcp {
@@ -316,7 +316,9 @@ fn parse_tcp(packet: &[u8], l2: bool) -> Option<ParsedTcp> {
     let rst = (flags & 0x04) != 0;
     let payload_len = tcp_bytes.len() - data_offset;
     let fin_advance: u32 = if fin { 1 } else { 0 };
-    let seg_len = (payload_len as u32) + fin_advance;
+    let seg_len = u32::try_from(payload_len)
+        .unwrap_or(u32::MAX)
+        .saturating_add(fin_advance);
 
     Some(ParsedTcp {
         key: FlowKey {
@@ -453,13 +455,7 @@ pub struct ReorderBuffer {
 impl ReorderBuffer {
     /// Create a new reorder buffer with the specified eviction deadline in milliseconds.
     pub fn new(micro_deadline_ms: u64) -> Self {
-        let flows: Vec<FlowReorderState> = (0..MAX_CONCURRENT_TRACKED_FLOWS)
-            .map(|_| FlowReorderState::new())
-            .collect();
-        let flows = flows
-            .into_boxed_slice()
-            .try_into()
-            .unwrap_or_else(|_| panic!("size mismatch"));
+        let flows = Box::new(std::array::from_fn(|_| FlowReorderState::new()));
         Self {
             micro_deadline_ms: micro_deadline_ms.max(1),
             flows,
