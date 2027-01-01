@@ -1035,6 +1035,12 @@ impl NetmapCache {
         Self::load_with_max_age(path, seal, trust, None).0
     }
 
+    /// True iff `observed` strictly exceeds `limit` (`control_max_offline=`
+    /// expiry boundary: a map whose age equals the limit is still kept).
+    fn exceeds_max_age(observed: std::time::Duration, limit: std::time::Duration) -> bool {
+        observed > limit
+    }
+
     /// [`Self::load`] with an optional `max_age` ceiling (`control_max_offline=`).
     /// If `max_age` is set and `path`'s modification time is older than
     /// `max_age`, logs once and returns an empty map so stale cached peers are
@@ -1052,7 +1058,7 @@ impl NetmapCache {
             .and_then(|m| m.modified().ok())
             .and_then(|mtime| std::time::SystemTime::now().duration_since(mtime).ok());
         if let (Some(limit), Some(observed)) = (max_age, age) {
-            if observed > limit {
+            if Self::exceeds_max_age(observed, limit) {
                 eprintln!(
                     "yipd: ignoring cached controller map {} (age {}s exceeds control_max_offline={}s)",
                     path.display(),
@@ -2475,6 +2481,13 @@ mod tests {
         );
         assert_eq!(m, NetmapCache::default());
         assert_eq!(age, None);
+        // Exact boundary: age == limit is kept, age == limit + 1ns expires.
+        let limit = std::time::Duration::from_secs(60);
+        assert!(!NetmapCache::exceeds_max_age(limit, limit));
+        assert!(NetmapCache::exceeds_max_age(
+            limit + std::time::Duration::from_nanos(1),
+            limit
+        ));
         let _ = std::fs::remove_dir_all(dir);
     }
 
