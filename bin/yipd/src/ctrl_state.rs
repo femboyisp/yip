@@ -633,6 +633,8 @@ pub struct CliControl {
     pub accept_routes: Option<String>,
     /// `control_accept_split_dns=` (comma-separated domains).
     pub accept_split_dns: Option<String>,
+    /// `control_max_offline=` (seconds, 0 for no limit).
+    pub max_offline: Option<String>,
     /// Configure host OS DNS automatically (`--accept-dns` -> `dns_mode=auto`).
     pub accept_dns: bool,
 }
@@ -656,6 +658,7 @@ impl std::fmt::Debug for CliControl {
             .field("allow_exit", &self.allow_exit)
             .field("accept_routes", &self.accept_routes)
             .field("accept_split_dns", &self.accept_split_dns)
+            .field("max_offline", &self.max_offline)
             .field("accept_dns", &self.accept_dns)
             .finish()
     }
@@ -694,6 +697,7 @@ pub fn parse_cli_control(
             "--allow-exit" => cli.allow_exit = true,
             "--accept-routes" => cli.accept_routes = Some(value()?),
             "--accept-split-dns" => cli.accept_split_dns = Some(value()?),
+            "--control-max-offline" => cli.max_offline = Some(value()?),
             "--accept-dns" => cli.accept_dns = true,
             other => {
                 return Err(io::Error::new(
@@ -815,6 +819,9 @@ pub fn cli_config(cli: &CliControl, enroll: EnrollFn<'_>) -> io::Result<Config> 
     }
     if let Some(d) = &cli.accept_split_dns {
         lines.push(("control_accept_split_dns", d));
+    }
+    if let Some(s) = &cli.max_offline {
+        lines.push(("control_max_offline", s));
     }
     let mut config = Config::parse(&config_text(&lines))?;
     if cli.accept_dns {
@@ -2002,9 +2009,12 @@ mod tests {
                 "10.9.0.0/16",
                 "--accept-split-dns",
                 "corp.example",
+                "--control-max-offline",
+                "0",
             ]),
         )
         .unwrap();
+        assert_eq!(d.max_offline.as_deref(), Some("0"));
         assert_eq!(d.accept_split_dns.as_deref(), Some("corp.example"));
         assert_eq!(d.url, "u");
         assert_eq!(d.accept_routes.as_deref(), Some("10.9.0.0/16"));
@@ -2070,10 +2080,12 @@ mod tests {
             listen: "0.0.0.0:51820".into(),
             state: Some(dir.join("a.ctrl")),
             allow_unsigned_map: true,
+            max_offline: Some("0".into()),
             ..CliControl::default()
         };
         let c = cli_config(&cli, &unsigned_ctrl).unwrap();
         assert!(c.control_allow_unsigned_map);
+        assert_eq!(c.control_max_offline, 0);
         assert_eq!(c.control_public, None);
 
         let cli = CliControl {
@@ -2088,6 +2100,7 @@ mod tests {
         let c = cli_config(&cli, &|_: &EnrollParams<'_>| Ok((response(None), None))).unwrap();
         assert_eq!(c.control_public, Some(ctrl_pub()));
         assert!(!c.control_allow_unsigned_map);
+        assert_eq!(c.control_max_offline, 86_400, "a day unless told otherwise");
         assert!(!c.control_require_signed_map);
 
         let cli = CliControl {

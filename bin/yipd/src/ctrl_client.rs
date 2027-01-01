@@ -5,7 +5,7 @@
 //! updates over a non-blocking `mpsc` channel to `PeerManager::tick`.
 //!
 //! If `yip-ctrl` is unreachable or killed, existing tunnels keep running
-//! undisturbed and the sync thread reconnects with `?since=<last_rev>` using
+//! (until `control_max_offline`, if set) and the sync thread reconnects with `?since=<last_rev>` using
 //! bounded exponential backoff (1 s -> 30 s).
 //!
 //! Every frame is checked against the controller's pinned key before it is
@@ -370,8 +370,8 @@ pub struct NetmapPin {
     /// Optional maximum offline duration (`control_max_offline=`): drop
     /// controller-sourced peers if the controller has not delivered a verified
     /// sync frame within this window, and ignore a `<state>.netmap` last
-    /// confirmed longer ago than this on startup. `None` (default) keeps
-    /// cached peers indefinitely.
+    /// confirmed longer ago than this on startup. `None` keeps cached peers
+    /// indefinitely.
     pub max_offline: Option<Duration>,
 }
 
@@ -394,6 +394,9 @@ pub struct CtrlSyncClient {
 #[derive(Debug)]
 struct OfflineClock {
     limit: Duration,
+    /// No warning before this: a start from an old map first gets a chance
+    /// to reach the controller.
+    quiet_until: Duration,
     state: std::sync::Mutex<OfflineState>,
 }
 
@@ -412,6 +415,7 @@ impl OfflineClock {
     fn new(limit: Duration, age: Duration, now: Duration) -> Self {
         Self {
             limit,
+            quiet_until: now.saturating_add(Duration::from_secs(60)),
             state: std::sync::Mutex::new(OfflineState {
                 due: now.saturating_add(limit.saturating_sub(age)),
                 lapsed: false,
@@ -446,7 +450,7 @@ impl OfflineClock {
     fn warning(&self, now: Duration) -> Option<Duration> {
         let mut st = self.state();
         let left = st.due.saturating_sub(now);
-        if st.warned || st.lapsed || left > self.limit / 2 {
+        if st.warned || st.lapsed || now < self.quiet_until || left > self.limit / 2 {
             return None;
         }
         st.warned = true;
@@ -723,6 +727,8 @@ struct CacheSaver {
     confirmed: Option<SystemTime>,
     /// Dating the file failed, which is logged once.
     date_failed: bool,
+    /// The last save failed: logged once until one works again.
+    save_failed: bool,
 }
 
 impl CacheSaver {
@@ -745,6 +751,7 @@ impl CacheSaver {
             last_resolve: None,
             confirmed: None,
             date_failed: false,
+            save_failed: false,
         }
     }
 
@@ -908,12 +915,15 @@ impl CacheSaver {
         if let Some(f) = &self.file {
             if let Err(e) = self.cache.save_dated(&f.path, &f.seal, self.confirmed) {
                 failed = true;
-                eprintln!(
-                    "yipd: saving the controller's map to {}: {e}",
-                    f.path.display()
-                );
+                if !self.save_failed {
+                    eprintln!(
+                        "yipd: saving the controller's map to {}: {e}",
+                        f.path.display()
+                    );
+                }
             }
         }
+        self.save_failed = failed;
         // With `control_max_offline=`, the old file must not pass for the new
         // map: it stays behind, and undated, until a save works.
         self.dirty = failed && self.confirmed.is_some();
@@ -3178,18 +3188,22 @@ mod tests {
     #[test]
     fn the_offline_clock_warns_once_halfway() {
         let at = Duration::from_secs;
-        let c = OfflineClock::new(LIMIT, at(0), at(0));
-        assert_eq!(c.warning(at(29)), None);
-        assert_eq!(c.warning(at(30)), Some(at(30)));
-        assert_eq!(c.warning(at(31)), None, "once per outage");
+        let c = OfflineClock::new(at(200), at(0), at(0));
+        assert_eq!(c.warning(at(99)), None);
+        assert_eq!(c.warning(at(100)), Some(at(100)));
+        assert_eq!(c.warning(at(101)), None, "once per outage");
         // A frame ends the outage; the next one is warned of again.
-        assert!(!c.synced(false, at(40)));
-        assert_eq!(c.warning(at(69)), None);
-        assert_eq!(c.warning(at(75)), Some(at(25)));
+        assert!(!c.synced(false, at(110)));
+        assert_eq!(c.warning(at(209)), None);
+        assert_eq!(c.warning(at(215)), Some(at(95)));
         // Once dropped there is nothing left to warn of.
-        assert!(!c.synced(false, at(80)));
-        assert!(c.lapse(at(140)));
-        assert_eq!(c.warning(at(141)), None);
+        assert!(!c.synced(false, at(220)));
+        assert!(c.lapse(at(420)));
+        assert_eq!(c.warning(at(421)), None);
+        // A start from an old map waits a minute for the controller first.
+        let c = OfflineClock::new(at(200), at(120), at(10));
+        assert_eq!(c.warning(at(69)), None);
+        assert_eq!(c.warning(at(70)), Some(at(20)));
     }
 
     #[test]
@@ -3455,13 +3469,14 @@ mod tests {
         saver.dirty = true;
         saver.flush();
         assert!(saver.dirty, "tried again at the next keepalive");
+        assert!(saver.save_failed);
         saver.file = file;
         saver.date_file();
         let age = file_age(&path);
         assert!(age >= Duration::from_secs(3_599), "{age:?}");
         // Once a save works, the file is the confirmed map again.
         saver.flush();
-        assert!(!saver.dirty);
+        assert!(!saver.dirty && !saver.save_failed);
         assert!(file_age(&path) < Duration::from_secs(600));
         // Without the option a failed save waits for the next change, as ever.
         saver.confirmed = None;
