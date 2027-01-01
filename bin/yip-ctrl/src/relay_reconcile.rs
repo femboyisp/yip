@@ -1182,6 +1182,7 @@ mod tests {
             PutMeshRootsRequest {
                 network_id: net.clone(),
                 roots_hex: rootset_hex(&k),
+                obf_psks_hex: Vec::new(),
             },
         )
         .unwrap();
@@ -1868,6 +1869,7 @@ mod tests {
             PutMeshRootsRequest {
                 network_id: net.clone(),
                 roots_hex: hex_encode(&buf),
+                obf_psks_hex: Vec::new(),
             },
         )
         .unwrap();
@@ -2431,6 +2433,7 @@ mod tests {
                 PutMeshRootsRequest {
                     network_id: hex_encode(&network_id_from_ca(&pk)),
                     roots_hex: rootset_hex(&k),
+                    obf_psks_hex: Vec::new(),
                 },
             )
             .await
@@ -2491,6 +2494,7 @@ mod tests {
             PutMeshRootsRequest {
                 network_id: hex_encode(&network_id_from_ca(&pk)),
                 roots_hex: rootset_hex(&k),
+                obf_psks_hex: Vec::new(),
             },
         )
         .await

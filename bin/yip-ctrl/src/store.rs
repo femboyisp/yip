@@ -772,6 +772,7 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("relays", "report_cursor", "TEXT"),
     ("relays", "report_cycle_full", "INTEGER NOT NULL DEFAULT 0"),
     ("relay_failures", "seen", "INTEGER NOT NULL DEFAULT 1"),
+    ("mesh_roots", "obf_psks_json", "TEXT NOT NULL DEFAULT '[]'"),
 ];
 
 fn add_missing_columns(conn: &Connection) -> Result<(), StoreError> {
@@ -900,6 +901,7 @@ fn create_tables(conn: &Connection) -> Result<(), StoreError> {
             mesh_id TEXT PRIMARY KEY REFERENCES meshes(id) ON DELETE CASCADE,
             network_id TEXT NOT NULL,
             chain_json TEXT NOT NULL,
+            obf_psks_json TEXT NOT NULL DEFAULT '[]',
             updated_at INTEGER NOT NULL
         );
         CREATE UNIQUE INDEX IF NOT EXISTS mesh_roots_network ON mesh_roots(network_id);
@@ -1683,7 +1685,9 @@ impl PolicyCache {
         {
             let policy = load_mesh_policy(conn, mesh)?;
             if self.entries.len() >= 8 && !self.entries.contains_key(mesh) {
-                self.entries.clear();
+                if let Some(evict) = self.entries.keys().next().cloned() {
+                    self.entries.remove(&evict);
+                }
             }
             self.entries.insert(mesh.to_owned(), (revision, policy));
         }
@@ -2612,6 +2616,11 @@ mod tests {
         assert_eq!(upload(&current.to_uppercase()).unwrap(), (rev, false));
         let (_, delayed) = issue(now - 700, now + 100);
         assert!(matches!(upload(&delayed), Err(StoreError::Conflict(_))));
+        // A distinct cert with the same `not_before` (e.g. extended `not_after`)
+        // is not older and must be accepted.
+        let (_, same_start) = issue(renewed.not_before, renewed.not_after + 60);
+        let (rev, changed) = upload(&same_start).unwrap();
+        assert!(changed);
         // Simulate a controller that never received the renewal. Upload
         // still rejects expired certs. Administrative revocation must work.
         assert!(matches!(upload(&old), Err(StoreError::Unauthorized(_))));

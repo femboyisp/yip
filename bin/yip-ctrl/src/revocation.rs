@@ -36,11 +36,21 @@ struct NoticeCache {
 
 impl State {
     fn cached(&self, requested: Instant, check_grant: bool) -> Option<Arc<Vec<String>>> {
+        self.cached_at(Instant::now(), requested, check_grant)
+    }
+
+    fn cached_at(
+        &self,
+        now: Instant,
+        requested: Instant,
+        check_grant: bool,
+    ) -> Option<Arc<Vec<String>>> {
         let cache = self.cache.as_ref()?;
         // A new connection or snapshot must see an already published grant.
         // Batch the reads for concurrent requests and removal broadcasts.
         (cache.checked >= requested
-            || (!check_grant && cache.checked.elapsed() < Duration::from_secs(1)))
+            || (!check_grant
+                && now.saturating_duration_since(cache.checked) < Duration::from_secs(1)))
         .then(|| Arc::clone(&cache.notices))
     }
 }
@@ -156,6 +166,12 @@ impl Authority {
             .map_err(std::io::Error::other)?
     }
 
+    fn grant_usable(&self, g: &Delegation, now: u64) -> bool {
+        g.verify(&[self.ca], &self.network, now)
+            && g.delegate == self.key.verifying_key().to_bytes()
+            && now < g.valid_until
+    }
+
     /// Re-attest old cutoffs once per grant and journal version. A new
     /// grant never advances the time of a revocation.
     fn refresh_notices(&self) -> std::io::Result<Arc<Vec<String>>> {
@@ -165,11 +181,9 @@ impl Authority {
             .map_err(|_| std::io::Error::other("revocation state unavailable"))?;
         let checked = Instant::now();
         let now = now_unix();
-        let grant = read_grant(&self.directory).ok().filter(|g| {
-            g.verify(&[self.ca], &self.network, now)
-                && g.delegate == self.key.verifying_key().to_bytes()
-                && now < g.valid_until
-        });
+        let grant = read_grant(&self.directory)
+            .ok()
+            .filter(|g| self.grant_usable(g, now));
         if let Some(cache) = &mut state.cache {
             if cache.grant == grant {
                 cache.checked = checked;
@@ -384,5 +398,85 @@ mod tests {
         .join();
         assert!(authority.notices(true).await.is_err());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn state_cache_and_grant_usability_boundaries() {
+        let checked = Instant::now();
+        let notices = Arc::new(vec!["aa".to_string()]);
+        let state = State {
+            records: Revocations::default(),
+            cache: Some(NoticeCache {
+                grant: None,
+                checked,
+                notices: Arc::clone(&notices),
+            }),
+        };
+        // `State::cached` uses `Instant::now()` and must return the cached `Arc`
+        // when `checked >= requested` (or within the 1s window when `!check_grant`).
+        assert!(Arc::ptr_eq(
+            &notices,
+            &state.cached(checked, true).expect("cached hit at checked")
+        ));
+        assert!(Arc::ptr_eq(
+            &notices,
+            &state
+                .cached(checked, false)
+                .expect("cached hit within window")
+        ));
+        // A refresh that completed at or after `requested` satisfies even `check_grant = true`.
+        assert!(state.cached_at(checked, checked, true).is_some());
+        // A newer request with `check_grant = true` must bypass the 1s batch window.
+        let later = checked + Duration::from_millis(10);
+        assert!(state.cached_at(later, later, true).is_none());
+        // With `check_grant = false`, the batch window is strictly `< 1s`.
+        let just_under = checked + Duration::from_millis(999);
+        let exact = checked + Duration::from_secs(1);
+        let over = checked + Duration::from_millis(1001);
+        assert!(state.cached_at(just_under, just_under, false).is_some());
+        assert!(state.cached_at(exact, exact, false).is_none());
+        assert!(state.cached_at(over, over, false).is_none());
+
+        // `grant_usable` must require valid CA sig, matching delegate, and `now < valid_until`.
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let other_key = SigningKey::from_bytes(&[8; 32]);
+        let issuer = SigningKey::from_bytes(&[9; 32]);
+        let wrong_ca = SigningKey::from_bytes(&[10; 32]);
+        let ca = issuer.verifying_key().to_bytes();
+        let network = [11; 16];
+        let now = 1_000_000u64;
+        let auth = Authority {
+            mesh: "m".into(),
+            directory: PathBuf::new(),
+            ca,
+            key: key.clone(),
+            network,
+            state: Mutex::new(State {
+                records: Revocations::default(),
+                cache: None,
+            }),
+            refresh: tokio::sync::Mutex::new(()),
+        };
+        let sign = |signer: &SigningKey, delegate: [u8; 32], valid_until: u64| {
+            let mut g = Delegation {
+                network,
+                delegate,
+                valid_from: now - 60,
+                valid_until,
+                signature: [0; 64],
+            };
+            g.signature = signer.sign(&g.signing_bytes()).to_bytes();
+            g
+        };
+        assert!(auth.grant_usable(&sign(&issuer, key.verifying_key().to_bytes(), now + 1), now));
+        assert!(!auth.grant_usable(&sign(&issuer, key.verifying_key().to_bytes(), now), now));
+        assert!(!auth.grant_usable(
+            &sign(&wrong_ca, key.verifying_key().to_bytes(), now + 60),
+            now
+        ));
+        assert!(!auth.grant_usable(
+            &sign(&issuer, other_key.verifying_key().to_bytes(), now + 60),
+            now
+        ));
     }
 }

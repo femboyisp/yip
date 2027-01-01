@@ -49,10 +49,12 @@ impl CertTbs {
         out.extend_from_slice(&self.network_id);
         out.extend_from_slice(&self.not_before.to_be_bytes());
         out.extend_from_slice(&self.not_after.to_be_bytes());
+        #[expect(clippy::expect_used, reason = "cert tag counts and values fit in u16")]
         let tag_count = u16::try_from(self.tags.len()).expect("tags fit in u16");
         out.extend_from_slice(&tag_count.to_be_bytes());
         for (tag, bytes) in &self.tags {
             out.push(*tag);
+            #[expect(clippy::expect_used, reason = "cert tag values fit in u16")]
             let len = u16::try_from(bytes.len()).expect("tag value fits in u16");
             out.extend_from_slice(&len.to_be_bytes());
             out.extend_from_slice(bytes);

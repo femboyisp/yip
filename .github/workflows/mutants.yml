@@ -7,6 +7,7 @@ on:
       - 'bin/**'
       - '.github/workflows/mutants.yml'
       - '.cargo/mutants.toml'
+      - '.config/nextest.toml'
   schedule:
     - cron: "0 3 * * *"
   workflow_dispatch:
@@ -66,7 +67,7 @@ jobs:
           path: |
             ~/.cargo/bin/cargo-mutants
             ~/.cargo/bin/cargo-nextest
-          key: ${{ runner.os }}-cargo-bin-mutants-nextest-v1
+          key: ${{ runner.os }}-cargo-bin-mutants-27.1.0-nextest-0.9.154
       - name: Install build prerequisites (BoringSSL needs cmake + libclang; mold for fast linking)
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
@@ -80,8 +81,8 @@ jobs:
       # taiki-e/install-action is not mirrored on this Forgejo instance.
       - name: Install cargo-mutants and cargo-nextest (if not cached)
         run: |
-          command -v cargo-mutants >/dev/null 2>&1 || cargo install cargo-mutants --locked
-          command -v cargo-nextest >/dev/null 2>&1 || cargo install cargo-nextest --locked
+          command -v cargo-mutants >/dev/null 2>&1 || cargo install cargo-mutants --version 27.1.0 --locked
+          command -v cargo-nextest >/dev/null 2>&1 || cargo install cargo-nextest --version 0.9.154 --locked
       # Only tests that run the mutated code in process kill its mutants. A
       # test that starts the yipd binary (CARGO_BIN_EXE_yipd) runs one without
       # the mutant. So CLI code in bin/yipd/src/main.rs takes an injected
@@ -160,19 +161,27 @@ jobs:
           # A mutant that allocates without bound fails its test instead of
           # taking the runner down with it, faster than --timeout can.
           ulimit -v 8000000
-          cargo mutants --caught --unviable \
+          baseline_flag=()
+          if [ "${{ matrix.shard }}" != "0" ]; then
+            baseline_flag=(--baseline=skip)
+          fi
+          NEXTEST_PROFILE=mutants cargo mutants --caught --unviable \
             --test-tool=nextest \
+            "${baseline_flag[@]}" \
             "${pkg_args[@]}" \
             --sharding round-robin \
             --shard ${{ matrix.shard }}/16 \
             --in-diff pr.diff --in-place --timeout 120
       # Full nightly run covers the core subset until missed-mutant backlogs for
-      # yip-io, yip-ctrl, yip-ca, and yip-proto are measured and cleared (#482).
+      # yip-io, yip-ctrl, yip-ca, yip-proto, and yip-dns are measured and cleared (#482).
       - name: Mutation test (logic & control crates)
         if: github.event_name != 'pull_request' && matrix.shard == 0
+        env:
+          NEXTEST_PROFILE: mutants
         run: >
           cargo mutants
           --test-tool=nextest
+          --in-place --timeout 120
           --package yip-wire
           --package yip-transport
           --package yip-crypto

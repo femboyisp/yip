@@ -32,7 +32,12 @@ impl IngressFilter {
                 bucket.start = peers.len();
             }
             let start = flat.len();
-            flat.extend(group.iter().map(|r| (r.destination, r.service)));
+            for r in group {
+                let pair = (r.destination, r.service);
+                if !flat[start..].contains(&pair) {
+                    flat.push(pair);
+                }
+            }
             peers.push(PeerRules {
                 key,
                 range: start..flat.len(),

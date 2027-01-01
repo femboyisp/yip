@@ -1,6 +1,7 @@
 //! L3 (TUN) and L2 (TAP) tunnel endpoints behind one trait. Real device
 //! I/O lands in M4; this milestone fixes the public surface.
 #![deny(unsafe_op_in_unsafe_fn)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 #[cfg(target_env = "musl")]
 type IoctlReq = libc::c_int;

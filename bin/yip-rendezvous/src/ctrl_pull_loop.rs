@@ -528,6 +528,7 @@ pub(crate) struct Puller {
     target: PullTarget,
     server: Arc<Mutex<RendezvousServer>>,
     routes: tls_front::Routes,
+    obf_keys: tls_front::SharedObfKeys,
     /// Held while the roots directory and the server are being changed;
     /// shared with the `--roots-dir` rescan.
     gate: Arc<Mutex<()>>,
@@ -563,6 +564,7 @@ impl Puller {
             target,
             server,
             routes,
+            obf_keys: tls_front::shared_obf_keys(None),
             gate,
             state: PullState::new(),
             read_timeout: READ_TIMEOUT,
@@ -570,6 +572,11 @@ impl Puller {
             logged_refusals: HashSet::new(),
             page_errors: 0,
         }
+    }
+
+    pub(crate) fn with_obf_keys(mut self, obf_keys: tls_front::SharedObfKeys) -> Self {
+        self.obf_keys = obf_keys;
+        self
     }
 
     #[cfg(test)]
@@ -855,11 +862,39 @@ impl Puller {
                 );
             }
         }
-        if !applied.removed.is_empty() {
-            self.routes
+        if !applied.obf_upserted.is_empty() || !applied.obf_removed.is_empty() {
+            let srv = self.server.lock().await;
+            let mut ring = self
+                .obf_keys
                 .lock()
-                .await
-                .retain(|key, _| key.0.is_none_or(|n| !applied.removed.contains(&n)));
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (id, keys) in &applied.obf_upserted {
+                if srv.network_roots(id).is_some() {
+                    ring.set_network_keys(*id, keys.clone());
+                }
+            }
+            for id in &applied.obf_removed {
+                ring.remove_network_keys(id);
+            }
+        }
+        if !applied.removed.is_empty()
+            || !applied.obf_upserted.is_empty()
+            || !applied.obf_removed.is_empty()
+        {
+            let mut routes = self.routes.lock().await;
+            if !applied.removed.is_empty() {
+                routes.retain(|key, _| key.0.is_none_or(|n| !applied.removed.contains(&n)));
+            }
+            if !applied.obf_upserted.is_empty() || !applied.obf_removed.is_empty() {
+                let ring = self
+                    .obf_keys
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                routes.retain(|key, route| {
+                    key.0
+                        .is_none_or(|net| ring.key_allowed_for_network(&net, Some(&route.obf_key)))
+                });
+            }
         }
         for refusal in &applied.refused {
             if self.logged_refusals.contains(refusal) {
@@ -927,6 +962,7 @@ mod tests {
                     hex(&out)
                 })
                 .collect(),
+            obf_psks_hex: Vec::new(),
         }
     }
 

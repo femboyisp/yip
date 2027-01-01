@@ -3996,7 +3996,9 @@ dependencies = [
  "rand_core 0.10.1",
  "subtle",
  "yip-membership",
+ "yip-obf",
  "yip-proto",
+ "zeroize",
 ]
 
 [[package]]

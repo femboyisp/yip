@@ -41,6 +41,10 @@ pub enum GossipMsg {
 impl GossipMsg {
     /// Serialize `self` onto `out`: a one-byte discriminant, then a
     /// fixed-size revocation body or a count-prefixed list.
+    #[expect(
+        clippy::expect_used,
+        reason = "gossip message entry/record lengths are bounded well below u16::MAX"
+    )]
     pub fn encode(&self, out: &mut Vec<u8>) {
         match self {
             GossipMsg::Revocation(notice) => {

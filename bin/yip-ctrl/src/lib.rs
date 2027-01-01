@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 //! `yip-ctrl`: self-hosted coordination service with resumable per-node sync,
 //! single-writer SQLite persistence, in-memory presence, and dual-stack overlay IPAM (#370).
