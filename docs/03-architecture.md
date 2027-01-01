@@ -537,6 +537,25 @@ The standard vectorized engine ([`crates/yip-io/src/batch.rs`](../crates/yip-io/
 1. **Syscall Amortization**: Collects bursts of datagrams (default `BATCH_SIZE = 32`, expandable to `BATCH_SIZE_64 = 64` and `BATCH_SIZE_128 = 128` via const-generic `sendmmsg_burst` and `recvmmsg_batch`) and transfers them in a single `recvmmsg(2)` or `sendmmsg(2)` invocation, amortizing CPU privilege boundary transitions.
 2. **Fate-Safe Generic Segmentation Offload (GSO)**: Uses the Linux `UDP_SEGMENT` socket control message to hand the kernel aggregated super-buffers up to 64 KB. The kernel or NIC hardware splits the buffer into physical MTU-sized segments.
 
+#### Threaded pipeline and reorder timers
+
+On a single shard with the [threaded pipeline](../crates/yip-io/src/pipeline/run.rs) enabled,
+the ordered stage plans up to four TUN batches of 64 packets each before checking
+for worker results, incoming feedback and timers. A backlog stays queued for the next
+pass. The stage can start that pass immediately. Completed batches still leave in
+sequence order, and feedback follows the data already assigned to workers. The
+limit counts batches, so it does not guarantee a time bound on a loaded host.
+
+After the UDP writer finishes a group of outbound batches, the ordered stage
+replenishes the two slots reserved for feedback and returns the rest to the
+TUN reader. It wakes the reader once per group of returned slots. If the
+reader has already used every slot, it can resume as soon as one comes back.
+
+The peer manager runs the reorder timers during its periodic tick. The first
+drain after each tick checks every established peer for packets the timers
+released. Further drain calls skip that scan until another tick runs. Drivers
+that are waiting for room on TUN leave the scan pending.
+
 #### Fate-Safety Rule
 
 To protect Forward Error Correction resilience, the GSO coalescer ([`crates/yip-io/src/gso.rs`](../crates/yip-io/src/gso.rs)) enforces a strict invariant:

@@ -46,6 +46,10 @@ pub struct PipelineConfig {
 const TICK: Duration = Duration::from_millis(10);
 /// Outbound slots the ordered stage keeps back for the UDP it produces itself.
 const OUT_RESERVE: usize = 2;
+/// Revisit worker completions, feedback and timers after at most four
+/// queued TUN batches. At 2 Gbit/s of 1,200-byte payloads this is about
+/// 1.2 ms of data, versus 19 ms for the entire outbound slot pool.
+const TUN_BATCHES_PER_PASS: usize = 4;
 /// Slots carrying decoded packets to the TUN writer.
 const TUN_OUT_SLOTS: usize = 16;
 /// Recycled egress buffers kept for `Dispatch::recycle`, as `flush_tx` keeps.
@@ -88,6 +92,10 @@ impl Threads {
         self.stop.stop();
         for w in &self.wakers {
             w.wake();
+        }
+        // A reader waiting for a free slot may be parked off its fd.
+        for h in &self.handles {
+            h.thread().unpark();
         }
         let mut first = Ok(());
         for h in self.handles.drain(..) {
@@ -283,6 +291,7 @@ struct Ordered {
     in_cur: Option<(Box<Batch>, usize)>,
     // outbound
     tun_free: Tx,
+    tun_reader: std::thread::Thread,
     tun_in: Rx,
     out_order: InOrder,
     out_seq: u64,
@@ -312,6 +321,7 @@ impl Ordered {
     /// keep a reserve, give the rest to the TUN reader.
     fn take_written<D: Dispatch>(&mut self, d: &mut D) -> io::Result<bool> {
         let mut any = false;
+        let mut returned = false;
         while let Some(mut b) = self.udp_written.pop() {
             any = true;
             while let Some(bytes) = b.take_spare() {
@@ -328,7 +338,13 @@ impl Ordered {
                 self.out_stash.push(b);
             } else {
                 put(&self.tun_free, b, "TUN reader free ring full")?;
+                returned = true;
             }
+        }
+        // Publish the slots before waking. One notification covers the
+        // entire group, even if the reader has not parked yet.
+        if returned {
+            self.tun_reader.unpark();
         }
         if any {
             d.recycle(&mut self.pool);
@@ -365,12 +381,17 @@ impl Ordered {
     /// TUN batches: pending feedback first, then `prepare_outbound_batch`,
     /// then to a worker (or inline when small and nothing is in flight).
     ///
-    /// Each batch gets the time `now` reads as it starts: up to
-    /// [`SLOTS_PER_DIRECTION`] batches of [`BATCH_PACKETS`] can wait here, and
-    /// one time for all of them would stamp their sends as old as the first.
+    /// Up to [`SLOTS_PER_DIRECTION`] batches of [`BATCH_PACKETS`] can wait
+    /// here. Each call plans at most [`TUN_BATCHES_PER_PASS`] of them and
+    /// reads `now` for each batch so later sends get their own timestamps.
     fn plan_outbound<D: Dispatch>(&mut self, d: &mut D, now: &dyn Fn() -> u64) -> io::Result<bool> {
         let mut any = false;
-        while let Some(mut b) = self.tun_in.pop() {
+        // A completed pass with work stays busy, so queued batches resume
+        // immediately after the ordered stage services the other rings.
+        for _ in 0..TUN_BATCHES_PER_PASS {
+            let Some(mut b) = self.tun_in.pop() else {
+                break;
+            };
             any = true;
             // The slot's egress is empty; swapping keeps both vectors' capacity.
             std::mem::swap(&mut b.egress, &mut self.fb);
@@ -651,14 +672,16 @@ pub fn run_pipeline<D: Dispatch>(
         put(&tun_free, Batch::new(), "TUN reader free ring full")?;
     }
     let (tun_in_tx, tun_in) = ring();
-    threads.handles.push(spawn_tun_reader(
+    let reader = spawn_tun_reader(
         tun_fd,
         vnet_hdr,
         tun_free_rx,
         tun_in_tx,
         wake.clone(),
         stop.clone(),
-    ));
+    );
+    let tun_reader = reader.thread().clone();
+    threads.handles.push(reader);
 
     let (udp_writer, udp_writer_rx) = ring();
     let (udp_written_tx, udp_written) = ring();
@@ -729,6 +752,7 @@ pub fn run_pipeline<D: Dispatch>(
         in_seq: 0,
         in_cur: None,
         tun_free,
+        tun_reader,
         tun_in,
         out_order: InOrder::new(),
         out_seq: 0,
@@ -963,6 +987,163 @@ mod tests {
                 });
             }
         }
+    }
+
+    fn test_stage() -> Ordered {
+        let wake = Waker::new().unwrap();
+        Ordered {
+            wake: wake.clone(),
+            stop: Stop::new(),
+            work: Arc::new(PassThrough),
+            workers: Vec::new(),
+            udp_free: ring().0,
+            udp_in: ring().1,
+            in_order: InOrder::new(),
+            in_seq: 1,
+            in_cur: None,
+            tun_free: ring().0,
+            tun_reader: std::thread::current(),
+            tun_in: ring().1,
+            out_order: InOrder::new(),
+            out_seq: 1,
+            out_stash: Vec::new(),
+            udp_writer: ring().0,
+            udp_writer_wake: wake.clone(),
+            udp_written: ring().1,
+            fb: Vec::new(),
+            pool: Vec::new(),
+            tun: TunOut::new(1, ring().0, wake, ring().1),
+            tun_drained: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn returning_tun_slots_wakes_the_reader_even_before_it_parks() {
+        let mut stage = test_stage();
+        let (written, done) = ring();
+        stage.udp_written = done;
+        let (free, slots) = ring();
+        stage.tun_free = free;
+        let mut d = Echo::new(UNSPECIFIED);
+
+        // The first two completions replenish only the feedback reserve.
+        for _ in 0..OUT_RESERVE {
+            written.push(Batch::new()).unwrap();
+        }
+        assert!(stage.take_written(&mut d).unwrap());
+        assert!(slots.is_empty());
+
+        // Use a fresh thread with no previous wake token. Make the gap
+        // between checking the ring and parking cover the whole return.
+        let returned = Arc::new(AtomicBool::new(false));
+        let flag = returned.clone();
+        let (ready, started) = std::sync::mpsc::channel();
+        let (received, result) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            assert!(slots.is_empty());
+            ready.send(()).unwrap();
+            while !flag.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            std::thread::park_timeout(Duration::from_secs(10));
+            received.send(()).unwrap();
+            for seq in 0..2 {
+                assert_eq!(slots.pop().unwrap().seq, seq);
+            }
+            assert!(slots.is_empty());
+        });
+        stage.tun_reader = reader.thread().clone();
+        started.recv_timeout(Duration::from_secs(3)).unwrap();
+        for seq in 0..2 {
+            let mut b = Batch::new();
+            b.seq = seq;
+            written.push(b).unwrap();
+        }
+        let taken = stage.take_written(&mut d);
+        returned.store(true, Ordering::Release);
+        assert!(taken.unwrap());
+        result.recv_timeout(Duration::from_secs(3)).unwrap();
+        reader.join().unwrap();
+    }
+
+    /// No scheduler or clocks are needed. Keep the TUN reader full, a
+    /// finished outbound slot waiting for release, and a worker result
+    /// carrying inbound feedback. Simulate the worker between passes.
+    #[test]
+    fn a_tun_backlog_yields_to_worker_results_and_feedback() {
+        let mut stage = test_stage();
+        let (reader, tun_in) = ring();
+        let (to_worker, plans) = ring();
+        let (results, outbound_back) = ring();
+        let (incoming, inbound_back) = ring();
+        let (udp_writer, writes) = ring();
+        stage.tun_in = tun_in;
+        stage.udp_writer = udp_writer;
+        stage.workers.push(WorkerEnds {
+            inbound_to: ring().0,
+            inbound_back,
+            outbound_to: to_worker,
+            outbound_back,
+            wake: stage.wake.clone(),
+        });
+
+        let backlog = SLOTS_PER_DIRECTION - OUT_RESERVE - 1;
+        for index in 0..backlog {
+            let mut slot = Batch::new();
+            for _ in 0..BATCH_PACKETS {
+                assert!(slot.push(&index.to_be_bytes(), UNSPECIFIED));
+            }
+            reader.push(slot).unwrap();
+        }
+        results.push(Batch::new()).unwrap();
+        let mut feedback = Batch::new();
+        assert!(feedback.push(b"feedback", UNSPECIFIED));
+        incoming.push(feedback).unwrap();
+
+        // The very next inbound item must emit a marker naming the next
+        // data packet, even with both feedback-only slots in use.
+        let mut d = Marker {
+            peer: UNSPECIFIED,
+            next_data: 0,
+            udp_count: 9,
+        };
+        assert!(stage.plan_outbound(&mut d, &|| 1).unwrap());
+        let boundary = u32::try_from(4 * BATCH_PACKETS).unwrap();
+        assert_eq!(d.next_data, boundary);
+        assert!(stage.collect().unwrap());
+        assert!(stage.deliver_inbound(&mut d, &|| 2).unwrap());
+        assert!(!stage.flush_feedback().unwrap());
+        assert!(stage.release_outbound().unwrap());
+        assert_eq!(writes.pop().unwrap().seq, 0);
+        assert!(stage.input_ready());
+
+        let mut next = 0_usize;
+        let mut data = 0;
+        loop {
+            while let Some(b) = plans.pop() {
+                results.push(b).unwrap();
+            }
+            assert!(stage.collect().unwrap());
+            assert!(stage.release_outbound().unwrap());
+            while let Some(sent) = writes.pop() {
+                assert_eq!(sent.seq, u64::try_from(next + 1).unwrap());
+                assert_eq!(sent.packet(0), next.to_be_bytes());
+                let mut packets = sent.egress.iter();
+                if data == boundary {
+                    assert_eq!(packets.next().unwrap().bytes, tagged(b'M', boundary));
+                }
+                assert_eq!(packets.len(), BATCH_PACKETS);
+                for dg in packets {
+                    assert_eq!(dg.bytes, tagged(b'D', data));
+                    data += 1;
+                }
+                next += 1;
+            }
+            if !stage.plan_outbound(&mut d, &|| 3).unwrap() {
+                break;
+            }
+        }
+        assert_eq!(next, backlog);
     }
 
     enum Engine {
@@ -2019,6 +2200,36 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_wakes_a_reader_waiting_for_a_slot() {
+        let stop = Stop::new();
+        let waiting = stop.clone();
+        let (ready, started) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            // Shutdown can race with the first park after reading the old
+            // stop flag. Spurious wakes must not extend the deadline.
+            assert!(!waiting.stopped());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            ready.send(()).unwrap();
+            loop {
+                std::thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
+                assert!(Instant::now() < deadline, "shutdown failed to wake reader");
+                if waiting.stopped() {
+                    break;
+                }
+            }
+            Ok(())
+        });
+        let mut threads = Threads {
+            handles: vec![reader],
+            wakers: Vec::new(),
+            stop,
+        };
+        started.recv_timeout(Duration::from_secs(3)).unwrap();
+        threads.finish().unwrap();
+        assert!(threads.handles.is_empty());
+    }
+
+    #[test]
     fn stop_returns_promptly() {
         let rig = Rig::new();
         let echo = Echo::new(rig.peer.local_addr().unwrap());
@@ -2185,6 +2396,7 @@ mod tests {
             in_seq: 0,
             tun_in: tun_in_rx,
             tun_free: tun_free_tx,
+            tun_reader: std::thread::current(),
             out_order: InOrder::new(),
             out_seq: 0,
             udp_writer: udp_out_tx,

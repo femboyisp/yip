@@ -740,6 +740,9 @@ pub struct PeerManager {
     ca_keys_configured: bool,
     /// `now_ms` of the latest tick: the clock relay status ages are read on.
     last_tick_ms: u64,
+    /// Only the timer pass can release reordered packets into an epoch's
+    /// tick scratch. A busy pipeline may poll for them many times per tick.
+    tun_drain_due: bool,
     /// Global token bucket for `RdvEvent::PunchTo` unsolicited punch probes.
     punch_to_tokens: u32,
     punch_to_refill_ms: u64,
@@ -1571,6 +1574,7 @@ impl PeerManager {
             relay_list_no_ca_logged: false,
             ca_keys_configured: false,
             last_tick_ms: 0,
+            tun_drain_due: false,
             punch_to_tokens: 16,
             punch_to_refill_ms: 0,
             has_membership: membership.is_some(),
@@ -6835,6 +6839,9 @@ impl PeerManager {
     /// Drain any pending decoded packets across all peers' active epochs into
     /// `out`, with the same checks as a packet delivered on arrival.
     pub fn drain_tun(&mut self, out: &mut Vec<Vec<u8>>) {
+        if !std::mem::take(&mut self.tun_drain_due) {
+            return;
+        }
         for idx in 0..self.peers.len() {
             let mut held = Vec::new();
             if let PeerSessionState::Established(epochs) = &mut self.peers[idx].state {
@@ -8077,6 +8084,9 @@ impl PeerManager {
         self.tick_egress.clear();
         self.tick_owners.clear();
         self.last_tick_ms = now_ms;
+        // Even a tick without UDP egress can have released TUN packets.
+        // Leave the scan pending until a driver has room to drain it.
+        self.tun_drain_due = true;
         let frag_len = handshake_frag_len_for(self.max_egress_len);
 
         // In multi-core sharded mode, non-zero worker shards ONLY drive DataPlane
