@@ -657,6 +657,20 @@ sudo bash bin/yipd/tests/run-netns-wireguard-comp.sh target/release/yipd
 sudo bash crates/yip-bench/tests/run-high-rtt.sh target/release/yipd
 ```
 
+For a paired high-RTT comparison, set `NETEM_SEED` to the same positive
+integer for both builds. The harness changes the seed for each run and
+direction. Timing and packet counts can still change which packets drop.
+`TCP_INTERVALS=1` includes sender rate, congestion window, advertised window,
+RTT and retransmit counts in each valid `OUTPUT_JSON` row. The Python 3
+parser checks the iperf3 exit code, measured sender algorithm and both
+transfer durations. The receiver may run up to 15% longer than requested
+(at most three seconds) while the TCP end signal arrives. Failed attempts
+retain an error and null rates.
+Use `SETUPS=wire` and `STRICT=1` to validate loss after packet segmentation
+and fail the sweep on any invalid transfer. The
+[#345 comparison](../crates/yip-bench/results/345/README.md) also uses
+`VETH_NETEM_LIMIT=100000` to reproduce the original veth queue.
+
 ### Automated Multi-Region Cloud WAN Harness
 
 To run the live multi-cloud WAN benchmark across two internet hosts (e.g. AWS `us-east-1` ↔ AWS `us-west-2`):

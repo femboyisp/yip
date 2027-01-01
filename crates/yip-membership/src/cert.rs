@@ -34,6 +34,10 @@ pub enum CertError {
 /// Canonical bytes the CA signs: every `Cert` field except `ca_sig`, in
 /// declared order, with `tags` length-prefixed (`u16` count, then each
 /// `(u8 tag, u16 len, bytes)`).
+#[expect(
+    clippy::expect_used,
+    reason = "cert tags and tag values are bounded by MAX_CERT_TAGS/u16::MAX"
+)]
 pub fn cert_signing_body(c: &Cert) -> Vec<u8> {
     let mut out = Vec::new();
     out.push(c.version);
@@ -461,6 +465,10 @@ pub const PQ_KEY_LENS: [usize; 3] = [800, 1184, 1568];
 /// With more than `u16::MAX` roots, or an ML-KEM key whose length is not in
 /// [`PQ_KEY_LENS`], neither of which a decoded set has;
 /// [`try_rootset_signing_body`] returns `None` instead.
+#[expect(
+    clippy::expect_used,
+    reason = "documented panicking convenience wrapper around try_rootset_signing_body"
+)]
 pub fn rootset_signing_body(r: &RootSet) -> Vec<u8> {
     try_rootset_signing_body(r).expect("roots fit in u16")
 }

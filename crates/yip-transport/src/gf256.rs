@@ -26,7 +26,10 @@ const fn build_tables() -> Tables {
     let mut i = 0usize;
     while i < 255 {
         exp[i] = x;
-        log[x as usize] = i as u8;
+        #[expect(clippy::cast_possible_truncation, reason = "loop index i is in 0..255")]
+        {
+            log[x as usize] = i as u8;
+        }
         // x *= 2  (i.e. multiply by the primitive element)
         let hi = x & 0x80;
         x <<= 1;

@@ -4319,6 +4319,9 @@ impl ShardedPair {
                                     "a receiving shard must not broadcast shared control again"
                                 );
                             }
+                            ShardMsg::PathHint(h) => {
+                                pm.on_shared_path_hint(h, now_ms);
+                            }
                             ShardMsg::PeerRoamed { peer_pk, addr } => {
                                 pm.follow_roam(peer_pk, *addr)
                             }
@@ -5074,14 +5077,67 @@ fn a_control_packet_is_shared_once_and_replays_reach_no_shard() {
     };
     assert_eq!(msg.conn_tag, ShardedPair::tag(&pair.a[3]));
     assert_eq!(msg.src, pair.ep_b);
-    // The shard that sent the missing packet answers the report.
+    // The shard that sent the missing packet answers the report and emits a PathHint.
     let out = pair.a[1].on_shared_control(msg, 102);
     assert!(matches!(out, DispatchOut::Udp(_)), "no retransmission");
+    assert!(
+        pair.a[1]
+            .drain_shard_msgs()
+            .any(|m| matches!(m, ShardMsg::PathHint(_))),
+        "active shard must emit a PathHint via EpochSet::take_path_hint"
+    );
 
     for shard in 0..4 {
         let _ = pair.a[shard].on_udp(pair.ep_b, &control, 103);
         assert_eq!(pair.a[shard].drain_shard_msgs().count(), 0);
     }
+}
+
+#[test]
+fn shared_path_hint_warms_idle_worker_shard() {
+    let mut pair = ShardedPair::new(4);
+    let peer_pk = pair.a[2].peers[0].pubkey;
+    let conn_tag = ShardedPair::tag(&pair.a[2]);
+    let before = match &pair.a[2].peers[0].state {
+        PeerSessionState::Established(epochs) => epochs.bulk_repair_ratio(),
+        _ => panic!("expected established peer on worker shard"),
+    };
+    let wrong_tag_msg = crate::sharding::PathHintMsg {
+        peer_pk,
+        conn_tag: conn_tag ^ 1,
+        hint: crate::dataplane::PathHint {
+            peer_addr: pair.ep_b,
+            rtt_sample_ms: Some(55),
+            loss_ppm: Some(150_000),
+            bare_lost: 3,
+            bare_sent: 20,
+            saw_loss: true,
+        },
+    };
+    pair.a[2].on_shared_path_hint(&wrong_tag_msg, 1_054);
+    let after_wrong = match &pair.a[2].peers[0].state {
+        PeerSessionState::Established(epochs) => epochs.bulk_repair_ratio(),
+        _ => panic!("expected established peer on worker shard"),
+    };
+    assert_eq!(
+        after_wrong, before,
+        "PathHint with mismatched conn_tag must be ignored"
+    );
+
+    let msg = crate::sharding::PathHintMsg {
+        peer_pk,
+        conn_tag,
+        hint: wrong_tag_msg.hint,
+    };
+    pair.a[2].on_shared_path_hint(&msg, 1_055);
+    let after = match &pair.a[2].peers[0].state {
+        PeerSessionState::Established(epochs) => epochs.bulk_repair_ratio(),
+        _ => panic!("expected established peer on worker shard"),
+    };
+    assert!(
+        after > before,
+        "PeerManager::on_shared_path_hint must warm idle worker shard's loss estimate"
+    );
 }
 
 #[test]

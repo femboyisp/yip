@@ -440,6 +440,10 @@ impl AdaptiveController {
             }
         } else {
             let raw = (f64::from(source_symbols) * f64::from(self.ratio) - 1e-6).ceil();
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "bounded non-negative ceil value clamped into u32 via try_from"
+            )]
             let n = u32::try_from(raw as i64).unwrap_or(u32::MAX);
             n.max(1)
         }
@@ -654,6 +658,7 @@ impl SlidingCredit {
         }
     }
 
+    #[expect(clippy::expect_used, reason = "a single symbol fits u16")]
     pub(crate) fn plan(&mut self, ordinary: u32, len: usize, now_ms: u64) -> u32 {
         if self.estimate.decay(now_ms) {
             self.clear_repair_credit();

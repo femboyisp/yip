@@ -611,7 +611,7 @@ pub fn run(mut config: Config) -> io::Result<()> {
         note_pipeline_unsupported(&config, "transport=quic", "the QUIC loop");
         let sock = udp_sock
             .take()
-            .expect("UDP socket bound up front for QUIC transport");
+            .ok_or_else(|| io::Error::other("UDP socket not bound for QUIC transport"))?;
         return crate::quic::run_quic(sock, tun_fd, &mut manager, config.local_public, &quic_peers);
     }
 
@@ -656,12 +656,11 @@ pub fn run(mut config: Config) -> io::Result<()> {
     // `yip_io::uring`/`yip_io::poll::run_poll`.
     if let Some((host, port, relay_addr)) = relay_tls {
         note_pipeline_unsupported(&config, "rendezvous=tls://", "the relay loop");
-        let obf_key = yip_obf::derive_key(
-            config
-                .obf_psk
-                .as_ref()
-                .expect("rendezvous=tls:// requires obf_psk (enforced at config load)"),
-        );
+        let obf_psk = config
+            .obf_psk
+            .as_ref()
+            .ok_or_else(|| io::Error::other("rendezvous=tls:// requires obf_psk"))?;
+        let obf_key = yip_obf::derive_key(obf_psk);
         let self_node = yip_rendezvous::node_id(&config.local_public);
         let (relay_thread_sock, data_plane_sock) = UnixDatagram::pair()?;
         let sni = host.clone();
@@ -693,12 +692,11 @@ pub fn run(mut config: Config) -> io::Result<()> {
     // `run_relay_tls` pump — the data plane is scheme-agnostic.
     if let Some((host, port, pubkey, short_id, sni, verify, relay_addr)) = relay_reality {
         note_pipeline_unsupported(&config, "rendezvous=reality://", "the relay loop");
-        let obf_key = yip_obf::derive_key(
-            config
-                .obf_psk
-                .as_ref()
-                .expect("rendezvous=reality:// requires obf_psk (enforced at config load)"),
-        );
+        let obf_psk = config
+            .obf_psk
+            .as_ref()
+            .ok_or_else(|| io::Error::other("rendezvous=reality:// requires obf_psk"))?;
+        let obf_key = yip_obf::derive_key(obf_psk);
         let self_node = yip_rendezvous::node_id(&config.local_public);
         let (relay_thread_sock, data_plane_sock) = UnixDatagram::pair()?;
         crate::relay_client::spawn_reality(
@@ -729,7 +727,7 @@ pub fn run(mut config: Config) -> io::Result<()> {
     // re-benchmarks favourably. See crates/yip-bench/README.md "io_uring Phase B".
     let sock = udp_sock
         .take()
-        .expect("UDP socket bound up front for raw UDP transport");
+        .ok_or_else(|| io::Error::other("UDP socket not bound for raw UDP transport"))?;
     let udp_fd = sock.as_raw_fd();
     // `sock` is held on the stack until `run()` returns, so `udp_fd` stays valid
     // for the whole driver loop below (which only returns on a fatal I/O error).

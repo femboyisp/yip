@@ -125,6 +125,14 @@ impl DaitaEngine {
 
     /// Test helper creating a machine that emits `SendPadding` upon tunnel sent.
     #[doc(hidden)]
+    #[expect(
+        clippy::mem_forget,
+        reason = "enum_map! macro expands to internal mem::forget"
+    )]
+    #[expect(
+        clippy::expect_used,
+        reason = "test-only constructor with statically valid machine"
+    )]
     pub fn new_test_padding_on_tunnel_sent(timeout: Duration, now: Instant) -> Self {
         use enum_map::enum_map;
         use maybenot::action::Action;
@@ -185,6 +193,14 @@ impl DaitaEngine {
     /// Test helper creating a machine that sets an internal timer on tunnel sent,
     /// and emits `SendPadding` upon TimerEnd.
     #[doc(hidden)]
+    #[expect(
+        clippy::mem_forget,
+        reason = "enum_map! macro expands to internal mem::forget"
+    )]
+    #[expect(
+        clippy::expect_used,
+        reason = "test-only constructor with statically valid machine"
+    )]
     pub fn new_test_padding_on_timer(
         timer_delay: Duration,
         padding_timeout: Duration,
@@ -267,6 +283,14 @@ impl DaitaEngine {
 
     /// Test helper creating a machine that emits `BlockOutgoing` upon normal/tunnel sent.
     #[doc(hidden)]
+    #[expect(
+        clippy::mem_forget,
+        reason = "enum_map! macro expands to internal mem::forget"
+    )]
+    #[expect(
+        clippy::expect_used,
+        reason = "test-only constructor with statically valid machine"
+    )]
     pub fn new_test_blocking_engine(duration: Duration, now: Instant) -> Self {
         use enum_map::enum_map;
         use maybenot::action::Action;

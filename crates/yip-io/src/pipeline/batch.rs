@@ -47,6 +47,10 @@ impl std::fmt::Debug for Batch {
 impl Batch {
     /// Allocate an empty batch on the heap.
     #[must_use]
+    #[expect(
+        clippy::expect_used,
+        reason = "vec initialized with exact length BATCH_PACKETS always converts to boxed array"
+    )]
     pub fn new() -> Box<Self> {
         let bufs: Box<[[u8; MAX_WIRE_DATAGRAM]; BATCH_PACKETS]> =
             vec![[0u8; MAX_WIRE_DATAGRAM]; BATCH_PACKETS]

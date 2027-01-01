@@ -182,6 +182,10 @@ impl RetxBuffer {
         Some(old.recycle())
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "a full buffer with no timely entry has an ordered one"
+    )]
     fn put_inner(&mut self, counter: u64, entry: Entry) -> Option<Vec<u8>> {
         let timely = entry.default_retries.is_some();
         // Counters are unique in production. On duplicate inserts keep a

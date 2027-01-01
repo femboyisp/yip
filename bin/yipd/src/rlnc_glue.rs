@@ -85,6 +85,7 @@ pub(crate) fn is_source_symbol(payload_id: [u8; 4], data_len: usize, object_size
 /// wake the receive ring: within [`RING_CAP`] objects (of `stride` counters)
 /// of `latest`, the newest counter received. A repair captured and replayed
 /// later is not.
+#[expect(clippy::expect_used, reason = "the ring capacity is a small constant")]
 pub(crate) fn repair_is_recent(newest: u64, latest: u64, stride: u64) -> bool {
     newest.saturating_add(u64::try_from(RING_CAP).expect("ring capacity fits u64") * stride)
         >= latest

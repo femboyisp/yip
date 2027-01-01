@@ -28,12 +28,16 @@ on:
 permissions:
   contents: read
 
-# A newer push to a PR cancels the older run. Every other run gets its own
-# group: per commit for pushes and schedules, per run for manual dispatches.
-# With cancel-in-progress off, a run sharing a group would still cancel a
-# *pending* one, so a merge or a nightly run could drop another commit's run.
+# PR updates and benchmark approval supersede the previous run for that PR.
+# Other labels skip both jobs below. Give each such event its own group so
+# it cannot displace a pending run or cancel one already in progress.
+# Main pushes use one group per commit and manual dispatches one per run.
 concurrency:
-  group: benchmarks-${{ github.event_name }}-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.event_name == 'workflow_dispatch' && github.run_id || github.sha }}
+  group: >-
+    benchmarks-${{ github.event_name }}-${{ github.ref }}-${{
+      github.event_name == 'pull_request' &&
+      (github.event.action != 'labeled' || github.event.label.name == 'run-benchmarks') && 'pr' ||
+      github.event_name == 'push' && github.sha || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
