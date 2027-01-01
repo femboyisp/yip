@@ -10,6 +10,7 @@
 )]
 
 pub mod mdns;
+pub mod name_ptr;
 pub mod resolver;
 pub mod split;
 pub mod wire;
