@@ -6,6 +6,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+use yip_rendezvous::obf_keys::ObfKeyRing;
 use yip_rendezvous::{decode, Message, NodeId, RendezvousServer};
 
 use crate::tls_front::TlsFrontCfg;
@@ -21,11 +22,16 @@ pub enum Classify {
         node: NodeId,
         reply: Vec<u8>,
         network: Option<[u8; 16]>,
+        obf_key: [u8; 16],
     },
     /// Rooted mode: the client sent `RegChallengeReq`. `reply` is the framed
     /// obfuscated `RegChallenge` bound to `conn_id`; the server writes `reply`
     /// and expects `RegisterSignedV2` as the next frame.
-    Challenge { reply: Vec<u8>, conn_id: [u8; 16] },
+    Challenge {
+        reply: Vec<u8>,
+        conn_id: [u8; 16],
+        obf_key: [u8; 16],
+    },
     /// Anything else — proxy this connection to the decoy backend.
     Decoy,
 }
@@ -39,6 +45,7 @@ pub enum Classify {
 /// - In rootless mode (`!server.is_rooted()`): requires a verified
 ///   `Message::RegisterAuth` (valid MAC under `obf_key` and fresh on the TLS path).
 ///   Rejects bare `Register` as decoy (#64).
+#[cfg(test)]
 pub fn classify_first_frame(
     buf: &[u8],
     obf_key: &[u8; 16],
@@ -67,17 +74,60 @@ fn decode_first_frame(buf: &[u8], obf_key: &[u8; 16]) -> Option<Message> {
     decode(&body)
 }
 
+/// Decode one `[u16 len][obf(RDV_TYPE, msg)]` frame from the front of `buf`
+/// trying every key in `ring` (subject to the global unknown-scan rate limit).
+fn decode_first_frame_ring(
+    buf: &[u8],
+    ring: &mut ObfKeyRing,
+    now_ms: u64,
+) -> Option<(Message, [u8; 16])> {
+    let len_bytes = buf.get(..2)?;
+    let len = usize::from(u16::from_be_bytes([len_bytes[0], len_bytes[1]]));
+    if len == 0 || len > MAX_FIRST_FRAME {
+        return None;
+    }
+    let env = buf.get(2..2 + len)?;
+    let (msg, key, _net) = ring.deobfuscate_tls_frame(env, now_ms)?;
+    Some((msg, key))
+}
+
 /// Pure classification with explicit wall-clock `now_secs` for testing.
+#[cfg(test)]
 pub fn classify_first_frame_at(
     buf: &[u8],
     obf_key: &[u8; 16],
     server: &mut RendezvousServer,
     now_ms: u64,
-    _now_secs: u64,
+    now_secs: u64,
 ) -> Classify {
-    let Some(msg) = decode_first_frame(buf, obf_key) else {
+    let mut ring = ObfKeyRing::new(Some(*obf_key));
+    classify_first_frame_ring_at(buf, &mut ring, server, now_ms, now_secs)
+}
+
+/// Pure classification against a multi-network [`ObfKeyRing`] (#628).
+#[cfg(test)]
+pub fn classify_first_frame_ring_at(
+    buf: &[u8],
+    ring: &mut ObfKeyRing,
+    server: &mut RendezvousServer,
+    now_ms: u64,
+    now_secs: u64,
+) -> Classify {
+    let Some((msg, obf_key)) = decode_first_frame_ring(buf, ring, now_ms) else {
         return Classify::Decoy;
     };
+    classify_decoded_first_frame(msg, obf_key, server, now_ms, now_secs)
+}
+
+/// Pure classification of an already-deobfuscated first frame, so callers can
+/// drop the `obf_keys` lock before acquiring `server.lock().await` (#628).
+fn classify_decoded_first_frame(
+    msg: Message,
+    obf_key: [u8; 16],
+    server: &mut RendezvousServer,
+    now_ms: u64,
+    _now_secs: u64,
+) -> Classify {
     if server.is_rooted() {
         // Rooted mode: require `RegChallengeReq` first; refuse legacy unbound
         // `RegisterSigned` and bare `Register`.
@@ -89,31 +139,37 @@ pub fn classify_first_frame_at(
             return Classify::Decoy;
         }
         let challenge = server.issue_tls_challenge(&conn_id, now_ms);
-        let reply = crate::frame_obf(obf_key, &challenge);
-        Classify::Challenge { reply, conn_id }
+        let reply = crate::frame_obf(&obf_key, &challenge);
+        Classify::Challenge {
+            reply,
+            conn_id,
+            obf_key,
+        }
     } else {
         // Rootless mode: require verified RegisterAuth with valid MAC.
         // Bare Register is intentionally rejected as Decoy (#64).
         let Message::RegisterAuth { node, counter, mac } = msg else {
             return Classify::Decoy;
         };
-        if !yip_rendezvous::verify_register_auth_mac(obf_key, &node, counter, &mac) {
+        if !yip_rendezvous::verify_register_auth_mac(&obf_key, &node, counter, &mac) {
             return Classify::Decoy;
         }
         if !server.register_if_fresh_tls(node, counter, now_ms) {
             return Classify::Decoy;
         }
-        let reply = crate::frame_obf(obf_key, &Message::RegisterAuth { node, counter, mac });
+        let reply = crate::frame_obf(&obf_key, &Message::RegisterAuth { node, counter, mac });
         Classify::Upgrade {
             node,
             reply,
             network: None,
+            obf_key,
         }
     }
 }
 
 /// Pure classification of the second frame in rooted mode (`RegisterSignedV2`),
 /// verified against `conn_id` from the preceding `Classify::Challenge`.
+#[cfg(test)]
 pub fn classify_register_v2(
     buf: &[u8],
     obf_key: &[u8; 16],
@@ -129,9 +185,25 @@ pub fn classify_register_v2(
 }
 
 /// Pure classification of `RegisterSignedV2` with explicit wall-clock `now_secs`.
+#[cfg(test)]
 pub fn classify_register_v2_at(
     buf: &[u8],
     obf_key: &[u8; 16],
+    server: &mut RendezvousServer,
+    conn_id: &[u8; 16],
+    now_ms: u64,
+    now_secs: u64,
+) -> Classify {
+    let ring = ObfKeyRing::new(Some(*obf_key));
+    classify_register_v2_ring_at(buf, obf_key, &ring, server, conn_id, now_ms, now_secs)
+}
+
+/// Pure classification of `RegisterSignedV2` enforcing per-network key
+/// isolation against `ring` (#628).
+pub fn classify_register_v2_ring_at(
+    buf: &[u8],
+    obf_key: &[u8; 16],
+    ring: &ObfKeyRing,
     server: &mut RendezvousServer,
     conn_id: &[u8; 16],
     now_ms: u64,
@@ -150,12 +222,15 @@ pub fn classify_register_v2_at(
     else {
         return Classify::Decoy;
     };
+    let network_id = record.cert.network_id;
+    if !ring.key_allowed_for_network(&network_id, Some(obf_key)) {
+        return Classify::Decoy;
+    }
     if !server.verify_tls_register_v2(
         &record, &relay_id, transport, &nonce, &reg_sig, conn_id, now_ms, now_secs,
     ) {
         return Classify::Decoy;
     }
-    let network_id = record.cert.network_id;
     if !server.register_if_fresh_tls_in(network_id, record.node_id, record.seq, now_ms) {
         return Classify::Decoy;
     }
@@ -169,6 +244,7 @@ pub fn classify_register_v2_at(
         node: record.node_id,
         reply,
         network: Some(network_id),
+        obf_key: *obf_key,
     }
 }
 
@@ -230,6 +306,7 @@ where
             node,
             reply,
             network,
+            obf_key,
         }) => {
             if stream.write_all(&reply).await.is_err() {
                 return;
@@ -244,9 +321,13 @@ where
             } else {
                 Vec::new()
             };
-            super::conn_tunnel::run_tunnel(stream, cfg, node, network, prefix).await;
+            super::conn_tunnel::run_tunnel(stream, cfg, node, network, obf_key, prefix).await;
         }
-        Some(Classify::Challenge { reply, conn_id }) => {
+        Some(Classify::Challenge {
+            reply,
+            conn_id,
+            obf_key,
+        }) => {
             // Consume the `RegChallengeReq` frame, send `RegChallenge`, and
             // await the client's `RegisterSignedV2` proof.
             let consumed = 2 + usize::from(u16::from_be_bytes([buf[0], buf[1]]));
@@ -255,11 +336,14 @@ where
                 return;
             }
             let now_ms2 = u64::try_from(cfg.base.elapsed().as_millis()).unwrap_or(u64::MAX);
-            match read_and_classify_v2(&mut stream, &cfg, &mut buf, &conn_id, now_ms2).await {
+            match read_and_classify_v2(&mut stream, &cfg, &mut buf, &conn_id, &obf_key, now_ms2)
+                .await
+            {
                 Some(Classify::Upgrade {
                     node,
                     reply,
                     network,
+                    obf_key,
                 }) => {
                     if stream.write_all(&reply).await.is_err() {
                         return;
@@ -270,7 +354,8 @@ where
                     } else {
                         Vec::new()
                     };
-                    super::conn_tunnel::run_tunnel(stream, cfg, node, network, prefix).await;
+                    super::conn_tunnel::run_tunnel(stream, cfg, node, network, obf_key, prefix)
+                        .await;
                 }
                 _ => {
                     if cfg.reality.is_some() {
@@ -333,8 +418,31 @@ where
         if buf.len() >= 2 {
             let len = usize::from(u16::from_be_bytes([buf[0], buf[1]]));
             if len > 0 && len <= MAX_FIRST_FRAME && buf.len() >= 2 + len {
+                // Trial-scan the obfuscation key ring BEFORE acquiring
+                // `cfg.server.lock().await` so an O(N) scan never stalls the
+                // rendezvous server lock (#628).
+                let decoded = {
+                    let mut ring = cfg
+                        .obf_keys
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    decode_first_frame_ring(buf, &mut ring, now_ms)
+                };
+                let Some((msg, obf_key)) = decoded else {
+                    return Some(Classify::Decoy);
+                };
                 let mut server = cfg.server.lock().await;
-                return Some(classify_first_frame(buf, &cfg.obf_key, &mut server, now_ms));
+                let now_secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                return Some(classify_decoded_first_frame(
+                    msg,
+                    obf_key,
+                    &mut server,
+                    now_ms,
+                    now_secs,
+                ));
             }
             if len == 0 || len > MAX_FIRST_FRAME {
                 return Some(Classify::Decoy); // implausible length ⇒ decoy now
@@ -358,6 +466,7 @@ async fn read_and_classify_v2<St>(
     cfg: &TlsFrontCfg,
     buf: &mut Vec<u8>,
     conn_id: &[u8; 16],
+    obf_key: &[u8; 16],
     now_ms: u64,
 ) -> Option<Classify>
 where
@@ -371,12 +480,22 @@ where
             let len = usize::from(u16::from_be_bytes([buf[0], buf[1]]));
             if len > 0 && len <= MAX_FIRST_FRAME && buf.len() >= 2 + len {
                 let mut server = cfg.server.lock().await;
-                return Some(classify_register_v2(
+                let now_secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let ring = cfg
+                    .obf_keys
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                return Some(classify_register_v2_ring_at(
                     buf,
-                    &cfg.obf_key,
+                    obf_key,
+                    &ring,
                     &mut server,
                     conn_id,
                     now_ms,
+                    now_secs,
                 ));
             }
             if len == 0 || len > MAX_FIRST_FRAME {
@@ -547,7 +666,7 @@ mod tests {
         let cfg = Arc::new(TlsFrontCfg {
             server: Arc::new(tokio::sync::Mutex::new(server)),
             forwarded,
-            obf_key: yip_obf::derive_key(&[4u8; 32]),
+            obf_keys: crate::tls_front::shared_obf_keys(Some(yip_obf::derive_key(&[4u8; 32]))),
             decoy: Some(decoy_addr),
             base: std::time::Instant::now(),
             routes: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
@@ -596,7 +715,7 @@ mod tests {
         let cfg = Arc::new(TlsFrontCfg {
             server: Arc::new(tokio::sync::Mutex::new(server)),
             forwarded,
-            obf_key: yip_obf::derive_key(&[4u8; 32]),
+            obf_keys: crate::tls_front::shared_obf_keys(Some(yip_obf::derive_key(&[4u8; 32]))),
             decoy: Some(decoy_addr),
             base: std::time::Instant::now(),
             routes: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
@@ -651,7 +770,7 @@ mod tests {
         let cfg = Arc::new(TlsFrontCfg {
             server: Arc::new(tokio::sync::Mutex::new(server)),
             forwarded,
-            obf_key,
+            obf_keys: crate::tls_front::shared_obf_keys(Some(obf_key)),
             decoy: Some(decoy_addr),
             base: std::time::Instant::now(),
             routes: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
@@ -807,7 +926,7 @@ mod tests {
         now_ms: u64,
     ) -> ([u8; 16], Vec<u8>) {
         let req = frame_obf_message(obf_key, &Message::RegChallengeReq);
-        let Classify::Challenge { reply, conn_id } =
+        let Classify::Challenge { reply, conn_id, .. } =
             classify_first_frame(&req, obf_key, server, now_ms)
         else {
             panic!("RegChallengeReq must yield Classify::Challenge in rooted mode");
@@ -874,6 +993,7 @@ mod tests {
                 node,
                 reply,
                 network,
+                ..
             } => {
                 assert_eq!(node, rec.node_id);
                 assert_eq!(network, Some(rec.cert.network_id));
@@ -1101,5 +1221,142 @@ mod tests {
 
         let class2 = classify_first_frame_at(&frame, &key, &mut s, 1001, 1000);
         assert!(matches!(class2, Classify::Decoy));
+    }
+
+    #[test]
+    fn ring_enforces_per_network_key_isolation_on_tls_register_v2() {
+        use yip_membership::record::{record_signing_body, sign};
+        use yip_rendezvous::obf_keys::ObfKeyRing;
+        const MEMBER_SIGN_PRIV: [u8; 32] = [0x43; 32];
+        let (ca_pub, net_a, rec_a, _) = valid_registration();
+        const NET_B: [u8; 16] = [0xbb; 16];
+        let mut rec_b = rec_a.clone();
+        rec_b.cert.network_id = NET_B;
+        rec_b.cert.ca_sig = sign(
+            &yip_membership::cert::cert_signing_body(&rec_b.cert),
+            &[0x42; 32],
+        );
+        rec_b.seq = rec_a.seq + 60_000;
+        rec_b.sig = sign(&record_signing_body(&rec_b), &MEMBER_SIGN_PRIV);
+
+        let key_a = yip_obf::derive_key(&[0xaa; 32]);
+        let key_b = yip_obf::derive_key(&[0xbb; 32]);
+        let mut ring = ObfKeyRing::new(None);
+        ring.set_network_keys(net_a, vec![key_a]);
+        ring.set_network_keys(NET_B, vec![key_b]);
+
+        let roots = [(net_a, vec![ca_pub]), (NET_B, vec![ca_pub])].into();
+        let mut server = RendezvousServer::new_multi_network(0, roots, false);
+
+        // Network A member speaking under network B's key must be rejected as Decoy.
+        let req_b = frame_obf_message(&key_b, &Message::RegChallengeReq);
+        let Classify::Challenge {
+            reply: ch_reply,
+            conn_id,
+            obf_key: ch_key,
+        } = classify_first_frame_ring_at(&req_b, &mut ring, &mut server, 0, rec_a.seq / 1000)
+        else {
+            panic!("expected challenge under key_b");
+        };
+        assert_eq!(ch_key, key_b);
+        let len = usize::from(u16::from_be_bytes([ch_reply[0], ch_reply[1]]));
+        let (_, body) = yip_obf::deobfuscate(&key_b, &ch_reply[2..2 + len]).unwrap();
+        let Some(Message::RegChallenge {
+            relay_id,
+            transport,
+            nonce,
+        }) = decode(&body)
+        else {
+            panic!("expected RegChallenge");
+        };
+        let reg_sig_wrong = yip_rendezvous::sign_reg_v2(
+            &MEMBER_SIGN_PRIV,
+            &relay_id,
+            transport,
+            &nonce,
+            &rec_a.node_id,
+            rec_a.seq,
+        );
+        let frame_wrong = frame_obf_message(
+            &key_b,
+            &Message::RegisterSignedV2 {
+                record: Box::new(rec_a.clone()),
+                relay_id,
+                transport,
+                nonce,
+                reg_sig: reg_sig_wrong,
+            },
+        );
+        assert!(
+            matches!(
+                classify_register_v2_ring_at(
+                    &frame_wrong,
+                    &key_b,
+                    &ring,
+                    &mut server,
+                    &conn_id,
+                    1,
+                    rec_a.seq / 1000,
+                ),
+                Classify::Decoy
+            ),
+            "network A member must not upgrade under network B's obfuscation key"
+        );
+
+        // Network A member speaking under network A's own key upgrades with key_a.
+        let req_a = frame_obf_message(&key_a, &Message::RegChallengeReq);
+        let Classify::Challenge {
+            reply: ch_reply_a,
+            conn_id: conn_id_a,
+            obf_key: ch_key_a,
+        } = classify_first_frame_ring_at(&req_a, &mut ring, &mut server, 2, rec_a.seq / 1000)
+        else {
+            panic!("expected challenge under key_a");
+        };
+        assert_eq!(ch_key_a, key_a);
+        let len_a = usize::from(u16::from_be_bytes([ch_reply_a[0], ch_reply_a[1]]));
+        let (_, body_a) = yip_obf::deobfuscate(&key_a, &ch_reply_a[2..2 + len_a]).unwrap();
+        let Some(Message::RegChallenge {
+            relay_id: rid_a,
+            transport: tr_a,
+            nonce: nonce_a,
+        }) = decode(&body_a)
+        else {
+            panic!("expected RegChallenge");
+        };
+        let reg_sig_ok = yip_rendezvous::sign_reg_v2(
+            &MEMBER_SIGN_PRIV,
+            &rid_a,
+            tr_a,
+            &nonce_a,
+            &rec_a.node_id,
+            rec_a.seq,
+        );
+        let frame_ok = frame_obf_message(
+            &key_a,
+            &Message::RegisterSignedV2 {
+                record: Box::new(rec_a.clone()),
+                relay_id: rid_a,
+                transport: tr_a,
+                nonce: nonce_a,
+                reg_sig: reg_sig_ok,
+            },
+        );
+        assert!(matches!(
+            classify_register_v2_ring_at(
+                &frame_ok,
+                &key_a,
+                &ring,
+                &mut server,
+                &conn_id_a,
+                3,
+                rec_a.seq / 1000,
+            ),
+            Classify::Upgrade {
+                network: Some(n),
+                obf_key: k,
+                ..
+            } if n == net_a && k == key_a
+        ));
     }
 }

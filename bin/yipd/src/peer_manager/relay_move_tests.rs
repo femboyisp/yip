@@ -288,6 +288,7 @@ impl Ctrl {
                     PutMeshRootsRequest {
                         network_id: hex(&net),
                         roots_hex: rs_hex(&root_set(ca, ca, 1)),
+                        obf_psks_hex: Vec::new(),
                     },
                 )
                 .await
@@ -967,6 +968,7 @@ fn a_move_onto_a_relay_with_a_conflicting_pin_keeps_the_old_relay() {
         upserts: vec![RootsEntry {
             network_id: hex(&w.net),
             chain_hex: vec![rs_hex(&root_set(&ca, &ca, 1)), rs_hex(&rotated)],
+            obf_psks_hex: Vec::new(),
         }],
         removals: vec![],
     };
@@ -1096,6 +1098,7 @@ fn a_compromised_controller_cannot_plant_a_ca_on_a_new_relay() {
             upserts: vec![RootsEntry {
                 network_id: hex(&net),
                 chain_hex: vec![rs_hex(&root_set(&attacker, &attacker, 1))],
+                obf_psks_hex: Vec::new(),
             }],
             removals: vec![],
         };

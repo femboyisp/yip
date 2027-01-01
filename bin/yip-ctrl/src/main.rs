@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 //! `yip-ctrl` CLI and coordination service entrypoint (#370).
 //!
@@ -339,7 +340,11 @@ async fn main() {
                     eprintln!("error: create mesh failed: {e}");
                     std::process::exit(1);
                 });
-            println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&resp)
+                    .unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"))
+            );
         }
         "ticket" if args.get(1).map(String::as_str) == Some("create") => {
             let flags = parse_flags(&args[2..]);
@@ -387,7 +392,11 @@ async fn main() {
                     eprintln!("error: create ticket failed: {e}");
                     std::process::exit(1);
                 });
-            println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&resp)
+                    .unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"))
+            );
         }
         _ => {
             print_usage();

@@ -146,6 +146,10 @@ impl<T> LockedSlab<T> {
             align_of::<T>() <= 4096,
             "slot alignment must not exceed the page alignment of the mapping"
         );
+        #[expect(
+            clippy::expect_used,
+            reason = "capacity is bounded well below usize::MAX / size_of::<T>()"
+        )]
         let bytes = size_of::<T>()
             .checked_mul(capacity)
             .expect("slab size overflows usize")

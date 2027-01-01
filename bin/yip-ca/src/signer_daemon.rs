@@ -157,10 +157,15 @@ impl EphemeralNonceVault {
                 return Err(VaultError::Full);
             }
             let seq = self.next_gen_idx;
-            self.next_gen_idx = self
+            #[expect(
+                clippy::expect_used,
+                reason = "u64 nonce counter cannot overflow in process lifetime"
+            )]
+            let next = self
                 .next_gen_idx
                 .checked_add(1)
                 .expect("nonce counter overflow");
+            self.next_gen_idx = next;
             let (nonces, commitments) = frost::round1::commit(signing_share, &mut rng);
             let slot = NonceSlotId {
                 boot_epoch_id: self.boot_epoch_id,

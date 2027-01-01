@@ -85,25 +85,38 @@ pub type Routes = Arc<Mutex<std::collections::HashMap<RouteKey, TunnelRoute>>>;
 /// `(network, node)`; `network` is `None` for a rootless `RegisterAuth` peer.
 pub type RouteKey = (Option<[u8; 16]>, yip_rendezvous::NodeId);
 
+/// Shared per-network + global obfuscation key ring (#628).
+pub type SharedObfKeys = Arc<std::sync::Mutex<yip_rendezvous::obf_keys::ObfKeyRing>>;
+
+/// Construct a [`SharedObfKeys`] seeded with an optional global `--obf-psk` derived key.
+pub fn shared_obf_keys(global: Option<[u8; 16]>) -> SharedObfKeys {
+    Arc::new(std::sync::Mutex::new(
+        yip_rendezvous::obf_keys::ObfKeyRing::new(global),
+    ))
+}
+
 #[derive(Debug, Clone)]
 pub struct TunnelRoute {
     pub tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     pub id: u64,
+    /// Obfuscation key this TLS client authenticated under (#628).
+    pub obf_key: [u8; 16],
 }
 
 impl TunnelRoute {
-    pub fn new(tx: tokio::sync::mpsc::Sender<Vec<u8>>) -> Self {
+    pub fn new(tx: tokio::sync::mpsc::Sender<Vec<u8>>, obf_key: [u8; 16]) -> Self {
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
             tx,
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            obf_key,
         }
     }
 }
 
 pub struct TlsFrontCfg {
     pub server: Arc<Mutex<RendezvousServer>>,
-    pub obf_key: [u8; 16],
+    pub obf_keys: SharedObfKeys,
     pub decoy: Option<SocketAddr>,
     pub base: Instant,
     /// Delivery channels for TLS-connected relay peers, keyed by `NodeId`.
@@ -624,7 +637,7 @@ mod tests {
         let cfg = Arc::new(TlsFrontCfg {
             server: Arc::new(Mutex::new(server)),
             forwarded,
-            obf_key: [0u8; 16],
+            obf_keys: shared_obf_keys(Some([0u8; 16])),
             decoy: None,
             base: Instant::now(),
             routes: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -847,7 +860,7 @@ mod tests {
         let cfg = Arc::new(TlsFrontCfg {
             server: Arc::new(Mutex::new(server)),
             forwarded,
-            obf_key: [0u8; 16],
+            obf_keys: shared_obf_keys(Some([0u8; 16])),
             decoy: None,
             base: Instant::now(),
             routes: Arc::new(Mutex::new(std::collections::HashMap::new())),

@@ -200,7 +200,7 @@ impl ReplayWindow {
 
     #[inline]
     fn bit_mask(counter: u64) -> u64 {
-        1u64 << (counter % 64)
+        crate::replay_math::bit_mask(counter)
     }
 
     /// Whether `counter`, at most `latest`, is in a word the ring has reused. The
@@ -208,7 +208,7 @@ impl ReplayWindow {
     /// `bits` behind.
     #[inline]
     fn is_too_old(&self, counter: u64) -> bool {
-        self.latest / 64 - counter / 64 >= self.bitmap.len() as u64
+        crate::replay_math::is_too_old(self.latest, counter, self.bitmap.len() as u64)
     }
 
     /// Would `counter` be accepted right now? Read-only - does not mutate state.
@@ -346,6 +346,10 @@ impl ChaCha20Poly1305Cipher {
         }
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "32-byte array is always valid for ChaCha20-Poly1305"
+    )]
     fn key_from(key: &[u8; 32]) -> LessSafeKey {
         let unbound = UnboundKey::new(&CHACHA20_POLY1305, key)
             .expect("32-byte key is valid for ChaCha20-Poly1305");
@@ -1600,5 +1604,75 @@ mod seal_buffer_tests {
             let opened = b.open(sealed.counter, &sealed.ciphertext).unwrap();
             assert_eq!(opened, vec![7; len]);
         }
+    }
+}
+
+#[cfg(kani)]
+#[allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+pub mod kani_proofs {
+    use super::{ReplayProfile, ReplayWindow};
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    pub fn verify_replay_window_commit_and_duplicate_rejection() {
+        let mut win = ReplayWindow::new_with_profile(ReplayProfile::PerClass);
+        // Bound counters to 2 full wraparounds of the 8-word (512-bit) PerClass
+        // ring so CBMC stays fast while exercising every word, bit, wraparound,
+        // forward/backward, and too-old boundary.
+        let c1: u64 = kani::any();
+        let c2: u64 = kani::any();
+        kani::assume(c1 < 1024);
+        kani::assume(c2 < 1024);
+
+        assert!(win.check(c1));
+        win.commit(c1);
+        assert!(
+            !win.check(c1),
+            "committed counter must be rejected as duplicate"
+        );
+
+        let c2_was_accepted = win.check(c2);
+        kani::cover!(c2 > c1, "forward advance");
+        kani::cover!(c2 < c1 && c2_was_accepted, "in-window backward commit");
+        kani::cover!(c2 < c1 && !c2_was_accepted, "too-old backward counter");
+        kani::cover!(c2 == c1, "exact duplicate");
+
+        if c2_was_accepted {
+            // Re-affirm `grows = false` concretely after the symbolic bitmap
+            // write in `commit(c1)` so CBMC symex does not explore the dead
+            // `promote_to_high_throughput` branch (which allocates 16 KB).
+            assert!(!win.grows);
+            win.grows = false;
+            win.commit(c2);
+            assert!(!win.check(c2), "second committed counter must be rejected");
+            // c1 must remain rejected whether it is still in-window or evicted as too old.
+            assert!(
+                !win.check(c1),
+                "first counter must never become accepted again"
+            );
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    pub fn verify_replay_window_too_old_rejected() {
+        let mut win = ReplayWindow::new_with_profile(ReplayProfile::PerClass);
+        let latest: u64 = kani::any();
+        let old: u64 = kani::any();
+        let words = ReplayProfile::PerClass.words() as u64;
+        kani::assume(latest / 64 >= words);
+        kani::assume(old <= latest);
+        kani::assume(latest / 64 - old / 64 >= words);
+
+        win.commit(latest);
+        kani::cover!(
+            latest / 64 - old / 64 == words,
+            "exact too-old word boundary"
+        );
+        kani::cover!(latest / 64 - old / 64 > words, "strictly older than window");
+        assert!(
+            !win.check(old),
+            "counter outside ring window must be rejected"
+        );
     }
 }

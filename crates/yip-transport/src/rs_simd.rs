@@ -61,11 +61,14 @@ const fn build_tables() -> SimdTables {
     let mut gfni = [0u64; 256];
     let mut c = 0usize;
     while c < 256 {
+        #[expect(clippy::cast_possible_truncation, reason = "loop index c is in 0..256")]
         let coeff = c as u8;
         let mut b = 0usize;
         while b < 16 {
-            let v_lo = crate::gf256::mul(coeff, b as u8);
-            let v_hi = crate::gf256::mul(coeff, (b as u8) << 4);
+            #[expect(clippy::cast_possible_truncation, reason = "loop index b is in 0..16")]
+            let nib = b as u8;
+            let v_lo = crate::gf256::mul(coeff, nib);
+            let v_hi = crate::gf256::mul(coeff, nib << 4);
             lo[c][b] = v_lo;
             lo[c][b + 16] = v_lo;
             hi[c][b] = v_hi;
@@ -400,7 +403,7 @@ pub unsafe fn mul_add_avx512(coeff: u8, src: &[u8], dst: &mut [u8]) {
 unsafe fn mul_add_gfni_512(mat: u64, coeff: u8, src: &[u8], dst: &mut [u8]) {
     let len = src.len();
     let chunks = len / 64;
-    let v_mat = _mm512_set1_epi64(mat as i64);
+    let v_mat = _mm512_set1_epi64(mat.cast_signed());
 
     for i in 0..chunks {
         let offset = i * 64;
@@ -433,7 +436,7 @@ unsafe fn mul_add_gfni_512(mat: u64, coeff: u8, src: &[u8], dst: &mut [u8]) {
 unsafe fn mul_add_gfni_256(mat: u64, coeff: u8, src: &[u8], dst: &mut [u8]) {
     let len = src.len();
     let chunks = len / 32;
-    let v_mat = _mm256_set1_epi64x(mat as i64);
+    let v_mat = _mm256_set1_epi64x(mat.cast_signed());
 
     for i in 0..chunks {
         let offset = i * 32;
@@ -466,7 +469,7 @@ unsafe fn mul_add_gfni_256(mat: u64, coeff: u8, src: &[u8], dst: &mut [u8]) {
 unsafe fn mul_add_gfni_128(mat: u64, coeff: u8, src: &[u8], dst: &mut [u8]) {
     let len = src.len();
     let chunks = len / 16;
-    let v_mat = _mm_set1_epi64x(mat as i64);
+    let v_mat = _mm_set1_epi64x(mat.cast_signed());
 
     for i in 0..chunks {
         let offset = i * 16;

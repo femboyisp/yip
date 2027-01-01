@@ -339,7 +339,10 @@ impl RealityCertCache {
     /// dest) — `run_reality_conn`'s per-connection leaf forge reads this
     /// instead of re-fetching `dest`.
     pub fn fields_for(&self, sni: &str) -> Option<Arc<StolenFields>> {
-        let g = self.entries.read().expect("cert cache lock poisoned");
+        let g = self
+            .entries
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.get(sni).map(|e| Arc::clone(&e.fields))
     }
 
@@ -348,7 +351,10 @@ impl RealityCertCache {
     /// means `sni` never pre-warmed (splice-only). Consumed by
     /// `run_reality_conn`'s authed branch (REALITY.5d).
     pub fn template_for(&self, sni: &str) -> Option<Arc<ServerFlightTemplate>> {
-        let g = self.entries.read().expect("cert cache lock poisoned");
+        let g = self
+            .entries
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.get(sni).map(|e| Arc::clone(&e.template))
     }
 
@@ -365,7 +371,10 @@ impl RealityCertCache {
         now: Instant,
         max_stale: Duration,
     ) -> RefreshOutcome {
-        let mut g = self.entries.write().expect("cert cache poisoned");
+        let mut g = self
+            .entries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match new_entry {
             Some((fields, template)) => {
                 g.insert(
