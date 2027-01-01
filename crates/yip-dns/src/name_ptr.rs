@@ -30,7 +30,7 @@ pub const fn checked_compression_target(hi: u8, lo: u8, pos: u16, jumps: u8) -> 
     if jumps >= 16 {
         return 0;
     }
-    let ptr = u16::from_be_bytes([hi & 0x3F, lo]);
+    let ptr = (((hi & 0x3F) as u16) << 8) | (lo as u16);
     if ptr < 12 || ptr >= pos {
         return 0;
     }
