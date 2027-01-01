@@ -488,6 +488,11 @@ impl TrafficDefenseConfig {
     }
 }
 
+/// `control_max_offline` when unset: a day. A removed node cannot keep using
+/// one that is cut off from the controller for longer, and an operator has a
+/// day to bring a failed controller back.
+const DEFAULT_CONTROL_MAX_OFFLINE: u64 = 24 * 60 * 60;
+
 /// Static configuration for one yip tunnel endpoint.
 #[derive(Clone)]
 pub struct Config {
@@ -711,9 +716,9 @@ pub struct Config {
     /// certificate and the last network map, so later starts skip enrolment
     /// and run while the controller is down.
     pub control_state: Option<std::path::PathBuf>,
-    /// Optional maximum time in seconds that controller-sourced peers stay
-    /// active without a successful controller sync (`control_max_offline=`,
-    /// `0` = disabled, default `0`, otherwise at least 60). When non-zero, a
+    /// Maximum time in seconds that controller-sourced peers stay active
+    /// without a successful controller sync (`control_max_offline=`, default
+    /// 24 hours, `0` = no limit, otherwise at least 120). When non-zero, a
     /// node offline longer than this drops controller-sourced peers (and
     /// ignores a `<state>.netmap` last confirmed longer ago than this on
     /// startup) until the next successful sync restores them.
@@ -1992,7 +1997,7 @@ impl Config {
         let mut control_require_signed_map = false;
         let mut control_endpoint: Option<String> = None;
         let mut control_state: Option<std::path::PathBuf> = None;
-        let mut control_max_offline: u64 = 0;
+        let mut control_max_offline = DEFAULT_CONTROL_MAX_OFFLINE;
         let mut control_allow_exit = false;
         let mut control_accept_v4 = Vec::new();
         let mut control_accept_v6 = Vec::new();
@@ -2722,14 +2727,14 @@ impl Config {
                             format!("invalid control_max_offline '{clean}': {e}"),
                         )
                     })?;
-                    // The controller speaks every 25 s on an idle stream, and
-                    // a reconnect can wait 30 s.
-                    if (1..60).contains(&control_max_offline) {
+                    // A dead connection is noticed after 60 s, and a new one
+                    // can wait 30 s and then stay silent for 25 s.
+                    if (1..120).contains(&control_max_offline) {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             format!(
                                 "invalid control_max_offline '{clean}': use 0 (off) or at \
-                                 least 60 seconds"
+                                 least 120 seconds"
                             ),
                         ));
                     }
@@ -5615,14 +5620,20 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
         assert!(!c.control_allow_unsigned_map);
         assert!(!c.control_require_signed_map, "off by default until 0.4.0");
 
+        // Unset, a node that cannot reach its controller keeps its peers a day.
+        let c = Config::parse(&format!("{CTRL_BASE}control_url=https://c\n")).unwrap();
+        assert_eq!(c.control_max_offline, 86_400);
         // control_max_offline is off, or long enough for an idle controller.
-        for (given, ok) in [("0", true), ("1", false), ("59", false), ("60", true)] {
+        for (given, ok) in [("0", true), ("1", false), ("119", false), ("120", true)] {
             let c = Config::parse(&format!(
                 "{CTRL_BASE}control_url=https://c\ncontrol_max_offline={given}\n"
             ));
             match c {
                 Ok(c) => assert!(ok && c.control_max_offline.to_string() == given, "{given}"),
-                Err(e) => assert!(!ok && e.to_string().contains("at least 60"), "{given}: {e}"),
+                Err(e) => assert!(
+                    !ok && e.to_string().contains("at least 120"),
+                    "{given}: {e}"
+                ),
             }
         }
 

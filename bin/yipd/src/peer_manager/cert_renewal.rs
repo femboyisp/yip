@@ -291,6 +291,16 @@ pub(crate) fn save_cert(path: &Path, cert: &Cert) -> io::Result<()> {
 /// state directory cannot plant `<state> -> /etc/shadow` and have a root
 /// yipd overwrite the target. On Windows any link is followed, as before.
 pub(crate) fn write_private_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
+    write_private_atomic_dated(path, contents, None)
+}
+
+/// [`write_private_atomic`], with the new file's modification time set to
+/// `modified` (if given) before it takes the old one's place.
+pub(crate) fn write_private_atomic_dated(
+    path: &Path,
+    contents: &[u8],
+    modified: Option<std::time::SystemTime>,
+) -> io::Result<()> {
     // Renaming over a symlink would replace the link, leaving its target
     // with the old contents, so the path is resolved first: on Unix once,
     // checking each link on the way, and the result is what is written.
@@ -320,6 +330,9 @@ pub(crate) fn write_private_atomic(path: &Path, contents: &[u8]) -> io::Result<(
         }
         let mut file = options.open(&tmp)?;
         file.write_all(contents)?;
+        if let Some(t) = modified {
+            file.set_modified(t)?;
+        }
         file.sync_all()?;
         std::fs::rename(&tmp, path)
     })();

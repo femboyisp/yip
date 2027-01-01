@@ -1143,7 +1143,19 @@ impl NetmapCache {
 
     /// Saves the map sealed (mode 0600, atomically).
     pub fn save(&self, path: &Path, seal: &NetmapSeal) -> io::Result<()> {
-        crate::peer_manager::write_private_atomic(path, &seal.seal(&self.to_json()?)?)
+        self.save_dated(path, seal, None)
+    }
+
+    /// [`Self::save`], dating the file `confirmed`: when the controller last
+    /// confirmed the map (`control_max_offline=`).
+    pub fn save_dated(
+        &self,
+        path: &Path,
+        seal: &NetmapSeal,
+        confirmed: Option<std::time::SystemTime>,
+    ) -> io::Result<()> {
+        let sealed = seal.seal(&self.to_json()?)?;
+        crate::peer_manager::write_private_atomic_dated(path, &sealed, confirmed)
     }
 }
 
