@@ -1050,8 +1050,10 @@ impl NetmapCache {
     /// Reads a saved map. One that is missing, unreadable, unsealed, not
     /// sealed by this node for this mesh, or whose frames do not verify
     /// under `trust` is an empty map (the controller sends everything again
-    /// from rev 0), and the next save replaces it. Every case but a missing
-    /// file is logged once.
+    /// from rev 0), and the next save replaces it. That empty map is not a
+    /// verified policy: a controller-managed node denies peer traffic until
+    /// a verified snapshot names one. Every case but a missing file is
+    /// logged once.
     pub fn load(path: &Path, seal: &NetmapSeal, trust: &NetmapTrust) -> Self {
         Self::read(path, seal, trust).unwrap_or_else(|why| {
             if let Some(line) = why.message(path) {
@@ -1250,7 +1252,7 @@ impl NetmapReject {
             Self::Refused(why) => format!("a frame is refused: {why}"),
         };
         Some(format!(
-            "yipd: warning: {}: saved network map rejected ({class}); starting without it",
+            "yipd: warning: {}: saved network map rejected ({class}); peer traffic stays blocked until a verified map arrives",
             path.display()
         ))
     }
@@ -2654,7 +2656,7 @@ mod tests {
         let warn = |class: &str| {
             Some(format!(
                 "yipd: warning: /var/lib/yip/n.ctrl.netmap: saved network map rejected \
-                 ({class}); starting without it"
+                 ({class}); peer traffic stays blocked until a verified map arrives"
             ))
         };
         assert_eq!(NetmapReject::BadMagic.message(p), warn("bad magic"));

@@ -1182,6 +1182,10 @@ pub type TrafficHold = std::sync::Arc<std::sync::atomic::AtomicBool>;
 pub struct ShardDelta {
     pub delta: yip_proto::ctrl::NetmapDelta,
     pub checked_v4: Vec<CheckedV4>,
+    /// Shard 0 has a verified map for this delta. Workers that have not yet
+    /// been told the policy open on it. `delta.ingress == None` then means
+    /// the map names no grants, not "leave the previous list alone".
+    pub policy_known: bool,
 }
 
 /// A controller peer and the IPv4 routes shard 0's check lets it use.
