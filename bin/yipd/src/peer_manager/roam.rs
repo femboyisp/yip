@@ -264,6 +264,7 @@ impl RoamState {
 }
 
 /// A challenge id an observer of our other traffic cannot predict.
+#[expect(clippy::expect_used, reason = "OS RNG failure is unrecoverable")]
 fn challenge_id() -> u16 {
     let mut b = [0u8; 2];
     getrandom::fill(&mut b).expect("OS RNG");

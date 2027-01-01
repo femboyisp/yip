@@ -79,6 +79,10 @@ impl Backoff {
     }
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "pipeline I/O thread spawn failure is unrecoverable at startup"
+)]
 fn spawn(
     name: &str,
     f: impl FnOnce() -> io::Result<()> + Send + 'static,
@@ -255,19 +259,23 @@ impl TunFill<'_> {
         if pkt.len() > MAX_WIRE_DATAGRAM || !self.ensure_slot() {
             return; // larger than any slot: dropped, as no wire datagram can carry it
         }
-        let b = self.cur.as_mut().expect("ensure_slot holds a slot");
+        let Some(b) = self.cur.as_mut() else {
+            return;
+        };
         b.push(pkt, TUN_SRC);
         if b.count == BATCH_PACKETS {
-            let full = self.cur.take().expect("slot held");
-            self.send(full);
+            if let Some(full) = self.cur.take() {
+                self.send(full);
+            }
         }
     }
 
     /// Hand over a partly filled slot (the fd ran dry).
     fn flush(&mut self) {
         if self.cur.as_ref().is_some_and(|b| b.count > 0) {
-            let b = self.cur.take().expect("slot held");
-            self.send(b);
+            if let Some(b) = self.cur.take() {
+                self.send(b);
+            }
         }
     }
 }
@@ -519,6 +527,10 @@ pub fn spawn_udp_writer(
 
 /// Write all of `frame` to the TUN fd, waiting on `POLLOUT` while it would block.
 /// Other errors drop the frame, as `poll`'s TUN write does. `false` once stopped.
+#[expect(
+    clippy::expect_used,
+    reason = "non-negative write(2) return value always fits usize"
+)]
 fn write_frame(tun_fd: RawFd, mut frame: &[u8], stop: &Stop) -> io::Result<bool> {
     loop {
         // SAFETY: `frame` is a live slice; `tun_fd` is an open fd.

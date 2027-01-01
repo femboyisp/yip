@@ -55,6 +55,7 @@ pub struct CookieJar {
     rng: fn(&mut [u8; 32]),
 }
 
+#[expect(clippy::expect_used, reason = "OS CSPRNG failure is unrecoverable")]
 fn os_random(out: &mut [u8; 32]) {
     use ring::rand::SecureRandom;
     ring::rand::SystemRandom::new()
@@ -77,7 +78,9 @@ impl CookieJar {
     fn with_rng(rng: fn(&mut [u8; 32])) -> Self {
         let mut seed = Zeroizing::new([0u8; 32]);
         rng(&mut seed);
-        let offset = u64::from_le_bytes(seed[..8].try_into().expect("8 bytes"));
+        let mut offset_bytes = [0u8; 8];
+        offset_bytes.copy_from_slice(&seed[..8]);
+        let offset = u64::from_le_bytes(offset_bytes);
         Self {
             current: Zeroizing::new([0u8; 32]),
             previous: Zeroizing::new([0u8; 32]),

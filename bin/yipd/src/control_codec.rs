@@ -296,6 +296,10 @@ impl ControlCodec {
         out[12..12 + inner_len].copy_from_slice(payload);
         // Trailing bytes in out[12 + inner_len..9 + plain_len] remain 0x00 padding
 
+        #[expect(
+            clippy::expect_used,
+            reason = "out buffer allocated with exact plain_len + TAG_LEN capacity"
+        )]
         self.send_cipher
             .seal_in_place(wire, &mut out[9..], plain_len)
             .expect("seal buffer capacity is sufficient");
@@ -323,7 +327,16 @@ impl ControlCodec {
         if datagram[0] != PacketType::EncryptedControl as u8 {
             return Err(ControlError::InvalidPacketType);
         }
-        let wire = u64::from_le_bytes(datagram[1..9].try_into().unwrap());
+        let wire = u64::from_le_bytes([
+            datagram[1],
+            datagram[2],
+            datagram[3],
+            datagram[4],
+            datagram[5],
+            datagram[6],
+            datagram[7],
+            datagram[8],
+        ]);
         let (nonce, phase) = split_wire_counter(wire);
         if !replay.check(nonce) {
             return Err(ControlError::Replay);
@@ -353,7 +366,7 @@ impl ControlCodec {
         }
 
         let inner_type = cipher_buf[0];
-        let payload_len = u16::from_be_bytes(cipher_buf[1..3].try_into().unwrap()) as usize;
+        let payload_len = u16::from_be_bytes([cipher_buf[1], cipher_buf[2]]) as usize;
         if payload_len > plain_len - 3 {
             return Err(ControlError::MalformedInner);
         }

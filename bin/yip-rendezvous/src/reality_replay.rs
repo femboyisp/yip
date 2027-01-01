@@ -96,7 +96,7 @@ impl ReplayGuard {
 
         let mut shard = self.shards[shard_idx]
             .lock()
-            .expect("replay shard poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         // Rotate: if this slot holds a different (older) minute, clear it.
         if shard.ring[slot].minute != now_min {

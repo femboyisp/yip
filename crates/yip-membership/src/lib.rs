@@ -2,6 +2,7 @@
 //! records, the signed root set, and the gossip wire codec. Pure (no I/O);
 //! shared by `yipd`, its membership module, and the `yip-ca` tool.
 #![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 pub mod cert;
 pub mod gossip;
