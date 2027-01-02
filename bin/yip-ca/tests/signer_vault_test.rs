@@ -86,6 +86,7 @@ fn sign_request(
         credential,
         challenge_nonce,
         pop_signature: pop_key.sign(&pop_msg).to_bytes(),
+        refresh_epoch: 0,
     }
 }
 

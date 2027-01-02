@@ -104,7 +104,9 @@ GK="$("$YIPD" --genkey)"
 PRIV="$(sed -n 's/^private=//p' <<<"$GK")"
 PUB="$(sed -n 's/^public=//p' <<<"$GK")"
 PQ_SEED="$(sed -n 's/^local_pq_seed=//p' <<<"$GK")"
-PEER="$("$YIPD" --genkey | sed -n 's/^public=//p')"
+GK_PEER="$("$YIPD" --genkey)"
+PEER="$(sed -n 's/^public=//p' <<<"$GK_PEER")"
+PEER_PQ="$(sed -n 's/^pq_public=//p' <<<"$GK_PEER")"
 
 # ── yipd ─────────────────────────────────────────────────────────────────────
 PID=""
@@ -117,7 +119,7 @@ config() {
     {
         printf '%s\n' "local_private=$PRIV" "local_public=$PUB" "local_pq_seed=$PQ_SEED" device=yip0 \
             device_kind=tun "control_socket=$SOCK" \
-            "peer_public=$PEER" peer_endpoint=127.0.0.1:9
+            "peer_public=$PEER" peer_endpoint=127.0.0.1:9 "pq_public_key=$PEER_PQ"
         printf '%s\n' "$@"
     } >"$CFG"
 }

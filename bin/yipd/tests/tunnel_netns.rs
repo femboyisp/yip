@@ -1139,9 +1139,10 @@ fn sighup_reload_scenario(name: &str, shards: usize) {
     std::fs::create_dir_all(&dir).unwrap();
     let conf = dir.join("yipd.conf");
     let sock = dir.join("yip.sock");
+    let pq_768 = "01".repeat(yip_crypto::PqKemAlgorithm::MlKem768.encaps_key_len());
     let peer = |b: u8| {
         format!(
-            "[peer]\npublic_key={}\nendpoint=127.0.0.1:9\n",
+            "[peer]\npublic_key={}\npq_public_key={pq_768}\nendpoint=127.0.0.1:9\n",
             format!("{b:02x}").repeat(32)
         )
     };

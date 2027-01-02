@@ -2262,6 +2262,7 @@ fn run() -> std::io::Result<()> {
                 xdp_mode: overrides.xdp_mode,
             }
             .apply_to(&mut config);
+            config.validate_static_pq_keys()?;
             if overrides.accept_dns {
                 config.set_accept_dns()?;
             }

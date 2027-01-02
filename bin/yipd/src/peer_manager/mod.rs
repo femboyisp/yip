@@ -6124,6 +6124,11 @@ impl PeerManager {
         new_config.config_path = self.config_path.clone();
         crate::ctrl_state::reapply(&mut new_config)
             .map_err(|e| format!("failed to read the controller enrolment: {e}"))?;
+        if !cfg!(test) && self.membership.is_none() && self.ctrl_sync.is_none() {
+            new_config
+                .validate_static_pq_keys()
+                .map_err(|e| format!("invalid config file: {e}"))?;
+        }
 
         if new_config.local_public != self.local_pub {
             return Err(

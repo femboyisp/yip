@@ -17,6 +17,11 @@ pub enum ThresholdError {
     InvalidParams(&'static str),
     #[error("Serialization error: {0}")]
     Serialization(String),
+    #[error("verifiable refresh abort blamed on signer {culprit:?}: {reason}")]
+    VerifiableAbort {
+        culprit: Identifier,
+        reason: &'static str,
+    },
 }
 
 /// Generates a threshold key set using a trusted dealer.
