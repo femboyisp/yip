@@ -1719,11 +1719,10 @@ fn a_repeated_rekey_init_also_moves_the_freshness_limit() {
     assert_eq!(p.pm_r.peers[0].endpoint, Some(p.ep_i), "endpoint not moved");
 }
 
-/// An unchanged repeat (the same Init again) spends none of the peer's
-/// cookies; one that moves the freshness limit, or carried a valid cookie,
-/// spends those issued so far.
+/// Only a new timestamp or an unspent cookie on a repeat consumes
+/// challenges issued since the last acceptance.
 #[test]
-fn only_a_repeat_that_moves_the_limit_or_carries_a_cookie_spends_cookies() {
+fn only_a_repeat_with_a_new_timestamp_or_unspent_cookie_spends_cookies() {
     let mut p = pair(false);
     let init = first_init(&mut p);
     assert_eq!(resp_bytes(&p.pm_r.on_udp(p.ep_i, &init, 0)).len(), 1);
@@ -1739,6 +1738,16 @@ fn only_a_repeat_that_moves_the_limit_or_carries_a_cookie_spends_cookies() {
     p.pm_r.note_repeated_init(0, ts, Some(7_000), 6_000);
     assert_eq!(p.pm_r.peers[0].last_cookie_issued_ms, Some(7_000));
     assert_eq!(p.pm_r.peers[0].last_accepted_init_ts, Some(ts));
+
+    // Neither the exact same cookie nor an older one consumes a later challenge.
+    for issued in [7_000, 6_999] {
+        p.pm_r.note_repeated_init(0, ts, Some(issued), 8_000);
+        assert_eq!(p.pm_r.peers[0].last_cookie_issued_ms, Some(7_000));
+    }
+
+    // A new cookie spends all cookies through receipt, even with the same label.
+    p.pm_r.note_repeated_init(0, ts, Some(7_001), 8_000);
+    assert_eq!(p.pm_r.peers[0].last_cookie_issued_ms, Some(8_000));
 
     // A newer timestamp and no cookie: spent up to now.
     p.pm_r.note_repeated_init(0, newer_ts(ts), None, 9_000);

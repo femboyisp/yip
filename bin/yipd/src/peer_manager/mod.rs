@@ -255,10 +255,6 @@ struct HandshakingState {
     /// ([`PeerManager::ping_clock`]): the handshake's round trip, if the
     /// Init is never resent, is timed from it (#558).
     sent_us: u64,
-    /// When the current `init_pkt` was built (start, cookie rebuild or
-    /// refresh): its age decides the next refresh (#568). `started_ms`
-    /// keeps the attempt's start.
-    version_ms: u64,
     /// The retransmit spacing to apply the NEXT time `last_sent_ms` is
     /// checked against `now_ms` (see the retransmit arm in `tick_dispatch`).
     /// Set to `HANDSHAKE_RETRY_MS` exactly when obfuscation is off (obf-off
@@ -8367,30 +8363,12 @@ impl PeerManager {
                         } else {
                             HANDSHAKE_RETRY_MS
                         };
-                        // #568: an Init unanswered for long enough gets a
-                        // new timestamp (a responder that started after it
-                        // was made refuses the old one). Only here, on the
-                        // retransmit timer: nothing received triggers it.
-                        let n = handshaking.hs.init_refreshes();
-                        if n < crate::handshake::MAX_INIT_REFRESHES
-                            && now_ms.saturating_sub(handshaking.version_ms)
-                                >= INIT_REFRESH_FIRST_GAP_MS << n
-                        {
-                            let cert = self
-                                .membership
-                                .as_ref()
-                                .map(Membership::own_cert_bytes)
-                                .unwrap_or_default();
-                            match handshaking.hs.refresh_init(&cert) {
-                                Ok(pkt) => {
-                                    handshaking.init_pkt = pkt;
-                                    handshaking.version_ms = now_ms;
-                                }
-                                Err(e) => {
-                                    eprintln!("peer_manager: Init not refreshed: {e}");
-                                }
-                            }
-                        }
+                        self.refresh_init_if_due(
+                            &mut handshaking.hs,
+                            &mut handshaking.init_pkt,
+                            handshaking.started_ms,
+                            now_ms,
+                        );
                         let pkts =
                             handshake_packets(&handshaking.init_pkt, frag_len, &mut self.junk_rng);
                         for pkt in pkts {

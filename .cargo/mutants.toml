@@ -561,13 +561,9 @@ exclude_re = [
     "crates/yip-io/src/uring\\.rs:.*replace -= with (\\+=|/=) in UringDriver::queue_udp_sends",
     "crates/yip-io/src/uring\\.rs:.*replace -= with \\+= in UringDriver::queue_udp_batch_tagged",
     # 70. Batch 3 equivalent / live-daemon-loop exclusions:
-    #     - `PeerManager::tick_dispatch`: `n < MAX_INIT_REFRESHES` -> `<=` is
-    #       equivalent because `refresh_init` enforces `self.refreshes >= MAX_INIT_REFRESHES`
-    #       and returns an error without mutating state.
     #     - `sharding::run_sharded`, `tunnel::run`, and `XdpCoordinator::install`:
     #       live TUN / AF_XDP daemon loops covered by netns integration tests
     #       (see #66 and #67 above; `install -> 0` spins to the 240 s timeout).
-    "bin/yipd/src/peer_manager/mod\\.rs:.*replace < with <= in PeerManager::tick_dispatch",
     "bin/yipd/src/sharding\\.rs:.*in run_sharded",
     "bin/yipd/src/sharding\\.rs:.*replace <impl crate::xdp_switch::SwitchOps for XdpCoordinator>::install -> usize with 0",
     "bin/yipd/src/tunnel\\.rs:.*in run",
@@ -653,13 +649,15 @@ exclude_re = [
     "bin/yipd/src/ctrl_conn\\.rs:.*replace CtrlConn::confirm with \\(\\)",
     "bin/yipd/src/ctrl_routes\\.rs:.*replace < with <= in keep",
     "bin/yipd/src/ctrl_routes\\.rs:.*replace \\|\\| with && in keep",
-    # 76. #618:
-    #     - `rekey_init_core` `local_pub > pubkey` -> `>=`: a node is never its
-    #       own peer.
-    #     - `drive_rekey_schedule` `n < MAX_INIT_REFRESHES` -> `<=`: a fifth
-    #       refresh would be due after the attempt has ended.
-    "bin/yipd/src/peer_manager/rekey\\.rs:.*replace > with >= in PeerManager::rekey_init_core",
-    "bin/yipd/src/peer_manager/rekey\\.rs:.*replace < with <= in PeerManager::drive_rekey_schedule",
+    # 76. #618: `admit_member` returns when `pubkey == local_pub`, so these
+    #     two comparisons are the same under `<=` and `>=`. The retransmit
+    #     gap in `drive_rekey_schedule` and the cached-reply age in
+    #     `rekey_init_core` stay visible: `<=` waits one extra millisecond,
+    #     and `>=` drops a reply that is still inside the window.
+    #     `record_next_epoch` returns immediately for one shard, so the old
+    #     `num_shards > 1` guard in `rekey_init_core` is gone.
+    "bin/yipd/src/peer_manager/rekey\\.rs:.*replace < with <= in PeerManager::smaller_key_initiates",
+    "bin/yipd/src/peer_manager/rekey\\.rs:.*replace > with >= in PeerManager::larger_key_yields",
     # 77. #547:
     #     - `schedule` `self.next_id += 1` -> `*=`: every copy gets the same id,
     #       and taking due copies off the line spins until the 120 s timeout.

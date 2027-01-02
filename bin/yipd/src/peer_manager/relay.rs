@@ -675,6 +675,9 @@ impl PeerManager {
                 let Some(init_eph) = crate::handshake::init_ephemeral(dg) else {
                     return DispatchOut::None; // malformed Init
                 };
+                if self.confirmed_rekey_repeat(idx, init_eph, init_ts, None, now_ms) {
+                    return DispatchOut::None;
+                }
                 // #41: a mid-session rekey Init must carry a currently-valid cert
                 // (mesh mode). A revoked/expired member presenting a stale cert
                 // loses its session within a rekey interval instead of at process

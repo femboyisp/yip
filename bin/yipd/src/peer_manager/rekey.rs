@@ -11,6 +11,18 @@ impl PeerManager {
         }
     }
 
+    /// The smaller static key initiates. `admit_member` refuses a peer whose
+    /// key equals `local_pub`, so `<` and `<=` decide the same.
+    fn smaller_key_initiates(local: [u8; 32], peer: [u8; 32]) -> bool {
+        local < peer
+    }
+
+    /// The larger static key yields a simultaneous rekey. Equality cannot
+    /// occur (see `smaller_key_initiates`), so `>` and `>=` decide the same.
+    fn larger_key_yields(local: [u8; 32], peer: [u8; 32]) -> bool {
+        local > peer
+    }
+
     /// Emit one rekey-related datagram into `self.egress`: relay-wrapped when
     /// `via_relay` (a `relay_wrap` `None` is a clean skip — the rekey just
     /// retries), else pushed AS-IS. Used by the rekey cores so the
@@ -83,7 +95,8 @@ impl PeerManager {
             // initiator). The same side is the designated rekey initiator;
             // the other side only rekeys via `needs_rekey`'s loser-fallback
             // (2x the interval) if the winner never does.
-            let is_glare_winner = self.local_pub < self.peers[idx].pubkey;
+            let is_glare_winner =
+                Self::smaller_key_initiates(self.local_pub, self.peers[idx].pubkey);
             if !epochs.needs_rekey(now_ms, is_glare_winner, self.rekey_interval_ms) {
                 return;
             }
@@ -215,29 +228,12 @@ impl PeerManager {
         let Some(rekey) = epochs.rekey.as_mut() else {
             return;
         };
-        // As for a cold start (#568): a peer that started after the Init was
-        // made refuses it, so one that goes unanswered gets a new timestamp,
-        // after 4, 12, 28... s.
-        let n = rekey.hs.init_refreshes();
-        if n < crate::handshake::MAX_INIT_REFRESHES
-            && now_ms.saturating_sub(started_ms) >= INIT_REFRESH_FIRST_GAP_MS * ((2 << n) - 1)
-        {
-            let cert = self
-                .membership
-                .as_ref()
-                .map(Membership::own_cert_bytes)
-                .unwrap_or_default();
-            match rekey.hs.refresh_init(&cert) {
-                Ok(pkt) => rekey.init_pkt = pkt,
-                Err(e) => eprintln!("peer_manager: rekey Init not refreshed: {e}"),
-            }
-        }
-        let pkt = rekey.init_pkt.clone();
+        self.refresh_init_if_due(&mut rekey.hs, &mut rekey.init_pkt, started_ms, now_ms);
         // Resend `init_pkt` verbatim, relay-wrapped when `rk_via_relay`
         // (a `relay_wrap` `None` skips this send only — the round stays in
         // flight and retries again next tick), else direct to `target`.
         let frag_len = handshake_frag_len_for(self.max_egress_len);
-        let pkts = handshake_packets(&pkt, frag_len, &mut self.junk_rng);
+        let pkts = handshake_packets(&rekey.init_pkt, frag_len, &mut self.junk_rng);
         for p in pkts {
             if rk_via_relay {
                 if let Some(d) = self.relay_wrap(idx, p) {
@@ -742,7 +738,7 @@ impl PeerManager {
             session_addr,
             self.peer_shard_count(idx),
         );
-        let peer_goes_first = self.local_pub > self.peers[idx].pubkey;
+        let peer_goes_first = Self::larger_key_yields(self.local_pub, self.peers[idx].pubkey);
         let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
             unreachable!("state cannot change between the two borrows above")
         };
@@ -760,9 +756,8 @@ impl PeerManager {
         if peer_goes_first {
             epochs.rekey = None;
         }
-        if self.num_shards > 1 {
-            self.record_next_epoch(idx);
-        }
+        // One shard: `record_next_epoch` returns before it shares anything.
+        self.record_next_epoch(idx);
         // #34: record the accepted label so a replay of this same round (or
         // anything older) can never be re-accepted.
         self.record_accepted_init(idx, init_ts, verdict, now_ms);

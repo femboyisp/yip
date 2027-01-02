@@ -92,6 +92,10 @@ pub struct EpochSet {
     pub(crate) current: Box<DataPlane>,
     pub(crate) current_created_ms: u64,
     pub(crate) next: Option<NextEpoch>,
+    /// The last two rekeys confirmed as responder, covering both current
+    /// and previous during overlap. A later version of an Init keeps its
+    /// ephemeral even if it carries a newer timestamp (#605).
+    pub(crate) confirmed_init_eph: [Option<[u8; 32]>; 2],
     pub(crate) previous: Option<Box<DataPlane>>,
     pub(crate) previous_retire_ms: u64,
     pub(crate) rekey: Option<RekeyInFlight>,
@@ -131,6 +135,7 @@ impl EpochSet {
             current,
             current_created_ms: now_ms,
             next: None,
+            confirmed_init_eph: [None; 2],
             previous: None,
             previous_retire_ms: 0,
             rekey: None,
@@ -695,6 +700,7 @@ impl EpochSet {
         let Some(new) = self.next.take() else {
             return;
         };
+        self.confirmed_init_eph = [Some(new.init_eph), self.confirmed_init_eph[0]];
         let mut old = std::mem::replace(&mut self.current, new.dp);
         self.current.adopt_path_state(&mut old);
         // The rekey schedule counts from the switch; the key steps from when
@@ -796,9 +802,8 @@ impl EpochSet {
     /// If `next` was installed from an Init bearing this exact `init_eph`,
     /// return its cached `[HandshakeResp]` bytes — the idempotent reply for
     /// a retransmit of that SAME rekey round. `None` if `next` is unset or
-    /// was installed from a DIFFERENT (or no) round, in which case the
-    /// caller must treat the Init as a new round (see `NextEpoch`'s doc
-    /// comment).
+    /// was installed from a different round. Confirmed rounds are
+    /// recognized separately, without keeping copies of their replies.
     pub fn next_cached_resp_for(&self, init_eph: &[u8; 32]) -> Option<&[u8]> {
         self.next
             .as_ref()

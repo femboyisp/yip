@@ -335,7 +335,9 @@ The in-epoch key steps described above use the same 15 s window (`PHASE_GRACE_MS
 
 Under lossy network conditions, handshake response datagrams can be dropped, leading the initiator to retransmit the rekey `HandshakeInit`. A responder that blindly mints a new session on every retransmission would create mismatched cryptographic state with an initiator that locked onto the first reply.
 
-To guarantee deterministic convergence, `EpochSet` records the initiator's ephemeral public key and the exact byte-level `HandshakeResp` in `NextEpoch` ([`bin/yipd/src/epoch.rs`](../bin/yipd/src/epoch.rs)). When a duplicate `HandshakeInit` with an identical ephemeral key is received, the responder resends the cached response verbatim without altering internal session state, preventing desynchronization.
+While a rekey awaits confirmation, [`EpochSet`](../bin/yipd/src/epoch.rs) keeps the initiator's ephemeral public key and the exact `HandshakeResp` in `NextEpoch`. Retries use the same ephemeral key even when the initiator rebuilds an Init with a newer timestamp. Eligible repeats get the cached reply, and the initiator can still complete the rekey with a reply to an earlier version.
+
+After confirmation the responder discards the reply. It remembers the public ephemeral keys of its two most recently confirmed rekeys so that both epochs are covered during the overlap. It silently drops later versions of either round on both the direct and relay paths. A newer authenticated timestamp still advances the freshness watermark. This record is separate from the original handshake and from a subsequent rekey awaiting confirmation (#605).
 
 ### Zeroization & Secure Memory Erasure
 
