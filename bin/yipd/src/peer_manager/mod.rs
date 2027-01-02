@@ -7015,14 +7015,15 @@ impl Dispatch for PeerManager {
                         peer_pk,
                         epoch,
                         counter,
+                        phase,
                         class,
                         pt_len,
-                    } => Some((peer_idx, peer_pk, epoch, counter, class, pt_len)),
+                    } => Some((peer_idx, peer_pk, epoch, counter, phase, class, pt_len)),
                     InboundResult::Fallback => None,
                 }
             });
 
-        if let Some((peer_idx, peer_pk, epoch, counter, class, pt_len)) = preopened {
+        if let Some((peer_idx, peer_pk, epoch, counter, phase, class, pt_len)) = preopened {
             // Re-validate peer identity in case `reload_config`/`remove_peer`
             // mutated `self.peers` while this batch was in flight. Never fall
             // back to `Dispatch::on_udp` here because `batch.bufs[index]` now
@@ -7048,6 +7049,7 @@ impl Dispatch for PeerManager {
                 src,
                 epoch,
                 counter,
+                phase,
                 class,
                 &batch.bufs[index][..pt_len],
                 now_ms,

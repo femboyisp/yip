@@ -1039,6 +1039,22 @@ as the FEC encoder is set per peer\n",
         out.push_str("# TYPE yip_fec_unrecoverable_bursts_total counter\n");
         let _ = writeln!(out, "yip_fec_unrecoverable_bursts_total {fec_bursts}");
 
+        // RLNC (#570): whether a run with fec_codec=rlnc used it.
+        let (rlnc_sent, rlnc_recovered) = crate::dataplane::rlnc_totals();
+        out.push_str("# HELP yip_rlnc_repairs_sent_total RLNC repairs sent in place of copies\n");
+        out.push_str("# TYPE yip_rlnc_repairs_sent_total counter\n");
+        let _ = writeln!(out, "yip_rlnc_repairs_sent_total {rlnc_sent}");
+        out.push_str("# HELP yip_rlnc_recovered_total Packets RLNC repairs recovered (opened)\n");
+        out.push_str("# TYPE yip_rlnc_recovered_total counter\n");
+        let _ = writeln!(out, "yip_rlnc_recovered_total {rlnc_recovered}");
+        let (rlc_sent, rlc_recovered) = crate::dataplane::rlc_totals();
+        out.push_str("# HELP yip_rlc_repairs_sent_total RLC-v1 repairs sent in place of copies\n");
+        out.push_str("# TYPE yip_rlc_repairs_sent_total counter\n");
+        let _ = writeln!(out, "yip_rlc_repairs_sent_total {rlc_sent}");
+        out.push_str("# HELP yip_rlc_recovered_total Packets RLC-v1 repairs recovered (opened)\n");
+        out.push_str("# TYPE yip_rlc_recovered_total counter\n");
+        let _ = writeln!(out, "yip_rlc_recovered_total {rlc_recovered}");
+
         let arq_retransmits = self.arq_retransmits.load(Ordering::Relaxed);
         out.push_str("# HELP yip_arq_retransmits_total Objects retransmitted after a NACK\n");
         out.push_str("# TYPE yip_arq_retransmits_total counter\n");
@@ -1796,6 +1812,24 @@ mod tests {
         assert!(rendered.contains("yip_daita_padding_bytes_total 512"));
         assert!(rendered.contains("yip_daita_decoy_packets_total 2"));
         assert!(rendered.contains("yip_daita_decoy_bytes_total 256"));
+    }
+
+    /// #570: the RLNC totals are in the output, at least what they were.
+    #[test]
+    fn rlnc_totals_are_rendered() {
+        let (sent, recovered) = crate::dataplane::rlnc_totals();
+        let (rlc_sent, rlc_recovered) = crate::dataplane::rlc_totals();
+        let rendered = MetricsRegistry::new().render_prometheus(&[]);
+        let value = |name: &str| -> u64 {
+            rendered
+                .lines()
+                .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.parse().ok())
+                .unwrap_or_else(|| panic!("{name} missing"))
+        };
+        assert!(value("yip_rlnc_repairs_sent_total") >= sent);
+        assert!(value("yip_rlnc_recovered_total") >= recovered);
+        assert!(value("yip_rlc_repairs_sent_total") >= rlc_sent);
+        assert!(value("yip_rlc_recovered_total") >= rlc_recovered);
     }
 
     #[test]
