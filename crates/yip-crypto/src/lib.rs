@@ -5,9 +5,11 @@
 //! nonces and a sliding anti-replay window. Directional [`SessionPair`] engines handle zero-copy
 //! in-place payload AEAD and 120s epoch rekeying using BLAKE3 in keyed mode.
 #![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 pub mod cookie;
 pub mod handshake;
+pub mod replay_math;
 pub mod session;
 pub mod symmetric;
 
@@ -82,6 +84,7 @@ pub fn lookup_test_peer_key(pubkey: &[u8; 32]) -> Option<[u8; 32]> {
 pub fn generate_keypair() -> Keypair {
     let rng = ring::rand::SystemRandom::new();
     let mut private = [0u8; 32];
+    #[expect(clippy::expect_used, reason = "OS CSPRNG failure is unrecoverable")]
     ring::rand::SecureRandom::fill(&rng, &mut private).expect("keypair generation");
     let secret = x25519_dalek::StaticSecret::from(private);
     let public = x25519_dalek::PublicKey::from(&secret).to_bytes();
@@ -217,7 +220,11 @@ impl PqDecapsKey {
     }
 
     /// Export expanded decapsulation key bytes.
-    #[expect(deprecated)]
+    #[expect(
+        deprecated,
+        clippy::expect_used,
+        reason = "PqDecapsKey is always Some until Drop"
+    )]
     pub fn to_bytes(&self) -> Vec<u8> {
         use ml_kem::ExpandedKeyEncoding;
         match self.0.as_deref().expect("PqDecapsKey uninitialized") {
@@ -366,6 +373,7 @@ pub fn generate_pq_keypair_for_algo(algo: PqKemAlgorithm) -> (PqEncapsKey, PqDec
 pub fn generate_pq_seed() -> Zeroizing<[u8; 64]> {
     let rng = ring::rand::SystemRandom::new();
     let mut seed = Zeroizing::new([0u8; 64]);
+    #[expect(clippy::expect_used, reason = "OS CSPRNG failure is unrecoverable")]
     ring::rand::SecureRandom::fill(&rng, seed.as_mut()).expect("pq seed generation");
     seed
 }

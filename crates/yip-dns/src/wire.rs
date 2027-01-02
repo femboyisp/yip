@@ -13,7 +13,6 @@ pub const MAX_DNS_TCP_MSG: usize = 4096;
 const DNS_HEADER_LEN: usize = 12;
 const MAX_LABEL_LEN: usize = 63;
 const MAX_NAME_WIRE_LEN: usize = 255;
-const MAX_POINTER_JUMPS: usize = 16;
 const CLASS_IN: u16 = 1;
 const EDNS_OPT_EDE: u16 = 15;
 
@@ -40,7 +39,12 @@ impl Rcode {
     /// Upper 8 bits stored in the EDNS0 OPT extended-RCODE field.
     #[must_use]
     pub const fn extended_bits(self) -> u8 {
-        ((self as u16) >> 4) as u8
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "Rcode is <= 12 bits so >> 4 fits u8"
+        )]
+        let hi = ((self as u16) >> 4) as u8;
+        hi
     }
 }
 
@@ -418,9 +422,12 @@ pub fn encode_error_response(err: &WireParseError) -> Option<Vec<u8>> {
         WireParseError::TooShort | WireParseError::NotAQuery => return None,
         WireParseError::Malformed { id, rd } => (id, rd, Rcode::FormErr, None),
         WireParseError::NotImp { id, rd } => (id, rd, Rcode::NotImp, None),
-        WireParseError::BadVers { id, rd } => {
-            (id, rd, Rcode::BadVers, Some(MAX_DNS_UDP_EDNS0 as u16))
-        }
+        WireParseError::BadVers { id, rd } => (
+            id,
+            rd,
+            Rcode::BadVers,
+            u16::try_from(MAX_DNS_UDP_EDNS0).ok(),
+        ),
     };
 
     Some(encode_response(
@@ -533,21 +540,22 @@ fn parse_name(buf: &[u8], start: usize) -> Option<(Vec<u8>, Vec<String>, usize)>
 
         if tag == 0xC0 {
             let low = *buf.get(pos + 1)?;
-            let ptr = (usize::from(len_byte & 0x3F) << 8) | usize::from(low);
+            let pos_u16 = u16::try_from(pos).ok()?;
+            let jumps_u8 = u8::try_from(jumps).ok()?;
+            // Reject pointers into the 12-byte DNS header, self-referential,
+            // forward pointers, or > MAX_POINTER_JUMPS via the formally verified helper.
+            // Because `pos < buf.len()` holds from `buf.get(pos)?`, `ptr < pos`
+            // also guarantees `ptr < buf.len()`.
+            let ptr = usize::from(crate::name_ptr::checked_compression_target(
+                len_byte, low, pos_u16, jumps_u8,
+            ));
+            if ptr == 0 {
+                return None;
+            }
             if end_offset.is_none() {
                 end_offset = Some(pos + 2);
             }
             jumps += 1;
-            if jumps > MAX_POINTER_JUMPS {
-                return None;
-            }
-            // Reject pointers into the 12-byte DNS header, self-referential,
-            // or forward pointers. Because `pos < buf.len()` holds from
-            // `buf.get(pos)?`, `ptr < pos` also guarantees `ptr < buf.len()`.
-            // Any backward cycle is bounded and rejected by `MAX_POINTER_JUMPS`.
-            if ptr < DNS_HEADER_LEN || ptr >= pos {
-                return None;
-            }
             pos = ptr;
             continue;
         }
@@ -633,7 +641,11 @@ fn encode_opt_rr(rcode: Rcode, ede: Option<EdeCode>) -> Vec<u8> {
     let mut opt = Vec::with_capacity(if ede.is_some() { 17 } else { 11 });
     opt.push(0x00); // Owner name: root (.)
     opt.extend_from_slice(&QType::Opt.to_u16().to_be_bytes());
-    opt.extend_from_slice(&(MAX_DNS_UDP_EDNS0 as u16).to_be_bytes());
+    opt.extend_from_slice(
+        &u16::try_from(MAX_DNS_UDP_EDNS0)
+            .unwrap_or(u16::MAX)
+            .to_be_bytes(),
+    );
     // TTL: [extended-RCODE, version=0, Z=0x0000 (DO=0)]
     opt.push(rcode.extended_bits());
     opt.push(0);
@@ -683,7 +695,7 @@ fn encode_rr(rr: &ResourceRecord, out: &mut Vec<u8>) {
                         out.push(0);
                     } else {
                         for part in chunk.chunks(255) {
-                            out.push(part.len() as u8);
+                            out.push(u8::try_from(part.len()).unwrap_or(u8::MAX));
                             out.extend_from_slice(part);
                         }
                     }
@@ -720,7 +732,7 @@ fn encode_rr(rr: &ResourceRecord, out: &mut Vec<u8>) {
         }
     }
 
-    let rdlen = (out.len() - rdata_start) as u16;
+    let rdlen = u16::try_from(out.len().saturating_sub(rdata_start)).unwrap_or(u16::MAX);
     out[rdlen_pos..rdlen_pos + 2].copy_from_slice(&rdlen.to_be_bytes());
 }
 
@@ -733,7 +745,7 @@ pub(crate) fn encode_domain_name(name: &str, out: &mut Vec<u8>) {
             if !label.is_empty() {
                 let bytes = label.as_bytes();
                 let len = bytes.len().min(MAX_LABEL_LEN);
-                out.push(len as u8);
+                out.push(u8::try_from(len).unwrap_or(u8::MAX));
                 out.extend_from_slice(&bytes[..len]);
             }
         }
@@ -770,7 +782,7 @@ pub(crate) fn try_encode_domain_name(name: &str, out: &mut Vec<u8>) -> bool {
             out.truncate(start);
             return false;
         }
-        out.push(bytes.len() as u8);
+        out.push(u8::try_from(bytes.len()).unwrap_or(u8::MAX));
         out.extend_from_slice(bytes);
     }
     out.push(0);

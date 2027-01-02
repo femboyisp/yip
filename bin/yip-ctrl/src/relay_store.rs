@@ -648,6 +648,25 @@ pub(crate) fn op_put_mesh_roots(
         .map_err(|e| StoreError::BadRequest(format!("roots_hex: {e}")))?;
     let rs = RootSet::decode(&rs_bytes)
         .ok_or_else(|| StoreError::BadRequest("roots_hex is not an encoded root set".into()))?;
+    if req.obf_psks_hex.len() > 2 {
+        return Err(StoreError::BadRequest(
+            "at most 2 obf_psks_hex entries are allowed per network".into(),
+        ));
+    }
+    let mut obf_psks_norm: Vec<String> = Vec::with_capacity(req.obf_psks_hex.len());
+    for (i, hex) in req.obf_psks_hex.iter().enumerate() {
+        let psk = decode_hex_32(hex.trim()).map_err(|e| {
+            StoreError::BadRequest(format!("obf_psks_hex[{i}] must be 64 hex characters: {e}"))
+        })?;
+        let norm = hex_encode(&psk);
+        if obf_psks_norm.contains(&norm) {
+            return Err(StoreError::BadRequest(format!(
+                "obf_psks_hex[{i}] duplicates an earlier key"
+            )));
+        }
+        obf_psks_norm.push(norm);
+    }
+    let obf_psks_json = serde_json::to_string(&obf_psks_norm).map_err(internal)?;
 
     let tx = conn.unchecked_transaction().map_err(internal)?;
     let ca_json: String = tx
@@ -666,21 +685,25 @@ pub(crate) fn op_put_mesh_roots(
         ));
     }
 
-    let existing: Option<(String, String)> = tx
+    let existing: Option<(String, String, String)> = tx
         .query_row(
-            "SELECT network_id, chain_json FROM mesh_roots WHERE mesh_id = ?1",
+            "SELECT network_id, chain_json, obf_psks_json FROM mesh_roots WHERE mesh_id = ?1",
             params![mesh_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
         .map_err(internal)?;
+    let mut stored_obf_json: Option<String> = None;
     let mut chain_hex: Vec<String> = match existing {
-        Some((stored, _)) if stored != net => {
+        Some((stored, _, _)) if stored != net => {
             return Err(StoreError::BadRequest(format!(
                 "mesh is network {stored}; root sets for network {net} cannot be added to it"
             )));
         }
-        Some((_, chain_json)) => serde_json::from_str(&chain_json).map_err(internal)?,
+        Some((_, chain_json, obf_json)) => {
+            stored_obf_json = Some(obf_json);
+            serde_json::from_str(&chain_json).map_err(internal)?
+        }
         None => {
             let taken: Option<String> = tx
                 .query_row(
@@ -698,41 +721,61 @@ pub(crate) fn op_put_mesh_roots(
             Vec::new()
         }
     };
-    // The mesh's CA keys are those of its current root set (after the first
-    // upload), so this is also the chain rule: signed by the current keys.
-    if !rs.verify_rootset(&ca_pks) {
-        return Err(StoreError::BadRequest(
-            "root set is not signed by any of the mesh's ca_pubkeys".into(),
-        ));
-    }
-    if chain_hex.len() >= MAX_ROOT_CHAIN {
-        return Err(StoreError::BadRequest(format!(
-            "the root set chain already has {MAX_ROOT_CHAIN} links, the most allowed; \
-             start a new network to rotate further"
-        )));
-    }
-    let mut chain: Vec<RootSet> = chain_hex
-        .iter()
-        .map(|h| {
-            decode_hex(h)
-                .ok()
-                .and_then(|b| RootSet::decode(&b))
-                .ok_or_else(|| StoreError::Internal("stored root set chain is corrupt".into()))
-        })
-        .collect::<Result<_, _>>()?;
-    if let Some(last) = chain.last() {
-        if rs.version <= last.version {
+    let incoming_hex = hex_encode(&rs_bytes);
+    let psk_only_update = chain_hex.last().is_some_and(|h| *h == incoming_hex)
+        && stored_obf_json.as_deref() != Some(obf_psks_json.as_str());
+    let version = if psk_only_update {
+        // Re-uploading the already-verified current root set with updated
+        // obfuscation keys skips chain verification so PSK rotation still
+        // works after a CA rotation (when `ca_pks` already holds the new CA
+        // rather than the previous CA that signed `chain_hex.last()`).
+        rs.version
+    } else {
+        // The mesh's CA keys are those of its current root set (after the first
+        // upload), so this is also the chain rule: signed by the current keys.
+        if !rs.verify_rootset(&ca_pks) {
+            return Err(StoreError::BadRequest(
+                "root set is not signed by any of the mesh's ca_pubkeys".into(),
+            ));
+        }
+        if chain_hex.len() >= MAX_ROOT_CHAIN {
             return Err(StoreError::BadRequest(format!(
-                "root set version {} is not higher than the current version {}",
-                rs.version, last.version
+                "the root set chain already has {MAX_ROOT_CHAIN} links, the most allowed; \
+                 start a new network to rotate further"
             )));
         }
-    }
-    let version = rs.version;
-    let new_cas: Vec<String> = rs.roots.iter().map(|(k, _)| hex_encode(k)).collect();
-    chain.push(rs);
-    verify_root_chain(&id, &chain).map_err(|e| chain_refused(&id, e))?;
-    chain_hex.push(hex_encode(&rs_bytes));
+        let mut chain: Vec<RootSet> = chain_hex
+            .iter()
+            .map(|h| {
+                decode_hex(h)
+                    .ok()
+                    .and_then(|b| RootSet::decode(&b))
+                    .ok_or_else(|| StoreError::Internal("stored root set chain is corrupt".into()))
+            })
+            .collect::<Result<_, _>>()?;
+        if let Some(last) = chain.last() {
+            if rs.version <= last.version {
+                return Err(StoreError::BadRequest(format!(
+                    "root set version {} is not higher than the current version {}",
+                    rs.version, last.version
+                )));
+            }
+        }
+        let version = rs.version;
+        let new_cas: Vec<String> = rs.roots.iter().map(|(k, _)| hex_encode(k)).collect();
+        chain.push(rs);
+        verify_root_chain(&id, &chain).map_err(|e| chain_refused(&id, e))?;
+        chain_hex.push(incoming_hex);
+        // A rotation replaces the mesh's CA keys: certs from the new CA upload,
+        // and the next root set must be signed by it. (CA key changes produce
+        // no node-visible delta; nodes get CA keys at enrolment.)
+        tx.execute(
+            "UPDATE meshes SET ca_pubkeys_json = ?2 WHERE id = ?1",
+            params![mesh_id, serde_json::to_string(&new_cas).map_err(internal)?],
+        )
+        .map_err(internal)?;
+        version
+    };
     let chain_json = serde_json::to_string(&chain_hex).map_err(internal)?;
     // Every relay serving the network ships this chain in its snapshot
     // pages: one network must fit a page with room to spare (#453).
@@ -745,22 +788,15 @@ pub(crate) fn op_put_mesh_roots(
     }
 
     tx.execute(
-        "INSERT INTO mesh_roots (mesh_id, network_id, chain_json, updated_at) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT (mesh_id) DO UPDATE SET chain_json = excluded.chain_json, updated_at = excluded.updated_at",
+        "INSERT INTO mesh_roots (mesh_id, network_id, chain_json, obf_psks_json, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (mesh_id) DO UPDATE SET chain_json = excluded.chain_json, obf_psks_json = excluded.obf_psks_json, updated_at = excluded.updated_at",
         params![
             mesh_id,
             net,
             chain_json,
+            obf_psks_json,
             now_unix() as i64,
         ],
-    )
-    .map_err(internal)?;
-    // A rotation replaces the mesh's CA keys: certs from the new CA upload,
-    // and the next root set must be signed by it. (CA key changes produce
-    // no node-visible delta; nodes get CA keys at enrolment.)
-    tx.execute(
-        "UPDATE meshes SET ca_pubkeys_json = ?2 WHERE id = ?1",
-        params![mesh_id, serde_json::to_string(&new_cas).map_err(internal)?],
     )
     .map_err(internal)?;
     tx.execute(
@@ -1121,7 +1157,7 @@ pub(crate) fn op_relay_manifest_page(
     if let Some(base_tag) = delta_base {
         let mut stmt = conn
             .prepare(
-                "SELECT m.network_id, m.removed, r.chain_json
+                "SELECT m.network_id, m.removed, r.chain_json, r.obf_psks_json
                  FROM relay_manifest m LEFT JOIN mesh_roots r ON r.network_id = m.network_id
                  WHERE m.relay_id = ?1 AND m.rev > ?2
                  ORDER BY m.network_id",
@@ -1133,6 +1169,7 @@ pub(crate) fn op_relay_manifest_page(
                     r.get::<_, String>(0)?,
                     r.get::<_, i64>(1)? != 0,
                     r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
                 ))
             })
             .map_err(internal)?;
@@ -1141,10 +1178,15 @@ pub(crate) fn op_relay_manifest_page(
         let mut bytes = 0usize;
         let mut too_big = false;
         for row in rows {
-            let (network_id, removed, chain_json) = row.map_err(internal)?;
+            let (network_id, removed, chain_json, obf_json) = row.map_err(internal)?;
+            let obf_bytes = obf_json
+                .as_deref()
+                .filter(|s| *s != "[]")
+                .map_or(0, str::len);
             bytes = bytes
                 .saturating_add(network_id.len())
-                .saturating_add(chain_json.as_ref().map_or(0, String::len));
+                .saturating_add(chain_json.as_ref().map_or(0, String::len))
+                .saturating_add(obf_bytes);
             if bytes > page_bytes {
                 too_big = true;
                 break;
@@ -1153,6 +1195,10 @@ pub(crate) fn op_relay_manifest_page(
                 (false, Some(chain_json)) => upserts.push(RootsEntry {
                     network_id,
                     chain_hex: serde_json::from_str(&chain_json).map_err(internal)?,
+                    obf_psks_hex: match obf_json {
+                        Some(j) => serde_json::from_str(&j).map_err(internal)?,
+                        None => Vec::new(),
+                    },
                 }),
                 // Removed, or its mesh's roots are gone.
                 _ => removals.push(network_id),
@@ -1195,7 +1241,7 @@ pub(crate) fn op_relay_manifest_page(
     };
     let mut stmt = conn
         .prepare(
-            "SELECT m.network_id, r.chain_json
+            "SELECT m.network_id, r.chain_json, r.obf_psks_json
              FROM relay_manifest m JOIN mesh_roots r ON r.network_id = m.network_id
              WHERE m.relay_id = ?1 AND m.removed = 0 AND m.network_id > ?2
              ORDER BY m.network_id",
@@ -1203,17 +1249,23 @@ pub(crate) fn op_relay_manifest_page(
         .map_err(internal)?;
     let rows = stmt
         .query_map(params![relay_id, after], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
         })
         .map_err(internal)?;
     let mut upserts = Vec::new();
     let mut bytes = 0usize;
     let mut more = false;
     for row in rows {
-        let (network_id, chain_json) = row.map_err(internal)?;
+        let (network_id, chain_json, obf_json) = row.map_err(internal)?;
+        let obf_bytes = if obf_json == "[]" { 0 } else { obf_json.len() };
         bytes = bytes
             .saturating_add(network_id.len())
-            .saturating_add(chain_json.len());
+            .saturating_add(chain_json.len())
+            .saturating_add(obf_bytes);
         if bytes > page_bytes && !upserts.is_empty() {
             more = true;
             break;
@@ -1221,6 +1273,7 @@ pub(crate) fn op_relay_manifest_page(
         upserts.push(RootsEntry {
             network_id,
             chain_hex: serde_json::from_str(&chain_json).map_err(internal)?,
+            obf_psks_hex: serde_json::from_str(&obf_json).map_err(internal)?,
         });
     }
     Ok(RelayManifest {
@@ -1480,6 +1533,7 @@ mod tests {
         PutMeshRootsRequest {
             network_id: hex_encode(net),
             roots_hex,
+            obf_psks_hex: Vec::new(),
         }
     }
 
@@ -1749,6 +1803,7 @@ mod tests {
             PutMeshRootsRequest {
                 network_id: "59".into(),
                 roots_hex: rootset(&g, 1, &[pk(&g)]),
+                obf_psks_hex: Vec::new(),
             },
         ));
 
@@ -2803,5 +2858,91 @@ mod tests {
         );
         // A cert for the roots' network is accepted.
         op_upload_cert(&c, MESH, node_id, &cert_for(id)).unwrap();
+    }
+
+    #[test]
+    fn mesh_roots_obf_psks_validate_rotate_and_flow_into_manifests() {
+        let g = key(1);
+        let c = mem_with_mesh(MESH, &[pk(&g)]);
+        relay(&c, "r1");
+        let id = network_id_from_ca(&pk(&g));
+        let rs1 = rootset(&g, 1, &[pk(&g)]);
+        let psk1 = "aa".repeat(32);
+        let psk2 = "bb".repeat(32);
+        let psk3 = "cc".repeat(32);
+
+        // Reject >2 keys, bad hex, and duplicates.
+        let mut bad_count = roots(&id, rs1.clone());
+        bad_count.obf_psks_hex = vec![psk1.clone(), psk2.clone(), psk3.clone()];
+        bad_request(op_put_mesh_roots(&c, MESH, bad_count));
+
+        let mut bad_hex = roots(&id, rs1.clone());
+        bad_hex.obf_psks_hex = vec!["not-hex".into()];
+        bad_request(op_put_mesh_roots(&c, MESH, bad_hex));
+
+        let mut dup = roots(&id, rs1.clone());
+        dup.obf_psks_hex = vec![psk1.clone(), psk1.to_uppercase()];
+        bad_request(op_put_mesh_roots(&c, MESH, dup));
+
+        // Initial upload with 1 PSK (uppercase normalized to lowercase).
+        let mut req1 = roots(&id, rs1.clone());
+        req1.obf_psks_hex = vec![psk1.to_uppercase()];
+        let (v1, _) = op_put_mesh_roots(&c, MESH, req1).unwrap();
+        assert_eq!(v1, 1);
+
+        // Assign relay r1 to serve the network and inspect full snapshot.
+        manifest_upsert(&c, "r1", &hex_encode(&id)).unwrap();
+        let snap1 = op_relay_manifest(&c, "r1", 0).unwrap();
+        assert_eq!(snap1.upserts.len(), 1);
+        assert_eq!(snap1.upserts[0].obf_psks_hex, vec![psk1.clone()]);
+        assert_eq!(snap1.upserts[0].chain_hex.len(), 1);
+
+        // PSK-only rotation with the same rootset bytes succeeds without
+        // burning a chain link, and bumps r1's manifest revision.
+        let mut req2 = roots(&id, rs1.clone());
+        req2.obf_psks_hex = vec![psk2.clone(), psk1.clone()];
+        let (v2, bumped) = op_put_mesh_roots(&c, MESH, req2).unwrap();
+        assert_eq!(v2, 1);
+        assert_eq!(bumped.len(), 1);
+        assert_eq!(bumped[0].0, "r1");
+
+        // Delta manifest delivers the updated keys without growing chain_hex.
+        let delta = op_relay_manifest(&c, "r1", snap1.rev).unwrap();
+        assert!(!delta.full_snapshot);
+        assert_eq!(delta.upserts.len(), 1);
+        assert_eq!(delta.upserts[0].chain_hex.len(), 1);
+        assert_eq!(
+            delta.upserts[0].obf_psks_hex,
+            vec![psk2.clone(), psk1.clone()]
+        );
+        // Delta page budget accounts for non-empty obf_psks_json: a budget
+        // big enough for network_id + chain_json alone falls back to snapshot.
+        let chain_len = delta.upserts[0].chain_hex[0].len() + 4;
+        let tight_delta =
+            op_relay_manifest_page(&c, "r1", snap1.rev, None, 32 + chain_len).unwrap();
+        assert!(tight_delta.full_snapshot);
+
+        // Clearing obf_psks_hex also works as a PSK-only update.
+        let req3 = roots(&id, rs1);
+        let (v3, bumped3) = op_put_mesh_roots(&c, MESH, req3).unwrap();
+        assert_eq!(v3, 1);
+        assert_eq!(bumped3.len(), 1);
+        let snap3 = op_relay_manifest(&c, "r1", 0).unwrap();
+        assert!(snap3.upserts[0].obf_psks_hex.is_empty());
+
+        // PSK-only rotation continues to work AFTER a CA rotation (where
+        // ca_pubkeys_json now holds g2, while rs2 was signed by g1).
+        let g2 = key(2);
+        let rs2 = rootset(&g, 2, &[pk(&g2)]);
+        let (v4, _) = op_put_mesh_roots(&c, MESH, roots(&id, rs2.clone())).unwrap();
+        assert_eq!(v4, 2);
+        let mut req_after_ca = roots(&id, rs2);
+        req_after_ca.obf_psks_hex = vec![psk3.clone()];
+        let (v5, bumped5) = op_put_mesh_roots(&c, MESH, req_after_ca).unwrap();
+        assert_eq!(v5, 2);
+        assert_eq!(bumped5.len(), 1);
+        let snap5 = op_relay_manifest(&c, "r1", 0).unwrap();
+        assert_eq!(snap5.upserts[0].chain_hex.len(), 2);
+        assert_eq!(snap5.upserts[0].obf_psks_hex, vec![psk3]);
     }
 }

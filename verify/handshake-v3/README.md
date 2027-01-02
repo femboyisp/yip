@@ -7,7 +7,8 @@ It covers part of the protocol verification work in
 ## Run
 
 With [ProVerif 2.05](https://bblanche.gitlabpages.inria.fr/proverif/) on `PATH`,
-run the following from the repository root.
+run the following from the repository root (also automated in
+[`.github/workflows/proverif.yml`](../../.github/workflows/proverif.yml)):
 
 ```sh
 verify/handshake-v3/check.sh

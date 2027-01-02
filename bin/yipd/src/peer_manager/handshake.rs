@@ -71,7 +71,7 @@ impl PeerManager {
         use yip_wire::fragment::FRAGMENT_HEADER_LEN;
         let limit = handshake_frag_len_for_path(self.max_egress_len, relayed);
         let mut overhead = if relayed {
-            usize::try_from(relay::RELAY_SEND_OVERHEAD).expect("fits usize")
+            relay::RELAY_SEND_OVERHEAD_USIZE
         } else {
             0
         };
@@ -288,7 +288,7 @@ impl PeerManager {
                 });
             }
         }
-        if dgs_init.len() != usize::try_from(packets).expect("bounded packet count") {
+        if usize::try_from(packets).ok() != Some(dgs_init.len()) {
             return None;
         }
         if via_relay {
@@ -323,6 +323,7 @@ impl PeerManager {
         // Direct-path junk precedes the entire Init fragment train.
         if emit_junk && !via_relay && self.obf_key.is_some() {
             let jc = self.junk_rng.gen_range(JUNK_BURST_MIN, JUNK_BURST_MAX);
+            #[expect(clippy::expect_used, reason = "JUNK_BURST_MAX is a small constant")]
             let jc = usize::try_from(jc).expect("JUNK_BURST_MAX fits usize");
             let mut dgs = Vec::with_capacity(jc + dgs_init.len());
             for _ in 0..jc {
@@ -707,7 +708,9 @@ impl PeerManager {
         let (hs, init_pkt, last_sent_ms) = match &mut self.peers[idx].state {
             PeerSessionState::Handshaking(h) => (&mut h.hs, &mut h.init_pkt, &mut h.last_sent_ms),
             PeerSessionState::Established(e) => {
-                let rk = e.rekey.as_mut().expect("matched a rekey in flight above");
+                let Some(rk) = e.rekey.as_mut() else {
+                    return DispatchOut::None;
+                };
                 (&mut rk.hs, &mut rk.init_pkt, &mut rk.last_sent_ms)
             }
             PeerSessionState::Idle => unreachable!("matched a handshake in flight above"),
@@ -3708,5 +3711,42 @@ mod tests {
             pm.peers[0].state,
             PeerSessionState::Handshaking(_)
         ));
+    }
+
+    #[test]
+    fn direct_init_is_dropped_for_established_relayed_peer_without_prior_init() {
+        let kp_a = yip_crypto::generate_keypair();
+        let kp_b = yip_crypto::generate_keypair();
+        let ep_a: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let peer_a = PeerConfig::new(kp_a.public, Some(ep_a));
+        let mut pm_b = PeerManager::new(
+            kp_b.private,
+            kp_b.public,
+            &[peer_a],
+            TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+        let payload = crate::handshake::frame_init_payload(&[]);
+        let (_hs, init1) =
+            HandshakeState::start_initiator(&kp_a.private, &kp_b.public, &payload).unwrap();
+        let _ = pm_b.handle_handshake_init(ep_a, &init1, 1_000);
+        assert!(matches!(
+            pm_b.peers[0].state,
+            PeerSessionState::Established(_)
+        ));
+        // Simulate an established relayed peer where this node initiated the
+        // relayed handshake (so `last_accepted_init_ts` is `None`).
+        pm_b.peers[0].relay = true;
+        pm_b.peers[0].last_accepted_init_ts = None;
+
+        let (_hs2, init2) =
+            HandshakeState::start_initiator(&kp_a.private, &kp_b.public, &payload).unwrap();
+        let out = pm_b.handle_handshake_init(ep_a, &init2, 2_000);
+        assert!(
+            matches!(out, DispatchOut::None),
+            "direct Init must be dropped for an established relayed peer"
+        );
     }
 }

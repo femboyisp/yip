@@ -11,6 +11,18 @@ impl PeerManager {
         }
     }
 
+    /// The smaller static key initiates. `admit_member` refuses a peer whose
+    /// key equals `local_pub`, so `<` and `<=` decide the same.
+    fn smaller_key_initiates(local: [u8; 32], peer: [u8; 32]) -> bool {
+        local < peer
+    }
+
+    /// The larger static key yields a simultaneous rekey. Equality cannot
+    /// occur (see `smaller_key_initiates`), so `>` and `>=` decide the same.
+    fn larger_key_yields(local: [u8; 32], peer: [u8; 32]) -> bool {
+        local > peer
+    }
+
     /// Emit one rekey-related datagram into `self.egress`: relay-wrapped when
     /// `via_relay` (a `relay_wrap` `None` is a clean skip — the rekey just
     /// retries), else pushed AS-IS. Used by the rekey cores so the
@@ -213,7 +225,8 @@ impl PeerManager {
             // initiator). The same side is the designated rekey initiator;
             // the other side only rekeys via `needs_rekey`'s loser-fallback
             // (2x the interval) if the winner never does.
-            let is_glare_winner = self.local_pub < self.peers[idx].pubkey;
+            let is_glare_winner =
+                Self::smaller_key_initiates(self.local_pub, self.peers[idx].pubkey);
             if !epochs.needs_rekey(now_ms, is_glare_winner, self.rekey_interval_ms) {
                 return;
             }
@@ -249,7 +262,9 @@ impl PeerManager {
         // `HANDSHAKE_TOTAL_MS` elapses. `current` is never touched by either
         // path — abandoning just clears `epochs.rekey`, leaving the live
         // session exactly as it was; `needs_rekey` tries again next interval.
-        let rekey = epochs.rekey.as_mut().expect("checked is_some above");
+        let Some(rekey) = epochs.rekey.as_mut() else {
+            return;
+        };
         if now_ms.saturating_sub(rekey.started_ms) >= HANDSHAKE_TOTAL_MS {
             epochs.rekey = None;
             return;
@@ -685,7 +700,7 @@ impl PeerManager {
             session_addr,
             self.peer_shard_count(idx),
         );
-        let peer_goes_first = self.local_pub > self.peers[idx].pubkey;
+        let peer_goes_first = Self::larger_key_yields(self.local_pub, self.peers[idx].pubkey);
         let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
             unreachable!("state cannot change between the two borrows above")
         };
@@ -703,9 +718,8 @@ impl PeerManager {
         if peer_goes_first {
             epochs.rekey = None;
         }
-        if self.num_shards > 1 {
-            self.record_next_epoch(idx);
-        }
+        // One shard: `record_next_epoch` returns before it shares anything.
+        self.record_next_epoch(idx);
         // #34: record the accepted label so a replay of this same round (or
         // anything older) can never be re-accepted.
         self.record_accepted_init(idx, init_ts, verdict, now_ms);

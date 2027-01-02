@@ -2580,6 +2580,7 @@ dependencies = [
  "serde_json",
  "yip-crypto",
  "yip-dns",
+ "yip-io",
  "yip-membership",
  "yip-obf",
  "yip-proto",

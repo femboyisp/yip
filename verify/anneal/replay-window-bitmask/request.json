@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "compilation": {
+    "source_root": "../../../crates/yip-crypto/src",
+    "crate_root": "replay_math.rs",
+    "crate_name": "yip_replay_math",
+    "edition": "2021",
+    "source_files": ["replay_math.rs"]
+  },
+  "scope": {
+    "kind": "selected_unit",
+    "roots": ["bit_mask"]
+  },
+  "proof": {
+    "source_root": ".",
+    "sources": [
+      { "module": "Spec", "path": "Spec.lean", "role": "specification" },
+      { "module": "Proof", "path": "Proof.lean", "role": "proof" }
+    ]
+  }
+}

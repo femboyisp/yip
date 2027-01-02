@@ -260,6 +260,10 @@ impl PeerManager {
     /// and drops it (see `deobf_ingress`) — junk never touches
     /// Noise/AEAD/session state. Only meaningful on the obfuscation-enabled
     /// path (`begin_handshake` only calls this when `obf_key.is_some()`).
+    #[expect(
+        clippy::expect_used,
+        reason = "JUNK_MIN_LEN and JUNK_MAX_LEN are small constants fitting u64/usize"
+    )]
     pub(super) fn build_junk(&mut self) -> Vec<u8> {
         let lo = u64::try_from(JUNK_MIN_LEN).expect("JUNK_MIN_LEN fits u64");
         let hi = u64::try_from(JUNK_MAX_LEN).expect("JUNK_MAX_LEN fits u64");
@@ -376,7 +380,7 @@ impl PeerManager {
                 } else {
                     random_pad(obf_pad_max(yip_obf::RDV_TYPE, d.bytes.len() + 1))
                 };
-                let relay_offset = usize::try_from(relay::RELAY_SEND_OVERHEAD).expect("fits usize");
+                let relay_offset = relay::RELAY_SEND_OVERHEAD_USIZE;
                 let pad = if d.bytes.get(relay_offset..).is_some_and(|inner| {
                     inner.starts_with(&[
                         u8::from(PacketType::HandshakeFrag),
