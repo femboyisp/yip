@@ -27,6 +27,10 @@ pub mod rs_simd_kani;
 pub mod rlnc;
 pub use rlnc::{RlncDecoder, RlncEncoder};
 
+mod rlc;
+pub mod rlnc_window;
+pub use rlnc_window::{RepairHeader, WindowDecoder, CODEC_RLC_V1, CODEC_RLNC_V1};
+
 pub mod classify;
 pub use classify::{is_pure_tcp_ack, is_tcp_handshake, Classifier, FlowKey, PolicyRule};
 
@@ -78,6 +82,39 @@ pub use reorder::{
 };
 
 use std::time::Duration;
+
+/// The FEC codec a session codes with, chosen at the encode/decode boundary
+/// (#570). Each symbol's `payload_id[0]` names its codec, so a receiver tells
+/// them apart per symbol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FecCodec {
+    /// Systematic Reed-Solomon within each object (RS-v1): every object, and
+    /// the copies of one-symbol objects. The default, and what a session
+    /// falls back to when the peer does not support RLNC.
+    #[default]
+    Rs,
+    /// RS-v1 for every object's own symbols, but the proactive copies of
+    /// one-symbol objects become sliding-window RLNC repairs over recent
+    /// one-symbol objects ([`crate::rlnc_window`]). Only when both peers say
+    /// they support it.
+    Rlnc,
+    /// Per-class dispatch (#491). Realtime uses short RLNC windows.
+    /// Default uses RLC for consecutive sources when the peer supports
+    /// it, and RLNC otherwise. Bulk and Ack use RS throughout.
+    Hybrid,
+}
+
+impl FecCodec {
+    /// Whether this mode uses sliding repairs for eligible copies in `class`.
+    #[must_use]
+    pub fn codes_copies(self, class: FlowClass) -> bool {
+        match self {
+            Self::Rs => false,
+            Self::Rlnc => matches!(class, FlowClass::Bulk | FlowClass::Default),
+            Self::Hybrid => matches!(class, FlowClass::Realtime | FlowClass::Default),
+        }
+    }
+}
 
 /// Latency/reliability class assigned to a flow by the classifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -190,6 +227,18 @@ pub struct Transport {
     copy_encoder: FecEncoder,
     /// Copies built by [`Self::copy_symbol`], for [`Self::total_symbols_tx`].
     copies_built: u64,
+    /// The codec this session codes copies with (#570).
+    fec_codec: FecCodec,
+    /// RLNC repairs sent in place of copies, for [`Self::total_symbols_tx`].
+    rlnc_repairs_built: u64,
+    /// Members of RLNC repairs recovered and opened, for
+    /// [`Self::fec_recovered_count`].
+    rlnc_recovered: u64,
+    /// RLC counters have the same lifetime and accounting as RLNC.
+    rlc_repairs_built: u64,
+    rlc_recovered: u64,
+    /// Both sliding codecs share the same bounded equation workspace.
+    rlnc_rx: Option<Box<rlnc_window::WindowDecoder>>,
 }
 
 /// Measured loss, averaged, above which a young TCP connection's packets get
@@ -223,7 +272,70 @@ impl Transport {
             // Grown on first use: most transports never build a copy.
             copy_encoder: FecEncoder::with_arena_capacity(0, 0),
             copies_built: 0,
+            fec_codec: FecCodec::Rs,
+            rlnc_repairs_built: 0,
+            rlnc_recovered: 0,
+            rlc_repairs_built: 0,
+            rlc_recovered: 0,
+            rlnc_rx: None,
         }
+    }
+
+    /// Code the copies of one-symbol objects with `codec` from now on. The
+    /// caller picks it per peer after matching the two offers.
+    pub fn set_fec_codec(&mut self, codec: FecCodec) {
+        self.fec_codec = codec;
+    }
+
+    /// The codec copies are coded with.
+    #[must_use]
+    pub fn fec_codec(&self) -> FecCodec {
+        self.fec_codec
+    }
+
+    /// Count one RLNC repair sent in place of a copy.
+    pub fn note_rlnc_repair(&mut self) {
+        self.rlnc_repairs_built = self.rlnc_repairs_built.saturating_add(1);
+    }
+
+    /// Count one RLNC member recovered: solved by the decoder, then opened
+    /// under the AEAD by the caller.
+    pub fn note_rlnc_recovered(&mut self) {
+        self.rlnc_recovered = self.rlnc_recovered.saturating_add(1);
+    }
+
+    /// RLNC repairs sent since this transport started.
+    #[must_use]
+    pub fn rlnc_repairs_built(&self) -> u64 {
+        self.rlnc_repairs_built
+    }
+
+    /// Count an RLC repair sent in place of a scheduled copy.
+    pub fn note_rlc_repair(&mut self) {
+        self.rlc_repairs_built = self.rlc_repairs_built.saturating_add(1);
+    }
+
+    /// Count an RLC recovery after the caller authenticates the packet.
+    pub fn note_rlc_recovered(&mut self) {
+        self.rlc_recovered = self.rlc_recovered.saturating_add(1);
+    }
+
+    /// RLC repairs sent since this transport started.
+    #[must_use]
+    pub fn rlc_repairs_built(&self) -> u64 {
+        self.rlc_repairs_built
+    }
+
+    /// The shared sliding-window decoder.
+    pub fn rlnc_decoder_mut(&mut self) -> &mut rlnc_window::WindowDecoder {
+        self.rlnc_rx.get_or_insert_default()
+    }
+
+    /// The shared sliding-window decoder, read only.
+    #[must_use]
+    pub fn rlnc_decoder(&self) -> &rlnc_window::WindowDecoder {
+        static EMPTY: rlnc_window::WindowDecoder = rlnc_window::WindowDecoder::new();
+        self.rlnc_rx.as_deref().unwrap_or(&EMPTY)
     }
 
     /// Fresh per-class controllers, indexed by [`class_index`].
@@ -340,10 +452,9 @@ impl Transport {
     /// Repair symbols for the next object of `class`, raised for a TCP
     /// handshake segment (see [`HANDSHAKE_REPAIRS`]).
     ///
-    /// With [`Self::set_defer_copies`] on, the repair of a one-symbol `Bulk` or
-    /// `Default` object (which is a copy of it) is not returned but owed: see
-    /// [`Self::take_deferred_copies`]. A TCP handshake segment keeps its
-    /// copies inline.
+    /// With [`Self::set_defer_copies`] on, the caller schedules eligible
+    /// one-symbol copies via [`Self::take_deferred_copies`]. A TCP handshake
+    /// segment keeps its copies inline.
     fn next_repairs(&mut self, class: FlowClass, source: u32) -> u32 {
         let PacketProtection {
             handshake,
@@ -366,7 +477,10 @@ impl Transport {
         self.repair_symbols_planned = self
             .repair_symbols_planned
             .saturating_add(u64::from(repair));
-        let deferrable = matches!(class, FlowClass::Bulk | FlowClass::Default);
+        // Hybrid uses the same copy timer for Realtime repairs. The
+        // original is always immediate. Handshake and Ack stay inline.
+        let deferrable = matches!(class, FlowClass::Bulk | FlowClass::Default)
+            || (class == FlowClass::Realtime && self.fec_codec == FecCodec::Hybrid);
         if self.defer_copies && source == 1 && !handshake && deferrable {
             self.deferred_copies = repair;
             return 0;
@@ -375,8 +489,8 @@ impl Transport {
         repair
     }
 
-    /// Have the caller send the copies of one-symbol `Bulk` and `Default`
-    /// objects itself, spaced from the object (#522).
+    /// Let the caller schedule the copies of one-symbol `Bulk` and `Default`
+    /// objects separately (#522). Hybrid also schedules `Realtime` copies.
     ///
     /// A copy sent right behind its packet shares its fate under burst loss:
     /// with Gilbert-Elliott runs of 4 the next packet is lost too three times
@@ -667,6 +781,10 @@ impl Transport {
         self.repair_symbols_planned = old.repair_symbols_planned;
         self.retransmit_symbols = old.retransmit_symbols;
         self.copies_built = old.copies_built;
+        self.rlnc_repairs_built = old.rlnc_repairs_built;
+        self.rlnc_recovered = old.rlnc_recovered;
+        self.rlc_repairs_built = old.rlc_repairs_built;
+        self.rlc_recovered = old.rlc_recovered;
     }
 
     /// Current repair ratio for the `Bulk` class controller.
@@ -738,6 +856,8 @@ impl Transport {
         self.encoder
             .symbols_encoded()
             .saturating_add(self.copies_built)
+            .saturating_add(self.rlnc_repairs_built)
+            .saturating_add(self.rlc_repairs_built)
     }
 
     /// Total number of objects reconstructed via repair/parity shards across all classes.
@@ -746,7 +866,9 @@ impl Transport {
             .iter()
             .flatten()
             .map(|r| r.recovered_count())
-            .sum()
+            .sum::<u64>()
+            .saturating_add(self.rlnc_recovered)
+            .saturating_add(self.rlc_recovered)
     }
 
     /// Total number of objects dropped due to expiration or capacity eviction before decoding.
@@ -763,6 +885,74 @@ impl Transport {
 mod tests {
     use super::*;
 
+    /// The negotiated codec, RLNC repairs sent and RLNC recoveries are kept
+    /// and counted where the data plane reads them (#570).
+    #[test]
+    fn rlnc_codec_repairs_and_recoveries_are_kept_and_counted() {
+        use rlnc_window::{encode_repair, source_meta, Member, RepairHeader, RepairOutcome};
+        let mut t = Transport::new(vec![], 1200);
+        assert_eq!(t.fec_codec(), FecCodec::Rs);
+        t.set_fec_codec(FecCodec::Rlnc);
+        assert_eq!(t.fec_codec(), FecCodec::Rlnc);
+
+        let before = t.total_symbols_tx();
+        t.note_rlnc_repair();
+        t.note_rlnc_repair();
+        assert_eq!(t.rlnc_repairs_built(), 2);
+        assert_eq!(t.total_symbols_tx(), before + 2);
+
+        // One repair over two members, one lost: the transport's own
+        // decoder solves it; it counts as recovered once the caller has
+        // opened it.
+        let h = RepairHeader::new(2, 1, 1, 0).unwrap();
+        let a = vec![0x11u8; 40];
+        let b = vec![0x22u8; 60];
+        let (ma, mb) = (source_meta(40, false, 0), source_meta(60, false, 0));
+        let mut coded = Vec::new();
+        let cm = encode_repair(&h, &[(&a, ma), (&b, mb)], &mut coded).unwrap();
+        let recovered_before = t.fec_recovered_count();
+        assert_eq!(t.rlnc_decoder().pending(), 0);
+        assert!(t.rlnc_rx.is_none());
+        let out = t
+            .rlnc_decoder_mut()
+            .on_repair(&h, cm, &coded, 0, |c| match c {
+                1 => Member::Known { meta: ma, data: &a },
+                _ => Member::Missing,
+            });
+        assert_eq!(out, RepairOutcome::Recovered(1));
+        assert_eq!(t.rlnc_decoder().recovered_total(), 1);
+        assert_eq!(t.fec_recovered_count(), recovered_before);
+        t.note_rlnc_recovered();
+        assert_eq!(t.fec_recovered_count(), recovered_before + 1);
+        assert_eq!(
+            t.rlnc_decoder_mut().pop_recovered().map(|r| r.data),
+            Some(b)
+        );
+        // Both counts carry across a rekey.
+        let mut next = Transport::new(vec![], 1200);
+        next.adopt_controllers_from(&t);
+        assert_eq!(next.rlnc_repairs_built(), 2);
+        assert_eq!(next.fec_recovered_count(), 1);
+    }
+
+    #[test]
+    fn rlc_and_rlnc_counts_are_distinct_and_survive_rekey() {
+        let mut old = Transport::new(vec![], 1200);
+        old.note_rlc_repair();
+        old.note_rlc_repair();
+        old.note_rlnc_repair();
+        old.note_rlc_recovered();
+        assert_eq!(old.total_symbols_tx(), 3);
+        assert_eq!(old.fec_recovered_count(), 1);
+        let mut new = Transport::new(vec![], 1200);
+        new.adopt_controllers_from(&old);
+        assert_eq!(new.rlc_repairs_built(), 2);
+        assert_eq!(new.rlnc_repairs_built(), 1);
+        assert_eq!(new.total_symbols_tx(), 3);
+        assert_eq!(new.fec_recovered_count(), 1);
+        assert!(new.rlnc_rx.is_none());
+    }
+
     fn tcp_with_flags(flags: u8, payload: usize) -> Vec<u8> {
         let total = u16::try_from(40 + payload).unwrap();
         let mut p = vec![0x45, 0];
@@ -774,11 +964,66 @@ mod tests {
         p
     }
 
-    /// A TCP connection's first packets are as costly to lose as its SYN: with
-    /// nothing sent after them the tunnel cannot see the gap, and the inner
-    /// TCP's retransmission timeout leaves it crawling (#312). While the link
-    /// shows loss they go out three times; later packets and clean links are
-    /// unaffected.
+    #[test]
+    fn hybrid_defers_only_eligible_copies_and_respects_fec_off() {
+        use FlowClass::{Ack, Bulk, Default, Realtime};
+        for (mode, coded, deferred) in [
+            (FecCodec::Rs, [false; 4], [false, true, true, false]),
+            (
+                FecCodec::Rlnc,
+                [false, true, true, false],
+                [false, true, true, false],
+            ),
+            (
+                FecCodec::Hybrid,
+                [true, false, true, false],
+                [true, true, true, false],
+            ),
+        ] {
+            let mut tx = Transport::new(vec![], 1120);
+            tx.set_fec_codec(mode);
+            tx.set_defer_copies(true);
+            for (i, class) in [Realtime, Bulk, Default, Ack].into_iter().enumerate() {
+                assert_eq!(mode.codes_copies(class), coded[i]);
+                tx.set_fec_repair_ratio(1.0);
+                let (owed, symbols) = tx.encode_scratch_deferring(&[1; 200], class);
+                assert_eq!(owed, u32::from(deferred[i]));
+                assert_eq!(symbols.len(), if deferred[i] { 1 } else { 2 });
+                tx.set_fec_off();
+                let (owed, symbols) = tx.encode_scratch_deferring(&[1; 200], class);
+                assert_eq!((owed, symbols.len()), (0, 1));
+            }
+        }
+    }
+
+    #[test]
+    fn hybrid_keeps_systematic_cauchy_for_bulk_at_k16() {
+        let mut tx = Transport::new(vec![], 1120);
+        tx.set_fec_codec(FecCodec::Hybrid);
+        tx.set_defer_copies(true);
+        let data: Vec<u8> = (0u8..=255).cycle().take(16 * 1120 - 7).collect();
+        for r in 2u8..=4 {
+            tx.set_fec_repair_ratio(f32::from(r) / 16.0);
+            let (owed, symbols) = tx.encode_scratch_deferring(&data, FlowClass::Bulk);
+            assert_eq!(owed, 0);
+            let r = usize::from(r);
+            assert_eq!(symbols.len(), 16 + r);
+            assert!(symbols.iter().all(|s| s.payload_id[3] == rs::SCHEME_CAUCHY));
+            for (symbol, chunk) in symbols.iter().zip(data.chunks(1120)) {
+                assert!(!symbol.is_repair());
+                assert_eq!(symbol.data, chunk);
+            }
+            // Discard R sources. The ordinary RS receiver needs no hybrid mode.
+            let mut rx = FecReassembler::new(1120, 256);
+            let recovered = symbols[r..].iter().find_map(|sym| rx.push(1, sym, 1, 500));
+            assert_eq!(recovered.as_deref(), Some(data.as_slice()));
+        }
+        // Smaller objects retain their natural geometry.
+        tx.set_fec_repair_ratio(1.0);
+        let (owed, symbols) = tx.encode_scratch_deferring(&data[..1000], FlowClass::Bulk);
+        assert_eq!((owed, symbols.len()), (1, 1));
+    }
+
     #[test]
     fn decode_zero_copy_borrows_k1_and_dedupes() {
         let mut tx = Transport::new(vec![], 1200);
@@ -796,6 +1041,11 @@ mod tests {
             .is_none());
     }
 
+    /// A TCP connection's first packets are as costly to lose as its SYN: with
+    /// nothing sent after them the tunnel cannot see the gap, and the inner
+    /// TCP's retransmission timeout leaves it crawling (#312). While the link
+    /// shows loss they go out three times; later packets and clean links are
+    /// unaffected.
     #[test]
     fn young_tcp_connections_get_copies_while_the_link_is_lossy() {
         let data = tcp_with_flags(0x18, 37);
