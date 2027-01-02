@@ -47,7 +47,6 @@ pub const MDNS_TYPE_NSEC: u16 = 47;
 const DNS_HEADER_LEN: usize = 12;
 const MAX_LABEL_LEN: usize = 63;
 const MAX_NAME_WIRE_LEN: usize = 255;
-const MAX_POINTER_JUMPS: usize = 16;
 const CLASS_IN: u16 = 1;
 const CLASS_ANY: u16 = 255;
 const LOCAL_NAME_TTL_SECS: u32 = 60;
@@ -279,10 +278,22 @@ pub fn encode_mdns_packet(pkt: &MdnsPacket, legacy_unicast: bool) -> Vec<u8> {
 
     out[0..2].copy_from_slice(&pkt.id.to_be_bytes());
     out[2..4].copy_from_slice(&flags.to_be_bytes());
-    out[4..6].copy_from_slice(&(pkt.questions.len() as u16).to_be_bytes());
-    out[6..8].copy_from_slice(&(pkt.answers.len() as u16).to_be_bytes());
+    out[4..6].copy_from_slice(
+        &u16::try_from(pkt.questions.len())
+            .unwrap_or(u16::MAX)
+            .to_be_bytes(),
+    );
+    out[6..8].copy_from_slice(
+        &u16::try_from(pkt.answers.len())
+            .unwrap_or(u16::MAX)
+            .to_be_bytes(),
+    );
     out[8..10].copy_from_slice(&0u16.to_be_bytes());
-    out[10..12].copy_from_slice(&(pkt.additionals.len() as u16).to_be_bytes());
+    out[10..12].copy_from_slice(
+        &u16::try_from(pkt.additionals.len())
+            .unwrap_or(u16::MAX)
+            .to_be_bytes(),
+    );
 
     let mut qdcount = 0u16;
     for q in &pkt.questions {
@@ -720,9 +731,13 @@ pub fn rrset_fingerprint(records: &[MdnsRecord]) -> [u8; 32] {
     canonical.dedup();
 
     let mut payload = Vec::new();
-    payload.extend_from_slice(&(canonical.len() as u32).to_be_bytes());
+    payload.extend_from_slice(
+        &u32::try_from(canonical.len())
+            .unwrap_or(u32::MAX)
+            .to_be_bytes(),
+    );
     for item in &canonical {
-        payload.extend_from_slice(&(item.len() as u32).to_be_bytes());
+        payload.extend_from_slice(&u32::try_from(item.len()).unwrap_or(u32::MAX).to_be_bytes());
         payload.extend_from_slice(item);
     }
 
@@ -1260,17 +1275,18 @@ fn parse_mdns_name(buf: &[u8], start: usize) -> Option<(String, usize)> {
 
         if tag == 0xC0 {
             let low = *buf.get(pos + 1)?;
-            let ptr = (usize::from(len_byte & 0x3F) << 8) | usize::from(low);
+            let pos_u16 = u16::try_from(pos).ok()?;
+            let jumps_u8 = u8::try_from(jumps).ok()?;
+            let ptr = usize::from(crate::name_ptr::checked_compression_target(
+                len_byte, low, pos_u16, jumps_u8,
+            ));
+            if ptr == 0 {
+                return None;
+            }
             if end_offset.is_none() {
                 end_offset = Some(pos + 2);
             }
             jumps += 1;
-            if jumps > MAX_POINTER_JUMPS {
-                return None;
-            }
-            if ptr < DNS_HEADER_LEN || ptr >= pos {
-                return None;
-            }
             pos = ptr;
             continue;
         }
@@ -1435,7 +1451,7 @@ fn parse_nsec_type_bitmaps(mut data: &[u8]) -> Option<Vec<u16>> {
             }
             for bit in 0..8u16 {
                 if (byte & (0x80 >> bit)) != 0 {
-                    types.push((window << 8) | ((byte_idx as u16) * 8 + bit));
+                    types.push((window << 8) | (u16::try_from(byte_idx).unwrap_or(0) * 8 + bit));
                 }
             }
         }
@@ -1482,7 +1498,7 @@ fn encode_mdns_rr(rec: &MdnsRecord, legacy_unicast: bool, out: &mut Vec<u8>) -> 
                         out.push(0);
                     } else {
                         for part in chunk.chunks(255) {
-                            out.push(part.len() as u8);
+                            out.push(u8::try_from(part.len()).unwrap_or(u8::MAX));
                             out.extend_from_slice(part);
                         }
                     }
@@ -1534,7 +1550,7 @@ fn encode_nsec_type_bitmaps(types: &[u16], out: &mut Vec<u8>) {
         if let Some(last_nonzero) = bitmap.iter().rposition(|&b| b != 0) {
             let len = last_nonzero + 1;
             out.push(win);
-            out.push(len as u8);
+            out.push(u8::try_from(len).unwrap_or(u8::MAX));
             out.extend_from_slice(&bitmap[..len]);
         }
     }
@@ -1778,7 +1794,7 @@ fn estimate_catalog_bytes(records: &[MdnsRecord]) -> usize {
 fn canonical_record_bytes(rec: &MdnsRecord) -> Vec<u8> {
     let mut out = Vec::with_capacity(64);
     let owner = normalize_name(&rec.name);
-    out.extend_from_slice(&(owner.len() as u16).to_be_bytes());
+    out.extend_from_slice(&u16::try_from(owner.len()).unwrap_or(u16::MAX).to_be_bytes());
     out.extend_from_slice(owner.as_bytes());
     out.extend_from_slice(&rec.rdata.rtype().to_be_bytes());
     out.extend_from_slice(&(rec.class & 0x7FFF).to_be_bytes());
@@ -1789,13 +1805,19 @@ fn canonical_record_bytes(rec: &MdnsRecord) -> Vec<u8> {
         MdnsRData::Aaaa(ip) => out.extend_from_slice(&ip.octets()),
         MdnsRData::Ptr(target) => {
             let t = normalize_name(target);
-            out.extend_from_slice(&(t.len() as u16).to_be_bytes());
+            out.extend_from_slice(&u16::try_from(t.len()).unwrap_or(u16::MAX).to_be_bytes());
             out.extend_from_slice(t.as_bytes());
         }
         MdnsRData::Txt(chunks) => {
-            out.extend_from_slice(&(chunks.len() as u32).to_be_bytes());
+            out.extend_from_slice(
+                &u32::try_from(chunks.len())
+                    .unwrap_or(u32::MAX)
+                    .to_be_bytes(),
+            );
             for chunk in chunks {
-                out.extend_from_slice(&(chunk.len() as u32).to_be_bytes());
+                out.extend_from_slice(
+                    &u32::try_from(chunk.len()).unwrap_or(u32::MAX).to_be_bytes(),
+                );
                 out.extend_from_slice(chunk);
             }
         }
@@ -1809,17 +1831,21 @@ fn canonical_record_bytes(rec: &MdnsRecord) -> Vec<u8> {
             out.extend_from_slice(&weight.to_be_bytes());
             out.extend_from_slice(&port.to_be_bytes());
             let t = normalize_name(target);
-            out.extend_from_slice(&(t.len() as u16).to_be_bytes());
+            out.extend_from_slice(&u16::try_from(t.len()).unwrap_or(u16::MAX).to_be_bytes());
             out.extend_from_slice(t.as_bytes());
         }
         MdnsRData::Nsec { next_domain, types } => {
             let n = normalize_name(next_domain);
-            out.extend_from_slice(&(n.len() as u16).to_be_bytes());
+            out.extend_from_slice(&u16::try_from(n.len()).unwrap_or(u16::MAX).to_be_bytes());
             out.extend_from_slice(n.as_bytes());
             let mut sorted: Vec<u16> = types.clone();
             sorted.sort_unstable();
             sorted.dedup();
-            out.extend_from_slice(&(sorted.len() as u32).to_be_bytes());
+            out.extend_from_slice(
+                &u32::try_from(sorted.len())
+                    .unwrap_or(u32::MAX)
+                    .to_be_bytes(),
+            );
             for t in sorted {
                 out.extend_from_slice(&t.to_be_bytes());
             }

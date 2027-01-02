@@ -143,17 +143,18 @@ impl FlowTable {
             let Some(front) = self.order.front() else {
                 break;
             };
-            let stat = self
-                .map
-                .get_mut(front)
-                .expect("entry in order must exist in map");
+            let Some(stat) = self.map.get_mut(front) else {
+                break;
+            };
             if now_ms.saturating_sub(stat.last_ms) > self.ttl_ms {
-                let k = self.order.pop_front().expect("front exists");
-                self.map.remove(&k);
+                if let Some(k) = self.order.pop_front() {
+                    self.map.remove(&k);
+                }
             } else if stat.last_ms > stat.order_ms {
                 stat.order_ms = stat.last_ms;
-                let k = self.order.pop_front().expect("front exists");
-                self.order.push_back(k);
+                if let Some(k) = self.order.pop_front() {
+                    self.order.push_back(k);
+                }
             } else {
                 break;
             }

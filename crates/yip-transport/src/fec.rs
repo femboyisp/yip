@@ -70,7 +70,12 @@ pub fn shard_for_fec_symbol(conn_tag: u64, object_id: u16, num_shards: usize) ->
         return 0;
     }
     let mixed = conn_tag ^ ((object_id as u64).wrapping_mul(0x9e3779b97f4a7c15));
-    (mixed as usize) % num_shards
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "intentional low-bits hash truncation for shard selection"
+    )]
+    let idx = (mixed as usize) % num_shards;
+    idx
 }
 
 /// Pack `[0x01, idx_be_hi, idx_be_lo, scheme]`.
@@ -90,6 +95,10 @@ fn parse_payload_id(payload_id: &[u8; 4]) -> Option<(u16, rs::Scheme)> {
 }
 
 /// Number of source symbols for an object of `object_size` at `symbol_size`.
+#[expect(
+    clippy::expect_used,
+    reason = "target pointer width is >= 32 bits so u32 always fits usize"
+)]
 fn source_count(object_size: u32, symbol_size: u16) -> usize {
     let size = usize::try_from(object_size).expect("object_size fits usize");
     let sym = usize::from(symbol_size);
@@ -446,7 +455,9 @@ impl FecEncoder {
         repair: u32,
         arena: &'a mut FecScratchArena,
     ) -> &'a [Symbol] {
-        let object_size = u32::try_from(ciphertext.len()).expect("frame fits u32");
+        let Ok(object_size) = u32::try_from(ciphertext.len()) else {
+            return &[];
+        };
         let sym = usize::from(params.symbol_size);
         if sym == 0 {
             return &[];
@@ -488,6 +499,7 @@ impl FecEncoder {
                     rs::repair_row_into(scheme, 1, m, &mut coefs[..1]);
                     rs::mul_add_row(coefs[0], ciphertext, rep);
 
+                    #[expect(clippy::expect_used, reason = "r <= 255 - k so 1 + m < 255")]
                     let idx = u16::try_from(1 + m).expect("1+m < 255");
                     let sym_slot = &mut arena.symbols[1 + m];
                     sym_slot.object_id = object_id;
@@ -498,6 +510,7 @@ impl FecEncoder {
                 }
             }
         } else {
+            #[expect(clippy::expect_used, reason = "target pointer width is >= 32 bits")]
             let obj_len = usize::try_from(object_size).expect("fits usize");
             let last_source_len = obj_len - (k - 1) * sym;
 
@@ -510,8 +523,9 @@ impl FecEncoder {
                 let sym_slot = &mut arena.symbols[i];
                 sym_slot.object_id = object_id;
                 sym_slot.object_size = object_size;
-                sym_slot.payload_id =
-                    pack_payload_id(u16::try_from(i).expect("i < 255"), scheme_u8);
+                #[expect(clippy::expect_used, reason = "k < 255 so i fits u16")]
+                let sym_idx = u16::try_from(i).expect("i < 255");
+                sym_slot.payload_id = pack_payload_id(sym_idx, scheme_u8);
                 sym_slot.data.clear();
                 sym_slot.data.extend_from_slice(slice);
             }
@@ -540,6 +554,7 @@ impl FecEncoder {
                         rs::mul_add_row(coefs[i], src_slice, rep);
                     }
 
+                    #[expect(clippy::expect_used, reason = "k + r <= 255 so k + m < 255")]
                     let idx = u16::try_from(k + m).expect("k+m < 255");
                     let sym_slot = &mut arena.symbols[k + m];
                     sym_slot.object_id = object_id;
@@ -626,7 +641,12 @@ pub fn hash_key(key: u64, mask: usize) -> usize {
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
     x ^= x >> 31;
-    (x as usize) & mask
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "intentional low-bits hash truncation masked by power-of-two table mask"
+    )]
+    let idx = (x as usize) & mask;
+    idx
 }
 
 #[derive(Clone, Debug)]
@@ -767,24 +787,25 @@ impl ObjectTable {
                 });
                 self.len += 1;
                 None
-            } else {
-                let (b_idx, way) = oldest_candidate.expect("candidate slots must be populated");
-                let old_entry = self.buckets[b_idx].entries[way].take().unwrap();
+            } else if let Some((b_idx, way)) = oldest_candidate {
+                let old_entry = self.buckets[b_idx].entries[way].take();
                 self.buckets[b_idx].entries[way] = Some(SlotEntry {
                     key,
                     generation: gen,
                     state,
                 });
-                Some(old_entry.state)
+                old_entry.map(|e| e.state)
+            } else {
+                None
             }
         } else if let Some((b_idx, way)) = oldest_candidate {
-            let old_entry = self.buckets[b_idx].entries[way].take().unwrap();
+            let old_entry = self.buckets[b_idx].entries[way].take();
             self.buckets[b_idx].entries[way] = Some(SlotEntry {
                 key,
                 generation: gen,
                 state,
             });
-            Some(old_entry.state)
+            old_entry.map(|e| e.state)
         } else {
             let mut evicted = None;
             for step in 0..16.min(self.buckets.len()) {
@@ -800,13 +821,13 @@ impl ObjectTable {
                     break;
                 }
             }
-            let (ins_b, ins_w) =
-                first_empty.expect("first_empty must exist when candidate slots are empty");
-            self.buckets[ins_b].entries[ins_w] = Some(SlotEntry {
-                key,
-                generation: gen,
-                state,
-            });
+            if let Some((ins_b, ins_w)) = first_empty {
+                self.buckets[ins_b].entries[ins_w] = Some(SlotEntry {
+                    key,
+                    generation: gen,
+                    state,
+                });
+            }
             evicted
         }
     }
@@ -821,6 +842,10 @@ impl ObjectTable {
 
 impl std::ops::Index<&u64> for ObjectTable {
     type Output = ObjState;
+    #[expect(
+        clippy::expect_used,
+        reason = "std::ops::Index contract panics on missing key"
+    )]
     fn index(&self, key: &u64) -> &Self::Output {
         self.get(key).expect("key not found in ObjectTable")
     }
@@ -889,10 +914,15 @@ impl FecReassembler {
         // table is still in flight. Move it with its buffers and deadline,
         // keeping its position at the front of the eviction queue.
         if self.objects.capacity() < self.max_objects && !self.objects.is_empty() {
-            let first = self.order[0];
-            let pending = self.objects.remove(&first).expect("sole in-flight object");
+            let pending = self
+                .order
+                .front()
+                .copied()
+                .and_then(|first| self.objects.remove(&first).map(|p| (first, p)));
             self.objects = ObjectTable::new(self.max_objects);
-            self.objects.insert(first, pending);
+            if let Some((first, p)) = pending {
+                self.objects.insert(first, p);
+            }
         }
         if let Some(mut displaced) = self.objects.insert(object_key, state) {
             if !displaced.done {
@@ -3235,5 +3265,46 @@ mod tests {
             re.push(3, &syms[0], 0, 1000).as_deref(),
             Some(ct.as_slice())
         );
+    }
+}
+
+#[cfg(kani)]
+#[allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+pub mod kani_proofs {
+    use super::{is_seen, mark_seen};
+
+    #[kani::proof]
+    pub fn verify_seen_mask_bounds_and_distinctness() {
+        let mut mask = [0u64; 4];
+        let idx1: u16 = kani::any();
+        let idx2: u16 = kani::any();
+
+        assert!(!is_seen(&mask, idx1));
+        mark_seen(&mut mask, idx1);
+        assert_eq!(is_seen(&mask, idx1), idx1 < 256);
+
+        kani::cover!(idx1 < 64, "word 0");
+        kani::cover!(idx1 >= 64 && idx1 < 256, "words 1..3");
+        kani::cover!(idx1 >= 256, "out-of-range index ignored");
+
+        if idx1 != idx2 {
+            assert!(
+                !is_seen(&mask, idx2),
+                "marking idx1 must not set distinct idx2"
+            );
+        }
+    }
+
+    #[kani::proof]
+    pub fn verify_seen_mask_idempotent() {
+        let mut mask: [u64; 4] = kani::any();
+        let idx: u16 = kani::any();
+
+        mark_seen(&mut mask, idx);
+        let after_first = mask;
+        mark_seen(&mut mask, idx);
+        kani::cover!(idx < 256, "in-range idempotent mark");
+        kani::cover!(idx >= 256, "out-of-range no-op");
+        assert_eq!(mask, after_first);
     }
 }

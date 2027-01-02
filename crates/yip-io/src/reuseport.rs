@@ -14,6 +14,10 @@ pub const COUNTER_OFFSET: usize = 1 + 15;
 /// Have datagrams of type `steered` sent to the group that `sock` belongs to go
 /// to the socket numbered (in binding order) by their counter modulo `count`,
 /// and all others to the one the kernel would choose.
+#[expect(
+    clippy::expect_used,
+    reason = "static 6-instruction cBPF program constants and sock_fprog size fit u16/u32/socklen_t"
+)]
 pub fn steer_by_counter(sock: &UdpSocket, steered: u8, count: u32) -> io::Result<()> {
     use libc::{
         BPF_A, BPF_ABS, BPF_ALU, BPF_B, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_MOD, BPF_RET, BPF_W,

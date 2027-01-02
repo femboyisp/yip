@@ -196,15 +196,18 @@ impl PeerManager {
         // path — abandoning just clears `epochs.rekey`, leaving the live
         // session exactly as it was. For an absent peer both retries and
         // new rounds wait for activity. Keepalives and key steps continue.
-        let (started_ms, last_sent_ms, retry_ms, target, rk_via_relay) = {
-            let rekey = epochs.rekey.as_ref().expect("checked is_some above");
-            (
-                rekey.started_ms,
-                rekey.last_sent_ms,
-                rekey.retry_ms,
-                rekey.target,
-                rekey.via_relay,
-            )
+        let Some((started_ms, last_sent_ms, retry_ms, target, rk_via_relay)) =
+            epochs.rekey.as_ref().map(|rekey| {
+                (
+                    rekey.started_ms,
+                    rekey.last_sent_ms,
+                    rekey.retry_ms,
+                    rekey.target,
+                    rekey.via_relay,
+                )
+            })
+        else {
+            return;
         };
         if now_ms.saturating_sub(started_ms) >= HANDSHAKE_TOTAL_MS {
             epochs.rekey = None;
@@ -214,7 +217,9 @@ impl PeerManager {
         if now_ms.saturating_sub(last_sent_ms) < retry_ms || epochs.rekey_paused(now_ms) {
             return;
         }
-        let rekey = epochs.rekey.as_mut().expect("checked is_some above");
+        let Some(rekey) = epochs.rekey.as_mut() else {
+            return;
+        };
         // As for a cold start (#568): a peer that started after the Init was
         // made refuses it, so one that goes unanswered gets a new timestamp,
         // after 4, 12, 28... s.
@@ -914,13 +919,13 @@ impl PeerManager {
             pending
                 .iter()
                 .flat_map(|inner| {
-                    let bytes = u64::try_from(inner.len()).expect("packet length fits u64");
+                    let bytes = u64::try_from(inner.len()).unwrap_or(u64::MAX);
                     self.peers[idx].tx_bytes += bytes;
                     self.peers[idx].tx_packets += 1;
                     self.metrics.record_tx(bytes, 1);
                     let out = dp.on_tun_packet(inner, now_ms);
                     self.metrics
-                        .record_fec_tx(u64::try_from(out.len()).expect("datagram count fits u64"));
+                        .record_fec_tx(u64::try_from(out.len()).unwrap_or(u64::MAX));
                     out.to_vec()
                 })
                 .collect()

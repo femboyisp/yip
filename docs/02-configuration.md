@@ -2075,13 +2075,33 @@ Usage:
       [--netmap-signing-key <path> (default <db>.netmap-key)] [--netmap-previous-key <path>] [--netmap-new-key]
       [--relay-signing-key <path> [--relay-dwell-secs 50] [--relay-hydrate-timeout-secs 60]
       [--relay-max-moves 50] [--relay-unhealthy-hold-secs 600]]
-  yip-ctrl mesh create --db <sqlite-path> --name <name> [--ipv4-cidr 10.42.0.0/16] [--ipv6-cidr <cidr>] [--ca-addr <ip:port>] [--ca-public <hex64>]
+  yip-ctrl mesh create --db <sqlite-path> --name <name> [--ipv4-cidr 10.42.0.0/16] [--ipv6-cidr <cidr>] [--ca-addr <ip:port>] [--ca-public <hex64>] [--allow-all <true|false> (default true)]
   yip-ctrl ticket create --db <sqlite-path> --mesh <mesh_id> [--max-uses 1] [--ttl-secs 3600] [--bootstrap-token <hex>]
 ```
 
 </details>
 
 <!-- END AUTO-GENERATED -->
+
+### `yip-ctrl`: per-node visibility (`--allow-all`)
+
+`yip-ctrl mesh create` defaults to `--allow-all true`, so every enrolled node in the mesh sees every other node. Pass `--allow-all false` to start with a closed mesh and grant explicit peer visibility through the admin API:
+
+```sh
+# 1. Create a mesh with default-deny peer visibility
+yip-ctrl mesh create --db /var/lib/yip-ctrl/ctrl.db --name prod --allow-all false
+
+# 2. Set explicit visibility pairs (replaces the mesh's entire visibility list)
+curl -X PUT -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"allow_all":false,"pairs":[["<node_a_id>","<node_b_id>"],["<node_b_id>","<node_a_id>"]]}' \
+  http://127.0.0.1:8080/v1/admin/meshes/<mesh_id>/visibility
+```
+
+- `PUT /v1/admin/meshes/{mesh_id}/visibility` **replaces the entire visibility list** for the mesh (any existing pairs not included in `pairs` are removed).
+- Each pair `["viewer", "target"]` is **directed** (`viewer` receives `target` in its netmap); list **both directions** (`[A, B]` and `[B, A]`) for two nodes to connect to each other.
+- Visibility decides which peers `yip-ctrl` sends to a node. It is not a firewall: nodes that list each other in their own `[peer]` blocks still connect.
+- `--allow-all` takes only `true` or `false`. Any other value is refused, and no mesh is created.
 
 ### `yip-rendezvous`: TLS, decoy and REALITY options
 

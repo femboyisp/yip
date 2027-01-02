@@ -38,6 +38,7 @@ use yip_proto::ctrl::{
     MAX_REPORTED_FAILURES,
 };
 
+use crate::obf_keys::{derive_obf_psks_hex, OBF_PSK_SUFFIX};
 use crate::roots_dir::{hex16, network_id_from_file_name, ROOTS_SUFFIX};
 use crate::server::RendezvousServer;
 
@@ -110,6 +111,10 @@ pub enum EntryVerdict {
 pub struct Applied {
     pub upserted: Vec<([u8; 16], Vec<[u8; 32]>)>,
     pub removed: Vec<[u8; 16]>,
+    /// Per-network derived obfuscation keys to apply in-process (#628).
+    pub obf_upserted: Vec<([u8; 16], Vec<[u8; 16]>)>,
+    /// Networks whose per-network obfuscation keys were cleared or removed (#628).
+    pub obf_removed: Vec<[u8; 16]>,
     /// `(network id as received, reason)` for each refused entry.
     pub refused: Vec<(String, String)>,
 }
@@ -260,6 +265,14 @@ fn check_widths(m: &RelayManifest) -> Result<(), PullError> {
         if !u.chain_hex.iter().all(|l| fits_u32(l.len())) {
             return Err(PullError::Malformed(
                 "chain link longer than u32::MAX bytes",
+            ));
+        }
+        if !fits_u16(u.obf_psks_hex.len()) {
+            return Err(PullError::Malformed("too many obf_psks_hex entries"));
+        }
+        if !u.obf_psks_hex.iter().all(|k| fits_u16(k.len())) {
+            return Err(PullError::Malformed(
+                "obf_psks_hex entry longer than 65535 bytes",
             ));
         }
     }
@@ -475,6 +488,53 @@ fn unique_suffix() -> String {
 /// symlink cannot redirect the write; `rename` replaces a symlink at `name`
 /// itself rather than its target. (`O_NOFOLLOW` would add nothing on top of
 /// `O_EXCL`, and its value is not portable without `libc`.)
+fn write_private_atomic(dir: &Path, name: &str, contents: &str) -> io::Result<bool> {
+    let path = dir.join(name);
+    let mode_ok = fs::symlink_metadata(&path).is_ok_and(|m| {
+        if !m.file_type().is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            (m.permissions().mode() & 0o777) == 0o600
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    });
+    if mode_ok {
+        if let Ok(mut old) = fs::read(&path) {
+            let same = old == contents.as_bytes();
+            zeroize::Zeroize::zeroize(&mut old);
+            if same {
+                return Ok(false);
+            }
+        }
+    }
+    let tmp = dir.join(format!(".{name}.{}.tmp", unique_suffix()));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp)?;
+    let result = (|| {
+        f.write_all(contents.as_bytes())?;
+        f.sync_all()?;
+        fs::rename(&tmp, &path)
+    })();
+    drop(f);
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result?;
+    Ok(true)
+}
+
 fn write_atomic(dir: &Path, name: &str, contents: &str) -> io::Result<bool> {
     let path = dir.join(name);
     let is_file = fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file());
@@ -562,6 +622,17 @@ pub fn apply_manifest_page(
         listed.insert(id);
         match judge_entry(entry, &pins_dir) {
             EntryVerdict::Accept(rs) => {
+                let derived_obf = if entry.obf_psks_hex.is_empty() {
+                    None
+                } else {
+                    match derive_obf_psks_hex(&entry.obf_psks_hex) {
+                        Ok(keys) => Some(keys),
+                        Err(why) => {
+                            applied.refused.push((logged_id(&entry.network_id), why));
+                            continue;
+                        }
+                    }
+                };
                 let id_hex = hex16(&id);
                 let mut bytes = Vec::new();
                 rs.encode(&mut bytes);
@@ -573,6 +644,23 @@ pub fn apply_manifest_page(
                     &format!("{id_hex}{ROOTS_SUFFIX}"),
                     &format!("{}\n", hex(&bytes)),
                 )?;
+                if let Some(obf_keys) = derived_obf {
+                    let mut obf_text = entry
+                        .obf_psks_hex
+                        .iter()
+                        .map(|s| s.trim())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    obf_text.push('\n');
+                    let write_res =
+                        write_private_atomic(dir, &format!("{id_hex}{OBF_PSK_SUFFIX}"), &obf_text);
+                    zeroize::Zeroize::zeroize(&mut obf_text);
+                    write_res?;
+                    applied.obf_upserted.push((id, obf_keys));
+                } else {
+                    remove_if_present(&dir.join(format!("{id_hex}{OBF_PSK_SUFFIX}")))?;
+                    applied.obf_removed.push(id);
+                }
                 accepted.insert(id);
                 applied.upserted.push((id, keys_of(&rs)));
             }
@@ -589,33 +677,56 @@ pub fn apply_manifest_page(
             ));
             continue;
         };
-        remove_if_present(&dir.join(format!("{}{ROOTS_SUFFIX}", hex16(&id))))?;
+        let id_hex = hex16(&id);
+        remove_if_present(&dir.join(format!("{id_hex}{ROOTS_SUFFIX}")))?;
+        remove_if_present(&dir.join(format!("{id_hex}{OBF_PSK_SUFFIX}")))?;
         if !applied.removed.contains(&id) {
             applied.removed.push(id);
+        }
+        if !applied.obf_removed.contains(&id) {
+            applied.obf_removed.push(id);
         }
     }
     if m.full_snapshot && !m.more {
         for dirent in fs::read_dir(dir)? {
             let dirent = dirent?;
             let name = dirent.file_name();
-            let Some(id) = name.to_str().and_then(network_id_from_file_name) else {
+            let Some(name_str) = name.to_str() else {
                 continue;
             };
             if !dirent.file_type()?.is_file() {
                 continue;
             }
-            if listed.contains(&id) {
-                // One file per network: an accepted network's other-case
-                // file goes; its lowercase file was just written.
-                let canonical = format!("{}{ROOTS_SUFFIX}", hex16(&id));
-                if accepted.contains(&id) && name.to_str() != Some(canonical.as_str()) {
-                    remove_if_present(&dirent.path())?;
+            if let Some(id) = network_id_from_file_name(name_str) {
+                if listed.contains(&id) {
+                    // One file per network: an accepted network's other-case
+                    // file goes; its lowercase file was just written.
+                    let canonical = format!("{}{ROOTS_SUFFIX}", hex16(&id));
+                    if accepted.contains(&id) && name_str != canonical.as_str() {
+                        remove_if_present(&dirent.path())?;
+                    }
+                    continue;
                 }
-                continue;
-            }
-            remove_if_present(&dirent.path())?;
-            if !applied.removed.contains(&id) {
-                applied.removed.push(id);
+                remove_if_present(&dirent.path())?;
+                remove_if_present(&dir.join(format!("{}{OBF_PSK_SUFFIX}", hex16(&id))))?;
+                if !applied.removed.contains(&id) {
+                    applied.removed.push(id);
+                }
+                if !applied.obf_removed.contains(&id) {
+                    applied.obf_removed.push(id);
+                }
+            } else if let Some(id) = crate::obf_keys::obf_network_id_from_file_name(name_str) {
+                if listed.contains(&id) {
+                    let canonical = format!("{}{OBF_PSK_SUFFIX}", hex16(&id));
+                    if accepted.contains(&id) && name_str != canonical.as_str() {
+                        remove_if_present(&dirent.path())?;
+                    }
+                } else {
+                    remove_if_present(&dirent.path())?;
+                    if !applied.obf_removed.contains(&id) {
+                        applied.obf_removed.push(id);
+                    }
+                }
             }
         }
     }
@@ -1087,6 +1198,7 @@ mod tests {
         RootsEntry {
             network_id: hex16(id),
             chain_hex: chain.iter().map(rs_hex).collect(),
+            obf_psks_hex: Vec::new(),
         }
     }
 
@@ -1608,6 +1720,7 @@ mod tests {
                 vec![RootsEntry {
                     network_id: wide.clone(),
                     chain_hex: vec![],
+                    obf_psks_hex: Vec::new(),
                 }],
                 &[],
             ),
@@ -1618,6 +1731,7 @@ mod tests {
                 vec![RootsEntry {
                     network_id: "aa".repeat(16),
                     chain_hex: vec![String::new(); usize::from(u16::MAX) + 1],
+                    obf_psks_hex: Vec::new(),
                 }],
                 &[],
             ),
@@ -1644,6 +1758,7 @@ mod tests {
             vec![RootsEntry {
                 network_id: at.clone(),
                 chain_hex: vec![String::new(); usize::from(u16::MAX)],
+                obf_psks_hex: Vec::new(),
             }],
             &[at.as_str()],
         );
@@ -1981,6 +2096,7 @@ mod tests {
         let bad = |network_id: &str, chain_hex: Vec<String>| RootsEntry {
             network_id: network_id.into(),
             chain_hex,
+            obf_psks_hex: Vec::new(),
         };
         let upserts = vec![
             bad("../../../../tmp/yip-pwn", vec![good_link.clone()]),
@@ -2538,6 +2654,7 @@ mod tests {
             &RootsEntry {
                 network_id: hex16(&id),
                 chain_hex: vec!["0".repeat(len)],
+                obf_psks_hex: Vec::new(),
             },
             &pins,
         ) {
@@ -2556,6 +2673,7 @@ mod tests {
             &RootsEntry {
                 network_id: hex16(&id),
                 chain_hex: vec!["zz".into(); links],
+                obf_psks_hex: Vec::new(),
             },
             &pins,
         ) {
@@ -2710,8 +2828,8 @@ mod tests {
             &mut srv,
             &Applied {
                 upserted: vec![(a, ka.clone()), (b, kb.clone())],
-                removed: vec![],
                 refused: vec![(hex16(&c), "bad chain".into())],
+                ..Applied::default()
             },
             None,
         );
@@ -2778,5 +2896,104 @@ mod tests {
         let listed = HashSet::from([b]);
         p.apply(&mut srv, &Applied::default(), Some(&listed));
         assert!(p.failed().is_empty());
+    }
+
+    #[test]
+    fn apply_manifest_writes_private_obf_psk_and_removes_on_clear_or_delete() {
+        let dir = temp_dir("obf-psk-manifest");
+        let ca = SigningKey::from_bytes(&[7u8; 32]);
+        let net = network_id_from_ca(&pk(&ca));
+        let rs = signed(&ca, 1, &[pk(&ca)]);
+        let psk1 = "11".repeat(32);
+        let psk2 = "22".repeat(32);
+
+        let mut e = entry(&net, std::slice::from_ref(&rs));
+        e.obf_psks_hex = vec![psk1.clone(), psk2.clone()];
+        let m1 = RelayManifest {
+            relay_id: "r1".into(),
+            rev: 1,
+            rev_tag: String::new(),
+            base_rev: 0,
+            base_tag: String::new(),
+            full_snapshot: true,
+            page_after: String::new(),
+            more: false,
+            upserts: vec![e],
+            removals: vec![],
+        };
+        let applied1 = apply_manifest(&dir, &m1).unwrap();
+        assert_eq!(applied1.obf_upserted.len(), 1);
+        assert_eq!(applied1.obf_upserted[0].0, net);
+        assert_eq!(
+            applied1.obf_upserted[0].1,
+            vec![
+                yip_obf::derive_key(&[0x11; 32]),
+                yip_obf::derive_key(&[0x22; 32])
+            ]
+        );
+        let psk_path = dir.join(format!("{}{OBF_PSK_SUFFIX}", hex16(&net)));
+        assert!(psk_path.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&psk_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            // Re-writing identical content at 0600 is a no-op; broad mode or
+            // changed content forces a rewrite back to 0600.
+            let body = format!("{psk1}\n{psk2}\n");
+            let name = format!("{}{OBF_PSK_SUFFIX}", hex16(&net));
+            assert!(!write_private_atomic(&dir, &name, &body).unwrap());
+            fs::set_permissions(&psk_path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(write_private_atomic(&dir, &name, &body).unwrap());
+            assert_eq!(
+                fs::metadata(&psk_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        // Duplicate removal in removals list records obf_removed once, and
+        // full snapshot cleans up orphan .obf-psk files.
+        let orphan_net = [0xee; 16];
+        let orphan_psk = dir.join(format!("{}{OBF_PSK_SUFFIX}", hex16(&orphan_net)));
+        fs::write(&orphan_psk, format!("{psk1}\n")).unwrap();
+        let m_dup = RelayManifest {
+            rev: 2,
+            upserts: vec![],
+            removals: vec![hex16(&net), hex16(&net)],
+            ..m1.clone()
+        };
+        let applied_dup = apply_manifest(&dir, &m_dup).unwrap();
+        assert_eq!(applied_dup.obf_removed, vec![net, orphan_net]);
+        assert!(!psk_path.exists());
+        assert!(!orphan_psk.exists());
+
+        // Re-apply with keys, then verify a full snapshot that omits `net`
+        // (without listing it in `removals`) removes both .roots and .obf-psk
+        // and records `obf_removed` once.
+        let _ = apply_manifest(&dir, &m1).unwrap();
+        let m_empty_snap = RelayManifest {
+            rev: 3,
+            upserts: vec![],
+            removals: vec![],
+            ..m1.clone()
+        };
+        let applied_empty = apply_manifest(&dir, &m_empty_snap).unwrap();
+        assert_eq!(applied_empty.removed, vec![net]);
+        assert_eq!(applied_empty.obf_removed, vec![net]);
+        assert!(!psk_path.exists());
+
+        // Re-apply with keys, then clear obf_psks_hex to remove .obf-psk.
+        let _ = apply_manifest(&dir, &m1).unwrap();
+        let m2 = RelayManifest {
+            rev: 4,
+            upserts: vec![entry(&net, &[rs])],
+            ..m1
+        };
+        let applied2 = apply_manifest(&dir, &m2).unwrap();
+        assert!(applied2.obf_upserted.is_empty());
+        assert_eq!(applied2.obf_removed, vec![net]);
+        assert!(!psk_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

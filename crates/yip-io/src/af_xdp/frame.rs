@@ -1262,3 +1262,29 @@ mod tests {
         assert_eq!(as_socket_family(real6, true), real6);
     }
 }
+
+#[cfg(kani)]
+#[allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+pub mod kani_proofs {
+    use super::{parse_udp_frame, ParseError};
+
+    #[kani::proof]
+    #[kani::unwind(35)]
+    pub fn verify_parse_udp_frame_bounds() {
+        let buf: [u8; 64] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+
+        let res = parse_udp_frame(&buf[..len]);
+        kani::cover!(matches!(res, Err(ParseError::Truncated)), "truncated frame");
+        kani::cover!(matches!(res, Err(ParseError::NotIp)), "non-IP ethertype");
+        kani::cover!(
+            matches!(res, Err(ParseError::BadLength)),
+            "bad length field"
+        );
+        kani::cover!(res.is_ok(), "valid parsed UDP frame");
+        if let Ok(frame) = res {
+            assert!(frame.payload.len() <= len);
+        }
+    }
+}

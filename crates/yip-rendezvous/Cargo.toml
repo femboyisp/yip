@@ -18,7 +18,9 @@ subtle = "2.6.1"
 ed25519-dalek = { version = "3", default-features = false }
 getrandom = { version = "0.4", features = ["sys_rng"] }
 yip-membership = { workspace = true }
+yip-obf = { workspace = true }
 yip-proto = { workspace = true }
+zeroize = "1.8"
 
 [package.metadata.docs.rs]
 all-features = true

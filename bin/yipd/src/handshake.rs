@@ -407,8 +407,8 @@ pub fn tai64n_sub_duration(
     ts: [u8; TAI64N_LEN],
     duration: std::time::Duration,
 ) -> [u8; TAI64N_LEN] {
-    let mut secs = u64::from_be_bytes(ts[..8].try_into().unwrap());
-    let mut nanos = u32::from_be_bytes(ts[8..].try_into().unwrap());
+    let mut secs = u64::from_be_bytes([ts[0], ts[1], ts[2], ts[3], ts[4], ts[5], ts[6], ts[7]]);
+    let mut nanos = u32::from_be_bytes([ts[8], ts[9], ts[10], ts[11]]);
 
     let sub_secs = duration.as_secs();
     let sub_nanos = duration.subsec_nanos();
@@ -571,7 +571,9 @@ pub fn frame_resp_payload(cert: &[u8], observed: Option<SocketAddr>) -> Vec<u8> 
         let mut field = Vec::with_capacity(19);
         yip_membership::cert::put_addr(&mut field, &ep);
         out.push(RESP_FIELD_OBSERVED_ADDR);
-        out.push(u8::try_from(field.len()).expect("an address is 7 or 19 bytes"));
+        #[expect(clippy::expect_used, reason = "encoded SocketAddr is 7 or 19 bytes")]
+        let field_len = u8::try_from(field.len()).expect("an address is 7 or 19 bytes");
+        out.push(field_len);
         out.extend_from_slice(&field);
     }
     out
