@@ -2241,6 +2241,7 @@ fn run() -> std::io::Result<()> {
                 Config::parse_with_cert(&text, overrides.cert.as_deref(), &mut |notice| {
                     eprintln!("yipd: {notice}")
                 })?;
+            config.validate_static_pq_keys()?;
             config.config_path = Some(std::path::PathBuf::from(path));
             if let Some(note) = control_socket_override_note(
                 config.control_socket.as_deref(),

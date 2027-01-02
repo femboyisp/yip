@@ -148,6 +148,9 @@ pub struct SignCertRequestPayload {
     pub challenge_nonce: [u8; 32],
     #[serde(with = "serde_bytes_64")]
     pub pop_signature: [u8; 64],
+    /// Proactive share-refresh epoch this request was issued under (#493).
+    #[serde(default)]
+    pub refresh_epoch: u64,
 }
 
 /// Payload for single-round signing of the CA's published `max_ttl_secs` policy (#433).
@@ -158,6 +161,9 @@ pub struct SignPolicyRequestPayload {
     pub signing_package: frost::SigningPackage,
     pub max_ttl_secs: u64,
     pub valid_until_unix: u64,
+    /// Proactive share-refresh epoch this request was issued under (#493).
+    #[serde(default)]
+    pub refresh_epoch: u64,
 }
 
 /// Payload for signing response.

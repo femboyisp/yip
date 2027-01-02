@@ -335,6 +335,7 @@ async fn ensure_signed_policy(
                         signing_package: pkg.clone(),
                         max_ttl_secs,
                         valid_until_unix,
+                        refresh_epoch: s.roast.refresh_epoch,
                     };
                     signers_to_dispatch.push((tx.clone(), req));
                 }
@@ -638,6 +639,7 @@ pub async fn run_coordinator(
                                         credential: payload.credential.clone(),
                                         challenge_nonce,
                                         pop_signature: payload.pop_signature,
+                                        refresh_epoch: s.roast.refresh_epoch,
                                     };
                                     signers_to_dispatch.push((tx.clone(), req));
                                 }

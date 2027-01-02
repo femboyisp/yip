@@ -1141,7 +1141,7 @@ fn sighup_reload_scenario(name: &str, shards: usize) {
     let sock = dir.join("yip.sock");
     let peer = |b: u8| {
         format!(
-            "[peer]\npublic_key={}\nendpoint=127.0.0.1:9\n",
+            "[peer]\npublic_key={}\npq_public_key=01020304\nendpoint=127.0.0.1:9\n",
             format!("{b:02x}").repeat(32)
         )
     };

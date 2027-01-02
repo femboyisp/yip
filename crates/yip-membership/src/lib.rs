@@ -13,7 +13,8 @@ pub mod record;
 
 pub use cert::{
     verify_cert, Cert, CertError, RootSet, TAG_ADVERTISED_ROUTES_V4, TAG_DEVICE_NAME,
-    TAG_FIRST_ISSUED, TAG_NODE_IPV4, TAG_PQ_ENCAPS_KEY, TAG_V4_LEASED_AT,
+    TAG_FIRST_ISSUED, TAG_HYBRID_MLDSA65_CREDENTIAL, TAG_NODE_IPV4, TAG_PQ_ENCAPS_KEY,
+    TAG_V4_LEASED_AT,
 };
 pub use gossip::GossipMsg;
 pub use ids::{node_addr, node_id, NodeId};

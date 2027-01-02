@@ -82,6 +82,12 @@ pub const TAG_DEVICE_NAME: u8 = 5;
 /// Certificate tag carrying the 8-byte big-endian `u64` Unix timestamp of initial certificate issuance.
 pub const TAG_FIRST_ISSUED: u8 = 6;
 
+/// Reserved certificate tag ID for future hybrid Ed25519 + ML-DSA-65
+/// post-quantum credentials (#493, #504). Unknown/reserved tags are
+/// preserved and covered by the canonical signing body for forward
+/// compatibility.
+pub const TAG_HYBRID_MLDSA65_CREDENTIAL: u8 = 7;
+
 impl Cert {
     /// Retrieve the member's post-quantum encapsulation key from `tags` if present.
     pub fn pq_encaps_key(&self) -> Option<&[u8]> {
@@ -1263,5 +1269,33 @@ mod tests {
             verify_cert(&dup_ts, &[ca_pub], &net, &member, 200, 0),
             Err(CertError::MalformedTag)
         );
+    }
+
+    #[test]
+    fn reserved_hybrid_mldsa65_tag_roundtrips_and_verifies() {
+        let ca = SigningKey::from_bytes(&[42u8; 32]);
+        let ca_pub = ca.verifying_key().to_bytes();
+        let net = [7u8; 16];
+        let member = [9u8; 32];
+        let mut cert = Cert {
+            version: 1,
+            member_pubkey: member,
+            member_sign_pubkey: [11u8; 32],
+            network_id: net,
+            not_before: 100,
+            not_after: 500,
+            tags: vec![(TAG_HYBRID_MLDSA65_CREDENTIAL, vec![0xA5, 0x5A, 0x01])],
+            ca_sig: [0u8; 64],
+        };
+        cert.ca_sig = ca.sign(&cert_signing_body(&cert)).to_bytes();
+        let mut wire = Vec::new();
+        cert.encode(&mut wire);
+        let decoded = Cert::decode(&wire).expect("decode cert with reserved tag");
+        assert_eq!(
+            decoded.tags,
+            vec![(TAG_HYBRID_MLDSA65_CREDENTIAL, vec![0xA5, 0x5A, 0x01])]
+        );
+        verify_cert(&decoded, &[ca_pub], &net, &member, 200, 0)
+            .expect("reserved tag covered by CA signature verifies");
     }
 }

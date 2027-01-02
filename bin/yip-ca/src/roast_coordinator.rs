@@ -32,6 +32,11 @@ pub struct RoastCoordinator {
     pub signer_to_session: BTreeMap<frost::Identifier, u128>,
     /// Malicious signers detected via verify_signature_share failure.
     pub banished_signers: BTreeSet<frost::Identifier>,
+    /// Current proactive share-refresh epoch (#493).
+    pub refresh_epoch: u64,
+    /// When true, new ROAST sessions and commitment registrations are fenced
+    /// while a proactive share refresh is completing.
+    refresh_in_progress: bool,
     next_session_id: u128,
 }
 
@@ -51,8 +56,54 @@ impl RoastCoordinator {
             active_sessions: BTreeMap::new(),
             signer_to_session: BTreeMap::new(),
             banished_signers: BTreeSet::new(),
+            refresh_epoch: 0,
+            refresh_in_progress: false,
             next_session_id: 1,
         }
+    }
+
+    /// Fences the coordinator before a proactive share refresh (#493).
+    /// Refuses while any ROAST session is still active.
+    pub fn begin_refresh(&mut self) -> Result<(), &'static str> {
+        if self.refresh_in_progress {
+            return Err("refresh already in progress");
+        }
+        if !self.active_sessions.is_empty() {
+            return Err("cannot begin refresh while ROAST sessions are active");
+        }
+        self.refresh_in_progress = true;
+        Ok(())
+    }
+
+    /// Clears the refresh fence without advancing the epoch (e.g. after an
+    /// aborted refresh ceremony).
+    pub fn abort_refresh(&mut self) {
+        self.refresh_in_progress = false;
+    }
+
+    /// Installs the refreshed `PublicKeyPackage` for `new_epoch`, clearing all
+    /// pre-refresh commitments so commitments can never be mixed across epochs (#493).
+    pub fn complete_refresh(
+        &mut self,
+        new_epoch: u64,
+        new_pubkey_package: frost::keys::PublicKeyPackage,
+    ) -> Result<(), &'static str> {
+        if !self.refresh_in_progress {
+            return Err("no refresh in progress");
+        }
+        if Some(new_epoch) != self.refresh_epoch.checked_add(1) {
+            return Err("refresh_epoch must advance monotonically by 1");
+        }
+        if new_pubkey_package.verifying_key() != self.pubkey_package.verifying_key() {
+            return Err("refreshed public key package changed group verifying key");
+        }
+        self.pubkey_package = new_pubkey_package;
+        self.refresh_epoch = new_epoch;
+        self.commitment_queues.clear();
+        self.responsive_signers.clear();
+        self.signer_to_session.clear();
+        self.refresh_in_progress = false;
+        Ok(())
     }
 
     /// Registers a batch of preprocessed commitments from a signer and marks it responsive.
@@ -61,7 +112,7 @@ impl RoastCoordinator {
         signer_id: frost::Identifier,
         commitments: Vec<(NonceSlotId, frost::round1::SigningCommitments)>,
     ) {
-        if self.banished_signers.contains(&signer_id) {
+        if self.refresh_in_progress || self.banished_signers.contains(&signer_id) {
             return;
         }
         let queue = self.commitment_queues.entry(signer_id).or_default();
@@ -80,6 +131,9 @@ impl RoastCoordinator {
         frost::SigningPackage,
         BTreeMap<frost::Identifier, NonceSlotId>,
     )> {
+        if self.refresh_in_progress {
+            return None;
+        }
         let eligible: Vec<frost::Identifier> = self
             .responsive_signers
             .iter()
@@ -256,5 +310,90 @@ impl RoastCoordinator {
         self.responsive_signers.remove(&signer_id);
         self.signer_to_session.remove(&signer_id);
         self.commitment_queues.remove(&signer_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::threshold::{dealer_generate, refresh::proactive_refresh};
+
+    #[test]
+    fn refresh_epoch_fences_active_sessions_and_drains_pre_refresh_commitments() {
+        let (pkp, kps) = dealer_generate(2, 3).unwrap();
+        let mut coord = RoastCoordinator::new(2, pkp.clone(), b"cert-tbs".to_vec());
+        let mut rng = rand::rngs::OsRng;
+
+        for (seq, (&id, kp)) in kps.iter().enumerate() {
+            let (_, comm) = frost::round1::commit(kp.signing_share(), &mut rng);
+            let slot = NonceSlotId {
+                boot_epoch_id: 1,
+                sequence_idx: seq as u64,
+            };
+            coord.register_commitments(id, vec![(slot, comm)]);
+        }
+
+        // Spawn an active session; begin_refresh must refuse while active.
+        let (sid, _pkg, _slots) = coord.try_spawn_session().expect("spawn session");
+        assert!(coord.begin_refresh().is_err());
+
+        // End active session; now begin_refresh succeeds and fences spawning & registration.
+        coord.end_session(sid);
+        coord.begin_refresh().unwrap();
+        assert!(coord.try_spawn_session().is_none());
+        let (&first_id, first_kp) = kps.iter().next().unwrap();
+        let (_, late_comm) = frost::round1::commit(first_kp.signing_share(), &mut rng);
+        coord.register_commitments(
+            first_id,
+            vec![(
+                NonceSlotId {
+                    boot_epoch_id: 1,
+                    sequence_idx: 99,
+                },
+                late_comm,
+            )],
+        );
+        assert!(coord
+            .commitment_queues
+            .get(&first_id)
+            .is_none_or(|q| q.len() <= 1));
+
+        // Perform a proactive refresh and complete epoch 1.
+        let refreshed = proactive_refresh(&kps, 2).unwrap();
+        let mut verifying_shares = BTreeMap::new();
+        for (&id, kp) in &refreshed {
+            verifying_shares.insert(id, *kp.verifying_share());
+        }
+        let refreshed_pkp =
+            frost::keys::PublicKeyPackage::new(verifying_shares, *pkp.verifying_key(), Some(2));
+        coord.complete_refresh(1, refreshed_pkp).unwrap();
+        assert_eq!(coord.refresh_epoch, 1);
+        assert!(coord.commitment_queues.is_empty());
+        assert!(coord.responsive_signers.is_empty());
+
+        // Post-refresh commitments and ROAST signing complete cleanly.
+        let mut nonces = BTreeMap::new();
+        for (seq, (&id, kp)) in refreshed.iter().enumerate() {
+            let (n, comm) = frost::round1::commit(kp.signing_share(), &mut rng);
+            nonces.insert(id, n);
+            coord.register_commitments(
+                id,
+                vec![(
+                    NonceSlotId {
+                        boot_epoch_id: 2,
+                        sequence_idx: seq as u64,
+                    },
+                    comm,
+                )],
+            );
+        }
+        let (sid2, pkg2, slots2) = coord.try_spawn_session().expect("post-refresh spawn");
+        let mut sig = None;
+        for id in slots2.keys() {
+            let n = nonces.remove(id).unwrap();
+            let share = frost::round2::sign(&pkg2, &n, &refreshed[id]).unwrap();
+            sig = coord.receive_share(sid2, *id, share, None).unwrap();
+        }
+        assert!(sig.is_some());
     }
 }

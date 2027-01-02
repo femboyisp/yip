@@ -39,7 +39,8 @@ fn test_sharded_tunnel_daemon_launch() {
                           shards=2\n\
                           local_private=00000000000000000000000000000000000000000000000000000000000000ff\n\
                           local_public=00000000000000000000000000000000000000000000000000000000000000aa\n\
-                          peer_public=00000000000000000000000000000000000000000000000000000000000000bb\n";
+                          peer_public=00000000000000000000000000000000000000000000000000000000000000bb\n\
+                          pq_public_key=01020304\n";
 
     let mut file = fs::File::create(&cfg_path).expect("create test config");
     file.write_all(config_content.as_bytes())
