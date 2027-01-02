@@ -153,8 +153,10 @@ fn a_proven_connection_keeps_its_place() {
     let moved = net.join("198.51.100.77:51820");
     net.run(24);
     assert!(net.up(peer) && net.up(moved));
-    net.server.prove(peer);
-    net.server.prove(moved);
+    for addr in [peer, moved] {
+        let handle = net.server.live_conn(addr).unwrap().handle;
+        net.server.prove(handle, None);
+    }
     net.pass(20);
     for i in 0..QUIC_UNPROVEN_MAX + 20 {
         net.join(&format!("10.0.1.{}:1234", i + 1));

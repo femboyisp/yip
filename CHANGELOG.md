@@ -6,6 +6,19 @@ All notable changes to this project are documented here, following
 ## [Unreleased]
 
 ### Added
+- **Per-Peer Transports: `udp`, `quic` and `tls` Side by Side on One Node (`bin/yipd`, #565). Breaking.**
+  - A `[peer]` block takes `transport = udp|quic|tls`. Version 0.3.0 refused `yipctl peer add --transport` and `yipctl peer set-transport <peer> <transport>` (#560). Both commands now configure the actual transport at run time. QUIC DATAGRAMs share the node's UDP socket with raw UDP traffic. TLS 1.3 uses TCP on the same port. The node answers QUIC Initials only while a peer uses QUIC and listens on TCP only while it accepts a TLS peer. The peer with the smaller public key dials. The inner Noise handshake authenticates both peers.
+  - A live switch drops the session, tears down the old carrier, and rehandshakes on the new one. Run it on both ends. `yipctl peers` now shows the transport the session runs on (`Direct UDP`, `QUIC`, `TLS`, `Relayed`), from the path itself, and `None` for a QUIC/TLS peer with no session yet.
+  - The daemon rejects unknown peers and transport names. Each QUIC or TLS peer needs an IP and port combination distinct from other peers and UDP relays. Peers can share an IP if their ports differ. QUIC and TLS are incompatible with `obf_psk`, `cover_traffic_ms`, `traffic_defense`, DAITA, AF_XDP, and relay-only rendezvous. Per-peer transport changes require single-shard epoll. Configuring a QUIC or TLS peer at startup selects this mode automatically.
+  - QUIC and TLS peers stay on their configured routes, with no roaming, hole punching or relay. QUIC replies follow the incoming connection even if NAT changes the client's port. A QUIC peer uses 1120-byte FEC symbols and at most 1162 bytes per handshake fragment, including retries. Raw UDP peers keep their existing limits.
+  - The TLS listener closes when the last accepting route is removed. It holds at most 16 pending connections (2 per source IP), with 10 s for TLS and another 10 s to verify the inner sender on each stream. A dialer sends an Init or keepalive on connection so a server can identify peers behind the same NAT. Reads take at most 256 KiB per stream per poll. Blocked writes resume on socket readiness. Each stream's send buffer is capped at 256 KiB.
+  - `yipctl peer rm` and `yipctl peer set-transport` now exit non-zero with the daemon's error when it refuses, instead of printing nothing and exiting 0.
+  - **Upgrade notes**
+    - `transport=` inside a `[peer]` block now sets that peer's transport. Move any node-wide setting above the first `[peer]` or into `[transport]`.
+    - A per-peer `transport=` requires the node-wide `transport=udp`.
+    - `yipctl peer add --transport` and `set-transport` take `udp` (alias `raw`), `quic` or `tls`. Any other label is an error.
+    - Scripts that relied on `peer rm` or `peer set-transport` exiting 0 on a refusal must handle the error.
+  - **Breaking changes for embedders.** `PeerManager::set_peer_transport` takes a `TransportMode` and returns `Result<String, String>`. `add_peer_with_transport` takes `Option<TransportMode>` and returns `Result<(), String>`. `Config` gains `peer_transport`. `yip_io::poll::Dispatch` gains default methods `aux_fd` and `on_aux`.
 - **Optional sliding-window repairs (#570, #491).** Enable `fec_codec=hybrid` on both peers to combine systematic RS for Bulk, RLC for consecutive Default packets and RLNC for Realtime or sparse windows. Earlier hybrid peers keep using RLNC for Default traffic. The `yip_rlc_*` and `yip_rlnc_*` counters report repairs and recoveries separately. The existing `fec_codec=rlnc` option and default `rs` behavior are unchanged.
 
 ### Changed

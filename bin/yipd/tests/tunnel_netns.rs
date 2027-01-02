@@ -149,6 +149,28 @@ fn quic_ping_under_loss() {
 }
 
 #[test]
+fn per_peer_transport_switch() {
+    // Requires root: netns + TUN. Per-peer transports (#565): a node with a
+    // UDP peer and a QUIC peer at once, a live udp -> quic -> tls switch with
+    // `yipctl peer set-transport`, status taken from the path, both key
+    // orders, and the refusals. The carriers ride the poll driver only.
+    if !have_root() {
+        eprintln!("SKIP per_peer_transport_switch: needs root");
+        return;
+    }
+    let yipd = env!("CARGO_BIN_EXE_yipd");
+    let script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/run-netns-peer-transport.sh"
+    );
+    let status = Command::new("bash").arg(script).arg(yipd).status().unwrap();
+    assert!(
+        status.success(),
+        "netns per-peer transport test failed (see the [FAIL] line above)"
+    );
+}
+
+#[test]
 fn tls_tunnel_ping() {
     // Requires root: netns creation + TUN devices. Like QUIC (3c.1), the TLS
     // costume (3c.2) is its own poll-style pump and ignores YIP_USE_URING, so

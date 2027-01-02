@@ -161,6 +161,27 @@ impl Epoll {
         Ok(())
     }
 
+    /// Keep read interest on a registered fd, adding write interest only
+    /// while the caller has a blocked write. The token can be reassigned
+    /// at the same time without removing the fd.
+    pub fn set_write_interest(&self, fd: RawFd, token: u64, enabled: bool) -> io::Result<()> {
+        let flags = libc::EPOLLIN | if enabled { libc::EPOLLOUT } else { 0 };
+        let Ok(events) = u32::try_from(flags) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "epoll flags do not fit u32",
+            ));
+        };
+        let mut ev = libc::epoll_event { events, u64: token };
+        // SAFETY: the owned epoll fd is open. The kernel copies the
+        // initialized event during this call and retains no pointer.
+        let rc = unsafe { libc::epoll_ctl(self.epoll_fd, libc::EPOLL_CTL_MOD, fd, &raw mut ev) };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     /// Unregister an fd from the epoll instance (`EPOLL_CTL_DEL`).
     pub fn remove(&self, fd: RawFd) -> io::Result<()> {
         // SAFETY: `self.epoll_fd` is a valid epoll fd we created and own.
@@ -180,7 +201,7 @@ impl Epoll {
         Ok(())
     }
 
-    /// Block until at least one registered fd is readable, or `timeout_ms`
+    /// Block until at least one registered fd is ready, or `timeout_ms`
     /// milliseconds elapse (`-1` blocks indefinitely).
     ///
     /// Clears `out` and appends all ready tokens. On timeout or `EINTR`, `out`
@@ -286,6 +307,14 @@ impl Epoll {
             }
         }
         Ok(ready)
+    }
+}
+
+impl std::os::fd::AsRawFd for Epoll {
+    /// The epoll instance's own fd: readable while any registered fd is, so
+    /// an outer event loop can watch a nested `Epoll` (yipd #565).
+    fn as_raw_fd(&self) -> RawFd {
+        self.epoll_fd
     }
 }
 
@@ -517,6 +546,25 @@ mod tests {
         unsafe { libc::close(rx) };
         // SAFETY: `tx` is the pipe's write end made above, closed once.
         unsafe { libc::close(tx) };
+    }
+
+    #[test]
+    fn write_interest_is_reversible_and_preserves_read_interest() {
+        let epoll = Epoll::create().unwrap();
+        let wake = EventWake::new().unwrap();
+        let fd = wake.fd();
+        let mut ready = Vec::new();
+        assert!(epoll.set_write_interest(fd, 1, true).is_err());
+        epoll.add(fd, 1).unwrap();
+        epoll.set_write_interest(fd, 2, true).unwrap();
+        epoll.wait_tokens(100, &mut ready).unwrap();
+        assert_eq!(ready, [2]);
+        epoll.set_write_interest(fd, 2, false).unwrap();
+        epoll.wait_tokens(0, &mut ready).unwrap();
+        assert!(ready.is_empty());
+        wake.wake();
+        epoll.wait_tokens(100, &mut ready).unwrap();
+        assert_eq!(ready, [2]);
     }
 
     #[test]

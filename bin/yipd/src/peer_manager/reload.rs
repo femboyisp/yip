@@ -98,6 +98,7 @@ pub(super) fn not_applied(running: &Config, new: &Config) -> Vec<&'static str> {
         cert_path: _,
         // Applied by `reload_config`.
         peers,
+        peer_transport: _,
         learn_address: _,
         nat_port_prediction: _,
         cover_traffic_ms: _,

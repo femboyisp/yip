@@ -90,6 +90,13 @@ impl PeerManager {
         emit_junk: bool,
         now_ms: u64,
     ) -> Option<Vec<EgressDatagram>> {
+        if self.peers[idx].path.is_direct_only() {
+            if via_relay || self.peers[idx].endpoint != Some(target) {
+                return None;
+            }
+        } else if !via_relay && !self.raw_endpoint_available(target) {
+            return None;
+        }
         let pubkey = self.peers[idx].pubkey;
         let kem = self.peers[idx].kem;
         let remote_pq_ek = self.peers[idx]
@@ -196,7 +203,7 @@ impl PeerManager {
         self.peers[idx].missing_pq_key_logged = false;
         self.peers[idx].handshake_fail_streak = 0;
         self.peers[idx].handshake_fail_backoff_until_ms = None;
-        let frag_len = handshake_frag_len_for(self.max_egress_len);
+        let frag_len = self.peer_handshake_limit(idx);
         let pkts = handshake_packets(&init_pkt, frag_len, &mut self.junk_rng);
         let mut dgs_init = Vec::with_capacity(pkts.len());
         for pkt in pkts {
@@ -595,7 +602,7 @@ impl PeerManager {
                 .is_some_and(|rk| !rk.via_relay && rk.target == src),
             PeerSessionState::Idle => false,
         });
-        let Some(idx) = target else {
+        let Some(idx) = target.filter(|&idx| self.accepts_ingress(idx)) else {
             return DispatchOut::None;
         };
         let pubkey = self.peers[idx].pubkey;
@@ -627,7 +634,7 @@ impl PeerManager {
         if let PeerSessionState::Handshaking(h) = &mut self.peers[idx].state {
             h.version_ms = now_ms;
         }
-        let frag_len = handshake_frag_len_for(self.max_egress_len);
+        let frag_len = self.peer_handshake_limit(idx);
         self.egress.clear();
         for p in handshake_packets(&pkt, frag_len, &mut self.junk_rng) {
             self.egress.push(EgressDatagram {
@@ -1025,7 +1032,12 @@ impl PeerManager {
         // drop. Membership only supplies a candidate; the Noise session that
         // `start_responder` just built still gates admission (anti-hijack).
         let idx = match self.index_of_pubkey(&remote_static) {
-            Some(i) => i,
+            Some(i) if self.accepts_ingress(i) => i,
+            Some(_) => return DispatchOut::None,
+            // Only explicitly configured peers can have carrier routes.
+            None if self.carriers.is_some() && self.ingress_carrier.is_costume() => {
+                return DispatchOut::None;
+            }
             None => {
                 let cert_admits = self.membership.as_ref().is_some_and(|m| {
                     Cert::decode(initiator_cert)
@@ -1289,7 +1301,7 @@ impl PeerManager {
                 }
                 let conn_tag = conn_tag_from_keys(&established.auth_key, &established.hp_key);
                 let sess_obf = self.session_obf_key_for(&established.hp_key);
-                let mut dp = self.new_dataplane(established, conn_tag, src, None);
+                let mut dp = self.new_dataplane(idx, established, conn_tag, src, None);
 
                 self.peers[idx].session_obf_key = sess_obf;
                 self.set_endpoint(idx, Some(src)); // learn the observed endpoint
@@ -1313,6 +1325,7 @@ impl PeerManager {
                 let kind = Self::kind_for_stage(self.peers[idx].path.stage());
                 self.peers[idx].path.committed(kind);
                 self.peers[idx].path_kind = Some(kind);
+                self.peers[idx].path_transport = Some(self.ingress_carrier);
                 // A non-relayed init completed: this is a direct/punched
                 // session. Clear any stale `relay` flag left by an earlier
                 // escalation whose relayed attempt this direct/punch completion
@@ -1374,6 +1387,9 @@ impl PeerManager {
                         .is_some_and(|rk| !rk.via_relay && rk.target == src)
             )
         }) {
+            if !self.accepts_ingress(idx) {
+                return DispatchOut::None;
+            }
             return self.handle_rekey_resp(idx, dg, now_ms);
         }
 
@@ -1383,6 +1399,9 @@ impl PeerManager {
             return DispatchOut::None;
         };
 
+        if !self.accepts_ingress(idx) {
+            return DispatchOut::None;
+        }
         let PeerSessionState::Handshaking(dial) = &mut self.peers[idx].state else {
             return DispatchOut::None;
         };
@@ -1420,7 +1439,7 @@ impl PeerManager {
                 let sess_obf = self.session_obf_key_for(&established.hp_key);
                 // `idx` was matched above via `p.endpoint == Some(src)`, so `src`
                 // is exactly this peer's endpoint.
-                let mut dp = self.new_dataplane(established, conn_tag, src, None);
+                let mut dp = self.new_dataplane(idx, established, conn_tag, src, None);
                 self.by_tag.insert(dp.conn_tag(), idx);
                 self.peers[idx].session_obf_key = sess_obf;
                 let decoded_resp_cert = Cert::decode(responder_payload);
@@ -1440,6 +1459,7 @@ impl PeerManager {
                 let kind = Self::kind_for_stage(self.peers[idx].path.stage());
                 self.peers[idx].path.committed(kind);
                 self.peers[idx].path_kind = Some(kind);
+                self.peers[idx].path_transport = Some(self.ingress_carrier);
                 // Non-relayed resp completed a direct/punched session: clear any
                 // stale `relay` flag from a raced escalation (see the mirror in
                 // `handle_handshake_init`).

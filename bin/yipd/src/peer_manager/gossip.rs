@@ -247,7 +247,10 @@ impl PeerManager {
         now_ms: u64,
     ) -> DispatchOut<'_> {
         // Peers that roamed behind one NAT can share `src`: the keys tell.
-        let candidates: Vec<usize> = self.all_established_at(src).collect();
+        let candidates: Vec<usize> = self
+            .all_established_at(src)
+            .filter(|&i| self.accepts_ingress(i))
+            .collect();
         for idx in candidates {
             if let Some((inner_type, payload)) = self.open_encrypted_control(idx, dg, true, now_ms)
             {
@@ -279,7 +282,10 @@ impl PeerManager {
     /// CPU sink for inbound `Records`. Restricting to `Established` peers
     /// bounds both costs to already-admitted members.
     pub(super) fn on_gossip(&mut self, src: SocketAddr, dg: &[u8], now_ms: u64) -> DispatchOut<'_> {
-        let Some(peer_idx) = self.established_at(src) else {
+        let Some(peer_idx) = self
+            .established_at(src)
+            .filter(|&i| self.accepts_ingress(i))
+        else {
             return DispatchOut::None;
         };
         if !self.peers[peer_idx].allow_gossip(now_ms) {
@@ -588,7 +594,9 @@ impl PeerManager {
         else {
             return;
         };
-        eps.retain(|ep| !ep.ip().is_unspecified() && ep.port() != 0);
+        eps.retain(|ep| {
+            !ep.ip().is_unspecified() && ep.port() != 0 && self.raw_endpoint_available(*ep)
+        });
         if eps.is_empty() {
             return;
         }

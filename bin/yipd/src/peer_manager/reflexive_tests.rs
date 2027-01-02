@@ -4262,3 +4262,38 @@ fn owed_owner_sets_keep_their_place_against_route_messages() {
         vec![routes, empty]
     );
 }
+
+#[test]
+fn a_controller_or_directory_cannot_move_a_raw_peer_onto_a_carrier() {
+    use crate::config::TransportMode;
+    let (mut a, _, _) = mesh();
+    a.pm.enable_test_carriers();
+    let carrier = peer_cfg(92, "192.0.2.10:443");
+    a.pm.add_peer_with_transport(carrier, Some(TransportMode::Quic))
+        .unwrap();
+
+    let b = node(93, "192.0.2.93:443", vec![], &[]);
+    let listing = ctrl_listing(&b);
+    a.pm.apply_vetted_netmap_delta(&ctrl_delta(false, vec![listing.clone()], vec![]));
+    assert!(a.pm.index_of_pubkey(&b.kp.public).is_none());
+
+    a.pm.admit_member(b.kp.public, vec![b.ep], 0);
+    let idx = a.pm.index_of_pubkey(&b.kp.public).unwrap();
+    let conflict = "[::ffff:192.0.2.10]:443".parse().unwrap();
+    let rec = mk_record(&test_ca(), 93, b.kp.public, vec![conflict], 5);
+    assert!(a
+        .pm
+        .membership
+        .as_mut()
+        .unwrap()
+        .ingest_record(rec, now_secs()));
+    a.pm.refresh_member_endpoints(idx);
+    assert_eq!(a.pm.peers[idx].endpoint, Some(b.ep));
+
+    let mut usable = listing.clone();
+    usable.endpoint = Some(b.ep.to_string());
+    a.pm.apply_vetted_netmap_delta(&ctrl_delta(false, vec![usable], vec![]));
+    assert!(a.pm.is_ctrl_peer(&b.kp.public));
+    a.pm.apply_vetted_netmap_delta(&ctrl_delta(false, vec![listing], vec![]));
+    assert_eq!(a.pm.peers[idx].endpoint, Some(b.ep));
+}

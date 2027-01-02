@@ -365,7 +365,10 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             writeln!(out, "  -h, --help              Print help")?;
         }
         "peer" => {
-            writeln!(out, "Usage: yipctl peer <add|rm> [ARGS] [OPTIONS]")?;
+            writeln!(
+                out,
+                "Usage: yipctl peer <add|rm|set-transport> [ARGS] [OPTIONS]"
+            )?;
             writeln!(out)?;
             writeln!(out, "Dynamically manage mesh peers at runtime.")?;
             writeln!(out)?;
@@ -378,6 +381,10 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
                 out,
                 "  rm  <PUBLIC_KEY>                         Remove peer"
             )?;
+            writeln!(
+                out,
+                "  set-transport <PUBLIC_KEY> <TRANSPORT>   Rehandshake over udp, quic or tls"
+            )?;
             writeln!(out)?;
             writeln!(out, "Options:")?;
             writeln!(
@@ -387,6 +394,10 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             writeln!(
                 out,
                 "      --alias <ALIAS>     Human-readable nickname/alias for peer"
+            )?;
+            writeln!(
+                out,
+                "      --transport <MODE>  Transport for peer add (udp, quic or tls)"
             )?;
             writeln!(out, "  -h, --help              Print help")?;
         }
@@ -1074,6 +1085,7 @@ fn client_subcommand(
     let mut apps: Option<Vec<String>> = None;
     let mut ping_count = 4u32;
     let mut ping_timeout = 2000u64;
+    let mut peer_transport = None;
     let mut bert_req = control::BertRequest::default();
     let mut bert_stop = false;
     let mut alias: Option<String> = None;
@@ -1306,6 +1318,20 @@ fn client_subcommand(
                         )
                     })?);
             }
+            "--transport" if subcmd == "peer" => {
+                let mode = args.next().ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "--transport requires a mode",
+                    )
+                })?;
+                if peer_transport.replace(mode).is_some() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "duplicate --transport",
+                    ));
+                }
+            }
             "--transport" => {
                 let v = args.next().unwrap_or_default();
                 bert_req.transport =
@@ -1419,6 +1445,12 @@ fn client_subcommand(
             if positional.is_empty() {
                 return write_cli_usage("peer", out);
             }
+            if peer_transport.is_some() && positional[0] != "add" {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "--transport requires peer add",
+                ));
+            }
             match positional[0].as_str() {
                 "add" => {
                     if positional.len() < 2 {
@@ -1433,7 +1465,15 @@ fn client_subcommand(
                     }
                     let pk = &positional[1];
                     let ep = positional.get(2).map(|s| s.as_str());
-                    let tr = positional.get(3).map(|s| s.as_str());
+                    if positional.len() > 4 || (positional.len() == 4 && peer_transport.is_some()) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "specify at most one peer transport",
+                        ));
+                    }
+                    let tr = peer_transport
+                        .as_deref()
+                        .or_else(|| positional.get(3).map(String::as_str));
                     control::peer_add(&mut ask, pk, ep, tr, alias.as_deref(), out).map_err(cli_io)
                 }
                 "rm" => {
@@ -1699,13 +1739,16 @@ fn client_subcommand(
     }
 }
 
-/// A daemon's `Ack` as a green tick and its message; any other reply
-/// prints nothing.
+/// Print the daemon's acknowledgement or propagate a refusal to the CLI.
 fn print_ack(resp: &control::ControlResponse, out: &mut dyn std::io::Write) -> std::io::Result<()> {
-    if let control::ControlResponse::Ack { message, .. } = resp {
-        writeln!(out, "\x1b[1;32m✓\x1b[0m {message}")?;
+    match resp {
+        control::ControlResponse::Ack { message, .. } => {
+            writeln!(out, "\x1b[1;32m✓\x1b[0m {message}")?;
+            Ok(())
+        }
+        control::ControlResponse::Err { error, .. } => Err(std::io::Error::other(error.clone())),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// `yipd cert status`: the reply as JSON, as a table, or its error on `err`.
@@ -2887,6 +2930,28 @@ mod tests {
     }
 
     #[test]
+    fn peer_transport_flag_matches_positional_syntax_and_rejects_conflicts() {
+        let flag = cli_at(
+            "peer",
+            &["add", PK, "192.0.2.1:51820", "--transport", "quic"],
+            Some(ACK),
+        );
+        flag.result.as_ref().unwrap();
+        let positional = cli_at("peer", &["add", PK, "192.0.2.1:51820", "quic"], Some(ACK));
+        assert_eq!(flag.cmds(), positional.cmds());
+        for args in [
+            &["add", PK, "--transport"][..],
+            &["add", PK, "--transport", "tls", "--transport", "udp"],
+            &["add", PK, "192.0.2.1:51820", "tls", "--transport", "udp"],
+            &["rm", PK, "--transport", "udp"],
+        ] {
+            let r = cli_at("peer", args, None);
+            assert!(r.result.is_err());
+            assert!(r.cmds().is_empty());
+        }
+    }
+
+    #[test]
     fn peer_add_needs_only_the_key() {
         let r = cli_at("peer", &["add", PK], Some(ACK));
         r.result.as_ref().unwrap();
@@ -2959,7 +3024,7 @@ mod tests {
     }
 
     #[test]
-    fn peer_rm_prints_an_ack_and_ignores_an_error_reply() {
+    fn peer_rm_prints_an_ack_and_reports_an_error_reply() {
         let r = cli_at("peer", &["rm", PK], Some(ACK));
         r.result.as_ref().unwrap();
         assert_eq!(
@@ -2969,9 +3034,10 @@ mod tests {
             }]
         );
         assert_eq!(r.out, TICK_DONE);
+        // A refusal is the command's error, not a silent success.
         let r = cli_at("peer", &["rm", PK], Some(DAEMON_ERR));
-        r.result.as_ref().unwrap();
-        assert_eq!((r.out.as_str(), r.err.as_str()), ("", ""));
+        assert_eq!(r.err_text(), "no such peer");
+        assert_eq!(r.out, "");
         let r = cli_at("peer", &["rm", PK], None);
         assert_eq!(r.err_text(), "cannot connect");
     }
@@ -2993,7 +3059,7 @@ mod tests {
             &["set-transport", PK, "tls", "sni=example.org"],
             Some(DAEMON_ERR),
         );
-        r.result.as_ref().unwrap();
+        assert_eq!(r.err_text(), "no such peer");
         assert_eq!(
             r.cmds(),
             [control::ControlCmd::SetTransport {
@@ -3723,7 +3789,10 @@ mod tests {
             ("ping", "Usage: yipctl ping <PEER> [OPTIONS]"),
             ("trace", "Usage: yipctl trace <PEER> [OPTIONS]"),
             ("traceroute", "Usage: yipctl trace <PEER> [OPTIONS]"),
-            ("peer", "Usage: yipctl peer <add|rm> [ARGS] [OPTIONS]"),
+            (
+                "peer",
+                "Usage: yipctl peer <add|rm|set-transport> [ARGS] [OPTIONS]",
+            ),
             (
                 "ticket",
                 "Usage: yipctl ticket <create|show> [ARGS] [OPTIONS]",

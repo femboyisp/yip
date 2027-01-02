@@ -168,7 +168,7 @@ impl PeerManager {
                 via_relay: relay,
             });
             epochs.force_rekey = false;
-            let frag_len = handshake_frag_len_for(self.max_egress_len);
+            let frag_len = self.peer_handshake_limit(idx);
             let pkts = handshake_packets(&init_pkt, frag_len, &mut self.junk_rng);
             for p in pkts {
                 if relay {
@@ -236,7 +236,7 @@ impl PeerManager {
         // Resend `init_pkt` verbatim, relay-wrapped when `rk_via_relay`
         // (a `relay_wrap` `None` skips this send only — the round stays in
         // flight and retries again next tick), else direct to `target`.
-        let frag_len = handshake_frag_len_for(self.max_egress_len);
+        let frag_len = self.peer_handshake_limit(idx);
         let pkts = handshake_packets(&pkt, frag_len, &mut self.junk_rng);
         for p in pkts {
             if rk_via_relay {
@@ -352,7 +352,7 @@ impl PeerManager {
             target,
             via_relay: false,
         });
-        let frag_len = handshake_frag_len_for(self.max_egress_len);
+        let frag_len = self.peer_handshake_limit(idx);
         handshake_packets(&init_pkt, frag_len, &mut self.junk_rng)
             .into_iter()
             .map(|p| EgressDatagram {
@@ -474,7 +474,7 @@ impl PeerManager {
             _ => unreachable!(),
         };
 
-        let frag_len = handshake_frag_len_for(self.max_egress_len);
+        let frag_len = self.peer_handshake_limit(idx);
         let pkts = handshake_packets(&init_pkt, frag_len, &mut self.junk_rng);
         for p in pkts {
             if relay {
@@ -737,6 +737,7 @@ impl PeerManager {
             _ => reply_dst,
         };
         let dp = self.new_dataplane(
+            idx,
             established,
             conn_tag,
             session_addr,
@@ -896,8 +897,13 @@ impl PeerManager {
         }
 
         let conn_tag = conn_tag_from_keys(&established.auth_key, &established.hp_key);
-        let mut dp =
-            self.new_dataplane(established, conn_tag, peer_addr, self.peer_shard_count(idx));
+        let mut dp = self.new_dataplane(
+            idx,
+            established,
+            conn_tag,
+            peer_addr,
+            self.peer_shard_count(idx),
+        );
 
         // Prime the new epoch (BEFORE `dp` moves into `promote_from_rekey`
         // below), emitting via the helper. Clone the FULL `EgressDatagram`s

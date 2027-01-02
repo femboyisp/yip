@@ -111,6 +111,18 @@ pub trait Dispatch {
         0
     }
 
+    /// Optional auxiliary fd (an epoll fd, say) [`run_poll`] watches for
+    /// readability next to the UDP and TUN fds, queried once at start: the
+    /// per-peer QUIC/TLS carriers (yipd #565) put their TCP sockets behind it.
+    fn aux_fd(&self) -> Option<RawFd> {
+        None
+    }
+
+    /// Called when [`Self::aux_fd`] is readable. Egress datagrams to send on
+    /// the UDP socket are appended to `out`; decoded inner packets are handed
+    /// back through [`Self::drain_tun`].
+    fn on_aux(&mut self, _now_ms: u64, _out: &mut Vec<EgressDatagram>) {}
+
     /// Optional pipeline hook: attach per-batch metadata before an inbound batch
     /// is handed to a worker thread (`StageWork::process(Direction::Inbound, ..)`).
     fn prepare_inbound_batch(&mut self, _batch: &mut crate::pipeline::Batch) {}
@@ -1380,8 +1392,24 @@ pub fn run_poll<D: Dispatch>(
         }
     }
 
+    let aux_fd_opt = d.aux_fd().filter(|&fd| fd >= 0);
+    if let Some(aux_fd) = aux_fd_opt {
+        let mut ev_aux = libc::epoll_event {
+            events: libc::EPOLLIN.cast_unsigned(),
+            u64: u64::from(aux_fd.cast_unsigned()),
+        };
+        // SAFETY: `epoll_fd` and `aux_fd` are valid open file descriptors. `ev_aux` is a stack-local epoll_event.
+        let rc = unsafe { libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_ADD, aux_fd, &raw mut ev_aux) };
+        if rc < 0 {
+            let error = io::Error::last_os_error();
+            // SAFETY: `epoll_fd` is a valid fd we just created.
+            unsafe { libc::close(epoll_fd) };
+            return Err(error);
+        }
+    }
+
     let start = Instant::now();
-    // Stack-allocated event buffer: 8 events per wait is ample for udp_fd, tun_fd, and xsk_fd.
+    // Stack-allocated event buffer: 8 events per wait is ample for udp_fd, tun_fd, xsk_fd and aux_fd.
     let mut events = [libc::epoll_event { events: 0, u64: 0 }; 8];
 
     // Reusable batch buffers (one allocation for the loop's lifetime).
@@ -1492,6 +1520,17 @@ pub fn run_poll<D: Dispatch>(
                     // SAFETY: `epoll_fd` is valid.
                     unsafe { libc::close(epoll_fd) };
                     return Err(e);
+                }
+            } else if Some(ready_fd) == aux_fd_opt {
+                let prev_tx = tx_batch.len();
+                d.on_aux(now_ms, &mut tx_batch);
+                if tx_batch.len() > prev_tx {
+                    if let Err(e) = flush_tx(udp_fd, &mut tx_batch, &mut gso) {
+                        // SAFETY: `epoll_fd` is valid.
+                        unsafe { libc::close(epoll_fd) };
+                        return Err(e);
+                    }
+                    d.recycle(&mut gso.recycle);
                 }
             } else if Some(ready_fd) == xsk_fd_opt {
                 let prev_tx = tx_batch.len();
@@ -3161,6 +3200,100 @@ mod tests {
             let d = Hinted(hint);
             assert_eq!(d.next_flush_ms(100), None, "no flush deadline");
             assert_eq!(d.next_tick_ms(100), hint, "the tick follows the hint");
+        }
+    }
+
+    #[test]
+    fn nested_aux_wakes_poll_and_flushes_only_new_datagrams() {
+        use crate::epoll::{Epoll, EventWake};
+        use std::os::unix::net::UnixDatagram;
+        struct Aux {
+            fd: RawFd,
+            dst: SocketAddr,
+            emit: bool,
+            ticks: usize,
+            wakeups: usize,
+            recycles: usize,
+        }
+        impl Dispatch for Aux {
+            fn on_udp(
+                &mut self,
+                _: SocketAddr,
+                _: &[u8],
+                _: u64,
+                _: &mut Vec<EgressDatagram>,
+            ) -> DispatchOut<'_> {
+                unreachable!()
+            }
+            fn on_tun(&mut self, _: &[u8], _: u64, _: &mut Vec<EgressDatagram>) {
+                unreachable!()
+            }
+            fn aux_fd(&self) -> Option<RawFd> {
+                Some(self.fd)
+            }
+            fn on_aux(&mut self, _: u64, out: &mut Vec<EgressDatagram>) {
+                self.wakeups += 1;
+                if self.emit {
+                    out.push(EgressDatagram {
+                        fate: 1,
+                        dst: self.dst,
+                        bytes: vec![4, 2],
+                        df_clear: false,
+                    });
+                }
+            }
+            fn recycle(&mut self, batch: &mut Vec<EgressDatagram>) {
+                self.recycles += 1;
+                batch.clear();
+            }
+            fn tick(&mut self, _: u64, _: &mut Vec<EgressDatagram>) {
+                self.ticks += 1;
+            }
+            fn should_stop(&self) -> bool {
+                self.ticks != 0
+            }
+        }
+        let endpoint = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        endpoint.set_nonblocking(true).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let (tun, _tx) = UnixDatagram::pair().unwrap();
+        tun.set_nonblocking(true).unwrap();
+        let run = |d: &mut Aux| run_poll(endpoint.as_raw_fd(), tun.as_raw_fd(), false, false, d);
+        let mut d = Aux {
+            fd: -1,
+            dst: peer.local_addr().unwrap(),
+            emit: false,
+            ticks: 0,
+            wakeups: 0,
+            recycles: 0,
+        };
+        run(&mut d).unwrap();
+        assert_eq!((d.ticks, d.wakeups, d.recycles), (1, 0, 0));
+        // Registering an already watched descriptor must surface the error.
+        d.fd = endpoint.as_raw_fd();
+        assert_eq!(run(&mut d).unwrap_err().raw_os_error(), Some(libc::EEXIST));
+        let wake = EventWake::new().unwrap();
+        let nested = Epoll::create().unwrap();
+        nested.add(wake.fd(), 11).unwrap();
+        d.fd = nested.as_raw_fd();
+        for emit in [false, true] {
+            d.ticks = 0;
+            d.wakeups = 0;
+            d.emit = emit;
+            wake.wake();
+            run(&mut d).unwrap();
+            assert_eq!((d.ticks, d.wakeups, d.recycles), (1, 1, usize::from(emit)));
+            let mut buf = [0; 8];
+            if emit {
+                let n = peer.recv(&mut buf).unwrap();
+                assert_eq!(&buf[..n], &[4, 2]);
+            }
+            assert_eq!(
+                peer.recv(&mut buf).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            wake.drain();
         }
     }
 

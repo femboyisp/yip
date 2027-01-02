@@ -49,6 +49,9 @@ pub struct PathState {
     committed: bool,
     looked_up: bool,
     relay_only: bool,
+    /// Never leave Direct (#565): a QUIC/TLS peer is reached only at its
+    /// endpoint, so raw punch and relay traffic never carry it.
+    direct_only: bool,
     /// The punch window was extended this round (#568: a peer opens its
     /// NAT toward predicted ports).
     extended: bool,
@@ -72,8 +75,23 @@ impl PathState {
             committed: false,
             looked_up: false,
             relay_only: false,
+            direct_only: false,
             extended: false,
         }
+    }
+
+    /// Pin this path to Direct (`true`), or let it escalate again (#565).
+    pub fn set_direct_only(&mut self, on: bool, now_ms: u64) {
+        self.direct_only = on;
+        if on {
+            self.candidate = None;
+            self.enter(PathStage::Direct, now_ms);
+        }
+    }
+
+    /// Whether this path is pinned to Direct ([`PathState::set_direct_only`]).
+    pub fn is_direct_only(&self) -> bool {
+        self.direct_only
     }
 
     /// A path that goes straight to Relay and never attempts Direct/UDP-punch —
@@ -121,6 +139,9 @@ impl PathState {
     }
 
     pub fn on_peer_candidate(&mut self, addr: SocketAddr, now_ms: u64) {
+        if self.direct_only {
+            return;
+        }
         // A reflexive addr arrived (from a lookup answer, a signed endpoint or
         // a handshake from a new mapping): enter/refresh the punch stage
         // targeting it.
@@ -147,6 +168,16 @@ impl PathState {
             return PathAction::Idle;
         }
         let elapsed = now_ms.saturating_sub(self.stage_started_ms);
+        if self.direct_only {
+            // Keep probing the endpoint, one Direct window after another.
+            let Some(addr) = self.direct else {
+                return PathAction::Failed;
+            };
+            if elapsed >= DIRECT_MS {
+                self.enter(PathStage::Direct, now_ms);
+            }
+            return PathAction::Probe(addr);
+        }
         match self.stage {
             PathStage::Direct => {
                 if let Some(addr) = self.direct {
@@ -220,7 +251,8 @@ impl PathState {
     /// symmetric NATs, which no punch gets through). Only from the direct or
     /// punch stage, with a rendezvous.
     pub fn skip_to_relay(&mut self, now_ms: u64) -> bool {
-        if self.committed
+        if self.direct_only
+            || self.committed
             || !self.has_rendezvous
             || !matches!(self.stage, PathStage::Direct | PathStage::Punching)
         {
@@ -256,7 +288,7 @@ impl PathState {
         self.candidate = None;
         self.looked_up = false;
         self.extended = false;
-        self.stage = if self.direct.is_some() {
+        self.stage = if self.direct_only || self.direct.is_some() {
             PathStage::Direct
         } else if self.has_rendezvous {
             PathStage::Punching
@@ -274,6 +306,21 @@ mod tests {
 
     fn a(s: &str) -> SocketAddr {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn direct_only_rolls_the_probe_window_without_punching() {
+        let mut p = PathState::new(true, true, 0);
+        let addr = a("127.0.0.1:81");
+        p.on_direct_addr(addr);
+        p.set_direct_only(true, 5);
+        assert_eq!(p.advance(4 + DIRECT_MS), PathAction::Probe(addr));
+        assert_eq!(p.stage_started_ms, 5);
+        assert_eq!(p.advance(5 + DIRECT_MS), PathAction::Probe(addr));
+        assert_eq!(p.stage_started_ms, 5 + DIRECT_MS);
+        assert_eq!(p.stage(), PathStage::Direct);
+        p.clear_direct();
+        assert_eq!(p.advance(6 + DIRECT_MS), PathAction::Failed);
     }
 
     #[test]
@@ -374,6 +421,10 @@ mod tests {
     fn skip_to_relay_only_before_a_path_is_committed() {
         let mut p = PathState::new(true, true, 0);
         p.on_direct_addr(a("10.0.0.2:51820"));
+        p.set_direct_only(true, 0);
+        assert!(!p.skip_to_relay(9));
+        assert_eq!(p.stage(), PathStage::Direct);
+        p.set_direct_only(false, 9);
         assert!(p.skip_to_relay(10));
         assert_eq!(p.stage(), PathStage::Relaying);
         assert!(matches!(p.advance(11), PathAction::Relay));

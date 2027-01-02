@@ -97,6 +97,20 @@ fn peer_add_sends_every_field_and_prints_the_ack() {
 }
 
 #[test]
+fn peer_add_dispatches_transport_as_an_option() {
+    let r = run(
+        "peer-add-flag",
+        &["peer", "add", KEY, "192.0.2.1:51820", "--transport", "quic"],
+        ACK,
+    );
+    assert!(r.success, "{}", r.stderr);
+    assert_eq!(r.requests.len(), 1);
+    assert_eq!(r.requests[0]["cmd"], "add_peer");
+    assert_eq!(r.requests[0]["transport"], "quic");
+    assert_eq!(r.requests[0]["endpoint"], "192.0.2.1:51820");
+}
+
+#[test]
 fn peer_add_reports_the_daemons_error_as_the_exit_error() {
     let r = run("peer-add-err", &["peer", "add", KEY], ERR);
     assert!(!r.success);
@@ -135,11 +149,27 @@ fn peer_rm_sends_the_key_and_prints_the_ack() {
 }
 
 #[test]
-fn peer_rm_ignores_an_error_reply() {
+fn peer_rm_reports_the_daemons_error_as_the_exit_error() {
     let r = run("peer-rm-err", &["peer", "rm", KEY], ERR);
-    assert!(r.success);
+    assert!(!r.success);
     assert_eq!(r.stdout, "");
-    assert_eq!(r.stderr, "");
+    assert_eq!(
+        r.stderr,
+        "Error: Custom { kind: Other, error: \"no such peer\" }\n"
+    );
+}
+
+#[test]
+fn peer_set_transport_reports_a_refusal_as_the_exit_error() {
+    // #565: a refused switch (unknown peer, no carriers, obf_psk) must not
+    // look like a success to a script.
+    let r = run("peer-tr-err", &["peer", "set-transport", KEY, "quic"], ERR);
+    assert!(!r.success);
+    assert_eq!(r.stdout, "");
+    assert_eq!(
+        r.stderr,
+        "Error: Custom { kind: Other, error: \"no such peer\" }\n"
+    );
 }
 
 #[test]

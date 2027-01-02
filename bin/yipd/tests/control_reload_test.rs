@@ -570,7 +570,7 @@ fn test_peer_alias_uniqueness_enforced() {
 
     let peer2 = yipd::config::PeerConfig::new(kp_peer2.public, None).with_alias("ALICE");
     let res = pm.add_peer_with_transport(peer2, None);
-    assert_eq!(res, Err("duplicate peer alias"));
+    assert_eq!(res, Err("duplicate peer alias".to_string()));
 }
 
 #[test]

@@ -5,6 +5,7 @@
 
 pub mod addr;
 pub mod bert;
+mod carrier;
 pub mod config;
 pub mod control;
 pub mod control_codec;

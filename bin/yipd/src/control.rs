@@ -1566,7 +1566,16 @@ pub fn dispatch_cmd(
                 kem: None,
                 pq_public_key: parsed_pq_pk,
             };
-            // A transport is refused before anything is added (#560).
+            // #565: a real transport, refused before the peer is added when
+            // this node can't run it.
+            let transport = match transport
+                .as_deref()
+                .map(crate::config::TransportMode::parse)
+                .transpose()
+            {
+                Ok(t) => t,
+                Err(e) => return ControlResponse::err(e),
+            };
             match pm.add_peer_with_transport(cfg, transport) {
                 Ok(()) => {
                     // Operator-owned: the controller never takes it over.
@@ -1607,17 +1616,29 @@ pub fn dispatch_cmd(
                 Err(e) => ControlResponse::err(e),
             }
         }
-        // Only ever changed a status label (#560): refused, after saying
-        // whether the peer exists at all.
-        ControlCmd::SetTransport { public_key, .. } => {
-            let known = match crate::config::hex_to_32(&public_key) {
-                Ok(pk) => pm.peer_stats().iter().any(|p| p.public_key == pk),
-                Err(_) => pm.find_peer_by_alias(&public_key).is_some(),
+        ControlCmd::SetTransport {
+            public_key,
+            transport,
+        } => {
+            let pk = match crate::config::hex_to_32(&public_key) {
+                Ok(pk) if pm.index_of_pubkey(&pk).is_some() => pk,
+                Err(_) => match pm
+                    .find_peer_by_alias(&public_key)
+                    .and_then(|idx| pm.peer_pubkey(idx))
+                {
+                    Some(pk) => pk,
+                    None => return ControlResponse::err(format!("unknown peer: {public_key}")),
+                },
+                _ => return ControlResponse::err(format!("unknown peer: {public_key}")),
             };
-            if known {
-                ControlResponse::err(crate::peer_manager::PER_PEER_TRANSPORT_UNSUPPORTED)
-            } else {
-                ControlResponse::err(format!("unknown peer: {public_key}"))
+            // #565: really move the peer, or say why not.
+            let t = match crate::config::TransportMode::parse(&transport) {
+                Ok(t) => t,
+                Err(e) => return ControlResponse::err(e),
+            };
+            match pm.set_peer_transport(&pk, t) {
+                Ok(message) => ControlResponse::Ack { ok: true, message },
+                Err(e) => ControlResponse::err(e),
             }
         }
         ControlCmd::CertStatus => {
@@ -1779,6 +1800,11 @@ pub fn dispatch_cmd(
                     return ControlResponse::err(format!("DAITA configuration not changed: {e}"))
                 }
             };
+            if current.is_enabled() && pm.any_costume_peer() {
+                return ControlResponse::err(
+                    "traffic defense (DAITA) is mutually exclusive with transport=quic|tls, and a peer uses one; move it to udp first",
+                );
+            }
             let summary = format!(
                 "preset={}, buckets={:?}, cover_interval={:?}, burst_max={}, jitter={}ms",
                 defense_preset_name(current.preset),
@@ -6598,19 +6624,21 @@ mod tests {
         assert_eq!(peers.len(), 2);
         assert_eq!(peers[1].alias.as_deref(), Some("office-relay"));
 
-        // Set transport by alias: found, then refused (#560), the
-        // transport shown unchanged.
-        let before = pm.peer_stats()[1].transport.clone();
+        // Set transport using alias instead of hex key (#565): a real
+        // transport, on a node that hosts carriers, and the status says
+        // what the path is (no session over QUIC yet), not a label.
+        pm.enable_test_carriers();
         let set_tr_cmd = ControlCmd::SetTransport {
             public_key: "office-relay".into(),
-            transport: "TLS Over Proxy".into(),
+            transport: "quic".into(),
         };
         let resp = dispatch_cmd(&mut pm, set_tr_cmd, "yip0", start);
+        assert!(matches!(resp, ControlResponse::Ack { .. }), "{resp:?}");
+        assert_eq!(pm.peer_stats()[1].transport, "None");
         assert_eq!(
-            err_text(&resp),
-            Some(crate::peer_manager::PER_PEER_TRANSPORT_UNSUPPORTED)
+            pm.get_active_config().peers[1].transport.as_deref(),
+            Some("quic")
         );
-        assert_eq!(pm.peer_stats()[1].transport, before);
 
         // Remove peer using alias instead of hex key
         let rm_cmd = ControlCmd::RemovePeer {
@@ -7007,23 +7035,33 @@ mod tests {
             ControlResponse::Err { .. }
         ));
 
-        // AddPeer with an explicit transport: refused, nothing added (#560)
+        // AddPeer with a free-form transport label (#565): refused, and the
+        // peer is not added.
         let pk3 = "03".repeat(32);
-        let tr_add = |transport: Option<&str>| ControlCmd::AddPeer {
+        let label_add = ControlCmd::AddPeer {
             public_key: pk3.clone(),
             endpoint: Some("127.0.0.1:51820".into()),
-            transport: transport.map(String::from),
+            transport: Some("unknown".into()),
             alias: Some("peer3".into()),
             pq_public_key: None,
         };
-        let peers_before = pm.peer_stats().len();
+        assert!(matches!(
+            dispatch_cmd(&mut pm, label_add, "yip0", start),
+            ControlResponse::Err { .. }
+        ));
+        assert_eq!(pm.peer_stats().len(), 1);
+
+        // AddPeer with a real transport, on a node that hosts carriers.
+        pm.enable_test_carriers();
+        let ok_add = ControlCmd::AddPeer {
+            public_key: pk3.clone(),
+            endpoint: Some("127.0.0.1:51820".into()),
+            transport: Some("udp".into()),
+            alias: Some("peer3".into()),
+            pq_public_key: None,
+        };
         assert_eq!(
-            err_text(&dispatch_cmd(&mut pm, tr_add(Some("tls")), "yip0", start)),
-            Some(crate::peer_manager::PER_PEER_TRANSPORT_UNSUPPORTED)
-        );
-        assert_eq!(pm.peer_stats().len(), peers_before, "not added");
-        assert_eq!(
-            dispatch_cmd(&mut pm, tr_add(None), "yip0", start),
+            dispatch_cmd(&mut pm, ok_add, "yip0", start),
             ControlResponse::Ack {
                 ok: true,
                 message: "peer added".into()
@@ -7072,14 +7110,27 @@ mod tests {
             );
         }
 
-        // SetTransport for a known peer: refused, not acknowledged
-        let ok_set = ControlCmd::SetTransport {
+        // SetTransport with a label that is no transport
+        let label_set = ControlCmd::SetTransport {
             public_key: pk3.clone(),
             transport: "TLS (REALITY)".into(),
         };
+        assert!(matches!(
+            dispatch_cmd(&mut pm, label_set, "yip0", start),
+            ControlResponse::Err { .. }
+        ));
+
+        // SetTransport valid: the TLS listener comes up on demand.
+        let ok_set = ControlCmd::SetTransport {
+            public_key: pk3.clone(),
+            transport: "tls".into(),
+        };
         assert_eq!(
-            err_text(&dispatch_cmd(&mut pm, ok_set, "yip0", start)),
-            Some(crate::peer_manager::PER_PEER_TRANSPORT_UNSUPPORTED)
+            dispatch_cmd(&mut pm, ok_set, "yip0", start),
+            ControlResponse::Ack {
+                ok: true,
+                message: "peer moved to tls; rehandshaking".into()
+            }
         );
 
         // RemovePeer bad hex
@@ -7245,6 +7296,15 @@ mod tests {
 
         let running = Arc::new(AtomicBool::new(true));
         let running_clone = running.clone();
+        // Stops the server thread even when an assert below fails, so a
+        // failure is a failure and not a thread polling forever.
+        struct StopOnDrop(Arc<AtomicBool>);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Relaxed);
+            }
+        }
+        let _stop = StopOnDrop(running.clone());
         let srv = std::thread::spawn(move || {
             // A mesh member with obf_psk, so tickets and DAITA can be set.
             use crate::peer_manager::testutil::{membership_for, peer_cfg, test_ca};
@@ -7290,11 +7350,13 @@ mod tests {
         assert!(run_cli_trace(path, "10.0.0.1", false).is_err());
         assert!(run_cli_trace(path, "10.0.0.1", true).is_err());
         assert!(run_cli_trace(path, "nonexistent", false).is_err());
+        // This node uses obf_psk and has no per-peer carriers. A refused
+        // QUIC add must leave the same key and alias available over UDP.
         assert!(run_cli_peer_add(
             path,
             &"04".repeat(32),
             Some("1.2.3.4:51820"),
-            Some("TLS"),
+            Some("quic"),
             Some("peer4")
         )
         .is_err());
@@ -7302,10 +7364,11 @@ mod tests {
             path,
             &"04".repeat(32),
             Some("1.2.3.4:51820"),
-            None,
+            Some("udp"),
             Some("peer4")
         )
         .is_ok());
+        assert!(run_cli_peer_add(path, &"05".repeat(32), None, None, Some("peer5")).is_ok());
         assert!(run_cli_peer_add(path, "bad_hex", None, None, None).is_err());
         assert!(run_cli_ticket_create(
             path,

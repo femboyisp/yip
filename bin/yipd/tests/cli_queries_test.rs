@@ -2701,17 +2701,19 @@ fn bare_peer_prints_its_usage() {
         Want {
             requests: &[],
             success: true,
-            stdout: "Usage: yipctl peer <add|rm> [ARGS] [OPTIONS]\n\
+            stdout: "Usage: yipctl peer <add|rm|set-transport> [ARGS] [OPTIONS]\n\
          \n\
          Dynamically manage mesh peers at runtime.\n\
          \n\
          Commands:\n\
          \x20 add <PUBLIC_KEY> [ENDPOINT] [TRANSPORT]  Add peer dynamically\n\
          \x20 rm  <PUBLIC_KEY>                         Remove peer\n\
+         \x20 set-transport <PUBLIC_KEY> <TRANSPORT>   Rehandshake over udp, quic or tls\n\
          \n\
          Options:\n\
          \x20 -c, --control <SOCKET>  Path to yipd UNIX control socket\n\
          \x20     --alias <ALIAS>     Human-readable nickname/alias for peer\n\
+         \x20     --transport <MODE>  Transport for peer add (udp, quic or tls)\n\
          \x20 -h, --help              Print help\n",
             stderr: "",
         },
@@ -3065,17 +3067,19 @@ const HELP: &[(&str, &str)] = &[
          \x20 -c, --control <SOCKET>  Path to yipd UNIX control socket\n\
          \x20     --json              Output raw JSON\n\
          \x20 -h, --help              Print help\n"),
-    ("peer", "Usage: yipctl peer <add|rm> [ARGS] [OPTIONS]\n\
+    ("peer", "Usage: yipctl peer <add|rm|set-transport> [ARGS] [OPTIONS]\n\
          \n\
          Dynamically manage mesh peers at runtime.\n\
          \n\
          Commands:\n\
          \x20 add <PUBLIC_KEY> [ENDPOINT] [TRANSPORT]  Add peer dynamically\n\
          \x20 rm  <PUBLIC_KEY>                         Remove peer\n\
+         \x20 set-transport <PUBLIC_KEY> <TRANSPORT>   Rehandshake over udp, quic or tls\n\
          \n\
          Options:\n\
          \x20 -c, --control <SOCKET>  Path to yipd UNIX control socket\n\
          \x20     --alias <ALIAS>     Human-readable nickname/alias for peer\n\
+         \x20     --transport <MODE>  Transport for peer add (udp, quic or tls)\n\
          \x20 -h, --help              Print help\n"),
     ("peers", "Usage: yipctl peers [OPTIONS]\n\
          \n\

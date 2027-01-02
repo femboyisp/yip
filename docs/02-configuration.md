@@ -658,6 +658,9 @@ Parameters governing the external wire encapsulation and mimicry costume.
 > [!WARNING]
 > `transport=quic` and `transport=tls` provide their own transport-layer obfuscation and are **mutually exclusive** with `obf_psk` and `traffic_defense`.
 
+> [!NOTE]
+> This `transport` is node-wide: every peer uses it. To give single peers QUIC or TLS, keep it at `udp` and set `transport=` inside their `[peer]` blocks (see [Peer Declarations](#peer-declarations-peer)). A `transport=` inside a `[peer]` block is that peer's, not the node's.
+
 ---
 
 ### Forward Error Correction (`fec_*` keys)
@@ -1056,6 +1059,7 @@ Parameters defined within repeatable `[peer]` blocks to establish connections to
 | `kem` | String | *Inherits node `kem`* | `mlkem768`, `mlkem1024`, `mlkem512` | Optional per-peer post-quantum KEM override. |
 | `pq_public_key` | String (Hex) | *Required for static peers* (optional with CA `cert`) | Hex string (1,184 B / 2,368 hex chars for `mlkem768`, 1,568 B for `1024`, 800 B for `512`) | Static post-quantum public encapsulation key for this peer (`pq_public=` from `yipd --genkey` — use `--kem <algo>` for non-default KEMs; the remote node must also set its matching `local_pq_seed=`). Required for static `[peer]` blocks when no CA membership `cert` distributes keys (GHSA-cw9q-4c58-hv9p). |
 | `allowed_ips` | String / List (CIDR) | *None* (Optional) | Comma-separated or TOML array of IPv4 and/or IPv6 CIDRs (`10.42.0.2/32`, `fdcd:edcb:d76f::/64`) | Static per-peer IPv4/IPv6 routes and ingress RPF allowlist (aliases: `allowed_ips_v4`, `allowed_ips_v6`). Takes precedence over cert-advertised routes and installs matching kernel routes on `device`. A route the host already has for the same prefix is left alone and shown by `yipctl status`; one that came from the host's network [mostly does not](#exit-routes-full-tunnel). `0.0.0.0/0, ::/0` makes the peer this host's [exit](#exit-routes-full-tunnel). |
+| `transport` | String | *Raw UDP* | `udp` (`raw`), `quic`, `tls` | This peer's wire transport (#565), on a node whose own `transport` is `udp`. Raw UDP peers and QUIC/TLS peers share the one node: `quic` runs as QUIC DATAGRAMs on the node's UDP socket, `tls` as TLS 1.3 over TCP to the same port (the node listens on TCP only while it accepts a TLS peer, and answers QUIC only while some peer uses `quic`). Both ends must name the same transport. The peer with the smaller public key dials. Each accepted TLS stream must prove its inner sender within 10 seconds of the TLS handshake, including on reconnect. A `quic` or `tls` peer needs an `endpoint=` with an IP and port combination distinct from every other peer and UDP relay (IPv4 and IPv4-mapped IPv6 count as the same address), is never roamed, hole-punched or relayed, and cannot be combined with `obf_psk`, `cover_traffic_ms` or `traffic_defense` (they are node-wide). The daemon selects single-shard epoll at startup if any peer uses QUIC or TLS. AF_XDP and relay-only rendezvous are incompatible. To switch a raw-only node live, start it with `shards=1`, `pipeline=off` and the epoll driver. `yipctl peer set-transport <peer> udp\|quic\|tls` changes it live (rehandshake on the new transport); `yipctl peers` shows the transport the session runs on. |
 
 #### Node-Level IPv4 Mesh Directives (`[node]` / Top-Level)
 
@@ -1253,7 +1257,8 @@ flowchart TD
     G["Mesh Mode"] -->|"REQUIRES ALL 5"| H["ca_public + cert + roots + member_sign_private + network_id"]
 ```
 
-- `transport=quic` or `transport=tls` **cannot** be combined with `obf_psk` or `traffic_defense` (double-wrapping is rejected).
+- `transport=quic` or `transport=tls` **cannot** be combined with `obf_psk` or `traffic_defense` (double-wrapping is rejected), node-wide or in a `[peer]` block. With a `quic`/`tls` peer, `yipctl daita` refuses to turn DAITA on.
+- A `[peer]` `transport=` needs the node-wide `transport=udp`, and is refused with `xdp` and relay-only rendezvous.
 - `traffic_defense` **requires** `obf_psk` (decoy traffic must be indistinguishable from ciphertext).
 - `rendezvous=tls://` or `rendezvous=reality://` **requires** `obf_psk` (acts as the relay registration discriminator).
 - Mesh mode requires **all five** mesh directives (`ca_public`, `cert`, `roots`, `member_sign_private`, `network_id`).
@@ -1274,7 +1279,7 @@ A `yipd` started from a terminal therefore keeps running when the terminal is cl
 The reload runs on the daemon's next tick (within about 10 ms), and several signals in a row are one reload. Its result goes to the log (stderr, so the journal under systemd): `yipd: SIGHUP: configuration reloaded from …`, or `configuration partly reloaded from …; NOT applied (restart required): …` naming each changed key it could not apply, or `yipd: SIGHUP: reload failed, the running configuration is kept: …` with the error. A file with an unknown or refused key fails the reload, and nothing in it is applied. Daemon flags given on the command line (`--mtu`, `--shards`, …) still override the file after a reload. With shards, shard 0 logs the report; each worker shard logs `yipd: shard N: followed the reload from …`.
 
 **Applied by a reload:**
-- `[peer]` blocks: added, removed, and a changed `endpoint`, `alias` or per-peer `kem`.
+- `[peer]` blocks: added, removed, and a changed `endpoint`, `alias`, per-peer `transport` or `kem`.
 - `allowed_ips` / `allowed_ips_v4` / `allowed_ips_v6`.
 - A set `fec_preset` / `fec_redundancy`, the default `kem`, `learn_address` and `nat_port_prediction`.
 - `device_name` (a changed name; a removed one keeps the running name until a restart), `network_name` and `dns_suffix`.
@@ -1329,7 +1334,7 @@ Each command needs one of three roles; a higher role includes the lower ones.
 |------|----------|-----------------|
 | `read` | status, peers, routes, topology, metrics, FEC/DAITA/split-tunnel/XDP status, config, telemetry | the `yip` group |
 | `operate` | FEC, DAITA and split-tunnel settings, `ping`, `trace`, crypto counters | the `yip-operators` group |
-| `admin` | add/remove peers, tickets, certificate renewal, rekey, `reload`, `xdp set` (`peer set-transport` is refused for everyone) | nobody |
+| `admin` | add/remove peers, tickets, certificate renewal, rekey, `reload`, `xdp set` and `peer set-transport` | nobody |
 
 Root and the user `yipd` runs as hold every role. Change who holds one in the
 config (each replaces that role's default; empty or `none` grants it to nobody):
@@ -2001,17 +2006,19 @@ Options:
 <summary><code>yipctl peer --help</code></summary>
 
 ```text
-Usage: yipctl peer <add|rm> [ARGS] [OPTIONS]
+Usage: yipctl peer <add|rm|set-transport> [ARGS] [OPTIONS]
 
 Dynamically manage mesh peers at runtime.
 
 Commands:
   add <PUBLIC_KEY> [ENDPOINT] [TRANSPORT]  Add peer dynamically
   rm  <PUBLIC_KEY>                         Remove peer
+  set-transport <PUBLIC_KEY> <TRANSPORT>   Rehandshake over udp, quic or tls
 
 Options:
   -c, --control <SOCKET>  Path to yipd UNIX control socket
       --alias <ALIAS>     Human-readable nickname/alias for peer
+      --transport <MODE>  Transport for peer add (udp, quic or tls)
   -h, --help              Print help
 ```
 

@@ -169,6 +169,9 @@ impl PeerManager {
     /// `None` if no relay is configured (should not happen for a peer marked
     /// `relay`).
     pub(super) fn relay_wrap(&mut self, idx: usize, raw: Vec<u8>) -> Option<EgressDatagram> {
+        if self.peers[idx].path.is_direct_only() {
+            return None;
+        }
         let node = self.peers[idx].node;
         let local = self.local_node_id;
         if !self.relays.is_empty() {
@@ -504,6 +507,11 @@ impl PeerManager {
         let Some(&idx) = self.by_node.get(&src_node) else {
             return DispatchOut::None;
         };
+        // The peer may still be trying its old path after a live switch.
+        // Do not commit a relayed session or send a reply outside its carrier.
+        if self.peers[idx].path.is_direct_only() {
+            return DispatchOut::None;
+        }
         // Nothing here is proof that the peer is reached through the relay:
         // the handlers below mark it so once its handshake shows it.
 
@@ -782,7 +790,7 @@ impl PeerManager {
                 // A relay peer's egress is always re-wrapped, so the DataPlane's
                 // stamped `dst` is unused: seed it with the server address.
                 let placeholder = self.server_addr();
-                let mut dp = self.new_dataplane(established, conn_tag, placeholder, None);
+                let mut dp = self.new_dataplane(idx, established, conn_tag, placeholder, None);
 
                 self.peers[idx].session_obf_key = sess_obf;
                 self.peers[idx].cached_resp = Some(resp_pkt.clone());
@@ -799,6 +807,7 @@ impl PeerManager {
                 self.peers[idx].relay = true;
                 self.peers[idx].path.committed(PathKind::Relayed);
                 self.peers[idx].path_kind = Some(PathKind::Relayed);
+                self.peers[idx].path_transport = Some(crate::config::TransportMode::RawUdp);
                 self.by_tag.insert(dp.conn_tag(), idx);
                 self.note_relayed_ok(idx, now_ms);
 
@@ -983,7 +992,7 @@ impl PeerManager {
         let conn_tag = conn_tag_from_keys(&established.auth_key, &established.hp_key);
         let sess_obf = self.session_obf_key_for(&established.hp_key);
         let placeholder = self.server_addr();
-        let mut dp = self.new_dataplane(established, conn_tag, placeholder, None);
+        let mut dp = self.new_dataplane(idx, established, conn_tag, placeholder, None);
         self.by_tag.insert(dp.conn_tag(), idx);
         self.peers[idx].session_obf_key = sess_obf;
         let decoded_resp_cert = Cert::decode(responder_payload);
@@ -1290,6 +1299,23 @@ mod tests {
             .collect();
         let (pm, _) = pm_with_mock_rdv(&kp_r, &peers);
         (pm, initiators)
+    }
+
+    #[test]
+    fn a_direct_only_peer_never_replies_or_commits_via_the_relay() {
+        let (mut pm, initiators) = relay_responder();
+        let (kp, init) = &initiators[0];
+        pm.enable_test_carriers();
+        pm.set_endpoint(0, Some("127.0.0.1:41000".parse().unwrap()));
+        pm.init_peer_transport(0, crate::config::TransportMode::Quic)
+            .unwrap();
+        for f in relayed_fragments(kp, init, 7) {
+            assert!(matches!(pm.on_udp(mock_server(), &f, 0), DispatchOut::None));
+        }
+        assert!(established_tag(&pm, 0).is_none());
+        assert!(!pm.peers[0].relay);
+        assert!(pm.relay_wrap(0, vec![1]).is_none());
+        assert!(pm.relay_wrap(1, vec![1]).is_some());
     }
 
     /// A hello too large for one datagram (one carrying a membership

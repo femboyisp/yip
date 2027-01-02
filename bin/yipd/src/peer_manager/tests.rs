@@ -7,29 +7,30 @@ use crate::wire_glue::derive_wire_keys;
 use yip_crypto::{generate_keypair, Handshake};
 
 #[test]
-fn a_per_peer_transport_is_refused_and_the_peer_not_added() {
-    // #560: the transport only ever changed a label in `peers`; nothing
-    // switched the peer's wire transport. Refuse it instead.
+fn test_peer_manager_transport_helpers() {
+    // #560/#565: status shows the established path. Neither adding a UDP
+    // peer nor starting a switch to TLS has established a session yet.
     let mut pm = test_peer_manager();
+    pm.enable_test_carriers();
     let cfg = peer_cfg(42, "10.0.0.42:51820");
-    assert_eq!(
-        pm.add_peer_with_transport(cfg.clone(), Some("tls".into())),
-        Err(PER_PEER_TRANSPORT_UNSUPPORTED)
-    );
-    assert!(pm
-        .peer_stats()
-        .iter()
-        .all(|s| s.public_key != cfg.public_key));
-
-    pm.add_peer_with_transport(cfg.clone(), None).unwrap();
+    pm.add_peer_with_transport(cfg.clone(), Some(crate::config::TransportMode::RawUdp))
+        .unwrap();
     let stats = pm.peer_stats();
     let found = stats
         .iter()
         .find(|s| s.public_key == cfg.public_key)
         .unwrap();
-    // No session: no path (#558), and no label set: per-peer transports
-    // are refused (#560).
     assert_eq!(found.transport, "None");
+    assert!(crate::config::TransportMode::parse("TLS (REALITY)").is_err());
+
+    pm.set_peer_transport(&cfg.public_key, crate::config::TransportMode::Tls)
+        .unwrap();
+    let stats2 = pm.peer_stats();
+    let found2 = stats2
+        .iter()
+        .find(|s| s.public_key == cfg.public_key)
+        .unwrap();
+    assert_eq!(found2.transport, "None", "no session over TLS yet");
     assert_eq!(
         found.cert_status, "static key",
         "no membership directory: no certificate to show"
@@ -7602,6 +7603,80 @@ impl Drop for ReloadHarness {
     }
 }
 
+#[test]
+fn reload_moves_a_peer_and_its_carrier_then_restores_the_node_default() {
+    use crate::config::TransportMode;
+
+    let mut h = ReloadHarness::new("peer-transport", "");
+    h.pm.enable_test_carriers();
+    // Express the same peer in a block so it can have a transport override.
+    h.base = h
+        .base
+        .lines()
+        .filter(|l| !l.starts_with("peer_public=") && !l.starts_with("peer_endpoint="))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    let peer = |ep: SocketAddr, transport: &str| {
+        format!(
+            "[peer]\npublic_key={}\nendpoint={ep}\n{transport}",
+            "03".repeat(32)
+        )
+    };
+    let old = h.pm.peers[0].endpoint.unwrap();
+    let new = "127.0.0.1:51821".parse().unwrap();
+    let quic = "transport=quic\n";
+    let report = h.reload(&peer(old, quic)).unwrap();
+    assert_eq!(report.updated_peers, 1, "{report:?}");
+    assert_eq!(h.pm.peer_transport_at(0), TransportMode::Quic);
+    let attempts = h.pm.handshake_start_attempts;
+    assert_eq!(h.reload(&peer(old, quic)).unwrap().updated_peers, 0);
+    assert_eq!(h.pm.handshake_start_attempts, attempts, "unchanged route");
+
+    let report = h.reload(&peer(new, quic)).unwrap();
+    assert_eq!(report.updated_peers, 1, "{report:?}");
+    let c = h.pm.carriers.as_ref().unwrap();
+    assert_eq!(c.kind_to(old), None);
+    assert_eq!(c.kind_to(new), Some(TransportMode::Quic));
+    assert_eq!(h.pm.peers[0].endpoint, Some(new));
+
+    let report = h.reload(&peer(new, "")).unwrap();
+    assert_eq!(report.updated_peers, 1, "{report:?}");
+    assert_eq!(h.pm.peer_transport_at(0), TransportMode::RawUdp);
+    assert_eq!(h.pm.carriers.as_ref().unwrap().kind_to(new), None);
+    assert!(!h.pm.peers[0].path.is_direct_only());
+}
+
+#[test]
+fn reload_keeps_a_live_peer_when_a_configured_endpoint_would_overlap_its_carrier() {
+    use crate::config::TransportMode;
+    let mut h = ReloadHarness::new("carrier-overlap", "");
+    h.pm.enable_test_carriers();
+    let other = peer_cfg(99, "127.0.0.1:51821");
+    let ep = other.endpoint.unwrap();
+    let pk = crate::config::hex_encode(&other.public_key);
+    h.pm.add_peer_with_transport(other, Some(TransportMode::Quic))
+        .unwrap();
+    h.base = h.base.replace("127.0.0.1:51820", "127.0.0.1:51821");
+    let err = h.reload("").unwrap_err();
+    assert!(
+        err.contains("duplicate peer endpoint 127.0.0.1:51821"),
+        "{err}"
+    );
+    assert_eq!(h.pm.peers[0].endpoint.unwrap().port(), 51820);
+    assert_eq!(
+        h.pm.carriers.as_ref().unwrap().kind_to(ep),
+        Some(TransportMode::Quic)
+    );
+
+    // Moving the same live peer into the file is fine. Its old address
+    // is free for its new transport.
+    h.base = h.base.replace(&"03".repeat(32), &pk);
+    h.reload("").unwrap();
+    assert_eq!(h.pm.peers.len(), 1);
+    assert_eq!(h.pm.peer_transport_at(0), TransportMode::RawUdp);
+    assert!(!h.pm.carriers_engaged());
+}
+
 const RELOAD_OBF: &str =
     "obf_psk=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\n";
 
@@ -9204,6 +9279,31 @@ fn shard0_resends_relay_addresses_only_with_a_registration() {
 }
 
 #[test]
+fn a_controller_relay_preserves_a_carriers_address_and_direct_path() {
+    use crate::config::TransportMode;
+    let mut pm = pm_without_relays(&[peer_cfg(0x61, "10.0.0.61:1000")]);
+    pm.enable_test_carriers();
+    pm.init_peer_transport(0, TransportMode::Quic).unwrap();
+    let mut conflicting = one_relay_list();
+    conflicting[0].uri = "[::ffff:10.0.0.61]:1000".to_string();
+    pm.set_relay_list(&conflicting, 1);
+    assert!(pm.relays.is_empty());
+    pm.set_relay_list(&one_relay_list(), 10);
+    assert!(pm.peers[0].path.has_rendezvous());
+    assert!(pm.peers[0].path.is_direct_only());
+    let cfg = peer_cfg(0x62, "[::ffff:192.0.2.90]:4000");
+    let pk = cfg.public_key;
+    let err = pm
+        .add_peer_with_transport(cfg.clone(), Some(TransportMode::Tls))
+        .unwrap_err();
+    assert!(err.contains("conflicts with a UDP relay"));
+    pm.add_peer(cfg).unwrap();
+    assert!(pm.init_peer_transport(1, TransportMode::Quic).is_err());
+    assert!(pm.set_peer_transport(&pk, TransportMode::Tls).is_err());
+    assert_eq!(pm.peer_transport_at(1), TransportMode::RawUdp);
+}
+
+#[test]
 fn a_first_relay_list_restarts_only_peers_not_connecting() {
     use crate::path::PathStage;
     // An established peer is left alone, even on a failed path.
@@ -9963,7 +10063,7 @@ fn owed_copies_leave_at_the_end_of_a_burst_or_on_the_tick() {
     assert_eq!(Dispatch::next_timeout_ms(&pm, 200 + ONE_COPY - 1), Some(1));
     // Not due at the end of the next burst...
     let mut out = Vec::new();
-    pm.finish_tun(200 + ONE_COPY - 1, &mut out);
+    Dispatch::finish_tun(&mut pm, 200 + ONE_COPY - 1, &mut out);
     assert!(out.is_empty());
     assert!(pm.copies_owed());
     // ...due on the tick, and counted as sent.
@@ -9982,13 +10082,13 @@ fn owed_copies_leave_at_the_end_of_a_burst_or_on_the_tick() {
     pm.on_tun_into(&pkt, 400, &mut out);
     assert_eq!(out.len(), 1);
     assert!(pm.copies_owed());
-    pm.finish_tun(400 + ONE_COPY, &mut out);
+    Dispatch::finish_tun(&mut pm, 400 + ONE_COPY, &mut out);
     assert_eq!(out.len(), 2);
     assert_eq!(out[0].fate, out[1].fate);
     assert_ne!(out[0].bytes, out[1].bytes);
     assert!(!pm.copies_owed());
     // Nothing owed: the end of a burst adds nothing.
-    pm.finish_tun(500, &mut out);
+    Dispatch::finish_tun(&mut pm, 500, &mut out);
     assert_eq!(out.len(), 2);
 
     // A relayed peer's copy goes through the relay, as its packet did.
@@ -10000,7 +10100,7 @@ fn owed_copies_leave_at_the_end_of_a_burst_or_on_the_tick() {
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].dst, relay);
     assert!(pm.copies_owed());
-    pm.finish_tun(600 + ONE_COPY, &mut out);
+    Dispatch::finish_tun(&mut pm, 600 + ONE_COPY, &mut out);
     assert_eq!(out.len(), 2);
     assert_eq!(out[1].dst, relay);
     assert_eq!(out[1].bytes[0], out[0].bytes[0], "wrapped alike");

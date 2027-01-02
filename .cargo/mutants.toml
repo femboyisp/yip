@@ -693,6 +693,18 @@ exclude_re = [
     #     Which buffers are pooled is tested.
     "bin/yipd/src/rlnc_glue\\.rs:.*replace <impl Drop for SourceRing>::drop with \\(\\)",
     "bin/yipd/src/rlnc_glue\\.rs:.*delete ! in (<impl Drop for SourceRing>::drop|SourceRing::recycle)",
+    # 83. #565:
+    #     - `Epoll::set_write_interest` `|` -> `^`: EPOLLIN (0x1) and EPOLLOUT
+    #       (0x4) are disjoint bits, and the disabled side is 0, so `|` and
+    #       `^` agree. The only `|` in the function.
+    #     - `set_relay_list` `!=` -> `==` at the two refusal logs only repeats
+    #       or skips stderr. `shard_id != 0` is a different operator and stays
+    #       visible.
+    #     - `deliver_carrier_inbound` `out.len() > start` -> `>=`: equal
+    #       lengths make `extract_if` empty. The only `>` in the function.
+    "crates/yip-io/src/epoll\\.rs:.*replace \\| with \\^ in Epoll::set_write_interest",
+    "bin/yipd/src/peer_manager/mod\\.rs:(2092|2103):.*replace != with == in PeerManager::set_relay_list",
+    "bin/yipd/src/peer_manager/transport\\.rs:.*replace > with >= in PeerManager::deliver_carrier_inbound",
 ]
 
 skip_calls = ["reserve"]
