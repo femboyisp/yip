@@ -22,7 +22,7 @@ use tokio::sync::watch;
 use yip_membership::Cert;
 use yip_proto::ctrl::{
     ctrl_request_signing_bytes, format_yip_sig_header, CtrlEnrollRequest, CtrlEnrollResponse,
-    CtrlHeartbeat, CtrlUploadCertRequest, NetmapDelta, NetmapFrame,
+    CtrlHeartbeat, CtrlUploadCertRequest, NetmapDelta, NetmapFrame, MAX_CTRL_BODY_BYTES,
 };
 
 use crate::ctrl_verify::NetmapTrust;
@@ -31,8 +31,6 @@ const MIN_RECONNECT_MS: u64 = 1_000;
 const MAX_RECONNECT_MS: u64 = 30_000;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const SYNC_READ_TIMEOUT: Duration = Duration::from_secs(60);
-/// Maximum HTTP response body or single NDJSON frame accepted from `yip-ctrl` (16 MiB).
-const MAX_CTRL_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// Lifetime requested for a certificate obtained through the controller's
 /// yip-ca handoff (7 days; renewal starts at 70%).
 const CA_CERT_TTL_SECS: u64 = 7 * 86_400;
@@ -463,7 +461,10 @@ impl CtrlSyncClient {
             .as_ref()
             .map(|f| crate::ctrl_state::NetmapCache::load(&f.path, &f.seal, &trust))
             .unwrap_or_default();
-        if !cache.peers.is_empty() || cache.relays.is_some() || !cache.revocations.is_empty() {
+        // Even an empty peer list can carry an explicit deny-all policy,
+        // revocations, addresses or DNS. Resuming at cache.rev need not
+        // deliver the same signed snapshot again.
+        if !cache.frames.is_empty() {
             // The relay list as last resolved, with no DNS lookup here
             // (#455): a slow or failing resolver must not hold up startup
             // or leave the node without the controller's relays. The sync
@@ -1064,6 +1065,10 @@ fn stream_sync_once(
                 return false;
             }
         };
+        if let Err(why) = saver.cache.check_ingress(&frame.delta) {
+            refused = Some(why);
+            return false;
+        }
         seq += 1;
         rev = next_rev(rev, &frame.delta);
         last_rev.store(rev, Ordering::Relaxed);
@@ -1183,6 +1188,7 @@ fn relays_only(rev: u64, relays: Vec<yip_proto::ctrl::RelayEndpoint>) -> NetmapD
         keepalive: false,
         relays: Some(relays),
         dns: None,
+        ingress: None,
     }
 }
 
@@ -1355,6 +1361,7 @@ mod tests {
             keepalive: false,
             relays: None,
             dns: None,
+            ingress: None,
         };
         let peer: yip_proto::ctrl::CtrlPeer = serde_json::from_str(&format!(
             r#"{{"node_id":"n","public_key":"{}","sign_pubkey":"{}","ipv6":"fd00::2/128"}}"#,
@@ -1479,6 +1486,7 @@ mod tests {
             keepalive: false,
             relays: None,
             dns: None,
+            ingress: None,
         }
     }
 
@@ -1868,6 +1876,7 @@ mod tests {
             keepalive: false,
             relays: None,
             dns: None,
+            ingress: None,
         };
         let d2 = NetmapDelta {
             rev: 2,
@@ -1880,6 +1889,7 @@ mod tests {
             keepalive: false,
             relays: None,
             dns: None,
+            ingress: None,
         };
         let s1 = format!("{}\n", serde_json::to_string(&d1).unwrap());
         let s2 = format!("{}\n", serde_json::to_string(&d2).unwrap());
@@ -2735,6 +2745,54 @@ mod tests {
             .unwrap(),
         );
         d
+    }
+
+    #[test]
+    fn ctrl_cached_deny_all_is_installed_before_resuming_an_unchanged_revision() {
+        let dir = crate::ctrl_state::test_dir("ctrl-cached-policy");
+        let path = dir.join("n.netmap");
+        let mut cache = crate::ctrl_state::NetmapCache::default();
+        let mut deny_all = delta(41, true);
+        deny_all.ingress = Some(vec![]);
+        let frame = signed(&key(1), ("m", "n", "prev"), 0, 0, deny_all.clone());
+        assert!(cache.record("prev", frame));
+        cache.save(&path, &offline_seal()).unwrap();
+
+        let start = |url| {
+            CtrlSyncClient::start(
+                url,
+                &CtrlOptions::default(),
+                "m".into(),
+                "n".into(),
+                key(7),
+                Advertise::default(),
+                Some(crate::ctrl_state::NetmapFile {
+                    path: path.clone(),
+                    seal: offline_seal(),
+                }),
+                NetmapPin {
+                    key: Some(key(1).verifying_key().to_bytes()),
+                    require: true,
+                    state: None,
+                },
+            )
+            .unwrap()
+        };
+        let mut offline = start("http://127.0.0.1:1");
+        assert_eq!(offline.last_rev(), 41);
+        assert_eq!(offline.poll_deltas(), [deny_all.clone()]);
+        drop(offline);
+
+        let (url, handle) = fake_ctrl(|since, nonce| {
+            let mut heartbeat = delta(since, false);
+            heartbeat.keepalive = true;
+            vec![signed(&key(1), ("m", "n", nonce), 0, since, heartbeat)]
+        });
+        let mut online = start(&url);
+        assert_eq!(handle.join().unwrap(), 41);
+        assert_eq!(online.poll_deltas(), [deny_all]);
+        drop(online);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -1,0 +1,23 @@
+x86_64
+model name	: AMD Ryzen 5 7640U w/ Radeon 760M Graphics
+rustc 1.100.1 (20ddd0171 2026-11-25)
+
+Initial hash map on logical CPU 11
+rules=2048 lookups=2000000 hits=1000000 elapsed_ns=524322190 ns_per_lookup=262 allocations=0 reallocations=0 deallocations=0
+rules=2048 lookups=2000000 hits=1000000 elapsed_ns=500253369 ns_per_lookup=250 allocations=0 reallocations=0 deallocations=0
+rules=2048 lookups=2000000 hits=1000000 elapsed_ns=493175103 ns_per_lookup=246 allocations=0 reallocations=0 deallocations=0
+
+Initial hash map on logical CPU 10
+rules=2048 lookups=2000000 hits=1000000 elapsed_ns=312309194 ns_per_lookup=156 allocations=0 reallocations=0 deallocations=0
+rules=2048 lookups=2000000 hits=1000000 elapsed_ns=269619345 ns_per_lookup=134 allocations=0 reallocations=0 deallocations=0
+rules=2048 lookups=2000000 hits=1000000 elapsed_ns=329562733 ns_per_lookup=164 allocations=0 reallocations=0 deallocations=0
+
+Prefix directory with binary search on logical CPU 10
+rules=2048 lookups=2000000 hits=1000000 elapsed_ns=280018779 ns_per_lookup=140 allocations=0 reallocations=0 deallocations=0
+rules=2048 lookups=2000000 hits=1000000 elapsed_ns=236702082 ns_per_lookup=118 allocations=0 reallocations=0 deallocations=0
+rules=2048 lookups=2000000 hits=1000000 elapsed_ns=231380236 ns_per_lookup=115 allocations=0 reallocations=0 deallocations=0
+
+Prefix directory with a singleton fast path and inlined predicates on logical CPU 10
+rules=2048 lookups=2000000 hits=1000000 elapsed_ns=121732093 ns_per_lookup=60 allocations=0 reallocations=0 deallocations=0
+rules=2048 lookups=2000000 hits=1000000 elapsed_ns=98509100 ns_per_lookup=49 allocations=0 reallocations=0 deallocations=0
+rules=2048 lookups=2000000 hits=1000000 elapsed_ns=74513497 ns_per_lookup=37 allocations=0 reallocations=0 deallocations=0

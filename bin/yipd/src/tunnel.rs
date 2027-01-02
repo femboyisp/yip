@@ -990,6 +990,12 @@ pub(crate) fn configure_manager(
     manager.set_traffic_defense(config.traffic_defense.clone());
     manager.set_cert_override(config.cert_override.clone());
     manager.set_accept_dns(config.accept_dns);
+    // No verified map yet. A missing or rejected saved map must not become
+    // "no policy" (allow). Every shard, including workers that never attach
+    // the sync client, stays closed until a verified snapshot names it.
+    if config.control_url.is_some() {
+        manager.close_ingress_until_policy();
+    }
     if owns_membership {
         manager.set_threshold_ca_server(config.threshold_ca_server);
         manager.set_cert_path(config.cert_path.clone());

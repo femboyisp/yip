@@ -891,6 +891,8 @@ pub struct NetmapCache {
     pub relays: Option<Vec<RelayEndpoint>>,
     /// The controller's latest DNS / split-DNS configuration (#375).
     pub dns: Option<CtrlDnsConfig>,
+    /// Last rules received, including a possible explicit deny-all.
+    pub ingress: Option<Vec<yip_proto::policy::IngressRule>>,
     /// The relays in use (`ip:port` entries): the last list that resolved
     /// and passed the checks, so a restart starts on them without waiting
     /// on DNS (#455). It lags `relays` while a new list waits for DNS, and
@@ -906,6 +908,15 @@ pub struct NetmapCache {
 }
 
 impl NetmapCache {
+    /// Full snapshots replace the signed frame log. Losing the ingress
+    /// table in the replacement would silently reopen TUN on restart.
+    pub fn check_ingress(&self, d: &NetmapDelta) -> Result<(), Refusal> {
+        if self.ingress.is_some() && d.full_snapshot && d.ingress.is_none() {
+            return Err(Refusal::MissingIngress);
+        }
+        Ok(())
+    }
+
     /// Merges one raw delta from the controller.
     pub fn merge(&mut self, d: &NetmapDelta) {
         if !d.revocations.is_empty() {
@@ -936,6 +947,9 @@ impl NetmapCache {
         // `None` leaves the DNS config as it was, on a snapshot too.
         if d.dns.is_some() {
             self.dns = d.dns.clone();
+        }
+        if d.ingress.is_some() {
+            self.ingress = d.ingress.clone();
         }
         // A snapshot sets the revision outright (see the sync client).
         self.rev = if d.full_snapshot {
@@ -992,6 +1006,7 @@ impl NetmapCache {
             if i > 0 && trust.pin.is_some() {
                 follows(m.rev, f).map_err(NetmapReject::Refused)?;
             }
+            m.check_ingress(&f.delta).map_err(NetmapReject::Refused)?;
             m.push(cf);
         }
         Ok(m)
@@ -1028,14 +1043,17 @@ impl NetmapCache {
             keepalive: false,
             relays: self.relays.clone(),
             dns: self.dns.clone(),
+            ingress: self.ingress.clone(),
         }
     }
 
     /// Reads a saved map. One that is missing, unreadable, unsealed, not
     /// sealed by this node for this mesh, or whose frames do not verify
     /// under `trust` is an empty map (the controller sends everything again
-    /// from rev 0), and the next save replaces it. Every case but a missing
-    /// file is logged once.
+    /// from rev 0), and the next save replaces it. That empty map is not a
+    /// verified policy: a controller-managed node denies peer traffic until
+    /// a verified snapshot names one. Every case but a missing file is
+    /// logged once.
     pub fn load(path: &Path, seal: &NetmapSeal, trust: &NetmapTrust) -> Self {
         Self::read(path, seal, trust).unwrap_or_else(|why| {
             if let Some(line) = why.message(path) {
@@ -1234,7 +1252,7 @@ impl NetmapReject {
             Self::Refused(why) => format!("a frame is refused: {why}"),
         };
         Some(format!(
-            "yipd: warning: {}: saved network map rejected ({class}); starting without it",
+            "yipd: warning: {}: saved network map rejected ({class}); peer traffic stays blocked until a verified map arrives",
             path.display()
         ))
     }
@@ -2088,6 +2106,7 @@ mod tests {
             keepalive: false,
             relays: None,
             dns: None,
+            ingress: None,
         }
     }
 
@@ -2385,6 +2404,33 @@ mod tests {
         assert_eq!((v.capacity(), v.as_ptr()), (cap, ptr));
     }
 
+    #[test]
+    fn cache_retains_the_last_ingress_table_including_deny_all() {
+        let mut cache = NetmapCache::default();
+        let mut snap = d(1, true, &[], &[]);
+        assert!(cache.as_snapshot().ingress.is_none());
+        assert!(cache.check_ingress(&snap).is_ok());
+        snap.ingress = Some(vec![yip_proto::policy::IngressRule {
+            source: [1; 32],
+            destination: "10.0.0.1/32".parse().unwrap(),
+            service: "udp:53".parse().unwrap(),
+        }]);
+        cache.merge(&snap);
+        let heartbeat = d(2, false, &[], &[]);
+        assert!(cache.check_ingress(&heartbeat).is_ok());
+        cache.merge(&heartbeat);
+        assert_eq!(cache.as_snapshot().ingress, snap.ingress);
+        snap.ingress = Some(vec![]);
+        snap.rev = 3;
+        assert!(cache.check_ingress(&snap).is_ok());
+        cache.merge(&snap);
+        assert_eq!(
+            cache.check_ingress(&d(4, true, &[], &[])),
+            Err(Refusal::MissingIngress)
+        );
+        assert_eq!(cache.as_snapshot().ingress, Some(vec![]));
+    }
+
     fn sample_map() -> NetmapCache {
         let mut m = NetmapCache::default();
         let mut snap = d(4, true, &["a", "b"], &[]);
@@ -2610,7 +2656,7 @@ mod tests {
         let warn = |class: &str| {
             Some(format!(
                 "yipd: warning: /var/lib/yip/n.ctrl.netmap: saved network map rejected \
-                 ({class}); starting without it"
+                 ({class}); peer traffic stays blocked until a verified map arrives"
             ))
         };
         assert_eq!(NetmapReject::BadMagic.message(p), warn("bad magic"));
@@ -3003,6 +3049,25 @@ mod tests {
             Some(vec![relay("r1", "198.51.100.1:7000")]),
         );
         assert_eq!((m.relays, m.relay_addrs), (None, None));
+    }
+
+    #[test]
+    fn replay_rejects_a_signed_replacement_that_drops_managed_ingress() {
+        let frame = |seq, base, delta| CachedFrame {
+            nonce: "s1".into(),
+            frame: signed(&key(1), ("m1", "n1", "s1"), seq, base, delta),
+        };
+        let mut managed = d(1, true, &[], &[]);
+        managed.ingress = Some(vec![]);
+        let first = frame(0, 0, managed);
+        let replacement = frame(1, 1, d(2, true, &[], &[]));
+        assert_eq!(
+            NetmapCache::replay(vec![first.clone(), replacement], &pinned(1)),
+            Err(NetmapReject::Refused(Refusal::MissingIngress))
+        );
+        let presence = frame(1, 1, d(1, false, &[], &[]));
+        let replayed = NetmapCache::replay(vec![first, presence], &pinned(1)).unwrap();
+        assert_eq!(replayed.ingress, Some(vec![]));
     }
 
     #[test]

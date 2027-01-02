@@ -1727,6 +1727,7 @@ fn ctrl_delta(
         keepalive: false,
         relays: None,
         dns: None,
+        ingress: None,
     }
 }
 

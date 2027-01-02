@@ -43,6 +43,7 @@ fn delta(full: bool, upsert: Vec<CtrlPeer>, remove: Vec<String>) -> NetmapDelta 
         keepalive: false,
         relays: None,
         dns: None,
+        ingress: None,
     }
 }
 
@@ -54,6 +55,166 @@ fn plain_pm() -> PeerManager {
     let mut pm = test_peer_manager();
     pm.set_local_ipv4(Some(v4("10.55.0.1/24")));
     pm
+}
+
+#[test]
+fn grants_reach_workers_and_filter_each_packet_in_a_batch() {
+    let mut owner = plain_pm();
+    owner.set_num_shards(2);
+    let mut worker = plain_pm();
+    worker.set_num_shards(2);
+    worker.set_shard_id(1);
+    let key = generate_keypair().public;
+    let mut update = delta(
+        true,
+        vec![ctrl_peer(key, Some("10.55.0.2/24"), &[])],
+        vec![],
+    );
+    let mut packet = vec![0u8; 28];
+    packet[0] = 0x45;
+    packet[3] = 28;
+    packet[9] = 17;
+    packet[12..20].copy_from_slice(&[10, 55, 0, 2, 10, 55, 0, 1]);
+    packet[23] = 53;
+    packet[25] = 8;
+    let mut denied = packet.clone();
+    denied[23] = 54;
+    let mut drops = 0;
+    for rules in [
+        Some(vec![yip_proto::policy::IngressRule {
+            source: key,
+            destination: "10.55.0.1/32".parse().unwrap(),
+            service: "udp:53".parse().unwrap(),
+        }]),
+        None,
+        Some(vec![]),
+    ] {
+        let allow = rules.as_ref().is_none_or(|r| !r.is_empty());
+        drops += if allow { 2 } else { 4 };
+        update.ingress = rules;
+        owner.apply_netmap_delta(&update);
+        for msg in owner.drain_shard_msgs() {
+            crate::sharding::apply_peer_msg(&mut worker, &msg, 0);
+        }
+        for pm in [&mut owner, &mut worker] {
+            let idx = pm.peers.iter().position(|peer| peer.pubkey == key).unwrap();
+            // The static peer in the fixture cannot claim the new peer's address.
+            assert!(!pm.verify_ingress_ip(0, &packet));
+            assert_eq!(pm.verify_ingress_ip(idx, &packet), allow);
+            assert!(!pm.verify_ingress_ip(idx, &denied));
+            let kept = pm.filter_ingress_batch(idx, vec![packet.clone(), denied.clone()]);
+            assert_eq!(kept.len(), usize::from(allow));
+            let metrics = pm.metrics.render_prometheus(&[]);
+            assert!(metrics.contains(&format!("yip_ingress_denied_total {drops}\n")));
+        }
+    }
+}
+
+#[test]
+fn a_rejected_or_missing_netmap_does_not_fail_open() {
+    let mut packet = vec![0u8; 20];
+    packet[0] = 0x45;
+    packet[3] = 20;
+    packet[9] = 17;
+    packet[12..16].copy_from_slice(&[10, 55, 0, 2]);
+    packet[16..20].copy_from_slice(&[10, 55, 0, 1]);
+    let unmanaged = plain_pm();
+    assert!(
+        unmanaged.verify_ingress_ip(0, &packet),
+        "a node with no controller still delivers after the source check"
+    );
+
+    let dir = crate::ctrl_state::test_dir("ingress-closed");
+    let missing = dir.join("missing.netmap");
+    let junk = dir.join("junk.netmap");
+    std::fs::write(&junk, b"not a sealed map").unwrap();
+    for path in [&missing, &junk] {
+        let mut pm = plain_pm();
+        pm.set_ctrl_sync(Some(offline_client(Some(sealed_file(path)))));
+        assert!(pm.ingress_closed);
+        assert_eq!(pm.poll_ctrl_sync(), 0, "{}", path.display());
+        assert!(pm.ingress_closed);
+        assert!(!pm.verify_ingress_ip(0, &packet));
+        let mut keepalive = delta(false, vec![], vec![]);
+        keepalive.keepalive = true;
+        pm.apply_netmap_delta(&keepalive);
+        pm.apply_netmap_delta(&delta(false, vec![], vec![]));
+        assert!(pm.ingress_closed, "a partial update is not a verified map");
+        assert!(!pm.verify_ingress_ip(0, &packet));
+    }
+
+    // A verified saved map with no grants is enough to lift the hold.
+    let good = dir.join("good.netmap");
+    let mut cache = crate::ctrl_state::NetmapCache::default();
+    cache.record("prev", unsigned(delta(true, vec![], vec![])));
+    let file = sealed_file(&good);
+    cache.save(&file.path, &file.seal).unwrap();
+    let mut restored = plain_pm();
+    restored.set_ctrl_sync(Some(offline_client(Some(file))));
+    assert_eq!(restored.poll_ctrl_sync(), 1);
+    assert!(!restored.ingress_closed);
+    assert!(restored.verify_ingress_ip(0, &packet));
+
+    // The same snapshot opens a worker that never attached the client.
+    let mut owner = plain_pm();
+    owner.set_num_shards(2);
+    let mut worker = plain_pm();
+    worker.set_num_shards(2);
+    worker.set_shard_id(1);
+    worker.close_ingress_until_policy();
+    owner.close_ingress_until_policy();
+    assert!(!worker.verify_ingress_ip(0, &packet));
+    owner.apply_netmap_delta(&delta(true, vec![], vec![]));
+    assert!(!owner.ingress_closed);
+    assert!(owner.verify_ingress_ip(0, &packet));
+    for msg in owner.drain_shard_msgs() {
+        crate::sharding::apply_peer_msg(&mut worker, &msg, 0);
+    }
+    assert!(!worker.ingress_closed);
+    assert!(worker.verify_ingress_ip(0, &packet));
+
+    // An explicit deny stays denied. A later snapshot that omits the list
+    // does not publish an allow.
+    let mut blocked = plain_pm();
+    blocked.close_ingress_until_policy();
+    let mut deny = delta(true, vec![], vec![]);
+    deny.ingress = Some(vec![]);
+    blocked.apply_netmap_delta(&deny);
+    assert!(!blocked.ingress_closed);
+    assert!(!blocked.verify_ingress_ip(0, &packet));
+    blocked.apply_netmap_delta(&delta(true, vec![], vec![]));
+    assert!(!blocked.verify_ingress_ip(0, &packet));
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_partial_update_does_not_open_a_closed_worker() {
+    let mut packet = vec![0u8; 20];
+    packet[0] = 0x45;
+    packet[3] = 20;
+    packet[9] = 17;
+    packet[12..16].copy_from_slice(&[10, 55, 0, 2]);
+    packet[16..20].copy_from_slice(&[10, 55, 0, 1]);
+    let mut owner = plain_pm();
+    owner.set_num_shards(2);
+    let mut worker = plain_pm();
+    worker.set_num_shards(2);
+    worker.set_shard_id(1);
+    owner.close_ingress_until_policy();
+    worker.close_ingress_until_policy();
+    // Not a full snapshot and it names no grants. Shard 0 forwards
+    // `full_snapshot: false`, so only `policy_known` can open the worker.
+    owner.apply_netmap_delta(&delta(false, vec![], vec![]));
+    assert!(owner.ingress_closed);
+    for msg in owner.drain_shard_msgs() {
+        crate::sharding::apply_peer_msg(&mut worker, &msg, 0);
+    }
+    assert!(
+        worker.ingress_closed,
+        "a partial update is not a verified map"
+    );
+    assert!(!worker.verify_ingress_ip(0, &packet));
 }
 
 #[test]

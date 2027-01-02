@@ -1,0 +1,41 @@
+Debug trial 1, clock starts before curl startup
+revision=3 peer=yip374-1-a udp=40501 received=40 receiver_drops=69 first_ns=initial
+revision=3 peer=yip374-1-b udp=40501 received=39 receiver_drops=98 first_ns=initial
+revision=4 peer=yip374-1-a udp=40502 received=41 receiver_drops=115 first_ns=175921829
+revision=4 peer=yip374-1-b udp=40502 received=42 receiver_drops=134 first_ns=158475988
+revision=5 peer=yip374-1-a udp=40501 received=42 receiver_drops=132 first_ns=116133400
+revision=5 peer=yip374-1-b udp=40501 received=42 receiver_drops=124 first_ns=159401737
+revision=6 peer=yip374-1-a udp=40502 received=41 receiver_drops=137 first_ns=198409091
+revision=6 peer=yip374-1-b udp=40502 received=43 receiver_drops=115 first_ns=187810812
+PASS receiving grants and live updates
+
+Debug trial 2, clock starts before curl startup
+revision=3 peer=yip374-1-a udp=40501 received=38 receiver_drops=56 first_ns=initial
+revision=3 peer=yip374-1-b udp=40501 received=40 receiver_drops=82 first_ns=initial
+RuntimeError: revision 4: yip374-1-b accepted blocked port 40501
+
+Debug trial 3, clock starts before HTTP PUT
+revision=3 peer=yip374-1-a udp=40501 received=40 receiver_drops=87 http_ns=3522456 first_ns=initial
+revision=3 peer=yip374-1-b udp=40501 received=35 receiver_drops=99 http_ns=3522456 first_ns=initial
+RuntimeError: revision 4: yip374-1-a accepted blocked port 40501, sent at 255149395 ns, HTTP 8755717 ns
+
+Debug trial 4, clock starts before HTTP PUT
+revision=3 peer=yip374-1-a udp=40501 received=44 receiver_drops=73 http_ns=7779874 first_ns=initial
+revision=3 peer=yip374-1-b udp=40501 received=44 receiver_drops=92 http_ns=7779874 first_ns=initial
+revision=4 peer=yip374-1-a udp=40502 received=44 receiver_drops=209 http_ns=5442734 first_ns=173940341
+revision=4 peer=yip374-1-b udp=40502 received=43 receiver_drops=207 http_ns=5442734 first_ns=180100843
+revision=5 peer=yip374-1-a udp=40501 received=47 receiver_drops=246 http_ns=14086791 first_ns=200614656
+revision=5 peer=yip374-1-b udp=40501 received=45 receiver_drops=237 http_ns=14086791 first_ns=175385806
+revision=6 peer=yip374-1-a udp=40502 received=43 receiver_drops=226 http_ns=3703847 first_ns=223682738
+RuntimeError: yip374-1-b: propagation took 257217860 ns
+
+Debug trial 5, clock starts before HTTP PUT
+revision=3 peer=yip374-1-a udp=40501 received=42 receiver_drops=77 http_ns=5452933 first_ns=initial
+revision=3 peer=yip374-1-b udp=40501 received=41 receiver_drops=83 http_ns=5452933 first_ns=initial
+revision=4 peer=yip374-1-a udp=40502 received=40 receiver_drops=194 http_ns=6831963 first_ns=125296407
+revision=4 peer=yip374-1-b udp=40502 received=44 receiver_drops=198 http_ns=6831963 first_ns=125717207
+revision=5 peer=yip374-1-a udp=40501 received=38 receiver_drops=167 http_ns=4809244 first_ns=184893926
+revision=5 peer=yip374-1-b udp=40501 received=39 receiver_drops=169 http_ns=4809244 first_ns=182398979
+revision=6 peer=yip374-1-a udp=40502 received=43 receiver_drops=146 http_ns=2465171 first_ns=151505528
+revision=6 peer=yip374-1-b udp=40502 received=44 receiver_drops=139 http_ns=2465171 first_ns=124343397
+PASS receiving grants and live updates

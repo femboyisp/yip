@@ -3645,6 +3645,7 @@ dependencies = [
  "yip-crypto",
  "yip-io",
  "yip-membership",
+ "yip-proto",
  "yip-transport",
  "yip-wire",
  "yipd",

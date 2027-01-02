@@ -1110,6 +1110,12 @@ pub struct PeerManager {
     local_network_name: Option<String>,
     /// Vetted controller-supplied `mesh_name` from `NetmapDelta.dns` (#375).
     ctrl_mesh_name: Option<String>,
+    ingress: Option<yip_proto::policy::IngressFilter>,
+    /// A controller is configured and no verified map has named the policy.
+    /// Peer traffic is denied. A verified full snapshot clears it, whether
+    /// that snapshot carries grants or names none. A missing or rejected
+    /// saved map does not.
+    ingress_closed: bool,
     /// Vetted controller-supplied split-DNS rules from `NetmapDelta.dns` (#375).
     ctrl_split_dns: Vec<yip_dns::split::SplitDnsRule>,
     /// Domains whose nameservers the controller may choose
@@ -1716,6 +1722,8 @@ impl PeerManager {
             local_device_name: initial_local_device_name,
             local_network_name: None,
             ctrl_mesh_name: None,
+            ingress: None,
+            ingress_closed: false,
             ctrl_split_dns: Vec::new(),
             ctrl_accept_split_dns: Vec::new(),
             refused_split_dns: Vec::new(),
@@ -4068,8 +4076,20 @@ impl PeerManager {
         Ok(not_after)
     }
 
+    /// Block peer traffic until a verified controller map names the policy.
+    /// Called for every shard when a controller is configured, and again
+    /// when the sync client is attached.
+    pub(crate) fn close_ingress_until_policy(&mut self) {
+        self.ingress_closed = true;
+    }
+
     /// Attach the background `yip-ctrl` resumable netmap sync client (#370).
+    /// Attaching a client closes ingress until that client's verified map,
+    /// or a later verified snapshot, names the policy.
     pub fn set_ctrl_sync(&mut self, client: Option<crate::ctrl_client::CtrlSyncClient>) {
+        if client.is_some() {
+            self.close_ingress_until_policy();
+        }
         if let (Some(client), Some(membership)) = (&client, &self.membership) {
             client.set_certificate(membership.own_cert());
         }
@@ -4266,6 +4286,10 @@ impl PeerManager {
             }
             self.ctrl_cut.extend(cut);
         }
+        // Captured before apply: a verified snapshot clears `ingress_closed`,
+        // and the workers have to see that this delta was the one that did.
+        let policy_known = !vetted.keepalive
+            && (vetted.ingress.is_some() || (self.ingress_closed && vetted.full_snapshot));
         self.apply_vetted_netmap_delta(&vetted);
         if let Some(list) = &vetted.relays {
             self.set_relay_list(list, self.last_tick_ms);
@@ -4303,6 +4327,7 @@ impl PeerManager {
                     crate::sharding::ShardDelta {
                         delta: fwd,
                         checked_v4,
+                        policy_known,
                     },
                 )));
         }
@@ -4371,6 +4396,7 @@ impl PeerManager {
             // Checked where it is used (`set_relay_list`); workers ignore it.
             relays: delta.relays.clone(),
             dns: None,
+            ingress: delta.ingress.clone(),
         };
         if delta.keepalive {
             return out;
@@ -4633,7 +4659,15 @@ impl PeerManager {
     /// routes shard 0 checked for each peer in it, and rebuild the route
     /// table once.
     pub fn apply_shard_delta(&mut self, d: &crate::sharding::ShardDelta) {
+        // Shard 0 forwards `full_snapshot: false` so a worker does not drop
+        // peers on its own. An unmanaged verified map still has to open a
+        // worker that is waiting for its first policy.
+        let open_unmanaged = d.policy_known && self.ingress_closed && d.delta.ingress.is_none();
         self.apply_vetted_netmap_delta_checked(&d.delta, &d.checked_v4);
+        if open_unmanaged {
+            self.ingress = None;
+            self.ingress_closed = false;
+        }
     }
 
     fn apply_vetted_netmap_delta_checked(
@@ -4643,6 +4677,15 @@ impl PeerManager {
     ) {
         if delta.keepalive {
             return;
+        }
+        if let Some(rules) = &delta.ingress {
+            self.ingress = Some(yip_proto::policy::IngressFilter::compile(rules));
+            self.ingress_closed = false;
+        } else if self.ingress_closed && delta.full_snapshot {
+            // The first verified map names no grants. `None` on a later
+            // snapshot does not remove a list that was already installed.
+            self.ingress = None;
+            self.ingress_closed = false;
         }
         // One name table for the whole delta, not one per peer.
         self.names_hold = true;

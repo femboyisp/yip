@@ -1,0 +1,32 @@
+Trial 1
+revision=3 peer=yip374-1-a udp=40501 received=41 receiver_drops=95 http_ns=4288756 first_ns=initial
+revision=3 peer=yip374-1-b udp=40501 received=42 receiver_drops=112 http_ns=4288756 first_ns=initial
+revision=4 peer=yip374-1-a udp=40502 received=43 receiver_drops=223 http_ns=3970638 first_ns=15841354
+revision=4 peer=yip374-1-b udp=40502 received=44 receiver_drops=226 http_ns=3970638 first_ns=15980866
+revision=5 peer=yip374-1-a udp=40501 received=47 receiver_drops=178 http_ns=5537411 first_ns=22952751
+revision=5 peer=yip374-1-b udp=40501 received=46 receiver_drops=181 http_ns=5537411 first_ns=6428435
+revision=6 peer=yip374-1-a udp=40502 received=44 receiver_drops=187 http_ns=2499214 first_ns=12224691
+revision=6 peer=yip374-1-b udp=40502 received=46 receiver_drops=188 http_ns=2499214 first_ns=8911588
+PASS receiving grants and live updates
+
+Trial 2
+revision=3 peer=yip374-1-a udp=40501 received=45 receiver_drops=112 http_ns=3292063 first_ns=initial
+revision=3 peer=yip374-1-b udp=40501 received=47 receiver_drops=136 http_ns=3292063 first_ns=initial
+revision=4 peer=yip374-1-a udp=40502 received=44 receiver_drops=171 http_ns=1986852 first_ns=17751793
+revision=4 peer=yip374-1-b udp=40502 received=44 receiver_drops=152 http_ns=1986852 first_ns=12428163
+revision=5 peer=yip374-1-a udp=40501 received=48 receiver_drops=203 http_ns=10106874 first_ns=19865072
+revision=5 peer=yip374-1-b udp=40501 received=46 receiver_drops=197 http_ns=10106874 first_ns=31638075
+revision=6 peer=yip374-1-a udp=40502 received=42 receiver_drops=208 http_ns=3140889 first_ns=18824978
+revision=6 peer=yip374-1-b udp=40502 received=43 receiver_drops=192 http_ns=3140889 first_ns=18976954
+PASS receiving grants and live updates
+
+Trial 3
+revision=3 peer=yip374-1-a udp=40501 received=46 receiver_drops=98 http_ns=3875840 first_ns=initial
+revision=3 peer=yip374-1-b udp=40501 received=46 receiver_drops=118 http_ns=3875840 first_ns=initial
+revision=4 peer=yip374-1-a udp=40502 received=47 receiver_drops=168 http_ns=1671460 first_ns=16871850
+revision=4 peer=yip374-1-b udp=40502 received=46 receiver_drops=168 http_ns=1671460 first_ns=16459295
+revision=5 peer=yip374-1-a udp=40501 received=46 receiver_drops=174 http_ns=6912123 first_ns=11678626
+revision=5 peer=yip374-1-b udp=40501 received=45 receiver_drops=170 http_ns=6912123 first_ns=21930401
+revision=6 peer=yip374-1-a udp=40502 received=44 receiver_drops=212 http_ns=6297588 first_ns=12625414
+revision=6 peer=yip374-1-b udp=40502 received=44 receiver_drops=208 http_ns=6297588 first_ns=17741563
+PASS receiving grants and live updates

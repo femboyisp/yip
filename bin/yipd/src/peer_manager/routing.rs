@@ -934,9 +934,22 @@ impl PeerManager {
         self.route_table_v6.lookup(src6) == Some(self.peers[idx].pubkey)
     }
 
-    /// Combined L3 ingress RPF check (both IPv4 and IPv6).
+    /// Validate source ownership before applying the receiving node’s grants.
     pub(super) fn verify_ingress_ip(&self, idx: usize, inner: &[u8]) -> bool {
-        self.verify_ingress_ipv4(idx, inner) && self.verify_ingress_ipv6(idx, inner)
+        if self.ingress_closed {
+            self.metrics.record_ingress_denied();
+            return false;
+        }
+        self.verify_ingress_ipv4(idx, inner)
+            && self.verify_ingress_ipv6(idx, inner)
+            && self.ingress.as_ref().is_none_or(|filter| {
+                let allowed =
+                    self.mode == TunnelMode::L3Tun && filter.allows(&self.peers[idx].pubkey, inner);
+                if !allowed {
+                    self.metrics.record_ingress_denied();
+                }
+                allowed
+            })
     }
 
     pub(super) fn filter_ingress_batch(&mut self, idx: usize, batch: Vec<Vec<u8>>) -> Vec<Vec<u8>> {

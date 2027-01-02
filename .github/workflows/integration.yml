@@ -826,6 +826,12 @@ jobs:
             exit 1
           fi
 
+      - name: Check receiving grants and policy propagation (#374)
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' && matrix.group == 'roam-mtu' }}
+        run: |
+          sudo python3 bin/yipd/tests/run-netns-policy.py \
+            "$(pwd)/target/release/yipd" "$(pwd)/target/debug/yip-ctrl"
+
       - name: Run the exit route test under sudo (#573)
         if: ${{ !cancelled() && steps.tools.outcome == 'success' && matrix.group == 'roam-mtu' }}
         # run-netns-exit.sh: a full tunnel by policy routing, IPv4 and IPv6,

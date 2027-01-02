@@ -9,6 +9,7 @@ pub mod control;
 pub mod ctrl;
 pub mod metrics;
 pub mod peer;
+pub mod policy;
 pub mod ticket;
 
 // Re-exports

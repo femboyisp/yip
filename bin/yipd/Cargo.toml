@@ -1,5 +1,6 @@
 [package]
 name = "yipd"
+default-run = "yipd"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

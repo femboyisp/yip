@@ -14,6 +14,10 @@ pub const CTRL_REQ_CONTEXT: &[u8] = b"YIP-CTRL-REQ-V1";
 /// Maximum clock skew (seconds) accepted for `YipSig` request timestamps.
 pub const CTRL_AUTH_SKEW_SECS: u64 = 300;
 
+/// Maximum HTTP response body or single NDJSON frame (including its newline)
+/// accepted by the sync client and budgeted by the controller.
+pub const MAX_CTRL_BODY_BYTES: usize = 16 * 1024 * 1024;
+
 /// A peer entry delivered to a node inside a [`NetmapDelta`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CtrlPeer {
@@ -180,6 +184,10 @@ pub struct NetmapDelta {
     /// `None` means "unchanged / not controller-managed".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns: Option<CtrlDnsConfig>,
+    /// Authoritative replacement for this receiver. Some([]) denies
+    /// everything. Omission preserves the current policy, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingress: Option<Vec<crate::policy::IngressRule>>,
 }
 
 /// One NDJSON line of a node's sync stream (#464): a [`NetmapDelta`] (its
@@ -292,6 +300,7 @@ pub fn netmap_signing_bytes(
         keepalive,
         relays,
         dns,
+        ingress,
     } = delta;
     let mut out = Vec::new();
     if revocations.is_empty() {
@@ -365,6 +374,45 @@ pub fn netmap_signing_bytes(
         for CtrlSplitDnsRule { domain, upstreams } in split_dns {
             put_str(&mut out, domain);
             put_list(&mut out, upstreams);
+        }
+    }
+    // Tagged suffix so unmanaged meshes retain the v1 signing bytes.
+    if let Some(rules) = ingress {
+        use crate::policy::{IngressRule, Network, Protocol, Service};
+        out.extend_from_slice(b"yip ingress v1\0");
+        out.extend_from_slice(&len32(rules.len()));
+        for IngressRule {
+            source,
+            destination: Network { address, bits },
+            service:
+                Service {
+                    protocol,
+                    first,
+                    last,
+                },
+        } in rules
+        {
+            out.extend_from_slice(source);
+            match address {
+                std::net::IpAddr::V4(ip) => {
+                    out.push(4);
+                    out.extend_from_slice(&ip.octets());
+                }
+                std::net::IpAddr::V6(ip) => {
+                    out.push(6);
+                    out.extend_from_slice(&ip.octets());
+                }
+            }
+            out.push(*bits);
+            out.push(match protocol {
+                Protocol::Any => 0,
+                Protocol::Tcp => 6,
+                Protocol::Udp => 17,
+                Protocol::Icmp => 1,
+                Protocol::Icmp6 => 58,
+            });
+            out.extend_from_slice(&first.to_be_bytes());
+            out.extend_from_slice(&last.to_be_bytes());
         }
     }
     out
@@ -968,6 +1016,7 @@ mod tests {
             keepalive: false,
             relays: None,
             dns: None,
+            ingress: None,
         };
         let json = serde_json::to_string(&delta).unwrap();
         let back: NetmapDelta = serde_json::from_str(&json).unwrap();
@@ -987,6 +1036,7 @@ mod tests {
             keepalive: false,
             relays: None,
             dns: None,
+            ingress: None,
         };
         let json = serde_json::to_string(&d).unwrap();
         assert!(!json.contains("\"relays\""), "{json}");
@@ -1037,6 +1087,7 @@ mod tests {
                     uri: "u".into(),
                 }]),
                 dns: None,
+                ingress: None,
             },
             seq: 3,
             base_rev: 6,
@@ -1124,6 +1175,7 @@ mod tests {
                 keepalive: false,
                 relays: None,
                 dns: None,
+                ingress: None,
             },
             seq: 0,
             base_rev: 0,
@@ -1196,6 +1248,46 @@ mod tests {
             sig: "c".into(),
         });
         assert_eq!(netmap_signing_bytes("m", "n", "x", &f), base);
+    }
+
+    #[test]
+    fn netmap_signing_bytes_bind_ingress_and_explicit_deny_all() {
+        use crate::policy::IngressRule;
+        let encode = |f: &NetmapFrame| netmap_signing_bytes("m", "n", "x", f);
+        let mut frame = sample_frame();
+        let unmanaged = encode(&frame);
+        assert!(!serde_json::to_string(&frame).unwrap().contains("ingress"));
+        frame.delta.ingress = Some(vec![]);
+        let empty = encode(&frame);
+        assert_ne!(empty, unmanaged);
+        let rule = IngressRule {
+            source: [1; 32],
+            destination: "10.0.0.1/32".parse().unwrap(),
+            service: "udp:53".parse().unwrap(),
+        };
+        frame.delta.ingress = Some(vec![rule]);
+        let base = encode(&frame);
+        assert_ne!(empty, base);
+        let mut seen = std::collections::HashSet::from([base]);
+        for service in ["tcp:53", "udp:52-53", "udp:53-54", "icmp", "icmp6", "*"] {
+            frame.delta.ingress = Some(vec![IngressRule {
+                service: service.parse().unwrap(),
+                ..rule
+            }]);
+            assert!(seen.insert(encode(&frame)));
+        }
+        for network in ["10.0.0.1/24", "10.0.0.2/32", "fd00::1/128"] {
+            frame.delta.ingress = Some(vec![IngressRule {
+                destination: network.parse().unwrap(),
+                ..rule
+            }]);
+            assert!(seen.insert(encode(&frame)));
+        }
+        frame.delta.ingress = Some(vec![IngressRule {
+            source: [2; 32],
+            ..rule
+        }]);
+        assert!(seen.insert(encode(&frame)));
     }
 
     #[test]
@@ -1435,5 +1527,10 @@ mod tests {
         b.upserts.clear();
         b.removals = vec!["x".into()];
         assert_ne!(manifest_signing_bytes(&a), manifest_signing_bytes(&b));
+    }
+
+    #[test]
+    fn max_ctrl_body_bytes_is_16_mib() {
+        assert_eq!(MAX_CTRL_BODY_BYTES, 16_777_216);
     }
 }

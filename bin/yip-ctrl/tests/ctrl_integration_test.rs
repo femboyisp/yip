@@ -2531,6 +2531,71 @@ async fn shutdown_drains_in_flight_requests() {
 }
 
 #[tokio::test]
+async fn policy_requires_admin_and_changes_the_signed_view() {
+    let (addr, shutdown) = start_ctrl(std::path::Path::new(":memory:")).await;
+    let bearer = format!("Bearer {ADMIN_TOKEN}");
+    let (mesh, ticket) = mesh_and_ticket(addr, true).await;
+    let path = format!("/v1/admin/meshes/{mesh}/policy");
+    let a = enroll_raw(addr, &ticket, 1, None, Some(443)).await;
+    let b = enroll_raw(addr, &ticket, 2, None, Some(443)).await;
+    let _c = enroll_raw(addr, &ticket, 3, None, Some(443)).await;
+    for method in ["GET", "PUT"] {
+        assert_eq!(http_json(addr, method, &path, None, "{}").await.0, 401);
+        assert_eq!(
+            http_json(addr, method, &path, Some("Bearer wrong"), "{}")
+                .await
+                .0,
+            403
+        );
+    }
+    let bad = r#"{"grants":[],"tests":[{"src":"a","dst":"b","ip":"ssh","allow":true}]}"#;
+    assert_eq!(
+        http_json(addr, "PUT", &path, Some(&bearer), bad).await.0,
+        400
+    );
+    let (code, body) = http_json(addr, "GET", &path, Some(&bearer), "").await;
+    assert_eq!(code, 200);
+    assert_eq!(body.trim(), "null");
+    let policy = serde_json::json!({"grants":[{
+        "src":[format!("node:{}",a.node_id)],
+        "dst":[format!("node:{}",b.node_id)],
+        "ip":["tcp:443"]
+    }]})
+    .to_string();
+    let (code, body) = http_json(addr, "PUT", &path, Some(&bearer), &policy).await;
+    assert_eq!(code, 200, "{body}");
+    let revision = serde_json::from_str::<serde_json::Value>(&body).unwrap()["revision"]
+        .as_u64()
+        .unwrap();
+    assert!(revision > 1);
+    let (code, body) = http_json(addr, "GET", &path, Some(&bearer), "").await;
+    assert_eq!(code, 200);
+    let got = yip_proto::policy::Policy::parse(body.as_bytes()).unwrap();
+    assert_eq!(got.edge_access(&a.node_id, &b.node_id, 443), Some(false));
+    let key = SigningKey::from_bytes(&[2; 32]);
+    let d = read_first_sync_delta(addr, &mesh, &b.node_id, &key, 0, "policy-allowed").await;
+    assert_eq!(d.rev, revision);
+    assert_eq!(d.upsert_peers.len(), 1);
+    assert_eq!(d.upsert_peers[0].node_id, a.node_id);
+    let rules = d.ingress.unwrap();
+    assert!(!rules.is_empty());
+    assert!(rules
+        .iter()
+        .all(|r| r.source == [101; 32] && r.service == "tcp:443".parse().unwrap()));
+    assert_eq!(
+        http_json(addr, "PUT", &path, Some(&bearer), r#"{"grants":[]}"#)
+            .await
+            .0,
+        200
+    );
+    let d = read_first_sync_delta(addr, &mesh, &b.node_id, &key, revision, "policy-denied").await;
+    assert!(d.full_snapshot);
+    assert_eq!(d.ingress, Some(vec![]));
+    assert!(d.upsert_peers.is_empty());
+    let _ = shutdown.send(true);
+}
+
+#[tokio::test]
 async fn admin_mesh_dns_put_get_roundtrip_and_validation() {
     let (addr, shutdown) = start_ctrl(std::path::Path::new(":memory:")).await;
     let bearer = format!("Bearer {ADMIN_TOKEN}");
