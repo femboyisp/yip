@@ -306,7 +306,7 @@ fn split_host_port(authority: &str, default_port: u16) -> Option<(String, u16)> 
 }
 
 /// TLS client configuration trusting `ca_file`, or the system bundle.
-fn client_config(ca_file: Option<&Path>) -> Result<rustls::ClientConfig, String> {
+pub fn client_config(ca_file: Option<&Path>) -> Result<rustls::ClientConfig, String> {
     use rustls::pki_types::{pem::PemObject, CertificateDer};
     let path: PathBuf = match ca_file {
         Some(p) => p.to_path_buf(),

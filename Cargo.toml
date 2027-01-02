@@ -29,6 +29,7 @@ yip-verify = { path = "crates/yip-verify" }
 yip-proto = { version = "0.3.0", path = "crates/yip-proto" }
 yip-dns = { version = "0.3.0", path = "crates/yip-dns" }
 yip-ca = { version = "0.3.0", path = "bin/yip-ca" }
+yipd = { version = "0.3.0", path = "bin/yipd" }
 
 blake3 = { version = "1.8", default-features = false, features = ["zeroize"] }
 subtle = "2.6"

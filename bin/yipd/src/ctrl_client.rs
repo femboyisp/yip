@@ -37,6 +37,8 @@ const CA_CERT_TTL_SECS: u64 = 7 * 86_400;
 
 pub use crate::ctrl_conn::{parse_ctrl_url, CtrlEndpoint, CtrlOptions};
 use crate::ctrl_conn::{read_line_bounded, read_response_head};
+mod edge;
+pub use edge::EdgeClient;
 
 fn now_unix() -> u64 {
     SystemTime::now()

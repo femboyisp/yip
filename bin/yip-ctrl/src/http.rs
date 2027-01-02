@@ -499,7 +499,7 @@ pub(crate) fn check_admin_auth(
 }
 
 /// Checks a node's `YipSig`; returns its node id and the request nonce.
-async fn verify_node_auth(
+pub(crate) async fn verify_node_auth(
     state: &CtrlServerState,
     mesh_id: &str,
     req: &HttpRequest,
@@ -634,6 +634,15 @@ async fn handle_connection(
                     r#"{"ok":false,"error":"store writer stopped"}"#,
                 )
                 .await
+            }
+        }
+
+        ("POST", ["v1", "meshes", mesh, "expose"])
+        | ("GET", ["v1", "meshes", mesh, "edge-routes"])
+        | ("PUT" | "DELETE", ["v1", "admin", "meshes", mesh, "edge-grants", _]) => {
+            match crate::edge::request(&state, &req, mesh, &segments).await {
+                Ok(body) => write_json(&mut stream, 200, &body).await,
+                Err((status, msg)) => write_error(&mut stream, status, &msg).await,
             }
         }
 

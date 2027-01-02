@@ -27,6 +27,7 @@ A baseline commented configuration file is maintained at [`example.config`](../e
   - [Forward Error Correction (`fec_*` keys)](#forward-error-correction-fec_-keys)
   - [Anti-DPI Obfuscation & Traffic Defense (`[obfuscation]`)](#anti-dpi-obfuscation--traffic-defense-obfuscation)
   - [Rendezvous, Relays & Mesh Discovery (`[rendezvous]`)](#rendezvous-relays--mesh-discovery-rendezvous)
+  - [HTTPS ingress](#https-ingress)
   - [Relay Sharding with `yip-ctrl` (two relays per network)](#relay-sharding-with-yip-ctrl-two-relays-per-network)
   - [Bit Error Rate Tests (`bert_*`)](#bit-error-rate-tests-bert_)
   - [Peer Declarations (`[peer]`)](#peer-declarations-peer)
@@ -827,6 +828,13 @@ A node with a UDP `rendezvous=` classifies its NAT against that (primary) relay,
 | `probes[]` | `test` (`base`, `change_ip`, `change_port`, `control`, `map_other_port`, `map_other_ip`, `map_other_both`), `to`, `reply_from`, `sent`, `answered`, `mapped` |
 | `age_ms` | How long ago the result was found |
 
+### HTTPS ingress
+
+An enrolled origin can activate an administrator-approved HTTPS route
+with `yip expose http 8080 --domain app.example.org`. Run `yip-edge`
+alongside the public node's `yipd`. See the [edge setup guide](../bin/yip-edge/README.md)
+for domain grants, certificates, passthrough and OIDC.
+
 ### Relay Sharding with `yip-ctrl` (two relays per network)
 
 One `yip-rendezvous` relay cannot hold every network, and a single relay is a single point of failure for finding peers and for relayed traffic. With relay sharding each network is served by **one or two UDP relays**; `yipd` registers with every relay on its list and fails over between them, and `yip-ctrl` (optionally) decides which relays a network uses and moves networks between relays without a gap. It works two ways:
@@ -1583,6 +1591,7 @@ Commands:
   crypto       Inspect active cryptographic session states or trigger rekeying
   metrics      Display runtime metrics and telemetry
   top          Real-time ANSI telemetry dashboard
+  expose       Activate an approved HTTPS route on a mesh edge
 
 Options:
   -c, --control <SOCKET>  UNIX domain control socket path

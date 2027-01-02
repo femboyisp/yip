@@ -1356,6 +1356,109 @@ async fn enroll_raw(
 }
 
 #[tokio::test]
+async fn ingress_needs_admin_reservation_origin_activation_and_a_signed_edge_poll() {
+    let (addr, shutdown) = start_ctrl(std::path::Path::new(":memory:")).await;
+    let (mesh, ticket) = mesh_and_ticket(addr, true).await;
+    let origin = enroll_raw(addr, &ticket, 63, None, None).await;
+    let edge = enroll_raw(addr, &ticket, 64, None, None).await;
+    let reserve = format!("/v1/admin/meshes/{mesh}/edge-grants/app.test");
+    let activate = format!("/v1/meshes/{mesh}/expose");
+    let poll = format!("/v1/meshes/{mesh}/edge-routes");
+    let admin = format!("Bearer {ADMIN_TOKEN}");
+    let grant = serde_json::json!({"edge":edge.node_id,"origin":origin.node_id,
+         "mode":"http","port":8080,"oidc":true})
+    .to_string();
+    let body = r#"{"domain":"app.test","mode":"http","port":8080}"#;
+    for (method, path, input) in [
+        ("PUT", &reserve, grant.as_str()),
+        ("DELETE", &reserve, ""),
+        ("POST", &activate, body),
+        ("GET", &poll, ""),
+    ] {
+        assert_eq!(http_json(addr, method, path, None, input).await.0, 401);
+    }
+    for field in ["edge", "origin"] {
+        let mut missing: serde_json::Value = serde_json::from_str(&grant).unwrap();
+        missing[field] = "missing".into();
+        assert_eq!(
+            http_json(addr, "PUT", &reserve, Some(&admin), &missing.to_string())
+                .await
+                .0,
+            404
+        );
+    }
+    assert_eq!(
+        http_json(addr, "PUT", &reserve, Some(&admin), &grant)
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        http_json(addr, "PUT", &reserve, Some(&admin), &grant)
+            .await
+            .0,
+        409
+    );
+    let origin_key = SigningKey::from_bytes(&[63; 32]);
+    let edge_key = SigningKey::from_bytes(&[64; 32]);
+    let edge_auth = |nonce| sign_node_auth(&edge.node_id, &edge_key, "GET", &poll, nonce, b"");
+    let wrong = sign_node_auth(
+        &edge.node_id,
+        &edge_key,
+        "POST",
+        &activate,
+        "wrong-node",
+        body.as_bytes(),
+    );
+    assert_eq!(
+        http_json(addr, "POST", &activate, Some(&wrong), body)
+            .await
+            .0,
+        401
+    );
+    assert_eq!(
+        http_json(addr, "GET", &poll, Some(&edge_auth("before")), "").await,
+        (200, "[]".to_owned())
+    );
+    let signed = sign_node_auth(
+        &origin.node_id,
+        &origin_key,
+        "POST",
+        &activate,
+        "approved",
+        body.as_bytes(),
+    );
+    let (status, route) = http_json(addr, "POST", &activate, Some(&signed), body).await;
+    assert_eq!(status, 200, "{route}");
+    assert_eq!(
+        http_json(addr, "POST", &activate, Some(&signed), body)
+            .await
+            .0,
+        401
+    );
+    let routes: Vec<yip_proto::edge::Route> = serde_json::from_str(&route).unwrap();
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0].origin, origin.node_id);
+    assert_eq!(routes[0].domain, "app.test");
+    assert!(routes[0].oidc);
+    assert_eq!(
+        http_json(addr, "GET", &poll, Some(&edge_auth("active")), "").await,
+        (200, route)
+    );
+    assert_eq!(
+        http_json(addr, "DELETE", &reserve, Some(&admin), "")
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        http_json(addr, "GET", &poll, Some(&edge_auth("after")), "").await,
+        (200, "[]".to_owned())
+    );
+    let _ = shutdown.send(true);
+}
+
+#[tokio::test]
 async fn a_node_without_a_stated_endpoint_is_reached_where_it_connected_from() {
     let (addr, shutdown) = start_ctrl(std::path::Path::new(":memory:")).await;
     let (mesh_id, ticket) = mesh_and_ticket(addr, true).await;

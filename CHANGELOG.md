@@ -19,6 +19,9 @@ All notable changes to this project are documented here, following
 - **Faster configuration loading (`bin/yipd`, #623).** Checking peer aliases for duplicates now takes one pass over the peers.
 - **[Long-path benchmark](crates/yip-bench/results/345/README.md) (#345).** The high-RTT harness can replay matched loss seeds and record TCP sender windows to compare repeated runs across builds. It checks the actual sender algorithm, transfer durations and iperf3 status, retaining failed attempts with null rates.
 
+### HTTPS ingress
+- **[Controller-managed domains](bin/yip-edge/README.md) (#376).** An administrator can reserve a name for an enrolled origin and edge. The origin activates it with `yip expose`. The edge supports ACME, SNI passthrough and policy-required OIDC through a local provider proxy.
+
 ### Fixed
 - **A controller-managed node denies peer traffic until a verified map names its policy (`bin/yipd`, #374).** A missing, unsealed, or unverifiable saved network map used to leave ingress unset, so static peers were delivered until the controller answered. The node now keeps that traffic blocked, including on other shards. A verified snapshot lifts the block: one with no grants allows after the usual source checks, and one that omits an already installed grant list does not clear it.
 - **MTU integration test (`bin/yipd`, #582).** Each TCP upload now runs against a fresh iperf3 server. The test reports failures from either endpoint instead of recording a crashed server as zero throughput.

@@ -5,6 +5,7 @@
 //! single-writer SQLite persistence, in-memory presence, and dual-stack overlay IPAM (#370).
 
 pub mod clock;
+mod edge;
 pub mod http;
 pub mod ipam;
 pub mod netmap_sign;

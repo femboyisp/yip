@@ -179,6 +179,11 @@ enum StoreCmd {
         mesh_id: String,
         reply: oneshot::Sender<Result<Option<CtrlDnsConfig>, StoreError>>,
     },
+    Edge {
+        mesh: String,
+        action: crate::edge::Action,
+        reply: oneshot::Sender<Result<Vec<yip_proto::edge::Route>, StoreError>>,
+    },
     /// Relays, root set chains and relay manifests (#386).
     Relay(RelayCmd),
     /// One chunk of a relay reconcile pass (#386): up to `limit` meshes
@@ -624,6 +629,24 @@ impl StoreHandle {
         Ok(rev)
     }
 
+    pub(crate) async fn edge(
+        &self,
+        mesh: String,
+        action: crate::edge::Action,
+    ) -> Result<Vec<yip_proto::edge::Route>, StoreError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(StoreCmd::Edge {
+                mesh,
+                action,
+                reply,
+            })
+            .await
+            .map_err(|_| StoreError::Internal("store writer closed".into()))?;
+        rx.await
+            .map_err(|_| StoreError::Internal("store writer dropped".into()))?
+    }
+
     pub async fn get_mesh_dns(&self, mesh_id: String) -> Result<Option<CtrlDnsConfig>, StoreError> {
         let (reply, rx) = oneshot::channel();
         self.tx
@@ -737,6 +760,7 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), StoreError> {
     }
     add_missing_columns(conn)?;
     create_tables(conn)?;
+    crate::edge::create_table(conn)?;
     conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
         .map_err(|e| StoreError::Internal(format!("set schema version: {e}")))
 }
@@ -1093,6 +1117,13 @@ fn dispatch_cmd(
             reply,
         } => {
             let _ = reply.send(op_update_mesh_dns(conn, &mesh_id, dns));
+        }
+        StoreCmd::Edge {
+            mesh,
+            action,
+            reply,
+        } => {
+            let _ = reply.send(crate::edge::execute(conn, &mesh, action));
         }
         StoreCmd::GetMeshDns { mesh_id, reply } => {
             let _ = reply.send(op_get_mesh_dns(conn, &mesh_id));
@@ -1689,10 +1720,23 @@ pub fn policy_edge_access(
     origin: &str,
     port: u16,
 ) -> Result<Option<bool>, StoreError> {
-    Ok(match load_mesh_policy(conn, mesh_id)? {
-        None => Some(false),
-        Some(policy) => policy.edge_access(edge, origin, port),
-    })
+    Ok(EdgePolicy::load(conn, mesh_id)?.access(edge, origin, port))
+}
+
+/// One validated snapshot for all grants handled by a single edge operation.
+pub(crate) struct EdgePolicy(Option<Policy>);
+
+impl EdgePolicy {
+    pub(crate) fn load(conn: &Connection, mesh_id: &str) -> Result<Self, StoreError> {
+        load_mesh_policy(conn, mesh_id).map(Self)
+    }
+
+    pub(crate) fn access(&self, edge: &str, origin: &str, port: u16) -> Option<bool> {
+        match &self.0 {
+            None => Some(false),
+            Some(policy) => policy.edge_access(edge, origin, port),
+        }
+    }
 }
 
 fn mesh_allows_all(conn: &Connection, mesh_id: &str) -> Result<bool, StoreError> {
@@ -2393,6 +2437,45 @@ fn op_update_mesh_dns(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edge_polls_load_policy_once_across_all_active_domains() {
+        use crate::edge::{execute, Action};
+        use rusqlite::StatementStatus;
+
+        let db = mem();
+        db.execute_batch(
+            "INSERT INTO nodes(mesh_id,node_id,pubkey_hex,sign_pubkey_hex,ipv6,created_at)
+            VALUES ('m','edge','a','a','fd00::1',0), ('m','web','b','b','fd00::2',0);",
+        )
+        .unwrap();
+        let list = || execute(&db, "m", Action::List("edge".into())).unwrap();
+        // SQLite keeps the run count on a statement across cache checkouts.
+        let reads = || {
+            db.prepare_cached(LOAD_MESH_POLICY)
+                .unwrap()
+                .reset_status(StatementStatus::Run)
+        };
+        assert!(list().is_empty());
+        assert_eq!(reads(), 0);
+        for i in 0..32 {
+            db.execute(
+                "INSERT INTO edge_grants (mesh, domain, edge, origin, port, passthrough, oidc, active)
+                 VALUES ('m', ?1, 'edge', 'web', 8080, 0, 0, 1)",
+                [format!("app{i}.test")],
+            )
+            .unwrap();
+        }
+        assert_eq!(list().len(), 32);
+        assert_eq!(reads(), 1);
+        db.execute(
+            "INSERT INTO mesh_policies VALUES ('m', ?1)",
+            [r#"{"grants":[]}"#],
+        )
+        .unwrap();
+        assert!(list().is_empty());
+        assert_eq!(reads(), 1);
+    }
 
     #[test]
     fn edge_routes_respect_the_optional_mesh_policy() {

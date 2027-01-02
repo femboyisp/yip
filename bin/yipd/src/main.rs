@@ -7,6 +7,7 @@
 
 use yipd::config::Config;
 use yipd::{addr, config, control, tunnel};
+mod expose;
 
 fn banner() -> String {
     format!("yipd {}", env!("CARGO_PKG_VERSION"))
@@ -46,6 +47,10 @@ fn write_daemon_usage(out: &mut dyn std::io::Write) -> std::io::Result<()> {
     )?;
     writeln!(out, "  metrics      Display runtime metrics and telemetry")?;
     writeln!(out, "  top          Real-time ANSI telemetry dashboard")?;
+    writeln!(
+        out,
+        "  expose       Activate an approved HTTPS route on a mesh edge"
+    )?;
     writeln!(out)?;
     writeln!(out, "Options:")?;
     writeln!(
@@ -2179,6 +2184,7 @@ fn run() -> std::io::Result<()> {
     }
 
     match args.next().as_deref() {
+        Some("expose") => expose::run(args, &mut out, expose::activate),
         Some("status") => run_client_subcommand("status", args),
         Some("peers") => run_client_subcommand("peers", args),
         Some("top") => run_client_subcommand("top", args),
