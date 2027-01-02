@@ -84,6 +84,10 @@
 #      the public one the relay sees; A, looked up with the smaller key,
 #      answers it and the tunnel is direct. Tried up to 3 times while that
 #      handshake overtakes the relay's notice of the lookup.
+#  8b. Same LAN without advertise=. Stop the relay once both members have
+#      switched to a direct path and require traffic to continue.
+#  8c. Same public address but separate LANs. Traffic stays on the relay.
+#  8d. One member sets lan_discovery=false. Traffic stays on the relay.
 #   9. The cost of the wait: A and B port_restricted, A started first with
 #      its own traffic, everything B sends A directly dropped. A is looked
 #      up, waits for B's handshake, which never arrives, and then starts its
@@ -106,8 +110,8 @@ NAT_RUNS="${NAT_RUNS:-2}"
 # NAT_LATE_MATRIX=report runs only the late-joiner matrix and reports the
 # path of each case (it also runs older yipd and relay binaries, for a
 # control run); NAT_LATE_MATRIX=expect requires a direct path in each
-# (except the known relayed case without membership, #603) and a relay
-# that answered and forwarded where it should work.
+# with or without membership, and a relay that answered and forwarded
+# where it should work.
 NAT_LATE_MATRIX="${NAT_LATE_MATRIX:-}"
 # LATE_NO_MEMBERSHIP=1: in the matrix, nodes without membership (no CA, an
 # unsigned relay) that know each other's public address as a configured
@@ -314,9 +318,10 @@ table ip yipnat {
 EOF
 }
 
-# A and B on one LAN (192.168.10.0/24) behind RA, a port-restricted NAT.
+# Behind RA, a port-restricted NAT without hairpinning. LAN=2 puts B on
+# another link (192.168.20.0/24) with no forwarding between the two LANs.
 lan_router() {
-    local r="$NS_RA" h rest hin port
+    local r="$NS_RA" h rest hin port gateway
     ip netns exec "$r" ip link add lanbr type bridge
     ip netns exec "$r" ip addr add "$IP_RA_IN/24" dev lanbr
     ip netns exec "$r" ip link set lanbr up
@@ -328,15 +333,27 @@ lan_router() {
         veth_pair "$port" hlan
         ip link set "$port" netns "$r"
         ip link set hlan netns "$h"
-        ip netns exec "$r" ip link set "$port" master lanbr
+        gateway="$IP_RA_IN"
+        if [ "$LAN" = 2 ] && [ "$h" = "$NS_B" ]; then
+            hin="$IP_B"
+            gateway="$IP_RB_IN"
+            ip netns exec "$r" ip addr add "$gateway/24" dev "$port"
+        else
+            ip netns exec "$r" ip link set "$port" master lanbr
+        fi
         ip netns exec "$r" ip link set "$port" up
         ip netns exec "$h" ip addr add "$hin/24" dev hlan
         ip netns exec "$h" ip link set hlan up
-        ip netns exec "$h" ip route add default via "$IP_RA_IN"
+        ip netns exec "$h" ip route add default via "$gateway"
     done
     ip netns exec "$r" sysctl -q -w net.ipv4.ip_forward=1
     ip netns exec "$r" nft -f - <<NFT
 table ip yipnat {
+    chain forward {
+        type filter hook forward priority 0; policy accept;
+        iifname "lanB" oifname "lanbr" drop
+        iifname "lanbr" oifname "lanB" drop
+    }
     chain post {
         type nat hook postrouting priority srcnat; policy accept;
         oifname "wan" masquerade
@@ -377,7 +394,7 @@ table ip yipcount {
     }
 }
 NFT
-    if [ "$LAN" = 1 ]; then
+    if [ "$LAN" != 0 ]; then
         internet_leg "$NS_RA" vNtRAh wan "$IP_RA"
         lan_router
     else
@@ -746,15 +763,7 @@ if [ -n "$NAT_LATE_MATRIX" ]; then
                 echo "[late] first reply after $first s, more than $LATE_FIRST_MAX s"
                 [ "$NAT_LATE_MATRIX" = expect ] && late_fail=1
             fi
-            # Known gap (#603): without membership, the smaller key that
-            # moved on to a working relay keeps its relayed handshake when
-            # the peer's direct one arrives, and the pair stays on the relay.
-            known=""
-            [ "$path" = relay ] && [ "$order" = A_smaller ] && [ -n "$LATE_NO_MEMBERSHIP" ] \
-                && [ "$relay" = yes ] && known=yes
-            if [ "$path" != direct ] && [ -n "$known" ]; then
-                echo "[late] $profile, $order: on the relay (known, #603)"
-            elif [ "$path" != direct ]; then
+            if [ "$path" != direct ]; then
                 for f in yipA yipB; do
                     echo "[late] --- $f.conf: $(awk -F= 'NF > 1 { printf "%s(%d) ", $1, length($2) }' "$TMPDIR_TEST/$f.conf")"
                     echo "[late] --- $f ($(grep -c . "$TMPDIR_TEST/$f.log") lines; repeated lines once)"
@@ -773,6 +782,54 @@ if [ -n "$NAT_LATE_MATRIX" ]; then
     done
     [ "$late_fail" = 0 ] || { echo "[FAIL] a late joiner did not get a direct path"; exit 1; }
     echo "[PASS] late-joiner matrix done"
+    exit 0
+fi
+
+# #600. No endpoint hints in the directory. A direct upgrade must survive
+# loss of the relay. A disabled or off-link trial must leave it usable.
+lan_discovery() {
+    local name="$1" layout="$2" extra="$3" expected="$4" a b forwarded
+    echo "[run $name] one public IP, LAN=$layout, ${extra:-defaults}"
+    LAN="$layout"
+    setup_run port_restricted port_restricted "$extra" 2
+    ping_from_b || { echo "[FAIL] ping from B"; dump_logs; exit 1; }
+    a="$(peer_path "$NS_A" A)"
+    b="$(peer_path "$NS_B" B)"
+    echo "[check] path A: $a, path B: $b"
+    if [ "$expected" = direct ]; then
+        if [[ "$a" != direct && "$a" != punched ]] || [[ "$b" != direct && "$b" != punched ]]; then
+            echo "[FAIL] default LAN discovery did not upgrade both paths"
+            dump_logs
+            exit 1
+        fi
+        # Confirm the initial relayed session and stop the relay before
+        # testing the path in reverse.
+        forwarded="$(relay_forwarded)" || { dump_logs; exit 1; }
+        if [ "${forwarded:-0}" -eq 0 ]; then
+            echo "[FAIL] no initial relayed traffic"
+            dump_logs
+            exit 1
+        fi
+    elif [ "$a" != relay ] || [ "$b" != relay ]; then
+        echo "[FAIL] expected relay fallback"
+        dump_logs
+        exit 1
+    fi
+    ip netns exec "$NS_A" ping -6 -c 5 -i 0.2 -W 1 -w 5 "$ADDR_B" >/dev/null || {
+        echo "[FAIL] $expected path from A did not carry traffic"; dump_logs; exit 1;
+    }
+    echo "[PASS] $expected path carried traffic"
+    teardown
+}
+
+lan_cases() {
+    lan_discovery 8b 1 "" direct
+    lan_discovery 8c 2 "" relay
+    lan_discovery 8d 1 lan_discovery=false relay
+}
+
+if [ -n "${NAT_LAN_ONLY:-}" ]; then
+    lan_cases
     exit 0
 fi
 
@@ -1061,6 +1118,7 @@ for try in 1 2 3; do
 done
 echo "[PASS] on one LAN the node looked up answers and the tunnel is direct"
 teardown
+lan_cases
 
 # ── run 9: the cost of the wait ─────────────────────────────────────────────
 ping_a_bg() {

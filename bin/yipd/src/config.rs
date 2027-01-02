@@ -526,6 +526,8 @@ pub struct Config {
     /// mesh peer behind a symmetric NAT (`nat_port_prediction=`, default
     /// `true`, #568).
     pub nat_port_prediction: bool,
+    /// Exchange private LAN hints with a relayed member behind our NAT.
+    pub lan_discovery: bool,
     /// TUN/TAP device name (e.g. `"yip0"`).
     pub device: String,
     /// Optional human-readable mesh device label (`device_name=<label>`).
@@ -824,6 +826,7 @@ impl std::fmt::Debug for Config {
             .field("advertise", &self.advertise)
             .field("learn_address", &self.learn_address)
             .field("nat_port_prediction", &self.nat_port_prediction)
+            .field("lan_discovery", &self.lan_discovery)
             .field("device", &self.device)
             .field("device_kind", &self.device_kind)
             .field("rendezvous", &self.rendezvous)
@@ -1914,6 +1917,7 @@ impl Config {
         let mut advertise: Vec<SocketAddr> = Vec::new();
         let mut learn_address = true;
         let mut nat_port_prediction = true;
+        let mut lan_discovery = true;
         let mut device: Option<String> = None;
         let mut device_name: Option<String> = None;
         let mut publish_hostname = true;
@@ -2153,6 +2157,7 @@ impl Config {
                 "nat_port_prediction" => {
                     nat_port_prediction = parse_bool_key("nat_port_prediction", val)?
                 }
+                "lan_discovery" => lan_discovery = parse_bool_key("lan_discovery", val)?,
                 "device" => device = Some(val.trim_matches(|c| c == '"' || c == '\'').to_owned()),
                 "device_name" => {
                     let validated = validate_label(val).map_err(|e| {
@@ -3238,6 +3243,7 @@ impl Config {
             advertise,
             learn_address,
             nat_port_prediction,
+            lan_discovery,
             device: device.ok_or_else(|| missing("device"))?,
             device_name,
             publish_hostname,
@@ -3317,6 +3323,12 @@ impl Config {
         };
         config.check_dns_mode()?;
         Ok(config)
+    }
+
+    /// An operator who lists the endpoints to advertise opts out of
+    /// exchanging any other addresses, including private LAN hints.
+    pub(crate) fn discover_lan(&self) -> bool {
+        self.lan_discovery && self.advertise.is_empty()
     }
 
     /// Whether the local DNS stub resolver should be started: `dns=on`, or a
@@ -7044,6 +7056,14 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
             err.contains(&format!("line {line}: invalid dns_allow_cidrs")),
             "{err}"
         );
+    }
+
+    #[test]
+    fn lan_discovery_defaults_on_and_can_be_disabled() {
+        assert!(parse_min_config("").discover_lan());
+        assert!(!parse_min_config("lan_discovery = off\n").discover_lan());
+        assert!(parse_min_config("lan_discovery = on\n").discover_lan());
+        assert!(!parse_min_config("advertise = 10.1.0.1:443\n").discover_lan());
     }
 
     #[test]

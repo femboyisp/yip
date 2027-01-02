@@ -4497,6 +4497,7 @@ fn fec_off_reaches_packets_a_rekey_primes() {
                 sent_us: 0,
                 retry_ms: 1000,
                 target: ep_b,
+                retry_policy: crate::epoch::RekeyRetry::Normal,
                 via_relay: false,
             });
         }
@@ -7604,6 +7605,35 @@ impl Drop for ReloadHarness {
 
 const RELOAD_OBF: &str =
     "obf_psk=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\n";
+
+#[test]
+fn lan_discovery_obeys_both_running_and_requested_advertise_on_reload() {
+    let pinned = "advertise=198.51.100.9:443\n";
+    let mut h = ReloadHarness::new("lan-pinned", pinned);
+    assert!(!h.pm.nat.lan_enabled);
+    h.base = h.base.replace(pinned, "");
+    for extra in ["", "lan_discovery=true\n"] {
+        assert!(h
+            .reload(extra)
+            .unwrap()
+            .restart_required
+            .contains(&"advertise"));
+        assert!(!h.pm.nat.lan_enabled);
+    }
+
+    let mut restarted = ReloadHarness::new("lan-unpinned", "");
+    assert!(restarted.pm.nat.lan_enabled);
+    restarted.reload("lan_discovery=false\n").unwrap();
+    assert!(!restarted.pm.nat.lan_enabled);
+    restarted.reload("").unwrap();
+    assert!(restarted.pm.nat.lan_enabled);
+    assert!(restarted
+        .reload(pinned)
+        .unwrap()
+        .restart_required
+        .contains(&"advertise"));
+    assert!(!restarted.pm.nat.lan_enabled);
+}
 
 /// An unknown key fails the reload with its name and line, and nothing
 /// from the file is applied (#567).

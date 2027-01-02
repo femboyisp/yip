@@ -18,6 +18,14 @@ pub const REKEY_INTERVAL_MS: u64 = 120_000;
 /// switch — generous vs. reordering/loss, bounded so keys don't linger.
 pub const PREVIOUS_EPOCH_GRACE_MS: u64 = 15_000;
 
+/// Whether to retransmit the Init when the first response is lost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RekeyRetry {
+    Normal,
+    /// A LAN hint can refer to an unrelated host on an overlapping subnet.
+    SingleAttempt,
+}
+
 /// An in-flight initiator rekey handshake, held alongside the live `current`
 /// so the session never pauses. Mirrors `HandshakingState`'s retransmit fields.
 pub struct RekeyInFlight {
@@ -37,6 +45,7 @@ pub struct RekeyInFlight {
     /// Whether this rekey Init travels over the relay (false for direct rekeys
     /// and for a relayed peer's direct-path upgrade attempt).
     pub via_relay: bool,
+    pub(crate) retry_policy: RekeyRetry,
 }
 
 /// Owned inbound result (the `PeerManager` demux already copies the borrowed
@@ -1080,6 +1089,7 @@ mod tests {
             sent_us: 0,
             retry_ms: 0,
             target,
+            retry_policy: RekeyRetry::Normal,
             via_relay: false,
         }
     }

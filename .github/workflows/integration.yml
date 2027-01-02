@@ -905,6 +905,21 @@ jobs:
             exit 1
           fi
 
+      - name: Check static late joiners in both key orders with and without obfuscation
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' && matrix.group == 'nat-security' }}
+        # #603. Cover the port-restricted case here. Running the script
+        # without LATE_PROFILES also exercises the other three NAT profiles.
+        run: |
+          set -eo pipefail
+          for obf in "" 1; do
+            sudo env NAT_LATE_MATRIX=expect LATE_NO_MEMBERSHIP=1 \
+              LATE_PROFILES=port_restricted LATE_FIRST_MAX=10 LATE_OBF="$obf" \
+              bash bin/yipd/tests/run-netns-nat-types.sh \
+              "$(pwd)/target/release/yipd" "$(pwd)/target/debug/yip-rendezvous" \
+              "$(pwd)/target/debug/yip-ca" | tee /tmp/nat-static.log
+            grep -qF '[PASS] late-joiner matrix done' /tmp/nat-static.log
+          done
+
       - name: Run the send-error test under sudo (poll, pipeline, 2 shards, uring)
         if: ${{ !cancelled() && steps.tools.outcome == 'success' && matrix.group == 'nat-security' }}
         # run-netns-send-errors.sh: a node loses its route, then its address,

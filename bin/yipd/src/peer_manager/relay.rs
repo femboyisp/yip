@@ -363,6 +363,21 @@ impl PeerManager {
                                 self.egress.extend(dgs);
                                 return DispatchOut::Udp(&self.egress);
                             }
+                        } else if !first && self.rdv_server_addrs.first() == Some(&src) {
+                            // A faster secondary drives punching, but cannot
+                            // provide the primary observation for LAN hints.
+                            let seen = super::nat::observation_ok(addr, Some(src)).then_some(addr);
+                            if seen.is_some() {
+                                self.nat
+                                    .peers
+                                    .entry(self.peers[idx].pubkey)
+                                    .or_default()
+                                    .lan
+                                    .observe(src, seen, now_ms);
+                            } else if let Some(pn) = self.nat.peers.get_mut(&self.peers[idx].pubkey)
+                            {
+                                pn.lan.observe(src, None, now_ms);
+                            }
                         }
                     }
                 }
@@ -1783,6 +1798,7 @@ mod tests {
                 sent_us: 0,
                 retry_ms: 1000,
                 target: mock_server(), // unused: the relay path overrides addressing
+                retry_policy: crate::epoch::RekeyRetry::Normal,
                 via_relay: true,
             });
         }
@@ -1880,6 +1896,7 @@ mod tests {
                 sent_us: 0,
                 retry_ms: 1000,
                 target: mock_server(), // unused: this test never reaches addressing
+                retry_policy: crate::epoch::RekeyRetry::Normal,
                 via_relay: true,
             });
         }

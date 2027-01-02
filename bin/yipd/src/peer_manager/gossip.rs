@@ -147,6 +147,9 @@ impl PeerManager {
 
         match inner_type {
             crate::control_codec::INNER_TYPE_GOSSIP => {}
+            crate::control_codec::INNER_TYPE_LAN if relayed => {
+                return self.on_lan_hint(peer_idx, payload, now_ms, yip_io::local_interfaces);
+            }
             crate::control_codec::INNER_TYPE_ECHO_REQUEST => {
                 return self.on_echo_request(peer_idx, payload, dg_len, now_ms);
             }

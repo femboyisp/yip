@@ -1204,12 +1204,30 @@ impl PeerManager {
             // (accepts this `Init`); the smaller key is the designated
             // initiator and ignores the competing `Init`, keeping its own
             // attempt (it completes when the peer's `[HandshakeResp]` arrives),
-            // unless it is punching toward another address (below).
+            // unless it is retrying directly or punching toward another address.
             PeerSessionState::Handshaking(_) if self.local_pub < self.peers[idx].pubkey => {
+                let previous = self.peers[idx].glare_init_ts;
                 self.note_ignored_init(idx, &init_ts, initiator_cert);
                 let PeerSessionState::Handshaking(h) = &self.peers[idx].state else {
                     unreachable!("matched above")
                 };
+                // The direct Init proves that a peer we gave up on is online.
+                // Keep the initiator role so an older peer agrees on which
+                // handshake wins. Only an admitted, newer Init counts.
+                if h.via_relay {
+                    if previous == self.peers[idx].glare_init_ts {
+                        return DispatchOut::None;
+                    }
+                    let Some(to) = self.retry_static_endpoint(idx, now_ms) else {
+                        return DispatchOut::None;
+                    };
+                    let Some(dgs) = self.begin_handshake(idx, to, false, now_ms) else {
+                        return DispatchOut::None;
+                    };
+                    self.egress = dgs;
+                    self.egress_peer = Some(idx);
+                    return DispatchOut::Udp(&self.egress);
+                }
                 // The peer's Init came from where ours does not go, while
                 // punching (#568): behind a symmetric NAT, its handshake
                 // reached us from the new mapping our prediction datagrams
@@ -1225,8 +1243,7 @@ impl PeerManager {
                 // that rebuilds its Init (#568) can move it once per version
                 // (at most 8 per attempt), still bounded by the punch stage,
                 // the retry's age, the address check and the cert.
-                let retarget = !h.via_relay
-                    && h.target != src
+                let retarget = h.target != src
                     && now_ms.saturating_sub(h.started_ms) >= HANDSHAKE_RETRY_MS
                     && self.peers[idx].path.stage() == PathStage::Punching
                     && self.nat_src_plausible(idx, src)
@@ -2883,6 +2900,7 @@ mod tests {
         pm2.nat.peers.insert(
             b.public,
             super::nat::PeerNat {
+                lan: Default::default(),
                 seen: Some(ep1),
                 signed: Some(vec![ep1, ep2]),
                 obs: Vec::new(),

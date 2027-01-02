@@ -246,7 +246,7 @@ pub fn publishable_ip(ip: std::net::IpAddr) -> bool {
 /// `own_v4`, which live on the tunnel device) and lies in no subnet it routes
 /// into the mesh (`own_routes_v4`): a peer routing that subnet through its
 /// tunnel would send the outer packets into the tunnel.
-fn not_own(
+pub(crate) fn not_own(
     ip: std::net::IpAddr,
     own_v6: Ipv6Addr,
     own_v4: Option<std::net::Ipv4Addr>,
@@ -278,7 +278,7 @@ pub fn dial_order(eps: &mut [SocketAddr]) {
 /// A private address (RFC 1918, shared 100.64/10, IPv6 unique-local): one that
 /// works only inside a LAN, a container bridge or another VPN. A wildcard
 /// listener never publishes these to the mesh; `advertise=` can.
-fn is_local(ip: std::net::IpAddr) -> bool {
+pub(crate) fn is_local(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(a) => {
             a.is_private() || (a.octets()[0] == 100 && a.octets()[1] & 0xc0 == 64)

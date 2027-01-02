@@ -969,6 +969,7 @@ pub(crate) fn configure_manager(
     manager.set_local_pq_seed(config.local_pq_seed.as_ref());
     manager.set_learn_address(config.learn_address);
     manager.set_nat_port_prediction(config.nat_port_prediction);
+    manager.set_lan_discovery(config.discover_lan());
     // Carries the legacy `cover_traffic_ms` too (folded in at parse): idle
     // cover traffic, a no-op unless obf is also on (`tick_dispatch`).
     manager.set_traffic_defense(config.traffic_defense.clone());
