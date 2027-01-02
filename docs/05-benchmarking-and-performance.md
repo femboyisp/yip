@@ -555,7 +555,7 @@ In addition to Cauchy Reed-Solomon coding, `yip` incorporates a streaming **Rate
 | **Rateless RLNC** | Window $W = 32$, 1500 B | 1,400.9 ns | 0.71 Mpps | 8.57 Gbps |
 | **Cauchy RS-FEC** | $K = 32, R = 4$, 1500 B | 1,378.4 ns | 0.72 Mpps | 8.70 Gbps |
 
-In this table RLNC is about 29% faster than Cauchy RS at 8 symbols, 14% slower at 16 and 2% slower at 32. It has rateless fountain properties (an unbounded stream of parity symbols on demand, without fixed block constraints). RLNC is library-only: `yipd` does not use it.
+In this table RLNC is about 29% faster than Cauchy RS at 8 symbols, 14% slower at 16 and 2% slower at 32. It has rateless fountain properties (an unbounded stream of parity symbols on demand, without fixed block constraints). These microbenchmarks measure the library encoder. The [daemon's sliding-window codecs](02-configuration.md#using-rs-rlc-and-rlnc-in-one-tunnel) use bounded windows over sealed packets.
 
 ### Zero-Copy In-Place AEAD & Ring Buffer Latencies
 
