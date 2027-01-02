@@ -12,6 +12,7 @@ Rule, set before the runs: a cell is worse when its median paired change is beyo
 
 What this does not show:
 
+- In the `long` and `far` sets the link delay was added after the tunnel had connected, so the daemon first measured a link without delay. All builds ran that way. The `capped` sets had their delay from the start.
 - The `far` set (300 ms) varies by up to 18% between identical binaries. Smaller changes there are not visible.
 - All runs use one shard.
 - CPU at 200 Mbit/s swings by 20% and more between runs, so small CPU changes are not visible either.

@@ -12,8 +12,10 @@ Rule, set before the runs: a cell is worse when its median paired change is beyo
 
 - **Hybrid, 10% link loss:** UDP loss inside the tunnel fell from 7.6% to 0% at 200 Mbit/s and from 9.8% to 0.2–0.3% at 2 Gbit/s. At 2 Gbit/s that costs about 17% more traffic on the wire, the one measure that is worse by the rule.
 - **Hybrid, no link loss at 200 Mbit/s:** 12% (IPv4) and 17% (IPv6) less traffic on the wire.
-- **Default codec:** no difference.
+- **Default codec:** no cell is worse by the rule.
 - **Capped links, hybrid, one and four shards:** no throughput cell is worse by the rule. With one shard, the single-stream medians of `rate-50mbit` and `starlink` were 10% and 12% lower, in 5 and 6 of 8 pairs. With four shards `rate-50mbit` was 11% higher, and `starlink` was 8% lower where two identical binaries differed by 15%. A small single-stream change can't be ruled out.
+
+In the `long` and `far` sets the link delay was added after the tunnel had connected, so the daemon first measured a link without delay. Both builds ran that way. The capped sets had their delay from the start.
 
 What this does not show: UDP was not run with four shards, and the `far` set (300 ms) is too noisy for small changes.
 
