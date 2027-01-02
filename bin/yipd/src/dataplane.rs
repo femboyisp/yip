@@ -3050,7 +3050,7 @@ impl DataPlane {
                     realtime: sent_rt,
                     bulk: sent_bulk,
                     default: sent_default,
-                } = if own_high && report.high_counter > self.last_loss_report_high {
+                } = if advanced_high {
                     let start = if self.last_loss_report_high == 0 {
                         self.sent_log.order.front().map(|(c, _, _)| *c).unwrap_or(0)
                     } else {
