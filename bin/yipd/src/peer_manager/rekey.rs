@@ -286,7 +286,9 @@ impl PeerManager {
         }
         self.refresh_init_if_due(&mut rekey.hs, &mut rekey.init_pkt, rekey.started_ms, now_ms);
         if !self.queue_rekey_flight(idx, rekey.target, rekey.via_relay, &rekey.init_pkt, now_ms) {
-            first_refused.get_or_insert(idx);
+            if rekey.via_relay {
+                first_refused.get_or_insert(idx);
+            }
             return;
         }
         rekey.last_sent_ms = now_ms;

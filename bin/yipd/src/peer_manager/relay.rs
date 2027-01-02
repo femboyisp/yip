@@ -7,6 +7,7 @@ use crate::relay_set::MAX_RELAYS;
 /// Bytes a `RelaySend` wrap adds to a datagram: a tag and two node ids.
 pub(super) const RELAY_SEND_OVERHEAD: u32 = 1 + 16 + 16;
 pub(super) const RELAY_SEND_OVERHEAD_USIZE: usize = 1 + 16 + 16;
+const _: () = assert!(RELAY_SEND_OVERHEAD as usize == RELAY_SEND_OVERHEAD_USIZE);
 
 const PUNCH_TO_BURST: u32 = 16;
 const PUNCH_TO_REFILL_PER_SEC: u64 = 8;

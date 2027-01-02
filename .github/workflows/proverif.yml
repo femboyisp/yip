@@ -7,15 +7,11 @@ on:
     branches: [main]
     paths:
       - 'verify/handshake-v3/**'
+      - 'crates/yip-crypto/src/lib.rs'
       - 'crates/yip-crypto/src/handshake.rs'
       - 'crates/yip-crypto/src/symmetric.rs'
       - '.github/workflows/proverif.yml'
   pull_request:
-    paths:
-      - 'verify/handshake-v3/**'
-      - 'crates/yip-crypto/src/handshake.rs'
-      - 'crates/yip-crypto/src/symmetric.rs'
-      - '.github/workflows/proverif.yml'
   schedule:
     - cron: '0 4 * * 1'
   workflow_dispatch:
@@ -28,8 +24,29 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  proverif-verify:
+  changes:
     runs-on: ubuntu-24.04
+    outputs:
+      proverif: ${{ steps.diff.outputs.proverif }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: diff
+        run: |
+          proverif=true
+          if [ "${{ github.event_name }}" = pull_request ] &&
+             files="$(git diff --name-only --no-renames "origin/${{ github.base_ref }}...HEAD")" &&
+             ! grep -qE '^(verify/handshake-v3/|crates/yip-crypto/src/(lib|handshake|symmetric)\.rs$|\.github/workflows/proverif\.yml$)' <<<"$files"; then
+            proverif=false
+          fi
+          echo "proverif=$proverif" | tee -a "$GITHUB_OUTPUT"
+
+  proverif-verify:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.proverif != 'false') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -37,10 +54,11 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.local/proverif-2.05
-          key: ${{ runner.os }}-proverif-2.05
+          key: ubuntu-24.04-${{ runner.arch }}-proverif-2.05
 
       - name: Install and build ProVerif 2.05
         run: |
+          set -euo pipefail
           if [ ! -x "$HOME/.local/proverif-2.05/proverif" ]; then
             sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
             sudo apt-get install -y --no-install-recommends ocaml-nox
@@ -51,7 +69,7 @@ jobs:
             fi
             echo "4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4  $tmp/proverif2.05.tar.gz" | sha256sum -c -
             tar -xzf "$tmp/proverif2.05.tar.gz" -C "$tmp"
-            (cd "$tmp/proverif2.05" && (./build || test -x ./proverif))
+            (cd "$tmp/proverif2.05" && ./build -nointeract native)
             test -x "$tmp/proverif2.05/proverif"
             mkdir -p "$HOME/.local/proverif-2.05"
             cp "$tmp/proverif2.05/proverif" "$HOME/.local/proverif-2.05/proverif"

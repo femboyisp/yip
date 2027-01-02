@@ -501,7 +501,13 @@ pub fn frame_padded_init_payload(
     if let Some(c) = cookie {
         out.extend_from_slice(c);
     }
-    out.extend_from_slice(&u16::try_from(cert.len()).unwrap_or(u16::MAX).to_be_bytes());
+    const _: () = assert!(MAX_INIT_CERT_LEN <= u16::MAX as usize);
+    #[expect(
+        clippy::expect_used,
+        reason = "asserted cert.len() <= MAX_INIT_CERT_LEN <= u16::MAX"
+    )]
+    let cert_len = u16::try_from(cert.len()).expect("bounded certificate length");
+    out.extend_from_slice(&cert_len.to_be_bytes());
     out.extend_from_slice(cert);
     out.resize(out.len() + len - cert.len(), 0);
     out
