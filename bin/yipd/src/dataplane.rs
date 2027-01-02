@@ -5,14 +5,14 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use yip_crypto::session::ChaCha20Poly1305Cipher;
 use yip_crypto::{rekey_transport_key, split_wire_counter, PHASE_BIT};
 use yip_transport::{
-    ControlFrame, FlowClass, LossDetector, PlpmtuController, PmtuManager, RetxBuffer, RttEstimator,
-    Transport, MAX_NACK,
+    ControlFrame, FecCodec, FlowClass, LossDetector, PlpmtuController, PmtuManager, RetxBuffer,
+    RttEstimator, Transport, MAX_NACK,
 };
 use yip_wire::{Codec, WireCodec as _};
 use zeroize::{Zeroize, Zeroizing};
@@ -29,6 +29,7 @@ use crate::mac_table::{
     LearnOrigin, MacTable, DEFAULT_MAC_TABLE_CAPACITY, DEFAULT_MAC_TABLE_TTL_MS,
 };
 use crate::mode::TunnelMode;
+use crate::rlnc_glue::{self, SourceRing};
 use crate::wire_glue;
 
 /// Lock-free atomic counters for data-plane ingress and egress error conditions.
@@ -65,6 +66,12 @@ const PEER_SHARDS_TTL_MS: u64 = 20_000;
 /// How many times an epoch sends `Capabilities` again, after its first tick,
 /// to a peer that has not said it received them. An older peer never will.
 const CAPS_RESENDS: u8 = 3;
+/// One RLC announcement and two spaced retries per active hybrid epoch.
+/// Even an announcement from the peer cannot acknowledge ours, so a lost
+/// announcement in one direction does not suppress the retries.
+const RLC_ANNOUNCEMENTS: u8 = 3;
+/// Space retries of matching sliding offers and RLC announcements.
+const CODEC_RETRY_MS: u64 = 250;
 
 /// How often an epoch's keys step on the clock, before the per-session spread
 /// of [`crate::epoch::rekey_interval_for`] (96–120 s).
@@ -129,6 +136,45 @@ struct PeerCapabilities {
     acked: bool,
     /// How many shards the peer sends from, if it said.
     shards: Option<u8>,
+    /// Peer offer for this epoch. Only matching modes enable sliding repairs.
+    codec: FecCodec,
+    /// The peer advertised RLC-v1. This may arrive before its hybrid offer.
+    rlc: bool,
+}
+
+/// The codec field offered by new sessions, RS by default.
+static FEC_OFFER: AtomicU8 = AtomicU8::new(FecCodec::Rs.offer_flags());
+
+/// RLNC repairs this process sent, and packets RLNC repairs recovered here
+/// (opened), over every session (#570): `yip_rlnc_*` in the metrics.
+static RLNC_REPAIRS_SENT: AtomicU64 = AtomicU64::new(0);
+static RLNC_RECOVERED: AtomicU64 = AtomicU64::new(0);
+static RLC_REPAIRS_SENT: AtomicU64 = AtomicU64::new(0);
+static RLC_RECOVERED: AtomicU64 = AtomicU64::new(0);
+
+/// RLC-v1 repairs sent and authenticated recoveries, across all sessions.
+pub fn rlc_totals() -> (u64, u64) {
+    (
+        RLC_REPAIRS_SENT.load(Ordering::Relaxed),
+        RLC_RECOVERED.load(Ordering::Relaxed),
+    )
+}
+
+/// RLNC repairs sent and packets recovered by them, by this process.
+pub fn rlnc_totals() -> (u64, u64) {
+    (
+        RLNC_REPAIRS_SENT.load(Ordering::Relaxed),
+        RLNC_RECOVERED.load(Ordering::Relaxed),
+    )
+}
+
+/// Set once at startup. An epoch retains its offer for its lifetime.
+pub fn set_fec_offer(codec: FecCodec) {
+    FEC_OFFER.store(codec.offer_flags(), Ordering::Relaxed);
+}
+
+fn fec_offer_now() -> FecCodec {
+    FecCodec::from_offer_flags(FEC_OFFER.load(Ordering::Relaxed))
 }
 
 const SENT_LOG_CAPACITY: usize = 32_768;
@@ -377,6 +423,18 @@ const ETHERNET_HEADER_LEN: usize = 14;
 const ETHERNET_SOURCE_MAC_OFFSET: usize = 6;
 const DRAINED_SCRATCH_CAP: usize = 32;
 
+/// Put `pkt` at `bufs[*count]`, reusing a buffer there or adding one, and
+/// count it.
+fn push_drained(bufs: &mut Vec<Vec<u8>>, count: &mut usize, pkt: &[u8]) {
+    if *count < bufs.len() {
+        bufs[*count].clear();
+        bufs[*count].extend_from_slice(pkt);
+    } else {
+        bufs.push(pkt.to_vec());
+    }
+    *count += 1;
+}
+
 /// Give every drain scratch buffer its 2 KB on first use, so draining stays
 /// allocation-free afterwards without idle sessions holding the buffers.
 fn warm_drained(bufs: &mut [Vec<u8>]) {
@@ -413,6 +471,9 @@ pub struct SentLog {
     capacity: usize,
     map: yip_transport::counter_map::CounterMap<(FlowClass, u16)>,
     order: VecDeque<(u64, FlowClass, u16)>,
+    /// Whole-map counts for repeated reports and other shards' watermarks.
+    /// Keep Ack separate from Default, as the original map scan did.
+    class_totals: [usize; 4],
     /// Counters sent without parity, ascending, bounded like `order`.
     bare: VecDeque<u64>,
 }
@@ -426,6 +487,7 @@ impl SentLog {
             capacity,
             map: yip_transport::counter_map::counter_map_with_capacity(0),
             order: VecDeque::new(),
+            class_totals: [0; 4],
             bare: VecDeque::new(),
         }
     }
@@ -438,10 +500,15 @@ impl SentLog {
         }
         if self.map.len() >= self.capacity {
             if let Some((oldest, _, _)) = self.order.pop_front() {
-                self.map.remove(&oldest);
+                if let Some((removed, _)) = self.map.remove(&oldest) {
+                    self.class_totals[usize::from(wire_glue::class_to_flags(removed))] -= 1;
+                }
             }
         }
-        self.map.insert(counter, (class, len));
+        if let Some((previous, _)) = self.map.insert(counter, (class, len)) {
+            self.class_totals[usize::from(wire_glue::class_to_flags(previous))] -= 1;
+        }
+        self.class_totals[usize::from(wire_glue::class_to_flags(class))] += 1;
         self.order.push_back((counter, class, len));
     }
 
@@ -480,7 +547,8 @@ impl SentLog {
 
     /// Number of entries in the log whose `FlowClass` matches `class`.
     pub fn count_class(&self, class: FlowClass) -> u32 {
-        u32::try_from(self.map.values().filter(|&&(c, _)| c == class).count()).unwrap_or(u32::MAX)
+        u32::try_from(self.class_totals[usize::from(wire_glue::class_to_flags(class))])
+            .unwrap_or(u32::MAX)
     }
 
     pub fn count_classes_in_range(&self, start: u64, end: u64) -> ClassCounts {
@@ -713,6 +781,24 @@ pub struct DataPlane {
     caps_sent_ms: Option<u64>,
     /// The peer needs to hear that its `Capabilities` arrived.
     caps_reply_due: bool,
+    /// RLC announcements are independent of ratchet and shard negotiation.
+    rlc_sends: u8,
+    next_rlc_ms: u64,
+    /// This epoch's local codec offer.
+    fec_offer: FecCodec,
+    /// Recent one-symbol objects sent, for RLNC repairs over them.
+    rlnc_tx: SourceRing,
+    /// Recent one-symbol objects received, to take out of RLNC repairs.
+    rlnc_rx: SourceRing,
+    /// The next RLNC repair's seed (12 bits).
+    rlnc_seed: u16,
+    /// Scratch for coding an RLNC repair.
+    rlnc_scratch: Vec<u8>,
+    /// The ciphertext a one-symbol copy delivered, for the receive ring.
+    rlnc_copy_ct: Vec<u8>,
+    /// The newest counter opened here (data or control, any path): what
+    /// `replay_latest` says, without locking every replay class.
+    rx_newest: u64,
     /// See [`FallbackCipher`].
     fallback_cipher: FallbackCipher,
     /// Counter of a control packet opened here that other shards need.
@@ -875,6 +961,68 @@ pub struct DataPlane {
     pub crypto_workers: usize,
 }
 
+/// Keep an eligible one-symbol packet just sent in `ring`, for RLNC
+/// repairs over it (#570), while repairs flow: `owed` copies mark that.
+/// `bytes` is its ciphertext, or its plaintext when `!sealed`. The caller has
+/// checked RLNC is in use with the peer.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "disjoint field borrows inside the pool's drain closure"
+)]
+fn rlnc_keep_into(
+    ring: &mut SourceRing,
+    codec: FecCodec,
+    counter: u64,
+    phase: bool,
+    class: FlowClass,
+    bytes: &[u8],
+    sealed: bool,
+    owed: u32,
+    symbol_size: u16,
+    now_ms: u64,
+) {
+    // Only a packet with its own copy can join another packet's window.
+    // In particular an active ring does not need to hold unprotected data.
+    if owed == 0
+        || !codec.codes_copies(class)
+        || !rlnc_glue::fits_one_symbol(rlnc_glue::ct_len(bytes.len(), sealed), symbol_size)
+    {
+        return;
+    }
+    let class_idx = wire_glue::class_to_flags(class) & 0x03;
+    ring.mark_active(now_ms);
+    ring.keep(counter, phase, class_idx, bytes, sealed, 0);
+}
+
+/// Write a source or repair into its final datagram buffer.
+fn frame_symbol(
+    bytes: &mut Vec<u8>,
+    codec: &Codec,
+    data_type: PacketType,
+    conn_tag: u64,
+    sym: &yip_transport::Symbol,
+    wire_counter: u64,
+    class: FlowClass,
+) {
+    bytes.clear();
+    let header_offset = 1;
+    let payload_offset = header_offset + yip_wire::HEADER_LEN;
+    bytes.reserve(payload_offset + 12 + sym.data.len() + yip_wire::TAG_LEN);
+    bytes.push(data_type as u8);
+    bytes.resize(payload_offset, 0);
+    bytes.extend_from_slice(&wire_counter.to_be_bytes());
+    bytes.extend_from_slice(&sym.object_size.to_be_bytes());
+    bytes.extend_from_slice(&sym.data);
+    codec.frame_in_place(
+        bytes,
+        header_offset,
+        conn_tag,
+        sym.object_id,
+        sym.payload_id,
+        wire_glue::class_to_flags(class),
+    );
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "disjoint field borrows for zero-allocation framing"
@@ -947,23 +1095,14 @@ fn frame_symbols_with_class_into(
         dg.fate = sym.object_id;
         dg.dst = peer_addr;
         dg.df_clear = df_clear;
-        dg.bytes.clear();
-        let header_offset = 1;
-        let payload_offset = header_offset + yip_wire::HEADER_LEN;
-        dg.bytes
-            .reserve(payload_offset + 12 + sym.data.len() + yip_wire::TAG_LEN);
-        dg.bytes.push(data_type as u8);
-        dg.bytes.resize(payload_offset, 0);
-        dg.bytes.extend_from_slice(&wire_counter.to_be_bytes());
-        dg.bytes.extend_from_slice(&sym.object_size.to_be_bytes());
-        dg.bytes.extend_from_slice(&sym.data);
-        codec.frame_in_place(
+        frame_symbol(
             &mut dg.bytes,
-            header_offset,
+            codec,
+            data_type,
             conn_tag,
-            sym.object_id,
-            sym.payload_id,
-            wire_glue::class_to_flags(class),
+            sym,
+            wire_counter,
+            class,
         );
         let _ = &wire_payload_scratch;
         out.push(dg);
@@ -1200,6 +1339,20 @@ impl DataPlane {
             caps_sends: 0,
             caps_sent_ms: None,
             caps_reply_due: false,
+            rlc_sends: 0,
+            next_rlc_ms: 0,
+            // Tests set `fec_offer` per data plane: a test that sets the
+            // process-wide flag cannot leak into the others.
+            #[cfg(not(test))]
+            fec_offer: fec_offer_now(),
+            #[cfg(test)]
+            fec_offer: FecCodec::Rs,
+            rlnc_tx: SourceRing::default(),
+            rlnc_rx: SourceRing::default(),
+            rlnc_seed: 0,
+            rlnc_scratch: Vec::new(),
+            rlnc_copy_ct: Vec::new(),
+            rx_newest: 0,
             fallback_cipher: None,
             opened_control: None,
             pending_path_hint: None,
@@ -1833,10 +1986,11 @@ impl DataPlane {
 
     /// Note how a packet that reached the AEAD went: one that opened starts
     /// the failure count again.
-    fn record_open(&mut self, opened: &Opened) {
+    fn record_open(&mut self, counter: u64, opened: &Opened) {
         self.last_open = match opened {
             Opened::Current | Opened::Stepped(_) => {
                 self.open_failures.opened();
+                self.rx_newest = self.rx_newest.max(counter);
                 Some(true)
             }
             Opened::Failed => Some(false),
@@ -1877,7 +2031,7 @@ impl DataPlane {
         self.caps = PeerCapabilities {
             ratchets: true,
             acked: true,
-            shards: self.caps.shards,
+            ..self.caps
         };
     }
 
@@ -1893,14 +2047,25 @@ impl DataPlane {
 
     /// Whether this shard should send `Capabilities`: in reply to the peer's,
     /// or unprompted on this epoch's first tick and then at most
-    /// [`CAPS_RESENDS`] more times, one per [`IDLE_KEEPALIVE_MS`], until the
-    /// peer says it has ours. While idle, only in place of a keepalive that is
-    /// due, so that an idle session sends nothing more than it did.
+    /// [`CAPS_RESENDS`] more times until the peer says it has ours.
+    /// While idle, only in place of a keepalive that is due, so that an
+    /// idle session sends nothing more than it did.
     fn capabilities_due(&self, now_ms: u64) -> bool {
         self.shard.0 == 0
             && self.ratchet_supported
             && (self.caps_reply_due || self.capabilities_resend_due(now_ms))
             && (self.is_active(now_ms) || self.keepalive_due(now_ms))
+    }
+
+    /// Only shard zero sends the extension. An idle keepalive on its own
+    /// should never start the exchange or consume a retry.
+    fn rlc_announcement_due(&self, now_ms: u64) -> bool {
+        self.transport.fec_codec() == FecCodec::Hybrid
+            && self.shard.0 == 0
+            && self.rlc_sends < RLC_ANNOUNCEMENTS
+            && now_ms >= self.next_rlc_ms
+            && self.is_active(now_ms)
+            && self.carried_data()
     }
 
     /// Whether an idle session's keepalive is due.
@@ -1955,12 +2120,25 @@ impl DataPlane {
         self.last_feedback_ms.saturating_add(self.keepalive_gap())
     }
 
+    fn codec_ack_pending(&self) -> bool {
+        self.rlnc_negotiated() && self.transport.fec_codec() == FecCodec::Rs
+    }
+
     fn capabilities_resend_due(&self, now_ms: u64) -> bool {
-        !self.caps.acked
-            && self.caps_sends <= CAPS_RESENDS
-            && self
-                .caps_sent_ms
-                .is_none_or(|at| now_ms.saturating_sub(at) >= self.keepalive_interval_ms)
+        if self.caps_sends > CAPS_RESENDS {
+            return false;
+        }
+        // Only accelerate retries after an explicit, matching offer.
+        // Other peers keep the existing keepalive cadence.
+        let gap = if self.codec_ack_pending() {
+            CODEC_RETRY_MS
+        } else if !self.caps.acked {
+            self.keepalive_interval_ms
+        } else {
+            return false;
+        };
+        self.caps_sent_ms
+            .is_none_or(|at| now_ms.saturating_sub(at) >= gap)
     }
 
     /// Whether this shard should tell the peer how many there are.
@@ -2073,7 +2251,14 @@ impl DataPlane {
 
     /// Build `copy` from the packet kept for it. A packet the retransmit
     /// buffer no longer holds gets no copy.
+    ///
+    /// With RLNC in use (#570), a proactive copy goes out as an RLNC repair
+    /// over the packet and the shorter one-symbol packets sent after it
+    /// instead, in the same bytes; see [`Self::emit_rlnc_repair`].
     fn emit_copy(&mut self, copy: PendingCopy, now_ms: u64) {
+        if !copy.retransmit && self.emit_rlnc_repair(copy.counter, now_ms) {
+            return;
+        }
         let Some((ct, class, oid)) = self.sealed_for_resend(copy.counter, now_ms) else {
             return;
         };
@@ -2091,15 +2276,35 @@ impl DataPlane {
             self.transport.note_retransmit_symbols(1);
         }
         let wire_counter = self.sent_wire_counter(copy.counter);
-        let frame = wire_glue::symbol_to_frame(self.conn_tag, &sym, wire_counter, class);
-        let dg_bytes = self.send_codec.frame(&frame);
-        let mut pkt = Vec::with_capacity(1 + dg_bytes.len());
-        pkt.push(self.data_type(now_ms) as u8);
-        pkt.extend_from_slice(&dg_bytes);
+        self.queue_copy(&sym, wire_counter, class, now_ms);
+    }
+
+    /// Both codecs use the same send direction, DF policy and buffer pool.
+    fn queue_copy(
+        &mut self,
+        sym: &yip_transport::Symbol,
+        wire_counter: u64,
+        class: FlowClass,
+        now_ms: u64,
+    ) {
+        let mut bytes = self
+            .egress_pool
+            .pop()
+            .map(|dg| dg.bytes)
+            .unwrap_or_default();
+        frame_symbol(
+            &mut bytes,
+            &self.send_codec,
+            self.data_type(now_ms),
+            self.conn_tag,
+            sym,
+            wire_counter,
+            class,
+        );
         self.copy_out.push(yip_io::poll::EgressDatagram {
-            fate: oid,
+            fate: sym.object_id,
             dst: self.peer_addr,
-            bytes: pkt,
+            bytes,
             df_clear: self.egress_df_clear,
         });
     }
@@ -2116,31 +2321,208 @@ impl DataPlane {
         let (mut ct, class, oid, is_plaintext) = self
             .retx
             .get_with_kind(counter, now_ms)
-            .map(|(b, cls, oid, is_pt)| (b.to_vec(), cls, oid, is_pt))?;
+            .map(|(b, cls, oid, is_pt)| (rlnc_glue::copy_with_tag_room(b), cls, oid, is_pt))?;
         if !is_plaintext {
             return Some((ct, class, oid));
         }
-        let pt_len = ct.len();
+        if !self.seal_sent_plaintext(counter, &mut ct) {
+            return None;
+        }
+        Some((ct, class, oid))
+    }
+
+    /// Seal `buf`, the plaintext of packet `counter` as first sent, again
+    /// under its own step's key and phase: the ciphertext that went on the
+    /// wire. `false`, `buf` wiped, once that key is gone.
+    fn seal_sent_plaintext(&self, counter: u64, buf: &mut Vec<u8>) -> bool {
+        let pt_len = buf.len();
         let wire_counter = self.sent_wire_counter(counter);
         let cipher = if counter >= self.send_step_from {
             &self.send_cipher
         } else if counter >= self.prev_send_step_from {
             let Some(prev) = self.prev_send_cipher.as_ref() else {
-                ct.zeroize();
-                return None;
+                buf.zeroize();
+                return false;
             };
             prev
         } else {
-            ct.zeroize();
-            return None;
+            buf.zeroize();
+            return false;
         };
-        ct.resize(pt_len + 16, 0);
-        let Ok(ct_len) = cipher.seal_in_place(wire_counter, &mut ct, pt_len) else {
-            ct.zeroize();
-            return None;
+        // Grown here, the old buffer would be freed holding the plaintext.
+        rlnc_glue::reserve_tag_zeroizing(buf);
+        buf.resize(rlnc_glue::ct_len(pt_len, false), 0);
+        let Ok(ct_len) = cipher.seal_in_place(wire_counter, buf, pt_len) else {
+            buf.zeroize();
+            return false;
         };
-        ct.truncate(ct_len);
-        Some((ct, class, oid))
+        buf.truncate(ct_len);
+        true
+    }
+
+    /// Whether repairs to the peer go out as RLNC (#570). The peer has
+    /// confirmed our offer, the counters' stride fits a repair header, and the
+    /// peer hands each repair to the shard that holds its members. That is
+    /// the case when it has one shard, or when it steers packets by counter
+    /// (`SteeredData`); otherwise it picks the shard from the header, which
+    /// an RLNC repair does not share with its members.
+    fn rlnc_send_ok(&self, now_ms: u64) -> bool {
+        rlnc_glue::send_allowed(
+            self.fec_offer != FecCodec::Rs,
+            self.transport.fec_codec() == self.fec_offer,
+            self.session.stride(),
+            self.caps.shards,
+            self.peer_shards.map(|(c, _)| c),
+            || self.data_type(now_ms) == PacketType::SteeredData,
+        )
+    }
+
+    /// Keep an eligible one-symbol packet just sent for RLNC
+    /// repairs over it, while repairs flow (`owed` copies mark that). `bytes`
+    /// is its ciphertext, or its plaintext when `!sealed`.
+    fn rlnc_keep_sent(
+        &mut self,
+        counter: u64,
+        class: FlowClass,
+        bytes: &[u8],
+        sealed: bool,
+        owed: u32,
+        now_ms: u64,
+    ) {
+        if !self.rlnc_send_ok(now_ms) {
+            return;
+        }
+        let phase = self.sent_wire_counter(counter) & PHASE_BIT != 0;
+        let symbol_size = self.transport.params_for(class).symbol_size;
+        rlnc_keep_into(
+            &mut self.rlnc_tx,
+            self.fec_offer,
+            counter,
+            phase,
+            class,
+            bytes,
+            sealed,
+            owed,
+            symbol_size,
+            now_ms,
+        );
+    }
+
+    /// Send the copy owed to `counter` as an RLNC repair. Realtime combines
+    /// the target with preceding packets. Other classes look forward.
+    /// Return `false` for a single member or any unmet constraint so the
+    /// caller sends the ordinary RS-v1 copy instead.
+    ///
+    /// Only packets no longer than this one are members, so the repair, as
+    /// long as its longest member, costs the bytes of the copy it replaces: a
+    /// small packet is never padded up to a full-size one. Longer packets are
+    /// covered by their own repairs, whose windows take this one in. Only
+    /// packets owed a copy of their own are members.
+    #[expect(
+        clippy::expect_used,
+        reason = "the window was planned from entries the ring holds"
+    )]
+    fn emit_rlnc_repair(&mut self, counter: u64, now_ms: u64) -> bool {
+        use yip_transport::rlnc_window::{
+            encode_repair, plan_window, realtime_mask, source_meta, RepairHeader, MAX_WINDOW,
+        };
+        if !self.rlnc_send_ok(now_ms) {
+            return false;
+        }
+        let Some(target) = self.rlnc_tx.get(counter) else {
+            return false;
+        };
+        let class = wire_glue::flags_to_class(target.class);
+        let limit = target.ct_len();
+        if !rlnc_glue::fits_one_symbol(limit, self.transport.params_for(class).symbol_size) {
+            return false;
+        }
+        let stride = self.session.stride();
+        let mut members = [0u64; MAX_WINDOW];
+        let ring = &self.rlnc_tx;
+        // Only packets owed their own copy enter the ring. Keep a hybrid
+        // window within its class so a Default repair never expands the
+        // Realtime window. A short packet cannot pay for a longer member.
+        let eligible = |c| {
+            ring.get(c).is_some_and(|e| {
+                e.ct_len() <= limit
+                    && (self.fec_offer != FecCodec::Hybrid || e.class == target.class)
+            })
+        };
+        let seed = self.rlnc_seed;
+        let (newest, mask, n) = if class == FlowClass::Realtime {
+            (counter, realtime_mask(counter, stride, eligible), None)
+        } else {
+            let (newest, mask, n) = plan_window(
+                counter,
+                stride,
+                self.session.send_counter(),
+                &mut members,
+                eligible,
+            );
+            (newest, mask, Some(n))
+        };
+        let Some(header) = RepairHeader::new(newest, mask, stride, seed) else {
+            return false;
+        };
+        let n = n.unwrap_or_else(|| header.members(&mut members));
+        if !rlnc_glue::worth_coding(n) {
+            return false;
+        }
+        // RLC can represent a consecutive Default window. A gap or any
+        // other class retains the existing RLNC mask and coefficients.
+        let header = if self.caps.rlc && class == FlowClass::Default {
+            header.prefer_rlc()
+        } else {
+            header
+        };
+        // Seal again what is kept as plaintext (the pipeline's), once.
+        for &m in &members[..n] {
+            let needs_seal = self.rlnc_tx.get(m).is_some_and(|e| !e.sealed);
+            if needs_seal {
+                let mut buf = std::mem::take(&mut self.rlnc_tx.get_mut(m).expect("planned").bytes);
+                if !self.seal_sent_plaintext(m, &mut buf) {
+                    self.rlnc_tx.forget(m);
+                    return false;
+                }
+                let e = self.rlnc_tx.get_mut(m).expect("planned");
+                e.bytes = buf;
+                e.sealed = true;
+            }
+        }
+        let mut sources: [(&[u8], [u8; 4]); MAX_WINDOW] = [(&[], [0; 4]); MAX_WINDOW];
+        for (slot, &m) in sources.iter_mut().zip(&members[..n]) {
+            let e = self.rlnc_tx.get(m).expect("planned");
+            *slot = (
+                e.bytes.as_slice(),
+                source_meta(e.bytes.len(), e.phase, e.class),
+            );
+        }
+        let mut coded = std::mem::take(&mut self.rlnc_scratch);
+        let Some(coded_meta) = encode_repair(&header, &sources[..n], &mut coded) else {
+            self.rlnc_scratch = coded;
+            return false;
+        };
+        let newest_phase = self.rlnc_tx.get(newest).is_some_and(|e| e.phase);
+        self.rlnc_seed = rlnc_glue::next_seed(seed);
+        let (object_id, payload_id) = header.to_wire();
+        let sym = yip_transport::Symbol {
+            object_id,
+            object_size: u32::from_be_bytes(coded_meta),
+            payload_id,
+            data: coded,
+        };
+        let wire_counter = rlnc_glue::with_phase(newest, newest_phase);
+        self.queue_copy(&sym, wire_counter, class, now_ms);
+        self.rlnc_scratch = sym.data;
+        if header.is_rlc() {
+            self.transport.note_rlc_repair();
+            RLC_REPAIRS_SENT.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.transport.note_rlnc_repair();
+            RLNC_REPAIRS_SENT.fetch_add(1, Ordering::Relaxed);
+        }
+        true
     }
 
     /// Copies due by `now_ms`, built and moved to `out`: the end of a TUN
@@ -2269,6 +2651,9 @@ impl DataPlane {
             .retx_budget
             .saturating_add(sym_count.saturating_mul(RETX_EARN_PER_SYMBOL))
             .min(RETX_BUDGET_MAX);
+        // The worker seals it; kept as plaintext (one symbol only, which
+        // `rlnc_keep_into` checks), sealed again only if a repair covers it.
+        self.rlnc_keep_sent(counter, class, effective_inner, false, deferred, now_ms);
         self.object_sent(counter, deferred, now_ms);
 
         Some(crate::pipeline_work::OutboundWorkItem {
@@ -2372,7 +2757,7 @@ impl DataPlane {
         };
         self.rtt.on_send(counter, now_ms);
         let wire_counter = self.session.wire_counter(counter);
-        let (_, deferred) = frame_symbols_into(
+        let (class, deferred) = frame_symbols_into(
             &mut self.transport,
             &mut self.sent_log,
             &mut self.retx,
@@ -2391,12 +2776,18 @@ impl DataPlane {
             now_ms,
             out,
         );
+        if self.fec_offer != FecCodec::Rs {
+            let sealed = std::mem::take(&mut self.seal_buf);
+            self.rlnc_keep_sent(counter, class, &sealed, true, deferred, now_ms);
+            self.seal_buf = sealed;
+        }
         self.object_sent(counter, deferred, now_ms);
     }
 
     /// Frame every packet the outbound crypto pool has finished, in order.
     fn collect_sealed(&mut self, now_ms: u64, out: &mut Vec<yip_io::poll::EgressDatagram>) {
         let data_type = self.data_type(now_ms);
+        let rlnc_on = self.rlnc_send_ok(now_ms);
         let Some(ref mut pool) = self.outbound_pool else {
             return;
         };
@@ -2412,6 +2803,7 @@ impl DataPlane {
         let df_clear = self.egress_df_clear;
         let start = out.len();
         let mut sent = std::mem::take(&mut self.sealed_sent);
+        let rlnc_tx = &mut self.rlnc_tx;
         pool.drain_completed(|dg| {
             let deferred = frame_symbols_with_class_into(
                 transport,
@@ -2432,7 +2824,23 @@ impl DataPlane {
                 now_ms,
                 out,
             );
-            sent.push((split_wire_counter(dg.counter).0, deferred));
+            let (counter, phase) = split_wire_counter(dg.counter);
+            if rlnc_on {
+                let symbol_size = transport.params_for(dg.class).symbol_size;
+                rlnc_keep_into(
+                    rlnc_tx,
+                    self.fec_offer,
+                    counter,
+                    phase,
+                    dg.class,
+                    &dg.bytes[..dg.len],
+                    true,
+                    deferred,
+                    symbol_size,
+                    now_ms,
+                );
+            }
+            sent.push((counter, deferred));
         });
         crate::wire_glue::defer_repeats(out, start);
         for &(counter, deferred) in &sent {
@@ -2500,10 +2908,12 @@ impl DataPlane {
     }
 
     /// Deliver a single-symbol (`K == 1`) data packet that was already
-    /// deframed and AEAD-opened on a pipeline worker thread.
+    /// deframed and AEAD-opened on a pipeline worker thread, under receive
+    /// key `phase`.
     pub fn on_preopened_single_symbol<'a>(
         &'a mut self,
         counter: u64,
+        phase: bool,
         class: FlowClass,
         plaintext: &'a [u8],
         now_ms: u64,
@@ -2516,9 +2926,18 @@ impl DataPlane {
         }
         self.data_heard = true;
         self.unanswered = None;
-        self.record_open(&Opened::Current);
+        self.record_open(counter, &Opened::Current);
         self.detector.on_seen(counter, now_ms);
         self.detector.on_delivered(counter);
+        // Kept as plaintext for RLNC, sealed again if a repair needs it
+        // (#570); only under the current receive step's key, so not if the
+        // keys stepped since the worker opened it.
+        let current = rlnc_glue::is_current_phase(phase, self.session.recv_step());
+        if current && self.rlnc_on_source(counter, phase, class, plaintext, false, now_ms) {
+            self.tun_drained_count = 0;
+            self.append_delivered(plaintext, now_ms);
+            return self.finish_recovered_source(class, now_ms);
+        }
         let (has_fb, single_is_inner) =
             self.process_opened_plaintext_slice(plaintext, class, now_ms);
         if single_is_inner {
@@ -2529,6 +2948,261 @@ impl DataPlane {
             };
         }
         self.tun_outcome(has_fb)
+    }
+
+    /// Whether RLNC repairs may come from the peer: both sides said they
+    /// support it (#570).
+    fn rlnc_negotiated(&self) -> bool {
+        self.fec_offer != FecCodec::Rs && self.fec_offer == self.caps.codec
+    }
+
+    /// Take a sliding RLC-v1 or RLNC-v1 repair. Subtract the members kept, add the
+    /// rest to the decoder as unknowns, and deliver every member that
+    /// determines, each opened under the AEAD and committed to the replay
+    /// window like any packet.
+    #[expect(
+        clippy::expect_used,
+        reason = "the entry was found in the ring just before"
+    )]
+    fn on_rlnc_repair(
+        &mut self,
+        sym: &yip_transport::Symbol,
+        wire_counter: u64,
+        now_ms: u64,
+    ) -> Outcome<'_> {
+        use yip_transport::rlnc_window::{
+            source_meta, Member, RepairHeader, RepairOutcome, MAX_WINDOW,
+        };
+        if !self.rlnc_negotiated() {
+            // Ignore repairs until matching offers have been exchanged.
+            return Outcome::None;
+        }
+        let (newest, _) = split_wire_counter(wire_counter);
+        let Some(header) = RepairHeader::from_wire(newest, sym.object_id, sym.payload_id) else {
+            self.counters
+                .ingress_frame_to_symbol_errors
+                .fetch_add(1, Ordering::Relaxed);
+            return Outcome::None;
+        };
+        // Seal again the members kept as plaintext (the pipeline's), once.
+        let mut members = [0u64; MAX_WINDOW];
+        let n = header.members(&mut members);
+        // The common case on a low-loss link. Every source was delivered,
+        // so avoid resealing pipeline plaintext and coding a redundant row.
+        if members[..n].iter().all(|&m| self.rlnc_rx.get(m).is_some()) {
+            if !sym.data.is_empty()
+                && sym.data.len() <= yip_transport::rlnc_window::MAX_CODED_LEN
+                && (!header.is_rlc() || sym.object_size.to_be_bytes()[0] == 0)
+                && rlnc_glue::repair_is_recent(newest, self.rx_newest, u64::from(header.stride()))
+            {
+                self.rlnc_rx.mark_active(now_ms);
+            }
+            return Outcome::None;
+        }
+        for &m in &members[..n] {
+            let Some((phase, step)) = self
+                .rlnc_rx
+                .get(m)
+                .filter(|e| !e.sealed)
+                .map(|e| (e.phase, e.step))
+            else {
+                continue;
+            };
+            let mut buf = std::mem::take(&mut self.rlnc_rx.get_mut(m).expect("kept").bytes);
+            if self.seal_received_plaintext(m, phase, step, &mut buf) {
+                let e = self.rlnc_rx.get_mut(m).expect("kept");
+                e.bytes = buf;
+                e.sealed = true;
+            } else {
+                self.rlnc_rx.forget(m);
+            }
+        }
+        let ring = &self.rlnc_rx;
+        let session = &self.session;
+        let outcome = self.transport.rlnc_decoder_mut().on_repair(
+            &header,
+            sym.object_size.to_be_bytes(),
+            &sym.data,
+            now_ms,
+            // Every member kept as plaintext was sealed or forgotten above.
+            |c| match ring.get(c) {
+                Some(e) => Member::Known {
+                    meta: source_meta(e.bytes.len(), e.phase, e.class),
+                    data: &e.bytes,
+                },
+                // Neither kept nor delivered: lost (or still on its way).
+                None if session.check_replay(c) => Member::Missing,
+                // Delivered while nothing was kept, or too old to deliver.
+                None => Member::Unusable,
+            },
+        );
+        // The peer is sending repairs: keep what arrives, so the next ones
+        // can be used. Not for a malformed repair, nor an old one replayed.
+        if !matches!(outcome, RepairOutcome::Malformed)
+            && rlnc_glue::repair_is_recent(newest, self.rx_newest, u64::from(header.stride()))
+        {
+            self.rlnc_rx.mark_active(now_ms);
+        }
+        if matches!(outcome, RepairOutcome::Recovered(_)) {
+            // If none opens, nothing is drained: `Outcome::None`.
+            self.tun_drained_count = 0;
+            self.deliver_rlnc_recovered(now_ms);
+            return self.tun_outcome(false);
+        }
+        Outcome::None
+    }
+
+    /// A one-symbol source arrived and opened: keep it for RLNC repairs
+    /// while they flow, and give it to the decoder if a repair waits on it.
+    /// `bytes` is its ciphertext, or its plaintext when `!sealed`. Whether
+    /// that recovered members, now waiting in the decoder.
+    fn rlnc_on_source(
+        &mut self,
+        counter: u64,
+        phase: bool,
+        class: FlowClass,
+        bytes: &[u8],
+        sealed: bool,
+        now_ms: u64,
+    ) -> bool {
+        if !self.rlnc_negotiated() || !self.fec_offer.codes_copies(class) {
+            return false;
+        }
+        let class_idx = wire_glue::class_to_flags(class) & 0x03;
+        // No symbol size to hold it to here: only MAX_CODED_LEN.
+        if !rlnc_glue::fits_one_symbol(rlnc_glue::ct_len(bytes.len(), sealed), u16::MAX) {
+            return false;
+        }
+        let step = self.session.recv_step();
+        if self.rlnc_rx.is_active(now_ms) {
+            self.rlnc_rx
+                .keep(counter, phase, class_idx, bytes, sealed, step);
+        }
+        if self.transport.rlnc_decoder().pending() == 0 {
+            return false;
+        }
+        // The ordered receive path can run between ticks. A late source
+        // must not complete a row that has already timed out.
+        self.transport.rlnc_decoder_mut().expire(now_ms);
+        if !self.transport.rlnc_decoder().is_waiting_on(counter) {
+            return false;
+        }
+        let mut ct = rlnc_glue::copy_with_tag_room(bytes);
+        if !sealed && !self.seal_received_plaintext(counter, phase, step, &mut ct) {
+            return false;
+        }
+        let meta = yip_transport::rlnc_window::source_meta(ct.len(), phase, class_idx);
+        self.transport
+            .rlnc_decoder_mut()
+            .on_source(counter, meta, &ct)
+            > 0
+    }
+
+    /// Open and deliver, behind what `tun_drained` holds, every member the
+    /// RLNC decoder recovered.
+    fn deliver_rlnc_recovered(&mut self, now_ms: u64) {
+        while let Some(r) = self.transport.rlnc_decoder_mut().pop_recovered() {
+            let allow_next = self.allow_next(now_ms);
+            let mut pt = std::mem::take(&mut self.inner_scratch);
+            // Checks and commits the replay window: a member that arrived
+            // meanwhile is not delivered twice.
+            let opened = self
+                .session
+                .open_phased_into(r.counter, r.phase, &r.data, allow_next, &mut pt);
+            if let Err(yip_crypto::CryptoError::Decrypt) = opened {
+                // A solved member that does not open: a corrupt equation.
+                self.counters
+                    .ingress_open_errors
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            if opened.is_ok() {
+                if r.is_rlc {
+                    self.transport.note_rlc_recovered();
+                    RLC_RECOVERED.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.transport.note_rlnc_recovered();
+                    RLNC_RECOVERED.fetch_add(1, Ordering::Relaxed);
+                }
+                self.data_heard = true;
+                self.unanswered = None;
+                self.record_open(r.counter, &Opened::Current);
+                // A repaired loss, never reordering, however late (#522).
+                self.detector.on_seen_repair(r.counter, now_ms);
+                self.detector.on_delivered(r.counter);
+                if self.rlnc_rx.is_active(now_ms) {
+                    self.rlnc_rx
+                        .keep(r.counter, r.phase, r.class, &r.data, true, 0);
+                }
+                self.append_delivered(&pt, now_ms);
+            }
+            pt.clear();
+            self.inner_scratch = pt;
+        }
+    }
+
+    /// Seal `buf`, the plaintext of received packet `counter`, again under
+    /// the receive key of `step`: the ciphertext the peer sent, for an RLNC
+    /// repair to subtract. Only the current step's key is at hand; `false`,
+    /// `buf` wiped, for another.
+    fn seal_received_plaintext(
+        &self,
+        counter: u64,
+        phase: bool,
+        step: u64,
+        buf: &mut Vec<u8>,
+    ) -> bool {
+        if step != self.session.recv_step() {
+            buf.zeroize();
+            return false;
+        }
+        let pt_len = buf.len();
+        // Grown here, the old buffer would be freed holding the plaintext.
+        rlnc_glue::reserve_tag_zeroizing(buf);
+        buf.resize(rlnc_glue::ct_len(pt_len, false), 0);
+        let nonce = rlnc_glue::with_phase(counter, phase);
+        match self.recv_cipher.seal_in_place(nonce, buf, pt_len) {
+            Ok(len) => {
+                buf.truncate(len);
+                true
+            }
+            Err(_) => {
+                buf.zeroize();
+                false
+            }
+        }
+    }
+
+    /// Deliver `inner` behind what `tun_drained` holds, through the reorder
+    /// buffer, as [`Self::process_opened_plaintext_slice`] does for one
+    /// packet: for a datagram that releases several (#570).
+    fn append_delivered(&mut self, inner: &[u8], now_ms: u64) {
+        self.note_ingress(inner, now_ms);
+        warm_drained(&mut self.tun_drained);
+        let tun_drained = &mut self.tun_drained;
+        let count = &mut self.tun_drained_count;
+        let mut push = |pkt: &[u8]| push_drained(tun_drained, count, pkt);
+        if self.reorder_passthrough {
+            push(inner);
+        } else {
+            self.reorder_buffer.process(inner, self.l2, now_ms, push);
+        }
+    }
+
+    /// Note a delivered inner packet: traffic (when not empty), the
+    /// classifier, the MAC table (L2) and the reorder hold.
+    fn note_ingress(&mut self, inner: &[u8], now_ms: u64) {
+        if !inner.is_empty() {
+            self.last_traffic_ms = now_ms;
+            self.note_data();
+        }
+        self.transport.observe_ingress(inner, self.l2, now_ms);
+        if self.l2 {
+            if let Some(src_mac) = source_mac_from_ethernet_frame(inner) {
+                self.mac_table
+                    .learn(src_mac, SINGLE_REMOTE_PEER_ID, LearnOrigin::Peer, now_ms);
+            }
+        }
+        self.refresh_reorder_hold();
     }
 
     fn deliver_opened_plaintext(&mut self, class: FlowClass, now_ms: u64) -> Outcome<'_> {
@@ -2554,20 +3228,7 @@ impl DataPlane {
         class: FlowClass,
         now_ms: u64,
     ) -> (bool, bool) {
-        if !inner.is_empty() {
-            self.last_traffic_ms = now_ms;
-            self.note_data();
-        }
-        self.transport.observe_ingress(inner, self.l2, now_ms);
-
-        if self.l2 {
-            if let Some(src_mac) = source_mac_from_ethernet_frame(inner) {
-                self.mac_table
-                    .learn(src_mac, SINGLE_REMOTE_PEER_ID, LearnOrigin::Peer, now_ms);
-            }
-        }
-
-        self.refresh_reorder_hold();
+        self.note_ingress(inner, now_ms);
         self.tun_drained_count = 0;
         let mut single_is_inner = false;
         if self.reorder_passthrough {
@@ -2593,22 +3254,26 @@ impl DataPlane {
                     }
                     single_is_inner = false;
                 }
-                if *tun_drained_count < tun_drained.len() {
-                    tun_drained[*tun_drained_count].clear();
-                    tun_drained[*tun_drained_count].extend_from_slice(pkt);
-                } else {
-                    tun_drained.push(pkt.to_vec());
-                }
-                *tun_drained_count += 1;
+                push_drained(tun_drained, tun_drained_count, pkt);
             };
             self.reorder_buffer.process(inner, l2, now_ms, emit);
         }
 
-        let has_fb = (class == FlowClass::Bulk || class == FlowClass::Default)
+        (self.emit_gap_feedback(class, now_ms), single_is_inner)
+    }
+
+    fn finish_recovered_source(&mut self, class: FlowClass, now_ms: u64) -> Outcome<'_> {
+        // Resolve the whole batch first so only outstanding gaps get NACKs.
+        self.deliver_rlnc_recovered(now_ms);
+        let has_fb = self.emit_gap_feedback(class, now_ms);
+        self.tun_outcome(has_fb)
+    }
+
+    fn emit_gap_feedback(&mut self, class: FlowClass, now_ms: u64) -> bool {
+        (class == FlowClass::Bulk || class == FlowClass::Default)
             && now_ms.saturating_sub(self.last_feedback_ms) >= self.gap_feedback_interval_ms
             && self.detector.has_expired_pending(now_ms)
-            && self.emit_feedback_into_scratch(now_ms);
-        (has_fb, single_is_inner)
+            && self.emit_feedback_into_scratch(now_ms)
     }
 
     fn tun_outcome(&self, has_fb: bool) -> Outcome<'_> {
@@ -2672,6 +3337,24 @@ impl DataPlane {
                     }
                 };
 
+                // Both sliding repairs reuse the newest member's counter.
+                // Only authenticated recovered members enter the replay
+                // window or count as delivered in the loss detector.
+                match sym.payload_id[0] {
+                    yip_transport::CODEC_RLNC_V1 => {
+                        return self.on_rlnc_repair(&sym, wire_counter, now_ms);
+                    }
+                    yip_transport::CODEC_RLC_V1 => {
+                        // The peer may have received our announcement even
+                        // when its own announcement was lost.
+                        if self.fec_offer != FecCodec::Hybrid || class != FlowClass::Default {
+                            return Outcome::None;
+                        }
+                        return self.on_rlnc_repair(&sym, wire_counter, now_ms);
+                    }
+                    _ => {}
+                }
+
                 // Only the AEAD nonce carries the phase; everything else
                 // keeps the plain counter.
                 let (counter, phase) = split_wire_counter(wire_counter);
@@ -2692,6 +3375,15 @@ impl DataPlane {
                     self.detector.on_seen(counter, now_ms);
                 }
 
+                // A copy of a one-symbol object that decodes delivers its
+                // packet: kept for RLNC like the packet itself (#570).
+                let copy_for_rlnc = rlnc_glue::keep_rs_copy(
+                    self.rlnc_negotiated(),
+                    sym.is_repair(),
+                    sym.data.len(),
+                    sym.object_size,
+                );
+
                 // Feed the symbol to the FEC reassembler; continue until an object decodes.
                 let ciphertext = match self
                     .transport
@@ -2699,12 +3391,7 @@ impl DataPlane {
                 {
                     Some(ct) => ct,
                     None => {
-                        if (class == FlowClass::Bulk || class == FlowClass::Default)
-                            && now_ms.saturating_sub(self.last_feedback_ms)
-                                >= self.gap_feedback_interval_ms
-                            && self.detector.has_expired_pending(now_ms)
-                            && self.emit_feedback_into_scratch(now_ms)
-                        {
+                        if self.emit_gap_feedback(class, now_ms) {
                             return Outcome::Send(&self.tick_scratch);
                         }
                         return Outcome::None;
@@ -2713,6 +3400,10 @@ impl DataPlane {
 
                 // The object decoded: tell the detector it was delivered.
                 self.detector.on_delivered(counter);
+                if copy_for_rlnc {
+                    self.rlnc_copy_ct.clear();
+                    self.rlnc_copy_ct.extend_from_slice(ciphertext);
+                }
 
                 // Open the AEAD ciphertext directly into inner_scratch.
                 self.inner_scratch.clear();
@@ -2739,7 +3430,7 @@ impl DataPlane {
                     }
                     Err(_) => Opened::No,
                 };
-                self.record_open(&opened);
+                self.record_open(counter, &opened);
                 match opened {
                     Opened::No | Opened::Failed => {
                         self.counters
@@ -2749,6 +3440,29 @@ impl DataPlane {
                     }
                     Opened::Stepped(step) => self.learn_peer_ratchets(counter, step, now_ms),
                     Opened::Current => {}
+                }
+
+                // A one-symbol source is kept for RLNC repairs over it, and
+                // may complete one waiting on it (#570). Only a source
+                // symbol is the object's ciphertext: a copy is coded.
+                let source =
+                    rlnc_glue::is_source_symbol(sym.payload_id, sym.data.len(), sym.object_size);
+                let recovered = if source {
+                    self.rlnc_on_source(counter, phase, class, &sym.data, true, now_ms)
+                } else if copy_for_rlnc {
+                    let ct = std::mem::take(&mut self.rlnc_copy_ct);
+                    let r = self.rlnc_on_source(counter, phase, class, &ct, true, now_ms);
+                    self.rlnc_copy_ct = ct;
+                    r
+                } else {
+                    false
+                };
+                if recovered {
+                    let pt = std::mem::take(&mut self.inner_scratch);
+                    self.tun_drained_count = 0;
+                    self.append_delivered(&pt, now_ms);
+                    self.inner_scratch = pt;
+                    return self.finish_recovered_source(class, now_ms);
                 }
 
                 // Traffic is a delivered, non-empty inner packet: a rekey's
@@ -2799,7 +3513,7 @@ impl DataPlane {
                         }),
                     Err(_) => Opened::No,
                 };
-                self.record_open(&opened);
+                self.record_open(counter, &opened);
                 match opened {
                     Opened::No | Opened::Failed => {
                         self.counters
@@ -2834,10 +3548,13 @@ impl DataPlane {
             return Some((counter, self.control_scratch.clone()));
         }
         let counter = self.caps_learned_at.take()?;
+        // Says nothing of RLNC: a flag only ever turns it on (see
+        // `on_opened_control`), so this cannot turn it off.
         let caps = ControlFrame::Capabilities {
             ratchet: true,
             seen: true,
             shards: None,
+            codec: FecCodec::Rs,
         };
         Some((counter, caps.encode()))
     }
@@ -3140,6 +3857,9 @@ impl DataPlane {
                 // Copies already due go now, so only those still ahead of
                 // their time hold a NACK back.
                 self.release_copies(now_ms);
+                // A copy that may go out as an RLNC repair does not promise
+                // its own packet: it holds no NACK back (#570).
+                let rlnc_copies = self.rlnc_send_ok(now_ms);
 
                 for &missing_counter in &own_missing_counters {
                     if self
@@ -3149,7 +3869,11 @@ impl DataPlane {
                         continue;
                     }
                     // A copy still on the line is about to answer this NACK.
-                    if self.copy_line.is_pending(missing_counter) {
+                    if rlnc_glue::pending_copy_answers_nack(
+                        self.copy_line.is_pending(missing_counter),
+                        self.copy_line.is_retransmit_pending(missing_counter),
+                        rlnc_copies && self.rlnc_tx.get(missing_counter).is_some(),
+                    ) {
                         continue;
                     }
                     let Some((ct_len_raw, cls, oid, is_plaintext)) = self
@@ -3252,6 +3976,15 @@ impl DataPlane {
                 }
             }
 
+            ControlFrame::RlcV1 => {
+                // The announcement may overtake Capabilities. The transmit
+                // path still requires a confirmed, matching hybrid offer.
+                if self.fec_offer == FecCodec::Hybrid {
+                    self.caps.rlc = true;
+                }
+                Outcome::None
+            }
+
             ControlFrame::Shards(count) => {
                 self.peer_shards = Some((count, now_ms));
                 Outcome::None
@@ -3261,9 +3994,27 @@ impl DataPlane {
                 ratchet,
                 seen,
                 shards,
+                codec,
             } => {
                 if shards.is_some() {
                     self.caps.shards = shards;
+                }
+                // Latched for the epoch: a peer does not stop supporting RLNC
+                // within one, and a `Capabilities` another shard passes on
+                // (`take_opened_control`) does not say.
+                if codec != FecCodec::Rs && self.caps.codec == FecCodec::Rs {
+                    self.caps.codec = codec;
+                    if self.fec_offer == codec {
+                        // Receive immediately. The peer may get our reply
+                        // before its acknowledgement reaches us.
+                        self.rlnc_rx.mark_active(now_ms);
+                    }
+                }
+                // Wait to replace ordinary copies until the peer explicitly
+                // acknowledges this epoch's offer in a matching frame. The
+                // ratchet alone can be inferred from a stepped packet.
+                if seen && codec == self.caps.codec && self.rlnc_negotiated() {
+                    self.transport.set_fec_codec(codec);
                 }
                 if self.ratchet_supported && ratchet {
                     // Say we heard theirs when the peer has not heard ours,
@@ -3467,6 +4218,13 @@ impl DataPlane {
             self.syn_clamp_buf.shrink_to(SCRATCH_BUFFER_MAX_CAP);
         }
 
+        // RLNC windows let go of what they kept once repairs stop (#570).
+        self.rlnc_tx.sweep(now_ms);
+        self.rlnc_rx.sweep(now_ms);
+        if self.transport.rlnc_decoder().pending() != 0 {
+            self.transport.rlnc_decoder_mut().expire(now_ms);
+        }
+
         self.refresh_reorder_hold();
         self.tick_tun_drained_count = 0;
         warm_drained(&mut self.tick_tun_drained);
@@ -3507,14 +4265,31 @@ impl DataPlane {
                 self.caps_sends += 1;
                 self.caps_sent_ms = Some(now_ms);
             }
+            // If our peer's final acknowledgement went missing, repeating
+            // a seen offer would never prompt another answer. On a retry
+            // request a reply, while always acknowledging a pending reply.
+            let request_ack = !self.caps_reply_due && self.codec_ack_pending();
             self.caps_reply_due = false;
             let caps = ControlFrame::Capabilities {
                 ratchet: true,
-                seen: self.caps.ratchets,
+                // A stepped packet alone carries neither codec nor shard
+                // count. Ask for the actual offer before confirming it.
+                seen: self.caps.ratchets
+                    && !request_ack
+                    && (self.fec_offer == FecCodec::Rs
+                        || self.caps.codec != FecCodec::Rs
+                        || self.caps.shards.is_some()),
                 // The stride the counters really step by.
                 shards: u8::try_from(self.session.stride()).ok(),
+                codec: self.fec_offer,
             };
             return self.emit_control(&caps, now_ms);
+        }
+
+        if self.rlc_announcement_due(now_ms) {
+            self.rlc_sends += 1;
+            self.next_rlc_ms = now_ms.saturating_add(CODEC_RETRY_MS);
+            return self.emit_control(&ControlFrame::RlcV1, now_ms);
         }
 
         // ── MTU black-hole check ───────────────────────────────────────────────
@@ -4207,6 +4982,11 @@ impl DataPlane {
         while built < MAX_REPORTS_PER_EMISSION {
             // Build the report from the current detector state.
             let report = self.detector.report(now_ms);
+            // Loss reported: the peer's copies, and so its RLNC repairs,
+            // follow. Keep what arrives for them to be taken out of (#570).
+            if rlnc_glue::report_wakes_ring(report.missing.len(), self.rlnc_negotiated()) {
+                self.rlnc_rx.mark_active(now_ms);
+            }
             let full = report.missing.len() >= MAX_NACK;
             let report_bytes = ControlFrame::Feedback(report).encode();
 
@@ -4561,6 +5341,10 @@ pub fn no_local_mtu(_: SocketAddr) -> std::io::Result<u32> {
 }
 
 // ── tests ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+#[path = "rlnc_dataplane_tests.rs"]
+mod rlnc_tests;
 
 #[cfg(test)]
 mod tests {
@@ -5434,6 +6218,48 @@ mod tests {
     }
 
     #[test]
+    fn sent_log_class_totals_match_live_entries_after_replacements_and_evictions() {
+        let classes = [
+            FlowClass::Realtime,
+            FlowClass::Bulk,
+            FlowClass::Default,
+            FlowClass::Ack,
+        ];
+        for capacity in [1, 3, 16] {
+            let mut log = SentLog::new(capacity);
+            for i in 0..256_u16 {
+                // Counters from shard 2 of 4. Repeat some with a new class
+                // so an eviction must use the value actually removed.
+                let n = if i % 7 == 3 { i - 1 } else { i };
+                let counter = 2 + 4 * u64::from(n);
+                log.insert(counter, classes[usize::from(i % 4)], i);
+                for class in classes {
+                    let scan = log.map.values().filter(|&&(c, _)| c == class).count();
+                    assert_eq!(log.count_class(class), u32::try_from(scan).unwrap());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sent_log_repeated_or_other_shard_counts_keep_ack_separate() {
+        let mut log = SentLog::new(8);
+        log.insert(1, FlowClass::Realtime, 100);
+        log.insert(5, FlowClass::Default, 200);
+        log.insert(9, FlowClass::Ack, 60);
+        log.insert(13, FlowClass::Bulk, 1_200);
+        // Advancing own-shard reports fold Ack into the range's Default.
+        assert_eq!(log.count_classes_in_range(1, 13).default, 2);
+        for _ in 0..3 {
+            // Other shards and repeated high counters take whole-map counts.
+            assert_eq!(log.count_class(FlowClass::Default), 1);
+            assert_eq!(log.count_class(FlowClass::Ack), 1);
+            assert_eq!(log.count_class(FlowClass::Realtime), 1);
+            assert_eq!(log.count_class(FlowClass::Bulk), 1);
+        }
+    }
+
+    #[test]
     fn sent_log_reserves_its_bound_on_the_first_insert() {
         let mut log = SentLog::new(64);
         assert_eq!(log.order.capacity(), 0, "an idle session holds no log");
@@ -5447,6 +6273,16 @@ mod tests {
             log.insert(c, FlowClass::Bulk, 100);
         }
         assert_eq!(log.order.capacity(), cap, "bounded, no regrowth");
+    }
+
+    #[test]
+    fn push_drained_reuses_buffers_then_adds_them() {
+        let mut bufs = vec![vec![9u8; 4]];
+        let mut count = 0;
+        push_drained(&mut bufs, &mut count, b"ab");
+        assert_eq!((bufs.len(), count, bufs[0].as_slice()), (1, 1, &b"ab"[..]));
+        push_drained(&mut bufs, &mut count, b"cde");
+        assert_eq!((bufs.len(), count, bufs[1].as_slice()), (2, 2, &b"cde"[..]));
     }
 
     #[test]
@@ -5736,6 +6572,55 @@ mod tests {
             5,
             "1 + 1 copy, then 1 + 2 copies"
         );
+    }
+
+    /// #570: a copy on the line holds a NACK back only if it goes out as a
+    /// plain copy; one that may go out as an RLNC repair does not promise
+    /// its packet, so the NACK is answered.
+    #[test]
+    fn a_pending_copy_that_may_go_out_as_rlnc_holds_no_nack_back() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        stock_retx(&mut a, 1, 0);
+        let _ = a.copy_line.schedule(0, 1, false, 0);
+        assert!(a.copy_line.is_pending(0));
+        assert_eq!(
+            feed_report(&mut a, &mut b, 0, vec![0], 0),
+            0,
+            "RS: the copy answers"
+        );
+        // RLNC in use, but the packet is not kept: still a plain copy.
+        a.fec_offer = FecCodec::Rlnc;
+        a.transport.set_fec_codec(FecCodec::Rlnc);
+        assert_eq!(feed_report(&mut a, &mut b, 0, vec![0], 0), 0, "not kept");
+        a.rlnc_tx.mark_active(0);
+        let _ = a.rlnc_tx.keep(0, false, 1, &[0xA5; 1000], true, 0);
+        a.transport.set_fec_codec(FecCodec::Rs);
+        assert_eq!(
+            feed_report(&mut a, &mut b, 0, vec![0], 0),
+            0,
+            "peer without RLNC"
+        );
+        a.transport.set_fec_codec(FecCodec::Rlnc);
+        assert!(a.copy_line.is_pending(0));
+        assert_eq!(
+            feed_report(&mut a, &mut b, 0, vec![0], 0),
+            1,
+            "RLNC: answered"
+        );
+    }
+
+    /// #570: a retransmission's copy is always a plain copy: it holds the
+    /// NACK back even with RLNC in use.
+    #[test]
+    fn a_pending_retransmission_copy_holds_a_nack_back_with_rlnc() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        stock_retx(&mut a, 1, 0);
+        a.fec_offer = FecCodec::Rlnc;
+        a.transport.set_fec_codec(FecCodec::Rlnc);
+        a.rlnc_tx.mark_active(0);
+        let _ = a.rlnc_tx.keep(0, false, 1, &[0xA5; 1000], true, 0);
+        let _ = a.copy_line.schedule(0, 1, true, 0);
+        assert_eq!(feed_report(&mut a, &mut b, 0, vec![0], 0), 0);
     }
 
     /// #522: a one-symbol packet's copy waits on the copy line for
@@ -7047,6 +7932,7 @@ mod tests {
                         ratchet: true,
                         seen: true,
                         shards: None,
+                        codec: FecCodec::Rs,
                     })),
                 "control: {control}"
             );
@@ -8933,6 +9819,7 @@ mod tests {
             ratchet: true,
             seen: true,
             shards: None,
+            codec: FecCodec::Rs,
         };
         assert!(matches!(
             b.on_shared_control(6, &ack.encode(), 11),
@@ -9070,7 +9957,7 @@ mod tests {
         // First delivery of counter 7 succeeds.
         assert!(
             !matches!(
-                b.on_preopened_single_symbol(7, FlowClass::Default, &payload, CREATED + 1),
+                b.on_preopened_single_symbol(7, false, FlowClass::Default, &payload, CREATED + 1),
                 Outcome::None
             ),
             "first delivery of preopened counter 7 must succeed"
@@ -9078,7 +9965,7 @@ mod tests {
         // Replaying counter 7 must be rejected by the committed replay window.
         assert!(
             matches!(
-                b.on_preopened_single_symbol(7, FlowClass::Default, &payload, CREATED + 2),
+                b.on_preopened_single_symbol(7, false, FlowClass::Default, &payload, CREATED + 2),
                 Outcome::None
             ),
             "replayed preopened counter 7 must be rejected"
@@ -9372,7 +10259,7 @@ mod tests {
 
         // check_replay returns true before commit and false after commit.
         assert!(a.check_replay(42));
-        let _ = a.on_preopened_single_symbol(42, FlowClass::Default, b"hello", CREATED + 10);
+        let _ = a.on_preopened_single_symbol(42, false, FlowClass::Default, b"hello", CREATED + 10);
         assert!(!a.check_replay(42));
     }
 
@@ -9520,14 +10407,14 @@ mod tests {
         const CREATED: u64 = 1_000;
         let (_a, mut b) = ratcheting_pair(CREATED);
         // Create a gap (counter 0 seen, counter 2 seen -> counter 1 missing) and advance past hold.
-        let _ = b.on_preopened_single_symbol(0, FlowClass::Realtime, b"p0", CREATED);
-        let _ = b.on_preopened_single_symbol(2, FlowClass::Realtime, b"p2", CREATED + 1);
+        let _ = b.on_preopened_single_symbol(0, false, FlowClass::Realtime, b"p0", CREATED);
+        let _ = b.on_preopened_single_symbol(2, false, FlowClass::Realtime, b"p2", CREATED + 1);
         let later = CREATED + 5_000;
         assert!(b.detector.has_expired_pending(later));
         // Realtime packet must NOT trigger gap feedback (kills == -> != on FlowClass::Bulk at 1836).
         assert!(
             matches!(
-                b.on_preopened_single_symbol(3, FlowClass::Realtime, b"p3", later),
+                b.on_preopened_single_symbol(3, false, FlowClass::Realtime, b"p3", later),
                 Outcome::TunWrite(_)
             ),
             "Realtime must not emit gap feedback"
@@ -9535,7 +10422,7 @@ mod tests {
         // Bulk packet MUST trigger gap feedback.
         assert!(
             matches!(
-                b.on_preopened_single_symbol(4, FlowClass::Bulk, b"p4", later + 100),
+                b.on_preopened_single_symbol(4, false, FlowClass::Bulk, b"p4", later + 100),
                 Outcome::TunWriteThenSend(_, _)
             ),
             "Bulk must emit gap feedback when pending gap expired"
@@ -9564,7 +10451,7 @@ mod tests {
 
         // 1. In-order initial segment -> fast-path single_is_inner Outcome::TunWrite.
         let seg1 = mk_tcp(100, 0x11, 20);
-        match b.on_preopened_single_symbol(0, FlowClass::Bulk, &seg1, CREATED) {
+        match b.on_preopened_single_symbol(0, false, FlowClass::Bulk, &seg1, CREATED) {
             Outcome::TunWrite(out) => {
                 assert!(std::ptr::eq(out, seg1.as_slice()));
                 assert_eq!(out, seg1.as_slice());
@@ -9575,13 +10462,13 @@ mod tests {
         // 2. Out-of-order segment (gap at 120..140) -> held, Outcome::None.
         let seg3 = mk_tcp(140, 0x33, 30);
         assert!(matches!(
-            b.on_preopened_single_symbol(2, FlowClass::Bulk, &seg3, CREATED + 1),
+            b.on_preopened_single_symbol(2, false, FlowClass::Bulk, &seg3, CREATED + 1),
             Outcome::None
         ));
 
         // 3. Gap-filling segment (different length from seg3) -> drains [seg2, seg3].
         let seg2 = mk_tcp(120, 0x22, 20);
-        match b.on_preopened_single_symbol(1, FlowClass::Bulk, &seg2, CREATED + 2) {
+        match b.on_preopened_single_symbol(1, false, FlowClass::Bulk, &seg2, CREATED + 2) {
             Outcome::TunWriteBatch(batch) | Outcome::TunWriteBatchThenSend(batch, _) => {
                 assert_eq!(batch.len(), 2);
                 assert_eq!(batch[0], seg2);
@@ -9594,11 +10481,17 @@ mod tests {
         //    ensures `emit(held)` does not alias `inner` when ptr != inner.
         let held = mk_tcp(190, 0x44, 20); // gap at 170..190
         assert!(matches!(
-            b.on_preopened_single_symbol(4, FlowClass::Bulk, &held, CREATED + 10),
+            b.on_preopened_single_symbol(4, false, FlowClass::Bulk, &held, CREATED + 10),
             Outcome::None
         ));
         let later_same_len = mk_tcp(210, 0x55, 20); // arrives past reorder hold deadline
-        match b.on_preopened_single_symbol(5, FlowClass::Bulk, &later_same_len, CREATED + 5_000) {
+        match b.on_preopened_single_symbol(
+            5,
+            false,
+            FlowClass::Bulk,
+            &later_same_len,
+            CREATED + 5_000,
+        ) {
             Outcome::TunWriteBatch(batch) | Outcome::TunWriteBatchThenSend(batch, _) => {
                 assert_eq!(batch.len(), 2);
                 assert_eq!(batch[0], held);
@@ -9705,6 +10598,73 @@ mod tests {
                 "symbol {symbol}: QUIC_YIP_OVERHEAD is larger than needed"
             );
         }
+    }
+
+    #[test]
+    fn capabilities_tick_sets_seen_for_rs_offer_and_hybrid_with_shards() {
+        for (offer, shards) in [(FecCodec::Rs, None), (FecCodec::Hybrid, Some(1))] {
+            let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+            a.fec_offer = offer;
+            a.caps.ratchets = true;
+            a.caps.codec = FecCodec::Rs;
+            a.caps.shards = shards;
+            a.caps_reply_due = true;
+            let dgs = a.tick(1_000).expect("capabilities reply emitted");
+            assert!(!dgs.is_empty());
+            assert!(!b.peer_acked());
+            let _ = b.on_udp_datagram(&dgs[0].bytes, 1_000);
+            assert!(
+                b.peer_acked(),
+                "offer={offer:?} shards={shards:?} must set seen=true"
+            );
+        }
+    }
+
+    #[test]
+    fn on_rlnc_repair_fast_path_checks_rlc_reserved_byte() {
+        let (_a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        b.fec_offer = FecCodec::Rlnc;
+        b.caps.codec = FecCodec::Rlnc;
+        let now_ms = 5_000;
+        // Populate all members of the RLC repair window in `rlnc_rx` so
+        // `on_rlnc_repair` takes the fast path (all source symbols already delivered).
+        b.rlnc_rx.keep(0, false, 0, &[0xaa; 16], true, 0);
+        b.rlnc_rx.keep(1, false, 0, &[0xbb; 16], true, 0);
+        b.rx_newest = 1;
+        assert!(!b.rlnc_rx.is_active(now_ms));
+
+        let header = yip_transport::rlnc_window::RepairHeader::new(1, 0b1, 1, 7)
+            .unwrap()
+            .prefer_rlc();
+        assert!(header.is_rlc());
+        let (object_id, payload_id) = header.to_wire();
+        let wire_counter = rlnc_glue::with_phase(1, false);
+
+        // Non-zero reserved high byte in `object_size` must NOT mark `rlnc_rx` active.
+        let bad = yip_transport::Symbol {
+            object_id,
+            object_size: 1u32 << 24,
+            payload_id,
+            data: vec![0x11; 16],
+        };
+        let _ = b.on_rlnc_repair(&bad, wire_counter, now_ms);
+        assert!(
+            !b.rlnc_rx.is_active(now_ms),
+            "RLC repair with non-zero reserved object_size byte must not mark rlnc_rx active"
+        );
+
+        // Zero reserved high byte must mark `rlnc_rx` active.
+        let good = yip_transport::Symbol {
+            object_id,
+            object_size: 16,
+            payload_id,
+            data: vec![0x11; 16],
+        };
+        let _ = b.on_rlnc_repair(&good, wire_counter, now_ms);
+        assert!(
+            b.rlnc_rx.is_active(now_ms),
+            "valid RLC repair on fast path must mark rlnc_rx active"
+        );
     }
 
     #[test]

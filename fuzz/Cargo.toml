@@ -123,6 +123,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "fuzz_rlnc_window"
+path = "fuzz_targets/fuzz_rlnc_window.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "fuzz_mdns_packet"
 path = "fuzz_targets/fuzz_mdns_packet.rs"
 test = false

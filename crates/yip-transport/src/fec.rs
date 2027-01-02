@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 /// the memory a forged symbol can cause the decoder to allocate.
 const MAX_OBJECT_SIZE: u32 = 262_144;
 
-/// Codec tag for RS-v1 in `payload_id[0]` (pre-slots RLC as 0x02).
+/// Codec tag for RS-v1 in `payload_id[0]`.
 pub const CODEC_RS_V1: u8 = 0x01;
 
 /// Canonical `payload_id` for a single-symbol (`K == 1`, `symbol_index == 0`,
