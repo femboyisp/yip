@@ -1647,6 +1647,7 @@ mod tests {
                 peer_pk: pk1,
                 epoch: epoch1,
                 counter: 5,
+                phase: false,
                 class: yip_transport::FlowClass::Default,
                 pt_len: payload.len(),
             },

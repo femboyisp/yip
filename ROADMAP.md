@@ -22,7 +22,7 @@ it's merged with tests. Dates are deliberately absent; work is shipped as it is 
   rekey in-flight states, monotonic transmit sequence counters, and anti-replay window bounds
   (`replay_floor`..`replay_latest`).
 - **Data plane + FEC transport** — encrypted L2/L3 tunnel over systematic Reed–Solomon-FEC
-  UDP transport, streaming rateless RLNC (fountain coding; library only, `yipd` does not use it), poly-vector SIMD Galois Field engine
+  UDP transport, opt-in sliding RLC and RLNC repairs, poly-vector SIMD Galois Field engine
   (GFNI, AVX-512BW, AVX2, SSSE3, ARM NEON, Wasm SIMD128), batched `sendmmsg`/`recvmmsg`,
   `UDP_SEGMENT` GSO, 64 KB TUN GSO/GRO superpacket offload, deadline-based FEC reassembly eviction
   with trailing symbol tombstoning, zero-allocation egress buffer scavenging under obfuscation,
