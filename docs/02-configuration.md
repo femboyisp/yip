@@ -669,14 +669,40 @@ Parameters governing userspace Galois Field $GF(2^8)$ Cauchy Reed-Solomon erasur
 > yip doesn't just blast redundant packets blindly. Its Cauchy Reed-Solomon engine continuously gauges link turbulence: on clean links it sends no parity at all for bulk traffic, and when packets start disappearing into the void it repairs them by retransmission, adding parity up front where a repair would take too long.
 
 > [!NOTE]
-> The Cauchy Reed-Solomon FEC engine (`crates/yip-transport/src/fec.rs`) is built into the `yip` transport layer and adds repair symbols adaptively from measured link loss. There is no `[fec]` table: the keys below are flat `key=value` lines. They set a parity **floor** under the adaptive controller, and `fec_preset=off` turns FEC off (no parity and no copies; lost packets are still resent). The codec, the repair ratios, the loss target and the retransmission timing are not configurable: `enabled`, `scheme`, `initial_repair_ratio`, `max_repair_ratio`, `target_loss_fraction` and `arq_timeout_ms` are refused with the reason, which names the setting that comes closest, if any.
+> The Cauchy Reed-Solomon FEC engine (`crates/yip-transport/src/fec.rs`) is built into the `yip` transport layer and adds repair symbols adaptively from measured link loss. There is no `[fec]` table: the keys below are flat `key=value` lines. They set a parity **floor** under the adaptive controller, and `fec_preset=off` turns FEC off (no parity and no copies; lost packets are still resent). The underlying RS scheme, loss target and retransmission timing are fixed. `enabled`, `scheme`, `initial_repair_ratio`, `max_repair_ratio`, `target_loss_fraction` and `arq_timeout_ms` are refused with a reason and the closest supported option, if any.
 
 | Configuration Directive | Type | Default Value | Valid Range / Format | Operational Impact |
 | :--- | :--- | :--- | :--- | :--- |
 | `fec_preset`<br/>*(Alias: `fec`)* | String | `adaptive` | `off`, `low`, `adaptive`, `hostile`, `custom` | `adaptive` follows measured loss down to zero parity on a clean link. `low` (5%) and `hostile` (30%) pin that much parity as a floor. `off` sends no parity and no copies; lost packets are still resent (ARQ). |
 | `fec_redundancy`<br/>*(Alias: `fec_redundancy_pct`)* | Integer | *(from preset)* | `0` to `100` (%) | Parity floor, always sent regardless of measured loss. Given alone it means `fec_preset=custom`. With `low` or `hostile` it must equal the preset's own percentage, and `adaptive` takes none (startup error otherwise). Leave unset for fully adaptive behaviour. |
+| `fec_codec` | String | `rs` | `rs`, `rlnc`, `hybrid` | Experimental. Matching `rlnc` peers can code proactive copies of Bulk and Default packets over up to 16 members. Matching `hybrid` peers use the class selection below. Other combinations use RS. A change requires a restart. |
 
-If none of these keys is set, the daemon keeps its built-in per-class defaults. The same settings can be changed at run time through the control socket (`yipctl fec`).
+If none of these keys is set, the daemon keeps its built-in per-class defaults. You can change the preset and redundancy at run time through the control socket (`yipctl fec`).
+
+#### Using RS, RLC and RLNC in one tunnel
+
+Add this line to **both** peer configurations and restart the daemons.
+
+```ini
+fec_codec=hybrid
+```
+
+| Traffic | Hybrid repair |
+| --- | --- |
+| Realtime | RLNC over the target and up to seven earlier eligible Realtime packets. This works at voice and game packet rates without waiting for the next packet. |
+| Bulk | Systematic Cauchy Reed-Solomon per sealed object, including large TCP transfers. |
+| Default | Sliding-window RLC over 2–16 consecutive eligible packets from one sender shard. RLNC can skip gaps in that window and works with earlier hybrid peers. |
+| Pure ACKs, handshakes, retransmissions and multi-symbol objects | Existing RS path. |
+
+The classifier honors policy and DSCP first. For example, EF selects Realtime immediately. It also recognizes frequent small flows such as a 200-byte voice packet every 20 ms after four observations. A TCP flow with a moving average above 1,000 bytes enters Bulk.
+
+All three codecs share one repair budget. The original packet leaves immediately. When a proactive copy falls due, the sender uses only packets already available. A repair replaces one copy of the same size. A window with only one member keeps its RS copy. `fec_preset=off` disables proactive repairs.
+
+The `rlnc` and `hybrid` offers have distinct capability bits. A peer without the matching offer, or a path without the required shard steering, keeps RS. Each sender keeps sending RS copies until it receives the matching offer with an acknowledgement for the current epoch. A receiver can already decode sliding repairs as soon as the offers match. In `hybrid` mode each sender also waits for an authenticated RLC announcement from its peer before using RLC. If that announcement never arrives, the sender keeps using RLNC for Default traffic. No extra setting is required.
+
+RLC uses the dense GF(256) coding algorithm from [RFC 8681](https://www.rfc-editor.org/rfc/rfc8681.html#section-3.6) in yip data frames. The wire format is specific to yip. Both sliding codecs feed a shared decoder, so an RLC repair can help finish a pending RLNC recovery.
+
+Use `yipd metrics` to check `yip_rlc_repairs_sent_total`, `yip_rlc_recovered_total` and the corresponding `yip_rlnc_*` counters. Each authenticated recovery counts once, under the codec that supplied its pivot row. See the [codec measurements](../crates/yip-bench/results/491/rlc/README.md) (and earlier [RLNC/RS runs](../crates/yip-bench/results/491/README.md)) for the current limits.
 
 ---
 

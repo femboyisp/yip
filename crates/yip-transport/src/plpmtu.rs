@@ -4,7 +4,7 @@
 //! the 4-tier discrete search ladder state machine (`PlpmtuController`).
 #![forbid(unsafe_code)]
 
-use crate::LossReport;
+use crate::{FecCodec, LossReport};
 
 /// Magic 2-byte header identifying an MTU probe frame ("FP" = 0xFF50).
 pub const MAGIC_MTU_PROBE: [u8; 2] = [0xFF, 0x50];
@@ -18,10 +18,44 @@ pub const MAGIC_SHARDS: [u8; 2] = [0xFF, 0x53];
 /// Magic 2-byte header identifying a capabilities frame ("C" = 0xFF43).
 pub const MAGIC_CAPABILITIES: [u8; 2] = [0xFF, 0x43];
 
+/// A separate, versioned offer. Older hybrid peers ignore this short frame.
+/// Reusing both existing codec bits would make an older RLNC peer see bit 2.
+const RLC_V1_OFFER: [u8; 3] = [0xff, b'R', 1];
+
 /// [`ControlFrame::Capabilities`] flag: the sender steps its keys on the clock.
 const CAP_RATCHET: u8 = 0b01;
 /// [`ControlFrame::Capabilities`] flag: the sender has received the peer's.
 const CAP_SEEN: u8 = 0b10;
+/// [`ControlFrame::Capabilities`] flag: the sender decodes RLNC-v1 repairs and
+/// sends them to a peer that says it does too (#570).
+const CAP_RLNC: u8 = 0b100;
+/// Independent of CAP_RLNC so an RLNC-v1-only peer cannot select Hybrid.
+const CAP_HYBRID: u8 = 0b1000;
+/// Bits 2 and 3 together encode the offer. The value 0b1100 is reserved.
+const CAP_CODEC_MASK: u8 = 0b1100;
+
+impl FecCodec {
+    /// Capability flags for this offer. RS-v1 is always available.
+    #[must_use]
+    pub const fn offer_flags(self) -> u8 {
+        match self {
+            Self::Rs => 0,
+            Self::Rlnc => CAP_RLNC,
+            Self::Hybrid => CAP_HYBRID,
+        }
+    }
+
+    /// Decode only the codec field. An absent or ambiguous offer selects RS.
+    #[must_use]
+    pub fn from_offer_flags(flags: u8) -> Self {
+        match flags & CAP_CODEC_MASK {
+            CAP_RLNC => Self::Rlnc,
+            CAP_HYBRID => Self::Hybrid,
+            _ => Self::Rs,
+        }
+    }
+}
+
 /// [`ControlFrame::Capabilities`]: the flags' high four bits hold the sender's
 /// shard count, 0 for not said. A version that does not know them ignores them,
 /// as it does any flag it does not know.
@@ -65,6 +99,9 @@ pub enum ControlFrame {
     },
     /// The sender's number of worker shards.
     Shards(u8),
+    /// The sender of this authenticated control frame can receive RLC-v1
+    /// repairs within an already negotiated hybrid session.
+    RlcV1,
     /// What the sender supports. Three bytes, too short for a loss report, so
     /// a version without it drops it as malformed; one with it ignores the
     /// flags it does not know.
@@ -77,6 +114,9 @@ pub enum ControlFrame {
         /// are split by; `None` from a version that does not say. Only 1-15
         /// can be said: any other count is sent as `None`.
         shards: Option<u8>,
+        /// The offered FEC mode. Only matching offers enable sliding
+        /// repairs. An older peer ignores a mode it does not know.
+        codec: FecCodec,
     },
 }
 
@@ -130,6 +170,7 @@ impl ControlFrame {
                 bytes.extend_from_slice(&accepted_symbol_size.to_be_bytes());
                 bytes
             }
+            Self::RlcV1 => RLC_V1_OFFER.to_vec(),
             Self::Shards(count) => {
                 let mut bytes = MAGIC_SHARDS.to_vec();
                 bytes.push(*count);
@@ -139,9 +180,10 @@ impl ControlFrame {
                 ratchet,
                 seen,
                 shards,
+                codec,
             } => {
                 let mut bytes = MAGIC_CAPABILITIES.to_vec();
-                let mut flags = 0;
+                let mut flags = codec.offer_flags();
                 if *ratchet {
                     flags |= CAP_RATCHET;
                 }
@@ -183,6 +225,8 @@ impl ControlFrame {
             })
         } else if bytes.len() == 3 && bytes[0..2] == MAGIC_SHARDS {
             Some(Self::Shards(bytes[2]))
+        } else if bytes == RLC_V1_OFFER {
+            Some(Self::RlcV1)
         } else if bytes.len() == 3 && bytes[0..2] == MAGIC_CAPABILITIES {
             // Flags this version does not know are ignored.
             let shards = bytes[2] >> CAP_SHARDS_SHIFT;
@@ -190,6 +234,7 @@ impl ControlFrame {
                 ratchet: bytes[2] & CAP_RATCHET != 0,
                 seen: bytes[2] & CAP_SEEN != 0,
                 shards: (shards != 0).then_some(shards),
+                codec: FecCodec::from_offer_flags(bytes[2]),
             })
         } else {
             LossReport::decode(bytes).map(Self::Feedback)
@@ -494,6 +539,7 @@ mod tests {
                 ratchet,
                 seen,
                 shards: None,
+                codec: FecCodec::Rs,
             };
             let encoded = frame.encode();
             assert_eq!(encoded, [0xFF, 0x43, flags]);
@@ -503,6 +549,7 @@ mod tests {
                     ratchet,
                     seen,
                     shards: Some(count),
+                    codec: FecCodec::Rs,
                 };
                 let encoded = frame.encode();
                 assert_eq!(encoded, [0xFF, 0x43, flags | count << 4]);
@@ -514,6 +561,7 @@ mod tests {
                     ratchet,
                     seen,
                     shards: Some(count),
+                    codec: FecCodec::Rs,
                 };
                 assert_eq!(frame.encode(), [0xFF, 0x43, flags]);
             }
@@ -525,21 +573,81 @@ mod tests {
     }
 
     #[test]
-    fn unknown_flags_bits_are_ignored() {
+    fn rlc_v1_has_a_separate_exact_versioned_offer() {
+        let offer = [0xff, 0x52, 1];
+        assert_eq!(ControlFrame::RlcV1.encode(), offer);
+        assert_eq!(ControlFrame::decode(&offer), Some(ControlFrame::RlcV1));
+        assert_eq!(LossReport::decode(&offer), None);
+        for invalid in [
+            &offer[..2],
+            &[0xff, 0x52, 0],
+            &[0xff, 0x52, 2],
+            &[0xff, 0x52, 1, 0],
+        ] {
+            assert_eq!(ControlFrame::decode(invalid), None);
+        }
+    }
+
+    #[test]
+    fn hybrid_is_distinct_from_rlnc_and_preserves_the_other_flags() {
+        for flags in u8::MIN..=u8::MAX {
+            let codec = match flags & 0x0c {
+                4 => FecCodec::Rlnc,
+                8 => FecCodec::Hybrid,
+                _ => FecCodec::Rs,
+            };
+            let count = flags >> 4;
+            let frame = ControlFrame::Capabilities {
+                ratchet: flags & 1 != 0,
+                seen: flags & 2 != 0,
+                shards: (count != 0).then_some(count),
+                codec,
+            };
+            assert_eq!(
+                ControlFrame::decode(&[0xff, 0x43, flags]),
+                Some(frame.clone())
+            );
+            let canonical = if flags & 12 == 12 { flags & !12 } else { flags };
+            assert_eq!(frame.encode(), [0xff, 0x43, canonical]);
+        }
+    }
+
+    /// The RLNC flag is bit 2 (#570): it round-trips beside the others, and a
+    /// version that predates it still reads the ratchet, seen and shard bits.
+    #[test]
+    fn the_rlnc_flag_round_trips_and_older_versions_ignore_it() {
+        for (ratchet, seen) in [(false, false), (true, false), (false, true), (true, true)] {
+            for shards in [None, Some(1), Some(15)] {
+                let frame = ControlFrame::Capabilities {
+                    ratchet,
+                    seen,
+                    shards,
+                    codec: FecCodec::Rlnc,
+                };
+                let encoded = frame.encode();
+                assert_eq!(encoded[2] & CAP_RLNC, CAP_RLNC);
+                assert_eq!(ControlFrame::decode(&encoded), Some(frame));
+                let older = encoded[2] & !CAP_RLNC;
+                let without = ControlFrame::Capabilities {
+                    ratchet,
+                    seen,
+                    shards,
+                    codec: FecCodec::Rs,
+                };
+                assert_eq!(without.encode()[2], older);
+                assert_eq!(
+                    (encoded[2] & CAP_RATCHET != 0, encoded[2] & CAP_SEEN != 0),
+                    (ratchet, seen)
+                );
+            }
+        }
         assert_eq!(
-            ControlFrame::decode(&[0xFF, 0x43, 0b0000_1101]),
+            ControlFrame::decode(&[0xFF, 0x43, 0b0000_0101]),
             Some(ControlFrame::Capabilities {
                 ratchet: true,
                 seen: false,
                 shards: None,
-            })
-        );
-        assert_eq!(
-            ControlFrame::decode(&[0xFF, 0x43, 0b0011_1100]),
-            Some(ControlFrame::Capabilities {
-                ratchet: false,
-                seen: false,
-                shards: Some(3),
+                codec: FecCodec::Rlnc,
             })
         );
     }
@@ -559,6 +667,7 @@ mod tests {
                     ratchet,
                     seen,
                     shards: Some(count),
+                    codec: FecCodec::Rs,
                 };
                 assert_eq!(older(&frame.encode()), Some((ratchet, seen)));
             }

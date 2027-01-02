@@ -53,6 +53,7 @@ For automated benchmarks, performance analysis, and tuning, see [05-benchmarking
   - [Egress Datapath Pipeline](#egress-datapath-pipeline)
   - [Ingress Datapath Pipeline](#ingress-datapath-pipeline)
   - [Systematic Cauchy RS-FEC Erasure Coding](#systematic-cauchy-rs-fec-erasure-coding)
+  - [Sliding repairs with RLC and RLNC](#sliding-repairs-with-rlc-and-rlnc)
   - [Thin Reactive ARQ Backstop](#thin-reactive-arq-backstop)
 - [8. Security & Threat Model](#8-security--threat-model)
   - [Post-Quantum Security Margin](#post-quantum-security-margin)
@@ -122,7 +123,7 @@ The `yip` codebase is organized into modular Rust crates with strict interface b
 | [`crates/yip-mesh`](../crates/yip-mesh) | Primary unified SDK facade crate exposing modular feature flags (`crypto`, `wire`, `transport`, `membership`, `device`, `io`, etc.). | `#![forbid(unsafe_code)]` |
 | [`crates/yip-crypto`](../crates/yip-crypto) | PQNoise-IKpsk2 v3 state machine, ML-KEM-768/1024/512 post-quantum KDF, BLAKE3 ratchets, ChaCha20-Poly1305 AEAD, sliding replay window. | `#![forbid(unsafe_code)]` |
 | [`crates/yip-wire`](../crates/yip-wire) | Frame serialization, SipHash-1-3 coverage authentication, keyed header obfuscation. | `#![forbid(unsafe_code)]` |
-| [`crates/yip-transport`](../crates/yip-transport) | Flow classification, GF(256) Cauchy Reed-Solomon FEC, RLNC codec (library only; `yipd` does not use it), thin ARQ, PLPMTU discovery. | `#![deny(unsafe_code)]`; `unsafe` only in `rs_simd` (SIMD GF(256) kernels and their dispatch) |
+| [`crates/yip-transport`](../crates/yip-transport) | Flow classification, GF(256) Cauchy Reed-Solomon FEC, optional sliding-window RLC and RLNC, thin ARQ, PLPMTU discovery. | `#![deny(unsafe_code)]`; `unsafe` only in `rs_simd` (SIMD GF(256) kernels and their dispatch) |
 | [`crates/yip-membership`](../crates/yip-membership) | Cryptographic identity certificates, RootSets, epidemic anti-entropy gossip, and TAI64N replay freshness. | `#![forbid(unsafe_code)]` |
 | [`crates/yip-device`](../crates/yip-device) | Multi-queue Linux TUN/TAP device provisioning, ioctl allocation, MTU negotiation. | Encapsulated |
 | [`crates/yip-io`](../crates/yip-io) | Vectorized `recvmmsg`/`sendmmsg`, GSO batching, `io_uring` driver, opt-in AF_XDP driver, lock-free SPSC rings. | Contains `unsafe` (syscalls, rings); not externally audited |
@@ -776,6 +777,55 @@ The ingress path reverses the processing stages with early verification gates:
   - **In-Place Clean Delivery**: When all $K$ source shards arrive ($source\_count == K$), the completed object is extracted instantly via `std::mem::take(&mut state.payload)` and truncated to original byte size, completely bypassing RS decoding and vector stitching. Reassembly latency drops to **117 ns** for $K=1$ (1400B) and **173 ns** for $K=3$ (4200B).
   - **In-Place Loss Reconstruction (`reconstruct_missing_sources`)**: When loss occurs, Cauchy parity reconstruction solves missing source shards directly into missing slice windows within the pre-allocated payload buffer using a single scratch slice, eliminating `Vec<Vec<u8>>` heap matrices.
   - **Flat Open-Addressing `ObjectTable`**: Replaces standard library `HashMap<u64, ObjState>` with an open-addressing slot table featuring SplitMix64 fast hashing and backward-shift deletion. Eliminates tombstones, bounds memory overhead, and guarantees zero heap churn during packet ingress and eviction.
+
+---
+
+### Sliding repairs with RLC and RLNC
+
+When one sealed packet fits in one symbol, an RS repair can only copy that
+packet. A [hybrid session](02-configuration.md#using-rs-rlc-and-rlnc-in-one-tunnel)
+can spend a scheduled copy on several packets by sending a linear combination
+of their ciphertexts. The sender pads shorter members with zeros and keeps
+each repair within the size of the copy it replaces.
+
+| Format | Members | How the receiver identifies them |
+| --- | --- | --- |
+| RS-v1 (`0x01`) | Symbols of one object | Source or parity index within the object |
+| RLC-v1 (`0x02`) | 2–16 consecutive Default packets on one shard | Newest counter, shard stride and member count |
+| RLNC-v1 (`0x03`) | Up to 8 Realtime or 16 Default packets in hybrid mode | Newest counter, shard stride and a 24-bit mask that can skip gaps |
+
+RLC-v1 uses [RFC 8681](https://www.rfc-editor.org/rfc/rfc8681.html#section-3.6)
+with GF(256), density threshold 15 and a [TinyMT32](https://www.rfc-editor.org/rfc/rfc8682.html)
+generator initialized from the repair key. The key occupies `object_id`.
+The three bytes after the codec tag are the stride, `0xf0` and the count.
+The final three bytes of `object_size` carry the coded flow identifier and
+length. The identifier packs the class and phase. These fields let yip
+use its existing packet counters and framing. A generic FECFRAME receiver
+would need an adapter.
+
+Each direction keeps sending RS copies until a matching capability frame
+acknowledges that epoch’s offer. Active peers with matching offers retry
+after 250 ms within the existing budget of three retries. A retry that
+needs an acknowledgement clears the seen bit to request a reply.
+
+Only an active hybrid session that has carried data advertises RLC support.
+Shard zero sends an authenticated `ff 52 01` control message up to three times,
+at least 250 ms apart. A hybrid peer remembers an authenticated announcement
+that overtakes the capability frame. Each sender requires both confirmation
+and the announcement before using RLC. A missing announcement leaves the
+sender on RLNC.
+The earlier hybrid draft counts each unknown announcement as malformed
+control traffic and continues to use RS and RLNC. RS-only and RLNC-only
+peers never receive these announcements.
+
+Both sliding codecs use the [same decoder](../crates/yip-transport/src/rlnc_window.rs).
+It can combine their equations and substitute late originals. Each decoder
+holds up to 32 unknowns and 32 independent repairs. Each row records how
+the original repairs contributed to it in 32 extra bytes. When a repair
+expires after one second, the decoder removes its contribution from the
+remaining rows in one pass. Overlapping repairs retain their own deadlines
+without storing a second copy of the ciphertexts. Every recovered ciphertext
+goes through normal packet authentication and replay checks before delivery.
 
 ---
 

@@ -1,0 +1,29 @@
+{
+  "benchmark": "chaos-compare",
+  "timestamp": "2026-12-29T06:20:51Z",
+  "repeats": 3,
+  "netem_seed": 57011,
+  "iperf_duration_s": 10,
+  "tcp_cc": "cubic",
+  "scp_size_mb": 0,
+  "streams": [4],
+  "results": [
+    {"contender": "yip", "profile": "starlink", "test": "ping", "ping_loss_pct": 5, "rtt_ms": 33.172, "cpu_pct": 3.3, "rss_mb": 92.9, "peak_rss_mb": 92.9, "fec_symbols_tx": 78, "fec_recovered_symbols": 19, "fec_unrecoverable_bursts": 0, "arq_retransmits": 0, "dropped_packets": 183, "rlnc_repairs_sent": 0, "rlnc_recovered": 0, "netem_valid": true},
+    {"contender": "yip", "profile": "starlink", "test": "iperf-P4", "throughput_mbps": 68.1, "tcp_retx_pct": 3.2, "cpu_pct": 61.6, "rss_mb": 118.8, "peak_rss_mb": 119.5, "fec_symbols_tx": 328978, "fec_recovered_symbols": 34010, "fec_unrecoverable_bursts": 0, "arq_retransmits": 35703, "dropped_packets": 234788, "rlnc_repairs_sent": 504, "rlnc_recovered": 198, "netem_valid": true}
+  ],
+  "netem_cells_checked": 2,
+  "netem_cells_invalid": 0,
+  "strict": true,
+  "skipped_contenders": [],
+  "underlay": [],
+  "netem_checks": [
+    {"contender": "yip", "profile": "starlink", "direction": "A-B", "loss_stated_pct": 1, "loss_measured_pct": 1.045, "loss_packets": 99177, "loss_check": "ok", "reorder_stated_pct": null, "reorder_measured_pct": 85.588, "reorder_packets": 3962, "reorder_check": "n/a", "skb_mean_bytes": 152, "skb_check": "ok", "drops_outside_netem": 0, "invalid_why": "-"},
+    {"contender": "yip", "profile": "starlink", "direction": "B-A", "loss_stated_pct": 1, "loss_measured_pct": 0.977, "loss_packets": 288887, "loss_check": "ok", "reorder_stated_pct": null, "reorder_measured_pct": 85.059, "reorder_packets": 3969, "reorder_check": "n/a", "skb_mean_bytes": 1470, "skb_check": "ok", "drops_outside_netem": 0, "invalid_why": "-"}
+  ],
+  "profiles": {
+    "starlink": {"netem": "delay 20ms 6ms distribution normal loss gemodel 0.7576% 75% 100% 0%", "tbf": "rate 100mbit burst 128kbit latency 50ms", "loss_stated_pct": 1, "reorder_stated_pct": null}
+  },
+  "udp_gso": "on",
+  "bert_checks": [
+  ]
+}

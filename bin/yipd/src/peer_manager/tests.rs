@@ -4274,7 +4274,17 @@ impl ShardedPair {
                                 pm.confirm_shard_epoch(peer_pk, *conn_tag, *direct, now_ms);
                             }
                             ShardMsg::SharedControl(c) => {
+                                let queued = pm.shard_msgs.len();
                                 let _ = pm.on_shared_control(c, now_ms);
+                                // A shard acts on the shared payload exactly once.
+                                // Rebroadcasts would multiply at every sync.
+                                assert!(
+                                    !pm.shard_msgs
+                                        .iter()
+                                        .skip(queued)
+                                        .any(|msg| matches!(msg, ShardMsg::SharedControl(_))),
+                                    "a receiving shard must not broadcast shared control again"
+                                );
                             }
                             ShardMsg::PathHint(h) => {
                                 pm.on_shared_path_hint(h, now_ms);
@@ -7517,7 +7527,16 @@ fn dispatch_opened_tracks_rx_bytes_and_packets_on_tun_and_both() {
     // 1. Normal single-packet TunInBuf delivery increments rx_bytes and rx_packets.
     let p0 = vec![0x60u8; 64];
     assert!(matches!(
-        b.dispatch_preopened(0, ep_a, 1, 0, yip_transport::FlowClass::Bulk, &p0, 1_010),
+        b.dispatch_preopened(
+            0,
+            ep_a,
+            1,
+            0,
+            false,
+            yip_transport::FlowClass::Bulk,
+            &p0,
+            1_010
+        ),
         DispatchOut::Tun(_)
     ));
     assert_eq!(b.peers[0].rx_bytes, 64);
@@ -7527,7 +7546,16 @@ fn dispatch_opened_tracks_rx_bytes_and_packets_on_tun_and_both() {
     //    past the gap-feedback hold so `dispatch_opened` hits `TunInBufThenSend`.
     let p2 = vec![0x60u8; 40];
     assert!(matches!(
-        b.dispatch_preopened(0, ep_a, 1, 2, yip_transport::FlowClass::Bulk, &p2, 1_011),
+        b.dispatch_preopened(
+            0,
+            ep_a,
+            1,
+            2,
+            false,
+            yip_transport::FlowClass::Bulk,
+            &p2,
+            1_011
+        ),
         DispatchOut::Tun(_)
     ));
     assert_eq!(b.peers[0].rx_bytes, 104);
@@ -7535,7 +7563,16 @@ fn dispatch_opened_tracks_rx_bytes_and_packets_on_tun_and_both() {
 
     let p3 = vec![0x60u8; 50];
     assert!(matches!(
-        b.dispatch_preopened(0, ep_a, 1, 3, yip_transport::FlowClass::Bulk, &p3, 6_000),
+        b.dispatch_preopened(
+            0,
+            ep_a,
+            1,
+            3,
+            false,
+            yip_transport::FlowClass::Bulk,
+            &p3,
+            6_000
+        ),
         DispatchOut::Both(_, _)
     ));
     assert_eq!(b.peers[0].rx_bytes, 154);
@@ -7944,6 +7981,10 @@ fn reload_flags_start_only_keys_as_restart_required() {
     // Unchanged: quiet.
     let same = h.reload("").unwrap();
     assert!(same.restart_required.is_empty(), "{same:?}");
+
+    let codec = h.reload("fec_codec=rlnc\n").unwrap();
+    assert_eq!(codec.restart_required, ["fec_codec"]);
+    assert!(h.reload("").unwrap().restart_required.is_empty());
 
     let v4 = h.reload("overlay_ip=10.99.0.5/24\n").unwrap();
     assert!(v4.restart_required.contains(&"ipv4"), "{v4:?}");
@@ -14025,6 +14066,7 @@ fn reload_reports_each_start_only_key_alone() {
         (|c| c.crypto_workers_set = Some(3), "crypto_workers"),
         (|c| c.pipeline = PipelineMode::On, "pipeline"),
         (|c| c.pipeline_workers += 1, "pipeline_workers"),
+        (|c| c.fec_codec = yip_transport::FecCodec::Rlnc, "fec_codec"),
         (|c| c.driver = Some("uring".into()), "driver"),
         (|c| c.xdp = !c.xdp, "xdp"),
         (|c| c.xdp_ifname = Some("eth9".into()), "xdp_ifname"),
