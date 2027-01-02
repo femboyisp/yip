@@ -693,6 +693,12 @@ exclude_re = [
     #     Which buffers are pooled is tested.
     "bin/yipd/src/rlnc_glue\\.rs:.*replace <impl Drop for SourceRing>::drop with \\(\\)",
     "bin/yipd/src/rlnc_glue\\.rs:.*delete ! in (<impl Drop for SourceRing>::drop|SourceRing::recycle)",
+    # 83. #563: the `!` on `check_platform`'s domain flag. `consts::OS` is
+    #     `linux` for this test run, and on Linux `check_platform` returns
+    #     `Ok(())` either way. The other `!` operators in `apply` stay visible.
+    #     `DomainSweeper`'s destructor is not excluded: dropping the worker
+    #     detaches it, and the destructor joins it.
+    "bin/yipd/src/split/mod\\.rs:163:.*delete ! in SplitRuntime::apply",
 ]
 
 skip_calls = ["reserve"]

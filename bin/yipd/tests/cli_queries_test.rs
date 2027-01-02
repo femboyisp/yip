@@ -489,7 +489,7 @@ fn full(cmd: &str) -> Option<ControlResponse> {
             mode: "include".into(),
             cidrs: vec!["10.0.0.0/8".into(), "192.168.0.0/16".into()],
             domains: vec!["example.org".into()],
-            apps: vec!["firefox".into(), "curl".into()],
+            apps: vec!["backup.service".into(), "cgroup:jobs/sync".into()],
             blocked_packets: 11,
             blocked_bytes: 2048,
             overlay_packets: 22,
@@ -1780,7 +1780,7 @@ fn split() {
          \x20 Status:              \x1b[1;32mENABLED\x1b[0m\n\
          \x20 Policy Mode:         \x1b[1;36mINCLUDE\x1b[0m\n\
          \x20 CIDRs (2):           10.0.0.0/8, 192.168.0.0/16\n\
-         \x20 Domains/Apps:        example.org / firefox, curl (not matched)\n\
+         \x20 Domains/Apps:        example.org / backup.service, cgroup:jobs/sync\n\
          \x20 Blocked (dropped):   11 pkts / 2.0 KiB (2048 B)\n\
          \x20 Overlay Traffic:     22 pkts / 3.00 MiB (3145728 B)\n",
             stderr: "",
@@ -1861,12 +1861,25 @@ fn split() {
             "--domains",
             "example.org,",
             "--apps",
-            " firefox ,curl",
+            " backup.service ,cgroup:jobs/sync",
         ],
         acks,
         Want {
             requests: &[
-                r#"{"apps":["firefox","curl"],"cidrs":["10.0.0.0/8","192.168.0.0/16"],"cmd":"set_split_tunnel","domains":["example.org"],"enabled":true,"mode":"include"}"#,
+                r#"{"apps":["backup.service","cgroup:jobs/sync"],"cidrs":["10.0.0.0/8","192.168.0.0/16"],"cmd":"set_split_tunnel","domains":["example.org"],"enabled":true,"mode":"include"}"#,
+            ],
+            success: true,
+            stdout: "\x1b[1;32m✓\x1b[0m done it\n",
+            stderr: "",
+        },
+    );
+    check(
+        "split-set-clear",
+        &["split", "set", "--apps", "", "--domains", ""],
+        acks,
+        Want {
+            requests: &[
+                r#"{"apps":[],"cidrs":null,"cmd":"set_split_tunnel","domains":[],"enabled":null,"mode":null}"#,
             ],
             success: true,
             stdout: "\x1b[1;32m✓\x1b[0m done it\n",
@@ -3115,7 +3128,7 @@ const HELP: &[(&str, &str)] = &[
          \x20 -h, --help              Print help\n"),
     ("split", "Usage: yipctl split <status|set> [OPTIONS]\n\
          \n\
-         Inspect or tune split-tunnel rules. Traffic they keep out of the tunnel is dropped.\n\
+         Filter packets at the tunnel by CIDR. On Linux, route traffic by domain or app.\n\
          \n\
          Commands:\n\
          \x20 status                               Query split-tunnel policy & telemetry\n\
@@ -3127,13 +3140,13 @@ const HELP: &[(&str, &str)] = &[
          \x20     --disable                   Disable split-tunnel policy enforcement\n\
          \x20 -m, --mode <MODE>               Policy mode (exclude, include)\n\
          \x20     --cidrs <C1,C2,...>         Comma-separated subnets (e.g. 10.0.0.0/8)\n\
-         \x20     --domains <D1,D2,...>       Domain rules: not supported, refused\n\
-         \x20     --apps <A1,A2,...>          Application rules: not supported, refused\n\
+         \x20     --domains <D1,D2,...>       Domain suffixes (requires yipd's DNS stub)\n\
+         \x20     --apps <A1,A2,...>          systemd units or cgroup:<path> (Linux)\n\
          \x20     --json                      Output raw JSON\n\
          \x20 -h, --help                      Print help\n"),
     ("split-tunnel", "Usage: yipctl split <status|set> [OPTIONS]\n\
          \n\
-         Inspect or tune split-tunnel rules. Traffic they keep out of the tunnel is dropped.\n\
+         Filter packets at the tunnel by CIDR. On Linux, route traffic by domain or app.\n\
          \n\
          Commands:\n\
          \x20 status                               Query split-tunnel policy & telemetry\n\
@@ -3145,8 +3158,8 @@ const HELP: &[(&str, &str)] = &[
          \x20     --disable                   Disable split-tunnel policy enforcement\n\
          \x20 -m, --mode <MODE>               Policy mode (exclude, include)\n\
          \x20     --cidrs <C1,C2,...>         Comma-separated subnets (e.g. 10.0.0.0/8)\n\
-         \x20     --domains <D1,D2,...>       Domain rules: not supported, refused\n\
-         \x20     --apps <A1,A2,...>          Application rules: not supported, refused\n\
+         \x20     --domains <D1,D2,...>       Domain suffixes (requires yipd's DNS stub)\n\
+         \x20     --apps <A1,A2,...>          systemd units or cgroup:<path> (Linux)\n\
          \x20     --json                      Output raw JSON\n\
          \x20 -h, --help                      Print help\n"),
     ("status", "Usage: yipctl status [OPTIONS]\n\

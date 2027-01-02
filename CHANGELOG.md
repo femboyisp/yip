@@ -6,6 +6,7 @@ All notable changes to this project are documented here, following
 ## [Unreleased]
 
 ### Added
+- **Split-tunnel domain and application rules (`yipd`, #563).** On Linux, `yipctl split set` can send traffic through or around the tunnel by systemd unit, cgroup v2 path or destination address learned by the DNS stub. A failed update keeps the previous configuration.
 - **Optional sliding-window repairs (#570, #491).** Enable `fec_codec=hybrid` on both peers to combine systematic RS for Bulk, RLC for consecutive Default packets and RLNC for Realtime or sparse windows. Earlier hybrid peers keep using RLNC for Default traffic. The `yip_rlc_*` and `yip_rlnc_*` counters report repairs and recoveries separately. The existing `fec_codec=rlnc` option and default `rs` behavior are unchanged.
 
 ### Changed

@@ -922,6 +922,8 @@ pub(crate) fn configure_manager(
     owns_membership: bool,
 ) -> io::Result<()> {
     manager.set_exit_options(config.exit_local.clone(), config.require_exit);
+    // The app policy (#563) routes marked traffic to this device.
+    manager.split_runtime.device = Some(config.device.clone());
     // Enable anti-DPI obfuscation (3a) when the network `obf_psk` is configured.
     // `None` leaves the manager on the byte-identical 2a/2b/2c plaintext path.
     manager.set_obf_psk(config.obf_psk);

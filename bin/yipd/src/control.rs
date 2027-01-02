@@ -82,10 +82,9 @@ pub fn fec_redundancy_label(cfg: &FecConfig) -> String {
 /// Internal split-tunnel engine state with pre-parsed CIDR masks.
 ///
 /// A packet the rules keep out of the tunnel is dropped and counted as
-/// blocked: yipd installs no route sending it out another interface
-/// (#559). Domain and application rules are not matched, so they are
-/// refused rather than stored.
-#[derive(Debug, Clone, Default)]
+/// blocked. Linux policy routing acts on app and domain matches before
+/// this last check at the tunnel device.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SplitTunnelState {
     pub enabled: bool,
     pub mode: SplitMode,
@@ -94,6 +93,9 @@ pub struct SplitTunnelState {
     pub domains: Vec<String>,
     pub apps: Vec<String>,
     pub telemetry: SplitTunnelTelemetry,
+    /// Addresses learned from DNS answers for `domains` (#563), shared by
+    /// every shard: matched like `cidrs`.
+    pub learned: std::sync::Arc<crate::split::domains::LearnedSet>,
 }
 
 impl SplitTunnelState {
@@ -116,10 +118,22 @@ impl SplitTunnelState {
         false
     }
 
+    /// Whether `ip` is listed: by a CIDR, or learned for a domain rule.
+    pub fn is_listed(&self, ip: std::net::IpAddr) -> bool {
+        self.matches_ip(ip) || (!self.domains.is_empty() && self.learned.contains(ip))
+    }
+
+    /// A CIDR exclusion drops at the TUN. Only app and domain exclusions
+    /// install a path outside it, which cannot coexist with require_exit.
+    pub(crate) fn bypasses_exit(&self) -> bool {
+        self.enabled
+            && self.mode == SplitMode::Exclude
+            && (!self.apps.is_empty() || !self.domains.is_empty())
+    }
+
     /// `self` with the given changes, checked as a whole (#559): nothing is
-    /// changed unless the result is valid. Refuses domain and application
-    /// rules (never matched) and an enabled include list with no CIDRs,
-    /// which would drop every packet. Empty lists clear.
+    /// changed unless the result is valid. Empty lists clear. The runtime
+    /// validates domain and application support before committing the change.
     pub fn with_changes(
         &self,
         enabled: Option<bool>,
@@ -134,7 +148,10 @@ impl SplitTunnelState {
             && domains.is_none()
             && apps.is_none()
         {
-            return Err("nothing to change: give --enable/--disable, --mode or --cidrs".into());
+            return Err(
+                "nothing to change: give --enable/--disable, --mode, --cidrs, --domains or --apps"
+                    .into(),
+            );
         }
         let mut next = self.clone();
         if let Some(en) = enabled {
@@ -150,32 +167,28 @@ impl SplitTunnelState {
                 .collect::<Result<_, _>>()?;
             next.cidrs = list;
         }
-        if domains.as_ref().is_some_and(|d| !d.is_empty()) {
-            return Err(
-                "split-tunnel domain rules are not supported yet: yipd does not match \
-                 packets by domain; use CIDRs"
-                    .into(),
-            );
-        }
-        if apps.as_ref().is_some_and(|a| !a.is_empty()) {
-            return Err(
-                "split-tunnel application rules are not supported yet: yipd does not \
-                 match packets by application; use CIDRs"
-                    .into(),
-            );
-        }
         if let Some(d) = domains {
             next.domains = d;
         }
         if let Some(a) = apps {
             next.apps = a;
         }
-        if next.enabled && next.mode == SplitMode::Include && next.parsed_cidrs.is_empty() {
+        if next.enabled
+            && next.mode == SplitMode::Include
+            && next.parsed_cidrs.is_empty()
+            && next.domains.is_empty()
+            && next.apps.is_empty()
+        {
             return Err(
-                "split-tunnel include mode with no CIDRs would drop all traffic: \
-                 give --cidrs, or use exclude mode"
+                "split-tunnel include mode with no rules would drop all traffic: \
+                 give --cidrs, --domains or --apps, or use exclude mode"
                     .into(),
             );
+        }
+        if self.domains != next.domains || self.enabled != next.enabled {
+            // The old DNS hook and an in-flight shard update must never
+            // publish addresses into a different set of domain rules.
+            next.learned = Default::default();
         }
         Ok(next)
     }
@@ -187,8 +200,8 @@ impl SplitTunnelState {
             return false;
         }
         match self.mode {
-            SplitMode::Exclude => self.matches_ip(ip),
-            SplitMode::Include => !self.matches_ip(ip),
+            SplitMode::Exclude => self.is_listed(ip),
+            SplitMode::Include => self.apps.is_empty() && !self.is_listed(ip),
         }
     }
 
@@ -939,7 +952,9 @@ fn names_a_file(cmd: &ControlCmd) -> bool {
         ControlCmd::Reload { path } => path.is_some(),
         ControlCmd::SetSplitTunnelConfig {
             apps: Some(apps), ..
-        } => apps.iter().any(|a| a.contains('/') || a.contains('\\')),
+        } => apps
+            .iter()
+            .any(|a| a.trim_start().starts_with("cgroup:") || a.contains('/') || a.contains('\\')),
         _ => false,
     }
 }
@@ -1403,8 +1418,12 @@ fn check_fields(cmd: &ControlCmd, version: u32) -> Result<Option<&'static str>, 
         )),
         ControlCmd::SetSplitTunnelConfig {
             apps: Some(apps), ..
-        } if version >= 1 && apps.iter().any(|a| a.contains('/') || a.contains('\\')) => {
-            refuse("split-tunnel `apps` are application names, not paths")
+        } if version >= 1
+            && apps.iter().any(|a| {
+                a.contains('\\') || (!a.trim_start().starts_with("cgroup:") && a.contains('/'))
+            }) =>
+        {
+            refuse("split-tunnel `apps` are systemd units or `cgroup:<path>`, not executable paths")
         }
         _ => Ok(None),
     }
@@ -1840,16 +1859,29 @@ pub fn dispatch_cmd(
                 None
             };
             match pm.set_split_tunnel_config(enabled, parsed_mode, cidrs, domains, apps) {
-                Ok(cfg) => ControlResponse::Ack {
-                    ok: true,
-                    message: format!(
-                        "split-tunnel configuration updated: enabled={}, mode={}, cidrs={} \
-                         (traffic kept out of the tunnel is dropped, not routed elsewhere)",
-                        cfg.enabled,
-                        cfg.mode,
-                        cfg.cidrs.len()
-                    ),
-                },
+                Ok(cfg) => {
+                    let waiting = pm.split_runtime.waiting_apps();
+                    let waiting = if waiting.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            " (no cgroup yet, applied once it exists: {})",
+                            waiting.join(", ")
+                        )
+                    };
+                    ControlResponse::Ack {
+                        ok: true,
+                        message: format!(
+                            "split-tunnel configuration updated: enabled={}, mode={}, cidrs={}, \
+                             domains={}, apps={}{waiting} (traffic blocked at the tunnel device is dropped, not routed elsewhere)",
+                            cfg.enabled,
+                            cfg.mode,
+                            cfg.cidrs.len(),
+                            cfg.domains.len(),
+                            cfg.apps.len()
+                        ),
+                    }
+                }
                 Err(e) => ControlResponse::err(e),
             }
         }
@@ -4089,13 +4121,11 @@ pub fn split_status(
                     "  Policy Mode:         \x1b[1;36m{}\x1b[0m",
                     mode.to_uppercase()
                 )?;
-                // Exclude mode blocks these; include mode tunnels only these.
                 writeln!(out, "  CIDRs ({}):           {}", cidrs.len(), list(&cidrs))?;
-                // Never matched; refused since #559, shown if a daemon has some.
                 if !domains.is_empty() || !apps.is_empty() {
                     writeln!(
                         out,
-                        "  Domains/Apps:        {} / {} (not matched)",
+                        "  Domains/Apps:        {} / {}",
                         list(&domains),
                         list(&apps)
                     )?;
@@ -4121,7 +4151,7 @@ pub fn split_status(
     }
 }
 
-/// Change the split-tunnel CIDR rules (#184); domain and app rules are refused (#563).
+/// Change the split-tunnel rules (#184, #563).
 pub fn run_cli_split_set(
     socket_path: &Path,
     enabled: Option<bool>,
@@ -6009,6 +6039,21 @@ mod tests {
         assert!(names_a_file(&split(&["C:\\curl.exe"])));
         assert!(!names_a_file(&split(&["firefox"])));
         assert!(!names_a_file(&ControlCmd::Status));
+        // #563: a cgroup path is allowed on protocol v1, for root and the
+        // daemon's user only (it holds `/`); an executable path is not.
+        let cg = split(&["cgroup:user.slice/app-ff.scope"]);
+        assert!(names_a_file(&cg));
+        assert!(names_a_file(&split(&["cgroup:my-app"])));
+        assert!(names_a_file(&split(&["  cgroup:my-app  "])));
+        assert!(!names_a_file(&split(&["my-app.service"])));
+        assert!(matches!(super::check_fields(&cg, 1), Ok(None)));
+        for invalid in [r"my\app.service", "cgroup:trailing\\"] {
+            assert!(super::check_fields(&split(&[invalid]), 1).is_err());
+        }
+        let exe = split(&["a.service", "/usr/bin/curl"]);
+        assert!(
+            super::check_fields(&exe, 1).is_err_and(|(_, m)| m.contains("not executable paths"))
+        );
         assert_eq!(
             super::command_name(&ControlCmd::Reload { path: None }),
             "reload"
@@ -7376,10 +7421,10 @@ mod tests {
             Some(true),
             Some("exclude".into()),
             Some(vec!["10.0.0.0/8".into()]),
-            Some(vec!["corp".into()]),
-            Some(vec!["curl".into()])
+            Some(vec![]),
+            Some(vec![])
         )
-        .is_err());
+        .is_ok());
         assert!(run_cli_split_set(
             path,
             Some(true),
@@ -7389,6 +7434,16 @@ mod tests {
             None
         )
         .is_ok());
+        // #563: a process name is no app, and the daemon says so.
+        assert!(run_cli_split_set(
+            path,
+            Some(true),
+            None,
+            None,
+            None,
+            Some(vec!["curl".into()])
+        )
+        .is_err());
         assert!(
             run_cli_split_set(path, None, Some("invalid_mode".into()), None, None, None).is_err()
         );
@@ -8008,6 +8063,33 @@ mod tests {
     }
 
     #[test]
+    fn split_domain_matcher_is_shared_only_while_the_same_rules_are_active() {
+        use std::sync::Arc;
+
+        let active = SplitTunnelState {
+            enabled: true,
+            domains: vec!["one.test".into()],
+            ..Default::default()
+        };
+        // A CIDR edit leaves shards subscribed to the same live DNS answers.
+        let edited = active
+            .with_changes(None, None, Some(vec!["192.0.2.0/24".into()]), None, None)
+            .unwrap();
+        assert!(Arc::ptr_eq(&active.learned, &edited.learned));
+
+        // Neither a rule replacement nor a toggle may reuse a matcher that
+        // an in-flight DNS reply can still update.
+        let replaced = active
+            .with_changes(None, None, None, Some(vec!["two.test".into()]), None)
+            .unwrap();
+        assert!(!Arc::ptr_eq(&active.learned, &replaced.learned));
+        let disabled = active
+            .with_changes(Some(false), None, None, None, None)
+            .unwrap();
+        assert!(!Arc::ptr_eq(&active.learned, &disabled.learned));
+    }
+
+    #[test]
     fn control_protocol_split_tunnel() {
         let mut pm = crate::peer_manager::testutil::test_peer_manager();
         let start = Instant::now();
@@ -8056,9 +8138,12 @@ mod tests {
             }
         };
 
-        // #559: domain and application rules were stored and shown but
-        // never matched. Refused, and nothing else in the request applied.
-        for (domains, apps) in [(Some(&["local"][..]), None), (None, Some(&["curl"][..]))] {
+        // Rules that cannot be applied must fail the whole request.
+        for (domains, apps, why) in [
+            (Some(&["local"][..]), None, "at least two labels"),
+            (Some(&["example.com"][..]), None, "DNS stub"),
+            (None, Some(&["curl"][..]), "not by process name"),
+        ] {
             let resp = dispatch_cmd(
                 &mut pm,
                 split(
@@ -8071,10 +8156,7 @@ mod tests {
                 "yip0",
                 start,
             );
-            assert!(
-                err_text(&resp).is_some_and(|e| e.contains("not supported yet")),
-                "{resp:?}"
-            );
+            assert!(err_text(&resp).is_some_and(|e| e.contains(why)), "{resp:?}");
             assert!(!pm.split_tunnel.enabled, "nothing applied");
             assert!(pm.split_tunnel.cidrs.is_empty(), "nothing applied");
         }

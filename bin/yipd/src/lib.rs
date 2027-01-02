@@ -40,6 +40,7 @@ mod relay_set;
 mod rendezvous;
 mod rlnc_glue;
 pub mod sharding;
+pub mod split;
 pub mod ticket;
 mod tls;
 pub mod tunnel;

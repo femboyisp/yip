@@ -544,7 +544,7 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             writeln!(out)?;
             writeln!(
                 out,
-                "Inspect or tune split-tunnel rules. Traffic they keep out of the tunnel is dropped."
+                "Filter packets at the tunnel by CIDR. On Linux, route traffic by domain or app."
             )?;
             writeln!(out)?;
             writeln!(out, "Commands:")?;
@@ -580,11 +580,11 @@ fn write_cli_usage(subcmd: &str, out: &mut dyn std::io::Write) -> std::io::Resul
             )?;
             writeln!(
                 out,
-                "      --domains <D1,D2,...>       Domain rules: not supported, refused"
+                "      --domains <D1,D2,...>       Domain suffixes (requires yipd's DNS stub)"
             )?;
             writeln!(
                 out,
-                "      --apps <A1,A2,...>          Application rules: not supported, refused"
+                "      --apps <A1,A2,...>          systemd units or cgroup:<path> (Linux)"
             )?;
             writeln!(out, "      --json                      Output raw JSON")?;
             writeln!(out, "  -h, --help                      Print help")?;
@@ -1255,7 +1255,7 @@ fn client_subcommand(
                 let s = args.next().ok_or_else(|| {
                     std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
-                        "--apps requires comma-separated application names",
+                        "--apps requires comma-separated systemd units or cgroup:<path> entries",
                     )
                 })?;
                 let list = s
@@ -3854,6 +3854,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn split_apps_needs_a_unit_or_cgroup() {
+        let r = cli_at("split", &["set", "--apps"], None);
+        assert_eq!(r.err_kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            r.err_text(),
+            "--apps requires comma-separated systemd units or cgroup:<path> entries"
+        );
+        assert!(r.asked.is_empty());
+    }
+
     /// `ping` against a reply with `loss` percent lost.
     fn ping_loss(loss: f64) -> Cli {
         cli_at(
@@ -4756,7 +4767,7 @@ mod tests {
              \x20 Status:              \x1b[1;32mENABLED\x1b[0m\n\
              \x20 Policy Mode:         \x1b[1;36mINCLUDE\x1b[0m\n\
              \x20 CIDRs (2):           10.0.0.0/8, 192.168.0.0/16\n\
-             \x20 Domains/Apps:        example.org / firefox, curl (not matched)\n\
+             \x20 Domains/Apps:        example.org / backup.service, cgroup:jobs/sync\n\
              \x20 Blocked (dropped):   11 pkts / 2.0 KiB (2048 B)\n\
              \x20 Overlay Traffic:     22 pkts / 3.00 MiB (3145728 B)\n"),
             err: "",
@@ -4813,9 +4824,18 @@ mod tests {
         },
         QueryCase {
             name: "split-set",
-            args: &["split", "set", "--enable", "--mode", "include", "--cidrs", "10.0.0.0/8, ,192.168.0.0/16", "--domains", "example.org,", "--apps", " firefox ,curl"],
+            args: &["split", "set", "--enable", "--mode", "include", "--cidrs", "10.0.0.0/8, ,192.168.0.0/16", "--domains", "example.org,", "--apps", " backup.service ,cgroup:jobs/sync"],
             daemon: "acks",
-            sent: &[r#"{"apps":["firefox","curl"],"cidrs":["10.0.0.0/8","192.168.0.0/16"],"cmd":"set_split_tunnel","domains":["example.org"],"enabled":true,"mode":"include"}"#],
+            sent: &[r#"{"apps":["backup.service","cgroup:jobs/sync"],"cidrs":["10.0.0.0/8","192.168.0.0/16"],"cmd":"set_split_tunnel","domains":["example.org"],"enabled":true,"mode":"include"}"#],
+            fails: None,
+            out: Some("\x1b[1;32m✓\x1b[0m done it\n"),
+            err: "",
+        },
+        QueryCase {
+            name: "split-set-clear",
+            args: &["split", "set", "--apps", "", "--domains", ""],
+            daemon: "acks",
+            sent: &[r#"{"apps":[],"cidrs":null,"cmd":"set_split_tunnel","domains":[],"enabled":null,"mode":null}"#],
             fails: None,
             out: Some("\x1b[1;32m✓\x1b[0m done it\n"),
             err: "",
@@ -5549,7 +5569,7 @@ mod tests {
                 r#"{"ok":true,"topology":{"nodes":[{"id":"","label":"me","ip":"fd00::1","is_self":true,"is_relay":false,"rtt_ms":0.0,"kem_algo":"","rx_bytes":0,"tx_bytes":0}],"links":[],"total_peers":0,"direct_peers":0,"relay_peers":0,"avg_rtt_ms":0.0}}"#
             }
             ("full", "get_split_tunnel") => {
-                r#"{"ok":true,"enabled":true,"mode":"include","cidrs":["10.0.0.0/8","192.168.0.0/16"],"domains":["example.org"],"apps":["firefox","curl"],"blocked_packets":11,"blocked_bytes":2048,"overlay_packets":22,"overlay_bytes":3145728}"#
+                r#"{"ok":true,"enabled":true,"mode":"include","cidrs":["10.0.0.0/8","192.168.0.0/16"],"domains":["example.org"],"apps":["backup.service","cgroup:jobs/sync"],"blocked_packets":11,"blocked_bytes":2048,"overlay_packets":22,"overlay_bytes":3145728}"#
             }
             ("bare", "get_split_tunnel") => {
                 r#"{"ok":true,"enabled":false,"mode":"exclude","cidrs":[],"domains":[],"apps":[],"blocked_packets":0,"blocked_bytes":0,"overlay_packets":0,"overlay_bytes":0}"#

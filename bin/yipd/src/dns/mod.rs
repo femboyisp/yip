@@ -376,6 +376,7 @@ impl OsReconcileContext {
 /// Handle to the background `yipd` DNS stub server thread, its lock-free
 /// snapshot, and its optional host `OsDnsManager`.
 pub struct DnsHandle {
+    pub(crate) split_hook: forward::SplitHook,
     ctx: Arc<OsReconcileContext>,
     service_catalog: SharedServiceCatalog,
     dns_mode: Mutex<DnsMode>,
@@ -509,6 +510,7 @@ impl DnsHandle {
         let actual_for_thread = Arc::clone(&actual_listen_addr);
         let metrics_for_thread = metrics.clone();
         let forwarder = forwarder.with_metrics(metrics.clone());
+        let split_hook = Arc::clone(&forwarder.split_hook);
 
         let thread = std::thread::Builder::new()
             .name("yipd-dns".to_owned())
@@ -612,6 +614,7 @@ impl DnsHandle {
 
         let handle = Self {
             ctx,
+            split_hook,
             service_catalog,
             dns_mode: Mutex::new(dns_mode),
             reconcile_state,

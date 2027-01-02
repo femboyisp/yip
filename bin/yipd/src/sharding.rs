@@ -1153,7 +1153,7 @@ pub enum ShardMsg {
     FecConfig(crate::control::FecConfig),
     /// Shard 0's split-tunnel rules (`yipctl split set`), already checked
     /// (#559).
-    SplitTunnel(crate::control::SplitTunnelConfig),
+    SplitTunnel(Box<crate::control::SplitTunnelState>),
 }
 
 /// Apply a settings message from shard 0 on a worker shard (#559),
@@ -1165,7 +1165,7 @@ pub(crate) fn apply_shard_config(
     match msg {
         ShardMsg::TrafficDefense(cfg) => manager.apply_traffic_defense((**cfg).clone()),
         ShardMsg::FecConfig(cfg) => manager.apply_fec_config(*cfg),
-        ShardMsg::SplitTunnel(cfg) => manager.apply_split_tunnel(cfg.clone()),
+        ShardMsg::SplitTunnel(cfg) => manager.apply_split_tunnel((**cfg).clone()),
         _ => return false,
     }
     true

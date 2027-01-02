@@ -1350,8 +1350,8 @@ the roles; reordering the entries or naming a group by its gid is not a
 change. A command above the caller's role, and a connection
 with no role at all, gets a `forbidden` error. Whatever the role, only root
 and the daemon's user may name files for the daemon to open (`reload` with a
-`path`, split-tunnel `apps` given as paths), since it opens them with its own
-rights.
+`path`, split-tunnel `apps` given as `cgroup:<path>`), since it opens them
+with its own rights.
 
 Who can open the socket at all is set by its file permissions: when the `yip`
 group exists the socket is `0660` and owned by it, otherwise `0600`, and
@@ -1400,7 +1400,8 @@ From version 1, changes are additive: new commands, new optional request
 fields, new response fields. Ignore fields you don't know. No request field
 names a filesystem path or a command line: version 1 refuses `reload`'s
 `path` (the daemon re-reads its own config) and split-tunnel `apps` that look
-like paths. Version 0 still accepts `reload`'s `path`, with a warning in the
+like executable paths (a `cgroup:<path>` app is allowed, for root and the
+daemon's user). Version 0 still accepts `reload`'s `path`, with a warning in the
 daemon's log; that goes away in a later release.
 
 **Telemetry.** Instead of polling, a version-1 client can subscribe:
@@ -1440,6 +1441,101 @@ the protocol debuggable with `socat`, lets clients in any language use their
 stock JSON library, and lets fields be added without breaking anyone.
 
 ---
+
+### Split-tunnel domain and app rules (#563)
+
+Use `yipctl split set` on an L3 (TUN) node to change the running daemon's
+policy. For example, to keep a backup service and the addresses returned
+for `example.org` and its subdomains outside an [exit route](#exit-routes-full-tunnel),
+first send queries for that domain to the [DNS stub](#dns-mesh-names-and-the-hosts-resolver).
+
+```sh
+yipctl dns status
+yipctl split set --mode exclude --apps backup.service --domains example.org --enable
+yipctl split status
+yipctl split set --domains ''    # clear the domain list, keep the app rule
+yipctl split set --disable
+```
+
+Supply comma-separated lists. Each list replaces its previous value.
+An empty string clears a list and an omitted option leaves it unchanged.
+Disabling removes the kernel policy but keeps the lists for the next
+`--enable`. Restarting the daemon clears the rules.
+An enabled `include` policy needs at least one rule. A failed update keeps
+the previous configuration.
+
+- **Apps and domains** route matching traffic from this host through the
+  tunnel in `include` mode and through the host's non-tunnel routes in
+  `exclude` mode. Either match is enough. `require_exit=true` forbids
+  these exclusions. Disable them before enabling `require_exit` on reload.
+- **CIDRs** filter packets already at the tunnel. `--cidrs` alone does
+  not install routes. Excluded destinations are dropped and counted as
+  `Blocked`. Exclusions cannot overlap the mesh. In `include` mode, the
+  tunnel accepts listed destinations, learned addresses and known peers'
+  mesh addresses. With an app rule it must also accept packets to other
+  destinations because the tunnel cannot tell which app sent them.
+  Existing routes into the tunnel still apply, including an exit route.
+
+**Apps.** Supply up to 64 systemd units or cgroup v2 paths. For a unit
+such as `backup.service`, `browser.scope` or `jobs.slice`, `yipd` asks
+`systemctl show -p ControlGroup` for its cgroup. Process names and executable
+paths are refused. Only root and the daemon's user can give a cgroup
+directly, for example `cgroup:system.slice/backup.service`. The path is
+relative to `/sys/fs/cgroup`. A leading slash, empty components, `.` and
+`..` are refused. Backslashes in unit names and cgroup paths are unsupported.
+
+`split set` reports apps waiting for a cgroup. `yipd` checks every 500 ms
+for new or recreated cgroups. Until the rules refresh, sockets in a new
+cgroup follow ordinary routing. DNS requests made on the app's behalf by
+another service such as `systemd-resolved` follow that service's rules.
+
+**Domains.** Enable the [DNS stub](#dns-mesh-names-and-the-hosts-resolver)
+and send the relevant queries to it. `dns=on` starts the stub without
+changing the host resolver. With `systemd-resolved`, configure `split_dns`
+for the domain so its queries reach the stub. `--domains` selects traffic
+to route using the answers. It does not select DNS servers.
+
+Supply up to 64 suffixes of at least two labels each, without wildcards.
+For a matching query the stub follows up to eight CNAMEs and routes the
+resulting A and AAAA addresses before returning the answer. The rule then
+applies to **all apps using each learned address**, even when they look
+up a different name that shares the same IP. Queries that bypass the stub
+(such as browser DoH), `/etc/hosts` entries and previously cached answers
+teach it no addresses. The stub also ignores `ipv4hint` and `ipv6hint` in
+HTTPS and SVCB records. Clients using only those hints can bypass a rule.
+
+`yipd` keeps addresses for the shortest TTL in the chain, bounded to
+30 seconds through one hour, plus two minutes of grace. It lowers longer
+TTLs in the reply. For matching names, the stub returns `SERVFAIL` when
+a reply exceeds 64 answer records or 32 distinct addresses, would push
+the table over 4,096 addresses, or requires a route it cannot install.
+It also refuses loopback, link-local and mesh addresses, peer endpoints,
+relay and rendezvous servers, the threshold CA and upstream DNS servers.
+Unrelated names are exempt from these split-routing limits. A background
+worker removes expired routes and addresses that become reserved. If
+removal fails, the matcher keeps the address until a retry succeeds. An
+excluded address that still reaches the tunnel is dropped.
+
+**Linux routing requirements.** App and domain rules need `nft`, iproute2
+and permission to change network policy. App rules additionally require
+cgroup v2 at `/sys/fs/cgroup`.
+Only one daemon per network namespace can own these rules. It reserves
+the nftables table `inet yip_split`, mark `0x05970000/0x0fff0000`, routing
+table 5970 and rule priorities 5970 and 5971 for IPv4 and IPv6.
+
+The first rule looks up marked packets in table 5970. In `include` mode
+the default route uses the tunnel. In `exclude` mode `yipd` copies the
+non-tunnel unicast routes from `main` every five seconds, skipping
+multipath routes. When several routes share a prefix, source, TOS
+and metric, it uses the first matching route in kernel order. Refreshes
+change routes in place and leave unrelated routes intact. The second
+rule returns `unreachable` if the lookup fails.
+A postrouting guard drops marked packets
+on the wrong interface. The daemon masquerades marked packets and sets
+`net.ipv4.conf.all.src_valid_mark=1` for reverse-path checks, leaving it
+set after shutdown. After an unclean stop, check for leftover rules and
+tables before re-enabling the policy. `yipd` refuses to take over resources
+already in use.
 
 ## 5. `yip-ca` Command-Line Reference
 
@@ -1895,7 +1991,7 @@ Options:
 ```text
 Usage: yipctl split <status|set> [OPTIONS]
 
-Inspect or tune split-tunnel rules. Traffic they keep out of the tunnel is dropped.
+Filter packets at the tunnel by CIDR. On Linux, route traffic by domain or app.
 
 Commands:
   status                               Query split-tunnel policy & telemetry
@@ -1907,8 +2003,8 @@ Options:
       --disable                   Disable split-tunnel policy enforcement
   -m, --mode <MODE>               Policy mode (exclude, include)
       --cidrs <C1,C2,...>         Comma-separated subnets (e.g. 10.0.0.0/8)
-      --domains <D1,D2,...>       Domain rules: not supported, refused
-      --apps <A1,A2,...>          Application rules: not supported, refused
+      --domains <D1,D2,...>       Domain suffixes (requires yipd's DNS stub)
+      --apps <A1,A2,...>          systemd units or cgroup:<path> (Linux)
       --json                      Output raw JSON
   -h, --help                      Print help
 ```

@@ -134,9 +134,14 @@ impl NegativeFailureCache {
     }
 }
 
+/// Shared with the control path. A write lock serializes policy changes
+/// with answers that are about to be released to a client.
+pub(crate) type SplitHook = Arc<std::sync::RwLock<Option<Arc<crate::split::domains::DomainSplit>>>>;
+
 /// Bounded asynchronous DNS forwarder.
 #[derive(Debug, Clone)]
 pub struct DnsForwarder {
+    pub(crate) split_hook: SplitHook,
     semaphore: Arc<Semaphore>,
     neg_cache: Arc<Mutex<NegativeFailureCache>>,
     timeout: Duration,
@@ -164,6 +169,7 @@ impl DnsForwarder {
     #[must_use]
     pub fn with_config(max_inflight: usize, timeout: Duration, neg_ttl: Duration) -> Self {
         Self {
+            split_hook: SplitHook::default(),
             semaphore: Arc::new(Semaphore::new(max_inflight.max(1))),
             neg_cache: Arc::new(Mutex::new(NegativeFailureCache::new(
                 NEGATIVE_CACHE_MAX_ENTRIES,
@@ -243,6 +249,30 @@ impl DnsForwarder {
                             );
                         }
                         continue;
+                    }
+                    // Only a verified upstream answer can teach the host
+                    // routes. The worker may wait for nft, so keep it off
+                    // the DNS executor and under the in-flight permit.
+                    if self
+                        .split_hook
+                        .read()
+                        .map_err(|_| ForwardError::UpstreamFailed)?
+                        .is_some()
+                    {
+                        let hook = Arc::clone(&self.split_hook);
+                        reply = tokio::task::spawn_blocking(move || {
+                            let active = hook.read().map_err(|_| ForwardError::UpstreamFailed)?;
+                            if let Some(domain) = active.as_ref() {
+                                if let crate::split::domains::Verdict::ServFail(_) =
+                                    domain.on_answer(&mut reply, Instant::now())
+                                {
+                                    return Err(ForwardError::UpstreamFailed);
+                                }
+                            }
+                            Ok(reply)
+                        })
+                        .await
+                        .map_err(|_| ForwardError::UpstreamFailed)??;
                     }
                     // Restore original client TXID.
                     reply[0..2].copy_from_slice(&query.id.to_be_bytes());
@@ -659,6 +689,88 @@ mod tests {
         let mut r = query.to_vec();
         r[2] |= 0x80;
         r
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn split_dns_waits_for_kernel_transaction_and_sweeps_both_families() {
+        use crate::control::SplitTunnelState;
+        use crate::split::apps::fake::FakeOps;
+        use crate::split::dns_answer::{self, build_reply, Rdata};
+
+        let (addr, task) = udp_upstream(|_, query| {
+            let mut reply = build_reply(
+                "test.example",
+                &[
+                    (
+                        "test.example",
+                        7200,
+                        Rdata::A("198.51.100.7".parse().unwrap()),
+                    ),
+                    (
+                        "test.example",
+                        7200,
+                        Rdata::Aaaa("2001:db8::7".parse().unwrap()),
+                    ),
+                ],
+            );
+            reply[..2].copy_from_slice(&query[..2]);
+            vec![reply]
+        })
+        .await;
+        let raw = sample_query_bytes(0xBEAD);
+        let q = parse_query(&raw).unwrap();
+        let fwd = DnsForwarder::new();
+        let worker = fwd.clone();
+        let ops = FakeOps::default();
+        let mut runtime = crate::split::SplitRuntime::default();
+        runtime.dns_stub = true;
+        runtime.app_ops = Some(Box::new(ops.clone()));
+        let cfg = SplitTunnelState {
+            enabled: true,
+            mode: crate::control::SplitMode::Exclude,
+            domains: vec!["test.example".into()],
+            ..Default::default()
+        };
+        runtime.apply(&Default::default(), &cfg).unwrap();
+        *fwd.split_hook.write().unwrap() = runtime.dns_hook();
+
+        ops.0.lock().unwrap().fail = Some("nft");
+        let error = worker
+            .forward_query(&raw, &q, &[addr], false)
+            .await
+            .unwrap_err();
+        assert_eq!(error, ForwardError::UpstreamFailed);
+        let failure = servfail_response(&q, error.ede_code(), false);
+        assert_eq!(&failure[..2], &raw[..2]);
+        assert_eq!(&failure[12..], &raw[12..]);
+        assert_eq!(failure[3] & 0x0f, 2);
+        assert_eq!(&failure[6..12], &[0; 6]);
+        assert!(cfg.learned.is_empty());
+
+        ops.0.lock().unwrap().fail = None;
+        for tcp in [false, true] {
+            let reply = worker.forward_query(&raw, &q, &[addr], tcp).await.unwrap();
+            assert_eq!(&reply[..2], &raw[..2]);
+            let answer = dns_answer::parse(&reply).unwrap();
+            assert_eq!(answer.ttl, Some(3600));
+            assert_eq!(answer.addrs.len(), 2);
+            assert!(answer.addrs.iter().all(|ip| cfg.should_block(*ip)));
+            let state = ops.0.lock().unwrap();
+            assert!(state.nft_text.contains("ip daddr { 198.51.100.7 }"));
+            assert!(state.nft_text.contains("ip6 daddr { 2001:db8::7 }"));
+        }
+        let hook = runtime.dns_hook().unwrap();
+        let expiry = Instant::now() + Duration::from_secs(3720);
+        ops.0.lock().unwrap().fail = Some("nft");
+        hook.sweep(expiry);
+        assert_eq!(cfg.learned.len(), 2, "kernel rejected the removal");
+        assert!(hook.status().2.is_some());
+        ops.0.lock().unwrap().fail = None;
+        hook.sweep(expiry);
+        assert!(cfg.learned.is_empty());
+        assert!(!ops.0.lock().unwrap().nft_text.contains("daddr {"));
+        task.abort();
     }
 
     #[tokio::test]

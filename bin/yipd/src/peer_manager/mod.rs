@@ -1027,6 +1027,8 @@ pub struct PeerManager {
     pub daita_stats: DaitaStats,
     /// Split-tunnel CIDR rules and their counters (#184); blocked traffic is dropped.
     pub split_tunnel: crate::control::SplitTunnelState,
+    /// Domain table and app policy behind `split_tunnel` (#563); shard 0's.
+    pub split_runtime: crate::split::SplitRuntime,
     /// eBPF XDP hardware offload and zero-copy packet telemetry state (#186).
     pub xdp_state: crate::control::XdpState,
     /// Where `yipctl xdp set` goes when the shards' thread can change the
@@ -1678,6 +1680,7 @@ impl PeerManager {
             fec_config: crate::control::FecConfig::default(),
             daita_stats: DaitaStats::default(),
             split_tunnel: crate::control::SplitTunnelState::default(),
+            split_runtime: crate::split::SplitRuntime::default(),
             xdp_state: crate::control::XdpState::default(),
             xdp_switch: None,
             xdp_switch_queued: std::sync::Arc::default(),
@@ -2681,21 +2684,9 @@ impl PeerManager {
     /// [`Self::set_split_tunnel_config`]'s already checked rules, on this
     /// shard only (a worker's [`crate::sharding::ShardMsg::SplitTunnel`]).
     /// The counters are kept.
-    pub(crate) fn apply_split_tunnel(&mut self, cfg: crate::control::SplitTunnelConfig) {
-        let telemetry = self.split_tunnel.telemetry;
-        self.split_tunnel = crate::control::SplitTunnelState {
-            enabled: cfg.enabled,
-            mode: cfg.mode,
-            parsed_cidrs: cfg
-                .cidrs
-                .iter()
-                .filter_map(|c| crate::control::parse_cidr(c).ok())
-                .collect(),
-            cidrs: cfg.cidrs,
-            domains: cfg.domains,
-            apps: cfg.apps,
-            telemetry,
-        };
+    pub(crate) fn apply_split_tunnel(&mut self, mut next: crate::control::SplitTunnelState) {
+        next.telemetry = self.split_tunnel.telemetry;
+        self.split_tunnel = next;
     }
 
     /// Dynamically update the split-tunnel rules (#184), all or nothing
@@ -2735,9 +2726,59 @@ impl PeerManager {
                 }
             }
         }
-        self.apply_split_tunnel(next.config());
-        self.queue_shard_config(crate::sharding::ShardMsg::SplitTunnel(next.config()));
+        if self.require_exit && next.bypasses_exit() {
+            return Err("split-tunnel exclusions cannot bypass require_exit".into());
+        }
+        // Do not let a forwarded reply reinstall the previous policy
+        // between the kernel transaction and the new matcher.
+        let handle = self.dns_handle();
+        let mut hook = handle
+            .as_ref()
+            .map(|dns| {
+                dns.split_hook
+                    .write()
+                    .map_err(|_| "DNS split hook lock poisoned")
+            })
+            .transpose()?;
+        self.split_runtime.mesh = mesh_ranges(self.local_ipv4);
+        self.split_runtime.apply(&self.split_tunnel, &next)?;
+        if let Some(d) = self.split_runtime.dns_hook() {
+            let (deny, underlay) = self.split_refused();
+            d.set_refused(deny, underlay);
+        }
+        if let Some(active) = hook.as_deref_mut() {
+            *active = self.split_runtime.dns_hook();
+        }
+        self.apply_split_tunnel(next.clone());
+        self.queue_shard_config(crate::sharding::ShardMsg::SplitTunnel(Box::new(next)));
         Ok(self.split_tunnel.config())
+    }
+
+    /// What a domain answer may never add (#563): the mesh (`fd00::/8` and
+    /// this node's mesh IPv4 range) and the underlay addresses yipd uses.
+    fn split_refused(
+        &self,
+    ) -> (
+        Vec<(std::net::IpAddr, u8)>,
+        std::collections::HashSet<std::net::IpAddr>,
+    ) {
+        let deny = mesh_ranges(self.local_ipv4);
+        let mut underlay: std::collections::HashSet<_> = self
+            .peers
+            .iter()
+            .filter_map(|p| p.endpoint.map(|e| e.ip()))
+            .chain(self.rdv_server_addrs.iter().map(SocketAddr::ip))
+            .chain(self.relays.addrs().into_iter().map(|a| a.ip()))
+            .chain(self.threshold_ca_server.map(|a| a.ip()))
+            .collect();
+        if let Some(handle) = &self.dns_handle {
+            let snap = handle.snapshot();
+            underlay.extend(snap.fallback_upstreams.iter().map(SocketAddr::ip));
+            for rule in snap.split.rules() {
+                underlay.extend(rule.upstreams.iter().map(SocketAddr::ip));
+            }
+        }
+        (deny, underlay)
     }
 
     /// Whether a packet for `dst` is one the split rules keep out of the
@@ -3341,6 +3382,7 @@ impl PeerManager {
         allow_cidrs: Vec<crate::config::IpCidr>,
         configured_dns_listen: Option<SocketAddr>,
     ) {
+        self.split_runtime.dns_stub = handle.actual_listen_addr().is_some();
         self.dns_handle = Some(handle);
         self.local_split_dns = local_split_dns;
         self.dns_mode = dns_mode;
@@ -6125,6 +6167,11 @@ impl PeerManager {
         crate::ctrl_state::reapply(&mut new_config)
             .map_err(|e| format!("failed to read the controller enrolment: {e}"))?;
 
+        if new_config.require_exit && self.split_tunnel.bypasses_exit() {
+            return Err(
+                "remove split-tunnel app and domain exclusions before enabling require_exit".into(),
+            );
+        }
         if new_config.local_public != self.local_pub {
             return Err(
                 "cannot change local_public identity via dynamic reload (restart required)".into(),
@@ -6460,11 +6507,12 @@ impl PeerManager {
         // here: the interface keeps its MTU, so `reload_config` reports it.
         self.set_peer_allowed_ips(new_config.peer_allowed_ips.clone());
         self.set_peer_allowed_ips_v6(new_config.peer_allowed_ips_v6.clone());
-        let (now, before) = (new_config.require_exit, self.require_exit);
+        let before = self.require_exit;
+        let now = new_config.require_exit;
         if let Some(news) = crate::ctrl_routes::require_exit_news(now, before, self.shard_id) {
             eprintln!("yipd: {news}");
         }
-        self.set_exit_options(new_config.exit_local.clone(), new_config.require_exit);
+        self.set_exit_options(new_config.exit_local.clone(), now);
         let sync = self.ctrl_route_sync.as_ref();
         let wanted = self.work_out_routes();
         let route_warning = sync.and_then(|rs| rs.foresee(&wanted));
@@ -7414,6 +7462,10 @@ impl PeerManager {
     pub fn tick(&mut self, now_ms: u64) -> Option<&[EgressDatagram]> {
         let _ = self.fresh_clock_offset();
         let _ = self.tick_dispatch(now_ms);
+        if let Some(d) = self.split_runtime.tick(now_ms) {
+            let (deny, underlay) = self.split_refused();
+            d.set_refused(deny, underlay);
+        }
         if self.obf_key.is_some() {
             let mut tick_egress = std::mem::take(&mut self.tick_egress);
             let owners = std::mem::take(&mut self.tick_owners);

@@ -366,7 +366,7 @@ fn lock_path() -> std::io::Result<std::path::PathBuf> {
 
 /// Opens and locks `path`. `None`: another process has it. A path that was
 /// replaced in between is tried again.
-fn take_lock(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+pub(crate) fn take_lock(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
     for _ in 0..10 {
         match try_lock(path)? {
             Some(f) if is_at(&f, path) => return Ok(Some(f)),
