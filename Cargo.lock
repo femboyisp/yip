@@ -3611,6 +3611,7 @@ dependencies = [
 name = "yip-transport"
 version = "0.3.0"
 dependencies = [
+ "proptest",
  "rustc-hash 2.1.3",
  "yip-verify",
  "zeroize",

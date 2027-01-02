@@ -47,27 +47,44 @@
 #        which the script waits for, up to 15 s, before pinging).
 set -euo pipefail
 
+PIDS=()
+TCP_SERVER=""
+TCP_CLIENT=""
+FAILED=0
+
+cleanup() {
+    # The two TCP PIDs are timeout wrappers. Signal both together and let
+    # timeout -k finish killing any stuck child before reusing the namespaces.
+    # Putting the wrappers in PIDS would kill them before their grace expires.
+    local p
+    for p in "$TCP_CLIENT" "$TCP_SERVER"; do
+        if [ -n "$p" ]; then kill "$p" 2>/dev/null || true; fi
+    done
+    for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done
+    sleep 0.3
+    for p in "${PIDS[@]}"; do kill -9 "$p" 2>/dev/null || true; done
+    for p in "${PIDS[@]}" "$TCP_CLIENT" "$TCP_SERVER"; do
+        if [ -n "$p" ]; then wait "$p" 2>/dev/null || true; fi
+    done
+    TCP_CLIENT=""
+    TCP_SERVER=""
+    PIDS=()
+    for n in "$NS_A" "$NS_R" "$NS_S" "$NS_B"; do ip netns del "$n" 2>/dev/null || true; done
+}
+# The cleanup regression runs without root or network namespaces.
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
+
 YIPD="${1:?Usage: $0 <yipd-binary>}"
 MIN_MBIT="${MIN_MBIT:-50}"
 skip() { echo "SKIP run-netns-mtu-blackhole: $*"; exit 0; }
 [ "$(id -u)" -eq 0 ] || skip "needs root"
-for t in ip nft ethtool tcpdump iperf3 ping python3; do
+for t in ip ss nft ethtool tcpdump iperf3 ping python3 timeout; do
     command -v "$t" >/dev/null 2>&1 || skip "needs $t"
 done
 TMP="$(mktemp -d /tmp/yipd-netns-mtu-blackhole.XXXXXX)"
 NS_A=yipmbA; NS_R=yipmbR; NS_S=yipmbS; NS_B=yipmbB
 A_IP=10.237.1.1; RA_IP=10.237.1.254; RB_IP=10.237.2.254; B_IP=10.237.2.1
 TA=10.238.0.1; TB=10.238.0.2
-PIDS=()
-FAILED=0
-
-cleanup() {
-    for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done
-    sleep 0.3
-    for p in "${PIDS[@]}"; do kill -9 "$p" 2>/dev/null || true; done
-    PIDS=()
-    for n in "$NS_A" "$NS_R" "$NS_S" "$NS_B"; do ip netns del "$n" 2>/dev/null || true; done
-}
 trap 'cleanup; rm -rf "$TMP"' EXIT
 
 pass() { echo "[PASS] $*"; }
@@ -143,9 +160,41 @@ EOF
     done
     ip -n "$NS_A" addr add "$TA/24" dev yip0; ip -n "$NS_B" addr add "$TB/24" dev yip0
     ip -n "$NS_A" link set yip0 up; ip -n "$NS_B" link set yip0 up
-    ip netns exec "$NS_A" iperf3 -s >/dev/null 2>&1 & PIDS+=($!)
-    ip netns exec "$NS_B" iperf3 -s >/dev/null 2>&1 & PIDS+=($!)
     ip netns exec "$NS_A" ping -c 5 -W 2 "$TB" >/dev/null || { echo "[FAIL] tunnel did not come up"; exit 1; }
+}
+
+# A long-lived iperf3 server aborted on the second upload in CI (#582).
+# Give each transfer a single-use server. Observe its socket without opening
+# a connection, which would consume the one permitted test.
+tcp_start() { # <AB|BA> <seconds> <timeout> <json> [port]
+    local src=$NS_A receiver=$NS_B dst=$TB port=${5:-5201}
+    if [ "$1" = BA ]; then src=$NS_B; receiver=$NS_A; dst=$TA; fi
+    timeout -k 3 "$(($3 + 5))" ip netns exec "$receiver" iperf3 -s -1 -p "$port" \
+        >"$TMP/server.log" 2>&1 & TCP_SERVER=$!
+    for _ in $(seq 1 50); do
+        kill -0 "$TCP_SERVER" 2>/dev/null || break
+        if ip netns exec "$receiver" ss -H -lnt "sport = :$port" | grep -q .; then
+            timeout -k 3 "$3" ip netns exec "$src" iperf3 -c "$dst" -p "$port" \
+                -t "$2" -i 1 --connect-timeout 3000 -J >"$4" 2>"$TMP/client.log" & TCP_CLIENT=$!
+            return
+        fi
+        sleep 0.05
+    done
+    fail "iperf3 did not listen in $receiver on port $port"
+    tail "$TMP/server.log"
+    exit 1
+}
+
+tcp_finish() {
+    local client=0 server=0
+    wait "$TCP_CLIENT" || client=$?
+    TCP_CLIENT=""
+    wait "$TCP_SERVER" || server=$?
+    TCP_SERVER=""
+    if [ "$client" -ne 0 ] || [ "$server" -ne 0 ]; then
+        fail "iperf3 client exited $client and server exited $server"
+        tail "$TMP/client.log" "$TMP/server.log"
+    fi
 }
 
 # frags <iface in R> <source> <file>: capture fragments from <source> on R.
@@ -178,7 +227,7 @@ echo "== 1. one-way black hole for packets over 1400 bytes from A, mid-transfer"
 up 1500
 frags_start yipmbra "$A_IP" "$TMP/frags1.txt"
 sleep 3
-timeout 60 ip netns exec "$NS_A" iperf3 -c "$TB" -t 20 -i 1 -J > "$TMP/during.json" 2>/dev/null & IPERF=$!
+tcp_start AB 20 60 "$TMP/during.json"
 sleep 5
 ip netns exec "$NS_R" nft -f - <<EOF
 table inet mbdrop {
@@ -194,7 +243,7 @@ for _ in $(seq 1 100); do
     if grep -q "MTU black hole" "$TMP/yipA.log"; then FELL=$(date +%s%N); break; fi
     sleep 0.1
 done
-wait "$IPERF" || true
+tcp_finish
 SERIES="$(mbits "$TMP/during.json")"
 echo "  in-flight TCP A->B, Mbit/s per second (black hole from t=5): $SERIES"
 if [ -n "$FELL" ] && [ $(( (FELL - ONSET) / 1000000 )) -le 3000 ]; then
@@ -208,7 +257,8 @@ if [ "${AFTER:-0}" -gt 0 ]; then
 else
     fail "in-flight TCP stalled for good after the onset"
 fi
-timeout 30 ip netns exec "$NS_A" iperf3 -c "$TB" -t 5 --connect-timeout 3000 -J > "$TMP/fresh.json" 2>/dev/null || true
+tcp_start AB 5 30 "$TMP/fresh.json" 5202
+tcp_finish
 at_least "$(total_mbit "$TMP/fresh.json")" "new TCP A->B through the black hole"
 frags_check "$TMP/frags1.txt" "from A over the whole test"
 no_df_clear "through the black hole"
@@ -220,8 +270,8 @@ frags_start yipmbra "$A_IP" "$TMP/frags2a.txt"
 frags_start yipmbrb "$B_IP" "$TMP/frags2b.txt"
 ip netns exec "$NS_A" ping -q -c 200 -i 0.1 "$TB" >/dev/null 2>&1 || true
 for dir in AB BA; do
-    if [ "$dir" = AB ]; then src=$NS_A; dst=$TB; else src=$NS_B; dst=$TA; fi
-    timeout 40 ip netns exec "$src" iperf3 -c "$dst" -t 5 --connect-timeout 3000 -J > "$TMP/tcp-$dir.json" 2>/dev/null || true
+    tcp_start "$dir" 5 40 "$TMP/tcp-$dir.json"
+    tcp_finish
     echo "  TCP $dir Mbit/s per second: $(mbits "$TMP/tcp-$dir.json")"
     at_least "$(total_mbit "$TMP/tcp-$dir.json")" "TCP $dir over the narrow path"
 done
@@ -243,7 +293,8 @@ for _ in $(seq 1 30); do
     sleep 0.1
 done
 if [ -n "$CUT" ]; then pass "A cut its size locally: $CUT"; else fail "A did not cut its size for its 1450-byte link"; fi
-timeout 40 ip netns exec "$NS_A" iperf3 -c "$TB" -t 5 --connect-timeout 3000 -J > "$TMP/tcp3.json" 2>/dev/null || true
+tcp_start AB 5 40 "$TMP/tcp3.json"
+tcp_finish
 at_least "$(total_mbit "$TMP/tcp3.json")" "TCP A->B over A's 1450-byte link"
 # R's side of that link is 1450 too, so B's full-size replies are lost on
 # the way back until B's own check falls back (B cannot see R's link).
@@ -308,8 +359,6 @@ EOF
     done
     ip -n "$NS_A" addr add "$TA/24" dev yip0; ip -n "$NS_B" addr add "$TB/24" dev yip0
     ip -n "$NS_A" link set yip0 up; ip -n "$NS_B" link set yip0 up
-    ip netns exec "$NS_A" iperf3 -s >/dev/null 2>&1 & PIDS+=($!)
-    ip netns exec "$NS_B" iperf3 -s >/dev/null 2>&1 & PIDS+=($!)
     ip netns exec "$NS_A" ping -c 5 -W 2 "$TB" >/dev/null || { echo "[FAIL] tunnel did not come up"; exit 1; }
 }
 for icmp in allow drop; do
@@ -327,8 +376,8 @@ for icmp in allow drop; do
         if [ -n "$line" ]; then pass "$side went to DF clear: $line"; else fail "$side did not go to DF clear in 30 s"; fi
     done
     for dir in AB BA; do
-        if [ "$dir" = AB ]; then src=$NS_A; dst=$TB; else src=$NS_B; dst=$TA; fi
-        timeout 40 ip netns exec "$src" iperf3 -c "$dst" -t 5 --connect-timeout 3000 -J > "$TMP/tcp4-$dir.json" 2>/dev/null || true
+        tcp_start "$dir" 5 40 "$TMP/tcp4-$dir.json"
+        tcp_finish
         echo "  TCP $dir Mbit/s per second: $(mbits "$TMP/tcp4-$dir.json")"
         m="$(total_mbit "$TMP/tcp4-$dir.json")"
         if [ "$m" -ge "$MIN_MBIT_FRAG" ]; then pass "TCP $dir through the 1100-byte hop: $m Mbit/s"; else fail "TCP $dir through the 1100-byte hop: $m Mbit/s (< $MIN_MBIT_FRAG)"; fi
