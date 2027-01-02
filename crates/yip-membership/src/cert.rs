@@ -85,7 +85,9 @@ pub const TAG_FIRST_ISSUED: u8 = 6;
 /// Reserved certificate tag ID for future hybrid Ed25519 + ML-DSA-65
 /// post-quantum credentials (#493, #504). Unknown/reserved tags are
 /// preserved and covered by the canonical signing body for forward
-/// compatibility.
+/// compatibility. Note: `yip-ca` currently enforces `MAX_TAG_LEN = 4096`
+/// bytes per tag, whereas ML-DSA-65 pubkey (1,952 B) + signature (3,309 B)
+/// = 5,261 B, so #504 must either raise `MAX_TAG_LEN` or split the fields.
 pub const TAG_HYBRID_MLDSA65_CREDENTIAL: u8 = 7;
 
 impl Cert {

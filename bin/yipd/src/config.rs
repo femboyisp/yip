@@ -3300,20 +3300,40 @@ impl Config {
         Ok(config)
     }
 
-    /// Fail fast at startup/reload when a static peer lacks `pq_public_key` and
-    /// no CA roots or controller are configured to supply it (#493).
+    /// Fail fast at startup/reload when a configured `pq_public_key` is empty
+    /// or has the wrong length for its KEM, or when a static peer lacks
+    /// `pq_public_key` and no CA roots or controller are configured (#493).
     pub fn validate_static_pq_keys(&self) -> io::Result<()> {
-        if self.ca_public.is_empty() && self.roots.is_none() && self.control_url.is_none() {
-            if let Some(peer) = self.peers.iter().find(|p| p.pq_public_key.is_none()) {
-                let prefix = hex_encode(&peer.public_key[..4]);
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "static peer {prefix} is missing pq_public_key \
-                         (required without ca_public, roots, or control_url; \
-                         generate with `yipd --genkey`)"
-                    ),
-                ));
+        let missing_disallowed =
+            self.ca_public.is_empty() && self.roots.is_none() && self.control_url.is_none();
+        for peer in &self.peers {
+            let prefix = hex_encode(&peer.public_key[..4]);
+            match peer.pq_public_key.as_deref() {
+                Some(bytes) => {
+                    let expected_kem = peer.kem.unwrap_or(self.kem);
+                    let expected_len = expected_kem.encaps_key_len();
+                    if bytes.len() != expected_len {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "static peer {prefix} has invalid pq_public_key length {} \
+                                 (expected {expected_len} bytes for {expected_kem:?})",
+                                bytes.len()
+                            ),
+                        ));
+                    }
+                }
+                None if missing_disallowed => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "static peer {prefix} is missing pq_public_key \
+                             (required without ca_public, roots, or control_url; \
+                             generate with `yipd --genkey`)"
+                        ),
+                    ));
+                }
+                None => {}
             }
         }
         Ok(())
@@ -6255,9 +6275,37 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("missing pq_public_key"), "{err}");
 
-        // Static peer with pq_public_key passes.
-        let with_pq = Config::parse(&format!("{base}pq_public_key=01020304\n")).unwrap();
+        // Static peer with valid-length ML-KEM-768 pq_public_key passes.
+        let pq_768 = "01".repeat(yip_crypto::PqKemAlgorithm::MlKem768.encaps_key_len());
+        let with_pq = Config::parse(&format!("{base}pq_public_key={pq_768}\n")).unwrap();
         assert!(with_pq.validate_static_pq_keys().is_ok());
+
+        // Empty pq_public_key fails closed.
+        let empty_pq = Config::parse(&format!("{base}pq_public_key=\n")).unwrap();
+        let err = empty_pq.validate_static_pq_keys().unwrap_err();
+        assert!(
+            err.to_string().contains("invalid pq_public_key length 0"),
+            "{err}"
+        );
+
+        // Wrong-length pq_public_key fails closed even when control_url is set.
+        let wrong_len = Config::parse(&format!(
+            "{base}pq_public_key=01020304\ncontrol_url=http://127.0.0.1:8080\n"
+        ))
+        .unwrap();
+        let err = wrong_len.validate_static_pq_keys().unwrap_err();
+        assert!(
+            err.to_string().contains("invalid pq_public_key length 4"),
+            "{err}"
+        );
+
+        // Per-peer/CLI KEM override selects the matching expected length.
+        let pq_512 = "02".repeat(yip_crypto::PqKemAlgorithm::MlKem512.encaps_key_len());
+        let mut with_kem_override =
+            Config::parse(&format!("{base}pq_public_key={pq_512}\n")).unwrap();
+        assert!(with_kem_override.validate_static_pq_keys().is_err());
+        with_kem_override.kem = yip_crypto::PqKemAlgorithm::MlKem512;
+        assert!(with_kem_override.validate_static_pq_keys().is_ok());
 
         // Missing pq_public_key with control_url passes.
         let with_ctrl =

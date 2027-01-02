@@ -2241,7 +2241,6 @@ fn run() -> std::io::Result<()> {
                 Config::parse_with_cert(&text, overrides.cert.as_deref(), &mut |notice| {
                     eprintln!("yipd: {notice}")
                 })?;
-            config.validate_static_pq_keys()?;
             config.config_path = Some(std::path::PathBuf::from(path));
             if let Some(note) = control_socket_override_note(
                 config.control_socket.as_deref(),
@@ -2263,6 +2262,7 @@ fn run() -> std::io::Result<()> {
                 xdp_mode: overrides.xdp_mode,
             }
             .apply_to(&mut config);
+            config.validate_static_pq_keys()?;
             if overrides.accept_dns {
                 config.set_accept_dns()?;
             }

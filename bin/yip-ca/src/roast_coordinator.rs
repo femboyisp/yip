@@ -37,6 +37,10 @@ pub struct RoastCoordinator {
     /// When true, new ROAST sessions and commitment registrations are fenced
     /// while a proactive share refresh is completing.
     refresh_in_progress: bool,
+    /// Minimum session ID belonging to the current `refresh_epoch` (#493).
+    /// Replies for earlier sessions drop any `replenish` commitments so stale
+    /// pre-refresh slots cannot re-enter the post-refresh pool.
+    min_epoch_session_id: u128,
     next_session_id: u128,
 }
 
@@ -58,6 +62,7 @@ impl RoastCoordinator {
             banished_signers: BTreeSet::new(),
             refresh_epoch: 0,
             refresh_in_progress: false,
+            min_epoch_session_id: 0,
             next_session_id: 1,
         }
     }
@@ -91,14 +96,23 @@ impl RoastCoordinator {
         if !self.refresh_in_progress {
             return Err("no refresh in progress");
         }
+        if !self.active_sessions.is_empty() {
+            return Err("cannot complete refresh while ROAST sessions are active");
+        }
         if Some(new_epoch) != self.refresh_epoch.checked_add(1) {
             return Err("refresh_epoch must advance monotonically by 1");
         }
         if new_pubkey_package.verifying_key() != self.pubkey_package.verifying_key() {
             return Err("refreshed public key package changed group verifying key");
         }
+        if new_pubkey_package.min_signers()
+            != Some(u16::try_from(self.threshold).unwrap_or(u16::MAX))
+        {
+            return Err("refreshed public key package changed threshold (CVE-2025-58359 guard)");
+        }
         self.pubkey_package = new_pubkey_package;
         self.refresh_epoch = new_epoch;
+        self.min_epoch_session_id = self.next_session_id;
         self.commitment_queues.clear();
         self.responsive_signers.clear();
         self.signer_to_session.clear();
@@ -200,12 +214,18 @@ impl RoastCoordinator {
         let session = match self.active_sessions.get_mut(&session_id) {
             Some(s) => s,
             None => {
-                // The session ended first; keep the signer's pool full.
+                // The session ended first; keep the signer's pool full unless
+                // fenced, banished, or replying to a pre-refresh session.
                 if let Some(rep) = replenish {
-                    self.commitment_queues
-                        .entry(signer_id)
-                        .or_default()
-                        .push_back(rep);
+                    if !self.refresh_in_progress
+                        && !self.banished_signers.contains(&signer_id)
+                        && session_id >= self.min_epoch_session_id
+                    {
+                        self.commitment_queues
+                            .entry(signer_id)
+                            .or_default()
+                            .push_back(rep);
+                    }
                 }
                 return Ok(None);
             }
@@ -236,10 +256,15 @@ impl RoastCoordinator {
 
         // Replenish commitment and return signer to responsive set
         if let Some(rep) = replenish {
-            self.commitment_queues
-                .entry(signer_id)
-                .or_default()
-                .push_back(rep);
+            if !self.refresh_in_progress
+                && !self.banished_signers.contains(&signer_id)
+                && session_id >= self.min_epoch_session_id
+            {
+                self.commitment_queues
+                    .entry(signer_id)
+                    .or_default()
+                    .push_back(rep);
+            }
         }
         self.signer_to_session.remove(&signer_id);
         self.responsive_signers.insert(signer_id);
@@ -270,10 +295,15 @@ impl RoastCoordinator {
         replenish: Option<(NonceSlotId, frost::round1::SigningCommitments)>,
     ) {
         if let Some(rep) = replenish {
-            self.commitment_queues
-                .entry(signer_id)
-                .or_default()
-                .push_back(rep);
+            if !self.refresh_in_progress
+                && !self.banished_signers.contains(&signer_id)
+                && session_id >= self.min_epoch_session_id
+            {
+                self.commitment_queues
+                    .entry(signer_id)
+                    .or_default()
+                    .push_back(rep);
+            }
         }
         if let Some(session) = self.active_sessions.get_mut(&session_id) {
             if session.participants.contains(&signer_id) {
@@ -356,9 +386,17 @@ mod tests {
         assert!(coord
             .commitment_queues
             .get(&first_id)
-            .is_none_or(|q| q.len() <= 1));
+            .is_none_or(VecDeque::is_empty));
+
+        // Duplicate begin_refresh fails; abort_refresh clears the fence without advancing epoch.
+        assert!(coord.begin_refresh().is_err());
+        coord.abort_refresh();
+        assert_eq!(coord.refresh_epoch, 0);
+        // complete_refresh requires an in-progress refresh.
+        assert!(coord.complete_refresh(1, pkp.clone()).is_err());
 
         // Perform a proactive refresh and complete epoch 1.
+        coord.begin_refresh().unwrap();
         let refreshed = proactive_refresh(&kps, 2).unwrap();
         let mut verifying_shares = BTreeMap::new();
         for (&id, kp) in &refreshed {
@@ -366,10 +404,33 @@ mod tests {
         }
         let refreshed_pkp =
             frost::keys::PublicKeyPackage::new(verifying_shares, *pkp.verifying_key(), Some(2));
+        // Reject non-monotonic epoch, changed group key, and changed threshold.
+        assert!(coord.complete_refresh(2, refreshed_pkp.clone()).is_err());
+        let (other_pkp, _) = dealer_generate(2, 3).unwrap();
+        assert!(coord.complete_refresh(1, other_pkp).is_err());
+        let bad_threshold_pkp = frost::keys::PublicKeyPackage::new(
+            refreshed_pkp.verifying_shares().clone(),
+            *pkp.verifying_key(),
+            Some(3),
+        );
+        assert!(coord.complete_refresh(1, bad_threshold_pkp).is_err());
+
         coord.complete_refresh(1, refreshed_pkp).unwrap();
         assert_eq!(coord.refresh_epoch, 1);
         assert!(coord.commitment_queues.is_empty());
         assert!(coord.responsive_signers.is_empty());
+
+        // Late replenish commitments from pre-refresh sessions must be dropped.
+        let (_, stale_rep) = frost::round1::commit(first_kp.signing_share(), &mut rng);
+        let stale_slot = NonceSlotId {
+            boot_epoch_id: 1,
+            sequence_idx: 200,
+        };
+        let dummy_share = frost::round2::SignatureShare::deserialize(&[0u8; 32]).unwrap();
+        let _ = coord.receive_share(sid, first_id, dummy_share, Some((stale_slot, stale_rep)));
+        assert!(coord.commitment_queues.is_empty());
+        coord.receive_refusal(sid, first_id, "late".into(), Some((stale_slot, stale_rep)));
+        assert!(coord.commitment_queues.is_empty());
 
         // Post-refresh commitments and ROAST signing complete cleanly.
         let mut nonces = BTreeMap::new();

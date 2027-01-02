@@ -176,6 +176,110 @@ fn decode_frame<T: serde::de::DeserializeOwned>(buf: &[u8]) -> Result<T, std::io
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
 }
 
+/// Pre-#493 `SignCertRequestPayload` without the trailing `refresh_epoch`.
+#[derive(serde::Deserialize)]
+struct LegacySignCertRequestPayload {
+    session_id: u128,
+    slot_id: crate::rpc::NonceSlotId,
+    signing_package: frost::SigningPackage,
+    cert_tbs: crate::rpc::CertTbs,
+    credential: crate::rpc::EnrollmentCredential,
+    challenge_nonce: [u8; 32],
+    #[serde(with = "crate::rpc::serde_bytes_64")]
+    pop_signature: [u8; 64],
+}
+
+/// Pre-#493 `SignPolicyRequestPayload` without the trailing `refresh_epoch`.
+#[derive(serde::Deserialize)]
+struct LegacySignPolicyRequestPayload {
+    session_id: u128,
+    slot_id: crate::rpc::NonceSlotId,
+    signing_package: frost::SigningPackage,
+    max_ttl_secs: u64,
+    valid_until_unix: u64,
+}
+
+/// Exact variant prefix of `QuorumRpcMessage` up through `SignPolicyRequest`,
+/// allowing upgraded signers to accept frames from pre-#493 coordinators
+/// (defaulting `refresh_epoch` to `0`). `postcard` is non-self-describing and
+/// ignores `#[serde(default)]`.
+#[derive(serde::Deserialize)]
+enum LegacyQuorumRpcMessage {
+    PublishCommitments {
+        #[expect(dead_code)]
+        signer_id: frost::Identifier,
+        #[expect(dead_code)]
+        boot_epoch_id: u128,
+        #[expect(dead_code)]
+        commitments: Vec<(crate::rpc::NonceSlotId, frost::round1::SigningCommitments)>,
+        #[expect(dead_code)]
+        #[serde(with = "crate::rpc::serde_bytes_64")]
+        proof: [u8; 64],
+    },
+    SignCertRequest(Box<LegacySignCertRequestPayload>),
+    #[expect(dead_code)]
+    SignCertResponse(Box<crate::rpc::SignCertResponsePayload>),
+    #[expect(dead_code)]
+    SignCertReject {
+        session_id: u128,
+        signer_id: frost::Identifier,
+        reason: String,
+        replenish_commitment:
+            Option<Box<(crate::rpc::NonceSlotId, frost::round1::SigningCommitments)>>,
+    },
+    SignPolicyRequest(Box<LegacySignPolicyRequestPayload>),
+}
+
+#[derive(serde::Deserialize)]
+enum LegacySignerWire {
+    Quorum(LegacyQuorumRpcMessage),
+}
+
+fn decode_signer_frame(buf: &[u8]) -> Result<CaWireMessage, std::io::Error> {
+    match postcard::from_bytes::<CaWireMessage>(buf) {
+        Ok(msg) => Ok(msg),
+        Err(orig_err) => {
+            if let Ok((LegacySignerWire::Quorum(legacy), [])) =
+                postcard::take_from_bytes::<LegacySignerWire>(buf)
+            {
+                match legacy {
+                    LegacyQuorumRpcMessage::SignCertRequest(p) => {
+                        return Ok(CaWireMessage::Quorum(QuorumRpcMessage::SignCertRequest(
+                            Box::new(SignCertRequestPayload {
+                                session_id: p.session_id,
+                                slot_id: p.slot_id,
+                                signing_package: p.signing_package,
+                                cert_tbs: p.cert_tbs,
+                                credential: p.credential,
+                                challenge_nonce: p.challenge_nonce,
+                                pop_signature: p.pop_signature,
+                                refresh_epoch: 0,
+                            }),
+                        )));
+                    }
+                    LegacyQuorumRpcMessage::SignPolicyRequest(p) => {
+                        return Ok(CaWireMessage::Quorum(QuorumRpcMessage::SignPolicyRequest(
+                            Box::new(SignPolicyRequestPayload {
+                                session_id: p.session_id,
+                                slot_id: p.slot_id,
+                                signing_package: p.signing_package,
+                                max_ttl_secs: p.max_ttl_secs,
+                                valid_until_unix: p.valid_until_unix,
+                                refresh_epoch: 0,
+                            }),
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                orig_err.to_string(),
+            ))
+        }
+    }
+}
+
 /// Reads one message from a connection that has proved nothing: a small
 /// frame, within `timeout`.
 async fn read_untrusted_with_timeout(
@@ -880,8 +984,11 @@ async fn serve_signer(coord_addr: SocketAddr, signer: Arc<SignerState>) -> std::
     write_untrusted(&mut stream, &pub_msg).await?;
 
     loop {
-        let msg: CaWireMessage = match read_framed(&mut stream).await {
-            Ok(m) => m,
+        let msg: CaWireMessage = match read_frame_bytes_io(&mut stream, MAX_FRAME_LEN).await {
+            Ok(bytes) => match decode_signer_frame(&bytes) {
+                Ok(m) => m,
+                Err(_) => break,
+            },
             Err(_) => break,
         };
 
@@ -933,6 +1040,157 @@ mod tests {
         assert!(places.take(host(5000)).is_none());
         drop(held.swap_remove(0));
         assert!(!places.take(host(5000)).unwrap().1, "a place is free again");
+    }
+
+    #[test]
+    fn decode_signer_frame_accepts_current_and_legacy_postcard_requests() {
+        #[derive(serde::Serialize)]
+        struct OldCertReq {
+            session_id: u128,
+            slot_id: crate::rpc::NonceSlotId,
+            signing_package: frost::SigningPackage,
+            cert_tbs: crate::rpc::CertTbs,
+            credential: crate::rpc::EnrollmentCredential,
+            challenge_nonce: [u8; 32],
+            #[serde(with = "crate::rpc::serde_bytes_64")]
+            pop_signature: [u8; 64],
+        }
+        #[derive(serde::Serialize)]
+        struct OldPolicyReq {
+            session_id: u128,
+            slot_id: crate::rpc::NonceSlotId,
+            signing_package: frost::SigningPackage,
+            max_ttl_secs: u64,
+            valid_until_unix: u64,
+        }
+        #[derive(serde::Serialize)]
+        enum OldQuorum {
+            #[expect(dead_code)]
+            PublishCommitments,
+            SignCertRequest(Box<OldCertReq>),
+            #[expect(dead_code)]
+            SignCertResponse,
+            #[expect(dead_code)]
+            SignCertReject,
+            SignPolicyRequest(Box<OldPolicyReq>),
+        }
+        #[derive(serde::Serialize)]
+        enum OldWire {
+            Quorum(OldQuorum),
+        }
+
+        let slot_id = crate::rpc::NonceSlotId {
+            boot_epoch_id: 7,
+            sequence_idx: 2,
+        };
+        let pkg = frost::SigningPackage::new(std::collections::BTreeMap::new(), b"msg");
+        let tbs = crate::rpc::CertTbs {
+            version: 1,
+            member_pubkey: [1; 32],
+            member_sign_pubkey: [2; 32],
+            network_id: [3; 16],
+            not_before: 10,
+            not_after: 20,
+            tags: Vec::new(),
+        };
+        let cred =
+            crate::rpc::EnrollmentCredential::BootstrapToken(crate::policy::BootstrapToken {
+                token_id: [4; 16],
+                network_id: [3; 16],
+                node_id: [1; 32],
+                node_sign_pubkey: [2; 32],
+                node_ipv4: None,
+                issued_at_unix: 10,
+                not_after_unix: 20,
+                admin_signature: [0; 64],
+            });
+
+        // Current SignCertRequest preserves refresh_epoch.
+        let cur_cert = CaWireMessage::Quorum(QuorumRpcMessage::SignCertRequest(Box::new(
+            SignCertRequestPayload {
+                session_id: 1,
+                slot_id,
+                signing_package: pkg.clone(),
+                cert_tbs: tbs.clone(),
+                credential: cred.clone(),
+                challenge_nonce: [5; 32],
+                pop_signature: [6; 64],
+                refresh_epoch: 3,
+            },
+        )));
+        let cur_cert_bytes = postcard::to_allocvec(&cur_cert).unwrap();
+        match decode_signer_frame(&cur_cert_bytes).unwrap() {
+            CaWireMessage::Quorum(QuorumRpcMessage::SignCertRequest(p)) => {
+                assert_eq!(p.refresh_epoch, 3);
+                assert_eq!(p.session_id, 1);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Legacy SignCertRequest decodes with refresh_epoch == 0.
+        let old_cert_bytes = postcard::to_allocvec(&OldWire::Quorum(OldQuorum::SignCertRequest(
+            Box::new(OldCertReq {
+                session_id: 11,
+                slot_id,
+                signing_package: pkg.clone(),
+                cert_tbs: tbs,
+                credential: cred,
+                challenge_nonce: [5; 32],
+                pop_signature: [6; 64],
+            }),
+        )))
+        .unwrap();
+        match decode_signer_frame(&old_cert_bytes).unwrap() {
+            CaWireMessage::Quorum(QuorumRpcMessage::SignCertRequest(p)) => {
+                assert_eq!(p.refresh_epoch, 0);
+                assert_eq!(p.session_id, 11);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Trailing garbage bytes after a legacy frame are rejected.
+        let mut trailing = old_cert_bytes;
+        trailing.push(0xaa);
+        assert!(decode_signer_frame(&trailing).is_err());
+
+        // Current SignPolicyRequest preserves refresh_epoch.
+        let cur_pol = CaWireMessage::Quorum(QuorumRpcMessage::SignPolicyRequest(Box::new(
+            SignPolicyRequestPayload {
+                session_id: 2,
+                slot_id,
+                signing_package: pkg.clone(),
+                max_ttl_secs: 600,
+                valid_until_unix: 900,
+                refresh_epoch: 4,
+            },
+        )));
+        let cur_pol_bytes = postcard::to_allocvec(&cur_pol).unwrap();
+        match decode_signer_frame(&cur_pol_bytes).unwrap() {
+            CaWireMessage::Quorum(QuorumRpcMessage::SignPolicyRequest(p)) => {
+                assert_eq!(p.refresh_epoch, 4);
+                assert_eq!(p.session_id, 2);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Legacy SignPolicyRequest decodes with refresh_epoch == 0.
+        let old_pol_bytes = postcard::to_allocvec(&OldWire::Quorum(OldQuorum::SignPolicyRequest(
+            Box::new(OldPolicyReq {
+                session_id: 12,
+                slot_id,
+                signing_package: pkg,
+                max_ttl_secs: 600,
+                valid_until_unix: 900,
+            }),
+        )))
+        .unwrap();
+        match decode_signer_frame(&old_pol_bytes).unwrap() {
+            CaWireMessage::Quorum(QuorumRpcMessage::SignPolicyRequest(p)) => {
+                assert_eq!(p.refresh_epoch, 0);
+                assert_eq!(p.session_id, 12);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[test]

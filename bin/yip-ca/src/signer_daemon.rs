@@ -255,11 +255,29 @@ impl SignerState {
         if Some(new_epoch) != self.refresh_epoch.checked_add(1) {
             return Err("refresh_epoch must advance monotonically by 1");
         }
-        if group_pubkey(&new_pubkey_package) != group_pubkey(&self.pubkey_package) {
+        let expected_group = self.pubkey_package.verifying_key();
+        if new_pubkey_package.verifying_key() != expected_group {
             return Err("refreshed public key package changed group verifying key");
         }
-        if *new_key_package.min_signers() != *self.key_package.min_signers() {
+        if new_key_package.verifying_key() != expected_group {
+            return Err("refreshed key package changed group verifying key");
+        }
+        if new_key_package.identifier() != self.key_package.identifier() {
+            return Err("refreshed key package changed signer identifier");
+        }
+        if new_pubkey_package
+            .verifying_shares()
+            .get(new_key_package.identifier())
+            != Some(new_key_package.verifying_share())
+        {
+            return Err("refreshed key package verifying share mismatch");
+        }
+        let expected_threshold = *self.key_package.min_signers();
+        if *new_key_package.min_signers() != expected_threshold {
             return Err("refreshed key package changed threshold (CVE-2025-58359 guard)");
+        }
+        if new_pubkey_package.min_signers() != Some(expected_threshold) {
+            return Err("refreshed public key package changed threshold (CVE-2025-58359 guard)");
         }
         {
             let mut vault = match self.vault.lock() {
@@ -649,12 +667,46 @@ mod tests {
             *pubkey_package.verifying_key(),
             Some(2),
         );
+
+        // Threshold mismatch (CVE-2025-58359 guard), identifier mismatch, and
+        // verifying-share mismatch are rejected without mutating state.
+        let bad_t_kp = frost::keys::KeyPackage::new(
+            *id,
+            *refreshed_kps[id].signing_share(),
+            *refreshed_kps[id].verifying_share(),
+            *pubkey_package.verifying_key(),
+            3,
+        );
+        assert!(signer
+            .apply_refresh_epoch(1, bad_t_kp, refreshed_pkp.clone())
+            .is_err());
+        let other_id = *refreshed_kps.keys().find(|k| *k != id).unwrap();
+        assert!(signer
+            .apply_refresh_epoch(1, refreshed_kps[&other_id].clone(), refreshed_pkp.clone())
+            .is_err());
+        let bad_vs_kp = frost::keys::KeyPackage::new(
+            *id,
+            *refreshed_kps[id].signing_share(),
+            *refreshed_kps[&other_id].verifying_share(),
+            *pubkey_package.verifying_key(),
+            2,
+        );
+        assert!(signer
+            .apply_refresh_epoch(1, bad_vs_kp, refreshed_pkp.clone())
+            .is_err());
+        assert_eq!(signer.refresh_epoch, 0);
+        assert_eq!(signer.vault.lock().unwrap().len(), 1);
+
         signer
             .apply_refresh_epoch(1, refreshed_kps[id].clone(), refreshed_pkp)
             .unwrap();
         assert_eq!(signer.refresh_epoch, 1);
-        assert!(signer.vault.lock().unwrap().is_empty());
-        assert_ne!(signer.vault.lock().unwrap().boot_epoch_id(), old_epoch_id);
+        {
+            let vault = signer.vault.lock().unwrap();
+            assert!(vault.is_empty());
+            assert!(vault.nonces.raw_bytes().iter().all(|&b| b == 0));
+            assert_ne!(vault.boot_epoch_id(), old_epoch_id);
+        }
         assert!(signer.vault.lock().unwrap().take_once(&old_slot).is_none());
 
         // Stale refresh_epoch request is rejected without burning any nonce.
@@ -666,6 +718,7 @@ mod tests {
             .unwrap()
             .pop()
             .unwrap();
+        assert_eq!(fresh_slot.sequence_idx, 1);
         let valid_until = now_unix() + POLICY_LIFETIME_SECS;
         let stale_req = SignPolicyRequestPayload {
             session_id: 9,
@@ -679,6 +732,46 @@ mod tests {
             refresh_epoch: 0,
         };
         match signer.handle_sign_policy_request(&stale_req) {
+            QuorumRpcMessage::SignCertReject {
+                reason,
+                replenish_commitment,
+                ..
+            } => {
+                assert!(reason.contains("refresh_epoch"), "{reason}");
+                assert!(replenish_commitment.is_none());
+            }
+            other => panic!("expected SignCertReject, got {other:?}"),
+        }
+        let stale_cert_req = SignCertRequestPayload {
+            session_id: 10,
+            slot_id: fresh_slot,
+            signing_package: frost::SigningPackage::new(BTreeMap::new(), b"tbs"),
+            cert_tbs: crate::rpc::CertTbs {
+                version: 1,
+                member_pubkey: [1; 32],
+                member_sign_pubkey: [2; 32],
+                network_id: [3; 16],
+                not_before: now_unix(),
+                not_after: now_unix() + 60,
+                tags: Vec::new(),
+            },
+            credential: crate::rpc::EnrollmentCredential::BootstrapToken(
+                crate::policy::BootstrapToken {
+                    token_id: [4; 16],
+                    network_id: [3; 16],
+                    node_id: [1; 32],
+                    node_sign_pubkey: [2; 32],
+                    node_ipv4: None,
+                    issued_at_unix: now_unix(),
+                    not_after_unix: now_unix() + 60,
+                    admin_signature: [0; 64],
+                },
+            ),
+            challenge_nonce: [5; 32],
+            pop_signature: [6; 64],
+            refresh_epoch: 0,
+        };
+        match signer.handle_sign_request(&stale_cert_req) {
             QuorumRpcMessage::SignCertReject {
                 reason,
                 replenish_commitment,

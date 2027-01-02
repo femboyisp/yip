@@ -9,20 +9,68 @@ use crate::threshold::ThresholdError;
 /// Domain-separated transcript for post-refresh share consistency checks.
 const REFRESH_SELF_CHECK_MSG: &[u8] = b"YIP-CA-REFRESH-SELF-CHECK-V1";
 
+/// Runs round-1/round-2 + `frost::aggregate` over `subset` and verifies the
+/// resulting signature against `expected_group_key`.
+fn verify_subset_aggregates(
+    subset: &[Identifier],
+    kps: &BTreeMap<Identifier, KeyPackage>,
+    pkp: &PublicKeyPackage,
+    expected_group_key: &frost::VerifyingKey,
+    rng: &mut (impl rand::RngCore + rand::CryptoRng),
+) -> bool {
+    let mut nonces_map = BTreeMap::new();
+    let mut commitments_map = BTreeMap::new();
+    for &id in subset {
+        let Some(kp) = kps.get(&id) else {
+            return false;
+        };
+        let (nonces, commitments) = frost::round1::commit(kp.signing_share(), rng);
+        nonces_map.insert(id, nonces);
+        commitments_map.insert(id, commitments);
+    }
+    let signing_package = frost::SigningPackage::new(commitments_map, REFRESH_SELF_CHECK_MSG);
+    let mut shares = BTreeMap::new();
+    for &id in subset {
+        let (Some(nonces), Some(kp)) = (nonces_map.remove(&id), kps.get(&id)) else {
+            return false;
+        };
+        let Ok(share) = frost::round2::sign(&signing_package, &nonces, kp) else {
+            return false;
+        };
+        shares.insert(id, share);
+    }
+    let Ok(sig) = frost::aggregate(&signing_package, &shares, pkp) else {
+        return false;
+    };
+    expected_group_key
+        .verify(REFRESH_SELF_CHECK_MSG, &sig)
+        .is_ok()
+}
+
 /// Verifies every refreshed `KeyPackage` against the expected group key,
-/// threshold, and its own verifying share using an in-memory round-2 signature
-/// share self-check. Returns `ThresholdError::VerifiableAbort` identifying
-/// the exact culprit participant on any mismatch (#493).
+/// threshold, its own verifying share (round-2 signature-share self-check),
+/// and degree-`(t-1)` polynomial consistency + group-key preservation across
+/// `n - t + 1` subsets of size `t`. Returns `ThresholdError::VerifiableAbort`
+/// identifying the culprit participant on any mismatch (#493).
 pub fn verify_refreshed_shares(
     refreshed_key_packages: &BTreeMap<Identifier, KeyPackage>,
     expected_group_key: &frost::VerifyingKey,
     expected_threshold: u16,
 ) -> Result<(), ThresholdError> {
-    if refreshed_key_packages.is_empty() {
-        return Err(ThresholdError::InvalidParams("empty key package set"));
+    let t = usize::from(expected_threshold);
+    if expected_threshold == 0 || refreshed_key_packages.len() < t {
+        return Err(ThresholdError::InvalidParams(
+            "refreshed key package set smaller than expected threshold",
+        ));
     }
     let mut verifying_shares = BTreeMap::new();
     for (&id, kp) in refreshed_key_packages {
+        if *kp.identifier() != id {
+            return Err(ThresholdError::VerifiableAbort {
+                culprit: id,
+                reason: "refreshed key package identifier does not match map key",
+            });
+        }
         if kp.verifying_key() != expected_group_key {
             return Err(ThresholdError::VerifiableAbort {
                 culprit: id,
@@ -72,7 +120,68 @@ pub fn verify_refreshed_shares(
             reason: "signature share failed verification against refreshed verifying share",
         })?;
     }
-    Ok(())
+
+    // Verify all n refreshed shares lie on one degree-(t-1) polynomial whose
+    // constant term reconstructs `expected_group_key`: checking base subset S0
+    // and each swap S_k = (S0 \ {S0[0]}) U {k} for k not in S0 is necessary
+    // and sufficient (two degree-(t-1) polynomials agreeing at t points agree
+    // everywhere).
+    let refreshed_pkp = PublicKeyPackage::new(
+        verifying_shares,
+        *expected_group_key,
+        Some(expected_threshold),
+    );
+    let all_ids: Vec<Identifier> = refreshed_key_packages.keys().copied().collect();
+    let s0 = &all_ids[..t];
+    if verify_subset_aggregates(
+        s0,
+        refreshed_key_packages,
+        &refreshed_pkp,
+        expected_group_key,
+        &mut rng,
+    ) {
+        for &k in &all_ids[t..] {
+            let mut s_k = Vec::with_capacity(t);
+            s_k.extend_from_slice(&s0[1..]);
+            s_k.push(k);
+            if !verify_subset_aggregates(
+                &s_k,
+                refreshed_key_packages,
+                &refreshed_pkp,
+                expected_group_key,
+                &mut rng,
+            ) {
+                return Err(ThresholdError::VerifiableAbort {
+                    culprit: k,
+                    reason: "refreshed share inconsistent with group key polynomial",
+                });
+            }
+        }
+        return Ok(());
+    }
+    if all_ids.len() > t {
+        let replacement = all_ids[t];
+        for j in 0..t {
+            let mut alt = s0.to_vec();
+            alt[j] = replacement;
+            if verify_subset_aggregates(
+                &alt,
+                refreshed_key_packages,
+                &refreshed_pkp,
+                expected_group_key,
+                &mut rng,
+            ) {
+                return Err(ThresholdError::VerifiableAbort {
+                    culprit: s0[j],
+                    reason: "refreshed share inconsistent with group key polynomial",
+                });
+            }
+        }
+    }
+    Err(ThresholdError::VerifiableAbort {
+        culprit: s0[0],
+        reason: "refreshed shares do not reconstruct expected group key",
+    })
 }
 
 /// Performs a proactive share refresh across all signers while preserving the exact same
@@ -92,6 +201,17 @@ pub fn proactive_refresh(
         return Err(ThresholdError::InvalidParams(
             "requested threshold does not match active key package threshold (CVE-2025-58359 guard)",
         ));
+    }
+    let expected_group_key = *first_kp.verifying_key();
+    for (&id, kp) in current_key_packages {
+        if *kp.identifier() != id
+            || kp.verifying_key() != &expected_group_key
+            || *kp.min_signers() != requested_threshold
+        {
+            return Err(ThresholdError::InvalidParams(
+                "inconsistent input key package metadata",
+            ));
+        }
     }
 
     let identifiers: Vec<Identifier> = current_key_packages.keys().copied().collect();
@@ -233,5 +353,94 @@ mod tests {
             }
             other => panic!("expected VerifiableAbort for {culprit_id:?}, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn verify_refreshed_shares_rejects_off_polynomial_and_wrong_secret_shares() {
+        let (pkp, kps) = dealer_generate(2, 3).unwrap();
+        let (other_pkp, other_kps) = dealer_generate(2, 3).unwrap();
+
+        // Empty and below-threshold sets return InvalidParams.
+        let empty = BTreeMap::new();
+        assert!(matches!(
+            verify_refreshed_shares(&empty, pkp.verifying_key(), 2),
+            Err(ThresholdError::InvalidParams(_))
+        ));
+        let mut single = BTreeMap::new();
+        let (&only_id, only_kp) = kps.iter().next().unwrap();
+        single.insert(only_id, only_kp.clone());
+        assert!(matches!(
+            verify_refreshed_shares(&single, pkp.verifying_key(), 2),
+            Err(ThresholdError::InvalidParams(_))
+        ));
+
+        // Changed group verifying key metadata returns VerifiableAbort.
+        let (&id0, kp0) = kps.iter().next().unwrap();
+        let mut bad_vk = kps.clone();
+        let forged_vk_kp = KeyPackage::new(
+            id0,
+            *kp0.signing_share(),
+            *kp0.verifying_share(),
+            *other_pkp.verifying_key(),
+            2,
+        );
+        bad_vk.insert(id0, forged_vk_kp);
+        assert!(matches!(
+            verify_refreshed_shares(&bad_vk, pkp.verifying_key(), 2),
+            Err(ThresholdError::VerifiableAbort { culprit, .. }) if culprit == id0
+        ));
+
+        // Changed min_signers metadata returns VerifiableAbort.
+        let mut bad_t = kps.clone();
+        let forged_t_kp = KeyPackage::new(
+            id0,
+            *kp0.signing_share(),
+            *kp0.verifying_share(),
+            *pkp.verifying_key(),
+            3,
+        );
+        bad_t.insert(id0, forged_t_kp);
+        assert!(matches!(
+            verify_refreshed_shares(&bad_t, pkp.verifying_key(), 2),
+            Err(ThresholdError::VerifiableAbort { culprit, .. }) if culprit == id0
+        ));
+
+        // Self-consistent (s'_k, s'_k * G) from a different polynomial must blame culprit_id.
+        let mut off_poly = proactive_refresh(&kps, 2).unwrap();
+        let culprit_id = *off_poly.keys().nth(2).unwrap();
+        let foreign = &other_kps[&culprit_id];
+        off_poly.insert(
+            culprit_id,
+            KeyPackage::new(
+                culprit_id,
+                *foreign.signing_share(),
+                *foreign.verifying_share(),
+                *pkp.verifying_key(),
+                2,
+            ),
+        );
+        assert!(matches!(
+            verify_refreshed_shares(&off_poly, pkp.verifying_key(), 2),
+            Err(ThresholdError::VerifiableAbort { culprit, .. }) if culprit == culprit_id
+        ));
+
+        // All shares from a different group secret with forged verifying_key must fail.
+        let mut wrong_secret = BTreeMap::new();
+        for (&id, okp) in &other_kps {
+            wrong_secret.insert(
+                id,
+                KeyPackage::new(
+                    id,
+                    *okp.signing_share(),
+                    *okp.verifying_share(),
+                    *pkp.verifying_key(),
+                    2,
+                ),
+            );
+        }
+        assert!(matches!(
+            verify_refreshed_shares(&wrong_secret, pkp.verifying_key(), 2),
+            Err(ThresholdError::VerifiableAbort { .. })
+        ));
     }
 }

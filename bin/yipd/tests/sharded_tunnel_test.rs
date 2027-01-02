@@ -34,13 +34,16 @@ fn test_sharded_tunnel_daemon_launch() {
     let tmp_dir = std::env::temp_dir();
     let cfg_path = tmp_dir.join(format!("yipd_sharded_test_{}.conf", std::process::id()));
 
-    let config_content = "device=yiptest_sh%d\n\
-                          listen=127.0.0.1:0\n\
-                          shards=2\n\
-                          local_private=00000000000000000000000000000000000000000000000000000000000000ff\n\
-                          local_public=00000000000000000000000000000000000000000000000000000000000000aa\n\
-                          peer_public=00000000000000000000000000000000000000000000000000000000000000bb\n\
-                          pq_public_key=01020304\n";
+    let pq_768 = "01".repeat(yip_crypto::PqKemAlgorithm::MlKem768.encaps_key_len());
+    let config_content = format!(
+        "device=yiptest_sh%d\n\
+         listen=127.0.0.1:0\n\
+         shards=2\n\
+         local_private=00000000000000000000000000000000000000000000000000000000000000ff\n\
+         local_public=00000000000000000000000000000000000000000000000000000000000000aa\n\
+         peer_public=00000000000000000000000000000000000000000000000000000000000000bb\n\
+         pq_public_key={pq_768}\n"
+    );
 
     let mut file = fs::File::create(&cfg_path).expect("create test config");
     file.write_all(config_content.as_bytes())
