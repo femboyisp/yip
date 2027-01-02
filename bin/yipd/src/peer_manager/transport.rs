@@ -393,12 +393,18 @@ impl PeerManager {
                 if let Some(peer) = self.take_proven_sender() {
                     if let Some(c) = self.carriers.as_mut() {
                         c.prove_tls_dial(token, &peer);
+                    } else {
+                        // `ExtractIf` puts back anything the caller does not
+                        // yield. Drain these replies so they are not sent raw.
+                        out.extract_if(start.., |reply| reply.dst == d.src)
+                            .for_each(drop);
                     }
                 }
             } else if let Some(handle) = d.quic_handle {
                 let proven = self.take_proven_sender();
                 let Some(c) = self.carriers.as_mut() else {
-                    let _ = out.extract_if(start.., |reply| reply.dst == d.src);
+                    out.extract_if(start.., |reply| reply.dst == d.src)
+                        .for_each(drop);
                     continue;
                 };
                 if let Some(peer) = proven {
