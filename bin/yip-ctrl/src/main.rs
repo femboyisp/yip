@@ -11,7 +11,7 @@
 //! - `yip-ctrl ticket create --db <path> --mesh <mesh_id> [--max-uses <n>] [--ttl-secs <secs>] [--bootstrap-token <hex>]`
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tokio::sync::watch;
@@ -120,6 +120,7 @@ fn print_usage() {
          Usage:\n  \
            yip-ctrl serve --listen <ip:port> --db <sqlite-path> --admin-token-file <path> [--trusted-proxy <ip,...>]\n      \
              [--netmap-signing-key <path> (default <db>.netmap-key)] [--netmap-previous-key <path>] [--netmap-new-key]\n      \
+             [--revocations <dir> --revocation-key <path> --revocation-mesh <id> --revocation-ca <hex64>]\n      \
              [--relay-signing-key <path> [--relay-dwell-secs 50] [--relay-hydrate-timeout-secs 60]\n      \
              [--relay-max-moves 50] [--relay-unhealthy-hold-secs 600]]\n  \
            yip-ctrl mesh create --db <sqlite-path> --name <name> [--ipv4-cidr 10.42.0.0/16] [--ipv6-cidr <cidr>] [--ca-addr <ip:port>] [--ca-public <hex64>] [--allow-all <true|false> (default true)]\n  \
@@ -159,6 +160,20 @@ async fn main() {
     match args[0].as_str() {
         "serve" => {
             let flags = parse_flags(&args[1..]);
+            let revocation_flags = [
+                "revocations",
+                "revocation-mesh",
+                "revocation-ca",
+                "revocation-key",
+            ];
+            if revocation_flags.iter().any(|k| flags.contains_key(*k))
+                && !revocation_flags
+                    .iter()
+                    .all(|k| flags.get(*k).is_some_and(|v| !v.is_empty() && v != "true"))
+            {
+                eprintln!("provide --revocations, --revocation-mesh, --revocation-ca and --revocation-key together");
+                std::process::exit(2);
+            }
             let listen = flags
                 .get("listen")
                 .cloned()
@@ -214,13 +229,26 @@ async fn main() {
                     std::process::exit(1);
                 });
             let (key, previous, new_key) = netmap_key_flags(&flags, &db);
-            let (netmap_key, key_record) =
+            let (mut netmap_key, key_record) =
                 load_checked_netmap_signer(&store, &key, previous.as_deref(), new_key)
                     .await
                     .unwrap_or_else(|e| {
                         eprintln!("error: {e}");
                         std::process::exit(2);
                     });
+            if let Some(dir) = path_flag(&flags, "revocations") {
+                let authority = yip_ctrl::revocation::Authority::open(
+                    flags["revocation-mesh"].clone(),
+                    dir,
+                    Path::new(&flags["revocation-key"]),
+                    &flags["revocation-ca"],
+                )
+                .unwrap_or_else(|e| {
+                    eprintln!("error: {e}");
+                    std::process::exit(2);
+                });
+                netmap_key.revocations = Some(Arc::new(authority));
+            }
             let netmap_key = Arc::new(netmap_key);
             // Nodes pin this (`control_public=` on a node enrolled earlier).
             eprintln!("netmap signing key: {}", netmap_key.public_hex());

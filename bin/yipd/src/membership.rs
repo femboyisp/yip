@@ -55,6 +55,8 @@ pub(crate) fn clock_skew_secs() -> u64 {
 /// Minimum spacing, in MONOTONIC milliseconds, between digests emitted by
 /// `tick_digest` — pure gossip-chattiness control, unrelated to cert clocks.
 const GOSSIP_INTERVAL_MS: u64 = 5_000;
+mod revocations;
+mod revocations_journal;
 
 /// Max encoded size of a `GossipMsg::Records` reply holding more than one
 /// record, so that its control frame fits the path MTU
@@ -351,6 +353,7 @@ fn own_endpoints_inner(
 /// each record's `cert.member_pubkey` and kept in sync on every insert/evict.
 #[derive(Debug)]
 pub struct Membership {
+    revocations: revocations::PeerRevocations,
     directory: HashMap<NodeId, Record>,
     by_addr: HashMap<Ipv6Addr, NodeId>,
     /// `cert.node_ipv4 -> node_id`, for members addressed by mesh IPv4
@@ -618,6 +621,7 @@ impl Membership {
         }));
 
         let mut m = Membership {
+            revocations: Default::default(),
             directory: HashMap::new(),
             by_addr: HashMap::new(),
             by_v4: HashMap::new(),
@@ -981,6 +985,9 @@ impl Membership {
     /// trusted CA, the record signature is valid, and the `node_id` binds the
     /// cert (squatting closed).
     pub fn verify_record(&self, r: &Record, now_secs: u64) -> bool {
+        if self.revocations.denies(&r.cert) {
+            return false;
+        }
         let mut ca_pubkeys = self.ca_pubkeys.clone();
         for (pk, _) in &self.roots.roots {
             if !ca_pubkeys.contains(pk) {
@@ -1100,6 +1107,9 @@ impl Membership {
     /// `ca_pubkeys`/`network_id`/`CLOCK_SKEW_SECS`. `now` is WALL-CLOCK
     /// seconds.
     pub fn verify_cert(&self, cert: &Cert, static_key: &[u8; 32], now: u64) -> bool {
+        if self.revocations.denies(cert) {
+            return false;
+        }
         yip_membership::verify_cert(
             cert,
             &self.ca_pubkeys,
@@ -1211,6 +1221,38 @@ impl Membership {
         now_ms: u64,
     ) -> (Vec<GossipMsg>, bool) {
         match msg {
+            GossipMsg::RevocationDigest {
+                member,
+                signing,
+                cutoff,
+                valid_until,
+            } => {
+                let record = self.revocations.set.get(member, signing);
+                let missing =
+                    record.is_none_or(|r| (r.cutoff, r.grant.valid_until) < (cutoff, valid_until));
+                // Match the exclusive end of Delegation::valid_at on a pull.
+                if missing
+                    && now.saturating_sub(yip_membership::revocation::CLOCK_SKEW_SECS) < valid_until
+                {
+                    return (vec![GossipMsg::RevocationPull { member, signing }], false);
+                }
+                (Vec::new(), false)
+            }
+            GossipMsg::RevocationPull { member, signing } => {
+                let notice = self
+                    .revocations
+                    .set
+                    .get(member, signing)
+                    .filter(|r| r.grant.valid_at(now));
+                (
+                    notice
+                        .into_iter()
+                        .map(|r| GossipMsg::Revocation(Box::new(r.clone())))
+                        .collect(),
+                    false,
+                )
+            }
+            GossipMsg::Revocation(notice) => (Vec::new(), self.accept_revocations([*notice], now)),
             GossipMsg::Digest(entries) => {
                 let want: Vec<NodeId> = entries
                     .into_iter()
@@ -1306,6 +1348,9 @@ impl Membership {
     ) -> bool {
         if self.roots.roots.iter().any(|(pk, _)| pk == pubkey) {
             return true;
+        }
+        if self.admission_revoked(pubkey) {
+            return false;
         }
         if let Some(rec) = self.directory.get(&node_id(pubkey)) {
             return self.verify_cert(&rec.cert, pubkey, now);
@@ -2697,6 +2742,203 @@ mod tests {
                 assert!(!ids.contains(&own_nid));
             }
             other => panic!("expected PullRequest, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_stalled_journal_does_not_delay_eviction_and_shutdown_saves_the_latest_notices() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        use yip_membership::revocation::{Delegation, Revocation, Revocations};
+        let ca = ca_key(1);
+        let net = [7; 16];
+        let (mut m, _) = fresh_membership(&ca, net, 10);
+        let key = ca_key(2);
+        let mut grant = Delegation {
+            network: net,
+            delegate: key.verifying_key().to_bytes(),
+            valid_from: 490,
+            valid_until: 600,
+            signature: [0; 64],
+        };
+        grant.signature = ca.sign(&grant.signing_bytes()).to_bytes();
+
+        let timeout = Duration::from_secs(10);
+        let (attempt, attempts) = mpsc::channel();
+        let (release, stalled) = mpsc::channel();
+        let mut first = true;
+        m.revocations.writer = Some(
+            revocations_journal::JournalWriter::spawn(Duration::from_secs(60), move |bytes| {
+                attempt.send(bytes.to_vec()).unwrap();
+                if std::mem::take(&mut first) {
+                    stalled.recv_timeout(timeout).unwrap();
+                    return Err(std::io::Error::other("stalled write"));
+                }
+                Ok(())
+            })
+            .unwrap(),
+        );
+
+        for id in [20, 30, 40] {
+            let (peer, _) = fresh_membership(&ca, net, id);
+            let record = own_record(&peer);
+            let member = record.cert.member_pubkey;
+            let signer = record.cert.member_sign_pubkey;
+            assert!(m.ingest_record(record.clone(), 500));
+            m.remember_admission(&record.cert);
+            let notice = Revocation::issue(grant.clone(), &key, member, signer, 500, 500).unwrap();
+            assert!(m.accept_revocations([notice], 500));
+            if id == 20 {
+                let started = attempts.recv_timeout(timeout).unwrap();
+                assert_eq!(started, m.revocations.set.journal());
+            }
+            // PeerManager can tear down the session while the first save
+            // is still blocked. A later notice must never block on its lock.
+            assert_eq!(m.take_revoked_peers(), [member].into_iter().collect());
+            m.forget_admission(&member);
+            assert!(!m.verify_cert(&record.cert, &member, 500));
+        }
+        assert!(attempts.try_recv().is_err());
+        release.send(()).unwrap();
+        drop(m);
+        let saved = attempts.recv_timeout(timeout).unwrap();
+        assert!(attempts.try_recv().is_err());
+        let journal =
+            Revocations::restore(&saved, &[ca.verifying_key().to_bytes()], &net, 700).unwrap();
+        for id in [20, 30, 40] {
+            assert!(journal.denies(&[id; 32], &[0; 32], 500));
+        }
+    }
+
+    #[test]
+    fn delegated_revocations_reach_gossip_peers_and_survive_restart() {
+        use yip_membership::revocation::{Delegation, Revocation};
+        let ca = ca_key(1);
+        let net = [7; 16];
+        let (mut connected, _) = fresh_membership(&ca, net, 10);
+        let (mut offline, _) = fresh_membership(&ca, net, 20);
+        let (victim, _) = fresh_membership(&ca, net, 30);
+        let (unrelated, _) = fresh_membership(&ca, net, 40);
+        let retained = own_record(&unrelated);
+        let record = own_record(&victim);
+        let member = record.cert.member_pubkey;
+        let signer = record.cert.member_sign_pubkey;
+        let dir = std::env::temp_dir().join(format!("yipd-revoked-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cert");
+        offline.load_revocations(&path).unwrap();
+        for m in [&mut connected, &mut offline] {
+            assert!(m.ingest_record(record.clone(), 500));
+            assert!(m.ingest_record(retained.clone(), 500));
+            assert!(m.verify_cert(&record.cert, &member, 500));
+        }
+        let alias = make_cert(&ca, [31; 32], signer, net, 0, 1000);
+        connected.remember_admission(&alias);
+        assert!(connected.member_or_admitted_cert_valid(&[31; 32], Some(1000), 499));
+        let key = SigningKey::from_bytes(&[42; 32]);
+        let mut grant = Delegation {
+            network: net,
+            delegate: key.verifying_key().to_bytes(),
+            valid_from: 490,
+            valid_until: 600,
+            signature: [0; 64],
+        };
+        grant.signature = ca.sign(&grant.signing_bytes()).to_bytes();
+        let notice = Revocation::issue(grant.clone(), &key, member, signer, 500, 500).unwrap();
+        assert!(connected.accept_revocations([notice.clone()], 500));
+        assert!(!connected.accept_revocations([notice], 501));
+        assert!(!connected.member_or_admitted_cert_valid(&[31; 32], Some(1000), 501));
+        assert_eq!(
+            connected.take_revoked_peers(),
+            [member, [31; 32]].into_iter().collect()
+        );
+        connected.forget_admission(&[31; 32]);
+        assert!(!connected.admission_revoked(&[31; 32]));
+        for ms in [0, 249, 250, 499, 500, 750] {
+            let mut out = Vec::new();
+            connected.push_revocations(ms, &mut out);
+            if matches!(ms, 0 | 250 | 500) {
+                assert_eq!(out.len(), 1);
+                let mut bytes = vec![];
+                out[0].encode(&mut bytes);
+                assert!(GossipMsg::decode(&bytes[..bytes.len() - 1]).is_none());
+                let decoded = GossipMsg::decode(&bytes).unwrap();
+                assert_eq!(offline.on_gossip_at(decoded, 501, ms).1, ms == 0);
+            } else {
+                assert!(out.is_empty());
+            }
+        }
+        assert_eq!(offline.take_revoked_peers(), [member].into_iter().collect());
+        for m in [&mut connected, &mut offline] {
+            assert!(m.record_for(&member).is_none());
+            assert_eq!(m.record_for(&retained.cert.member_pubkey), Some(&retained));
+            assert!(!m.ingest_record(record.clone(), 501));
+            assert!(!m.verify_cert(&record.cert, &member, 501));
+            let later = make_cert(&ca, member, signer, net, 501, 1000);
+            assert!(m.verify_cert(&later, &member, 502));
+        }
+        // A peer isolated for all three pushes can fetch the missing entry.
+        let (mut late, _) = fresh_membership(&ca, net, 50);
+        let mut messages = vec![GossipMsg::Digest(Vec::new())];
+        connected.push_revocations(5000, &mut messages);
+        let round_trip = |msg: GossipMsg| {
+            let mut bytes = Vec::new();
+            msg.encode(&mut bytes);
+            assert!(GossipMsg::decode(&bytes[..bytes.len() - 1]).is_none());
+            let result = GossipMsg::decode(&bytes).unwrap();
+            assert_eq!(result, msg);
+            result
+        };
+        assert_eq!(messages.len(), 2);
+        let digest = round_trip(messages.pop().unwrap());
+        // A skewed peer can still fetch and accept the notice up to the
+        // same exclusive deadline used by delegation verification.
+        let expiry = 600 + yip_membership::revocation::CLOCK_SKEW_SECS;
+        assert!(late.on_gossip(digest.clone(), expiry).is_empty());
+        let pull = round_trip(late.on_gossip(digest.clone(), expiry - 1).remove(0));
+        assert!(connected.on_gossip(pull.clone(), expiry).is_empty());
+        let notice = connected.on_gossip(pull, expiry - 1).remove(0);
+        assert!(late.on_gossip_at(notice, expiry - 1, 5000).1);
+        assert!(!late.verify_cert(&record.cert, &member, expiry - 1));
+        assert!(late.on_gossip(digest, expiry - 1).is_empty());
+        let newer = GossipMsg::RevocationDigest {
+            member,
+            signing: signer,
+            cutoff: 501,
+            valid_until: 600,
+        };
+        assert_eq!(
+            late.on_gossip(newer, expiry - 1),
+            vec![GossipMsg::RevocationPull {
+                member,
+                signing: signer
+            }]
+        );
+        // Shutdown flushes the latest accepted snapshot before a restart.
+        drop(offline);
+        let (mut restarted, _) = fresh_membership(&ca, net, 20);
+        restarted.load_revocations(&path).unwrap();
+        assert!(!restarted.verify_cert(&record.cert, &member, 700));
+        let invalid = dir.join("invalid");
+        std::fs::write(&invalid, []).unwrap();
+        assert!(restarted.load_revocations(&invalid.join("cert")).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // More than one digest page. Clear the initial pushes, then
+        // check that the last entry gets advertised before wrapping.
+        let extra = (70..78).map(|id| {
+            Revocation::issue(grant.clone(), &key, [id; 32], [id; 32], 500, 500).unwrap()
+        });
+        assert!(connected.accept_revocations(extra, 510));
+        for ms in [6000, 6250, 6500] {
+            let mut pushes = Vec::new();
+            connected.push_revocations(ms, &mut pushes);
+            assert_eq!(pushes.len(), 8);
+        }
+        for (ms, expected) in [(7000, 8), (8000, 1), (9000, 8)] {
+            let mut page = vec![GossipMsg::Digest(Vec::new())];
+            connected.push_revocations(ms, &mut page);
+            assert_eq!(page.len(), 1 + expected);
         }
     }
 

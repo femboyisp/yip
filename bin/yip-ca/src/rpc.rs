@@ -204,6 +204,14 @@ pub enum QuorumRpcMessage {
     SignerChallenge { nonce: [u8; 32] },
     /// Coordinator -> Signer: the proof failed; the connection closes.
     SignerRefused { reason: String },
+    /// Only the start time is provided by the coordinator. Every signer
+    /// supplies its own configured network, delegate and lifetime.
+    SignDelegation {
+        session_id: u128,
+        slot_id: NonceSlotId,
+        signing_package: Box<frost::SigningPackage>,
+        valid_from: u64,
+    },
 }
 
 /// Unified wire message envelope for all yip-ca TCP connections.

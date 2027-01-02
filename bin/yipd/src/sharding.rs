@@ -2113,7 +2113,13 @@ fn create_peer_manager(
 ) -> io::Result<crate::peer_manager::PeerManager> {
     let rendezvous = crate::tunnel::primary_relay(config, relay_addrs);
 
-    let membership = crate::tunnel::build_membership(config)?;
+    // Only shard 0 owns the directory, loads its journal and runs its writer.
+    // Workers still need to know whether mesh routing is configured.
+    let shard_membership = if shard_id == 0 {
+        crate::tunnel::build_membership(config)?
+    } else {
+        None
+    };
 
     let relay_only = matches!(
         config.rendezvous,
@@ -2126,9 +2132,7 @@ fn create_peer_manager(
     let mut rdv_server_addrs: Vec<std::net::SocketAddr> =
         rendezvous.iter().map(|r| r.server_addr()).collect();
     rdv_server_addrs.extend(secondary.iter().map(|(_, r)| r.server_addr()));
-    let has_membership = membership.is_some();
     let shard_rendezvous = if shard_id == 0 { rendezvous } else { None };
-    let shard_membership = if shard_id == 0 { membership } else { None };
 
     let mut manager = crate::peer_manager::PeerManager::new(
         config.local_private,
@@ -2148,7 +2152,9 @@ fn create_peer_manager(
         }
     }
     manager.set_rdv_server_addrs(rdv_server_addrs);
-    manager.set_has_membership(has_membership);
+    if shard_id != 0 {
+        manager.set_has_membership(crate::tunnel::membership_credentials(config).is_some());
+    }
     // Shard 0 holds the membership, so it alone renews the certificate.
     crate::tunnel::configure_manager(&mut manager, config, shard_id == 0)?;
     Ok(manager)
@@ -5293,6 +5299,26 @@ mod tests {
             !mout1.iter().any(|d| d.dst == root_addr),
             "worker shard must not own membership gossip"
         );
+
+        // A broken journal must stop shard 0, but workers should never
+        // open it or start a writer for a directory they don't own.
+        let dir = std::env::temp_dir().join(format!("yipd-shard-journal-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        cfg.cert_path = Some(dir.join("cert"));
+        cfg.peer_allowed_ips_v6.clear();
+        std::fs::write(dir.join("cert.revocations"), b"invalid journal").unwrap();
+        let owner = create_peer_manager(&cfg, &cfg.peers, 0, &resolved(&cfg));
+        let worker = create_peer_manager(&cfg, &cfg.peers, 1, &resolved(&cfg));
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(matches!(owner, Err(e) if e.kind() == io::ErrorKind::InvalidData));
+        let mut worker = worker.expect("worker skips the journal");
+        assert!(worker.membership().is_none());
+        // The worker must still know it is in mesh mode. Otherwise it
+        // routes every unknown IPv6 destination to the sole static peer.
+        assert!(worker.on_tun(&pkt6_to_peer2, 1000).is_empty());
+        cfg.ca_public.clear();
+        let mut plain = create_peer_manager(&cfg, &cfg.peers, 1, &resolved(&cfg)).unwrap();
+        assert!(!plain.on_tun(&pkt6_to_peer2, 1000).is_empty());
     }
 
     /// Every shard takes the node's settings from the same function as the

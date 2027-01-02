@@ -588,6 +588,9 @@ impl PeerManager {
     /// Install the IPv4 routes of a cert the handshake just verified,
     /// keeping only the mesh IPv4s `pubkey` owns ([`Self::owned_v4_routes`]).
     pub(super) fn install_cert_routes(&mut self, pubkey: [u8; 32], cert: &Cert) {
+        if let Some(m) = self.membership.as_mut() {
+            m.remember_admission(cert);
+        }
         self.install_owned_v4_routes(pubkey, routing::RouteTableV4::routes_from_cert(cert));
         self.refresh_names();
     }

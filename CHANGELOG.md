@@ -6,6 +6,7 @@ All notable changes to this project are documented here, following
 ## [Unreleased]
 
 ### Added
+- **[Delegated member revocation](docs/delegated-revocation.md) (#372).** A CA-backed mesh can opt into signed revocations through controller updates and membership gossip. The CA refuses renewal, and a new administrator-issued token can readmit a member after the cutoff.
 - **Optional sliding-window repairs (#570, #491).** Enable `fec_codec=hybrid` on both peers to combine systematic RS for Bulk, RLC for consecutive Default packets and RLNC for Realtime or sparse windows. Earlier hybrid peers keep using RLNC for Default traffic. The `yip_rlc_*` and `yip_rlnc_*` counters report repairs and recoveries separately. The existing `fec_codec=rlnc` option and default `rs` behavior are unchanged.
 
 ### Changed

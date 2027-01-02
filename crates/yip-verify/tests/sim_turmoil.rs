@@ -176,6 +176,9 @@ fn run_gossip_convergence_sim(
                         };
                         if let Some(msg) = GossipMsg::decode(&recv_buf[..len]) {
                             match msg {
+                                // This directory simulation has no revocation authority.
+                                GossipMsg::Revocation(_) | GossipMsg::RevocationDigest { .. }
+                                | GossipMsg::RevocationPull { .. } => unreachable!("sent a revocation in a record-only simulation"),
                                 GossipMsg::Digest(peer_digest) => {
                                     let mut needed = Vec::new();
                                     for (id, seq) in peer_digest {
@@ -372,6 +375,9 @@ fn test_turmoil_network_partition_healing() -> Result<(), Box<dyn std::error::Er
                         };
                         if let Some(msg) = GossipMsg::decode(&recv_buf[..len]) {
                             match msg {
+                                // This directory simulation has no revocation authority.
+                                GossipMsg::Revocation(_) | GossipMsg::RevocationDigest { .. }
+                                | GossipMsg::RevocationPull { .. } => unreachable!("sent a revocation in a record-only simulation"),
                                 GossipMsg::Digest(peer_digest) => {
                                     let mut needed = Vec::new();
                                     for (id, seq) in peer_digest {
@@ -616,6 +622,9 @@ fn test_turmoil_byzantine_gossip_rejection() -> Result<(), Box<dyn std::error::E
                         };
                         if let Some(msg) = GossipMsg::decode(&recv_buf[..len]) {
                             match msg {
+                                // This directory simulation has no revocation authority.
+                                GossipMsg::Revocation(_) | GossipMsg::RevocationDigest { .. }
+                                | GossipMsg::RevocationPull { .. } => unreachable!("sent a revocation in a record-only simulation"),
                                 GossipMsg::Digest(peer_digest) => {
                                     let mut needed = Vec::new();
                                     for (id, seq) in peer_digest {

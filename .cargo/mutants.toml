@@ -664,11 +664,18 @@ exclude_re = [
     #     - `schedule` `self.next_id += 1` -> `*=`: every copy gets the same id,
     #       and taking due copies off the line spins until the 120 s timeout.
     "bin/yipd/src/copy_line\\.rs:.*replace \\+= with \\*= in CopyLine::schedule",
-    # 78. Kani bounded-model-checking harnesses (#611): compiled only under
+    # 78. #372:
+    #     - `JournalWriter::spawn` `&&` -> `||`: `Condvar::wait_while` blocks
+    #       forever when a snapshot is queued before shutdown (TIMEOUT).
+    #     - `JournalWriter::spawn` `delete !`: only deduplicates the stderr
+    #       warning when repeated journal writes fail.
+    "bin/yipd/src/membership/revocations_journal\\.rs:.*replace && with \\|\\| in JournalWriter::spawn",
+    "bin/yipd/src/membership/revocations_journal\\.rs:.*delete ! in JournalWriter::spawn",
+    # 79. Kani bounded-model-checking harnesses (#611): compiled only under
     #     `#[cfg(kani)]`, never under `cargo test`, so every mutant in them is
     #     dead code to cargo-mutants; verified by `.github/workflows/kani.yml`.
     "kani_proofs::",
-    # 79. Equivalent mutant in `SpscConsumer::drain_batch`: when
+    # 80. Equivalent mutant in `SpscConsumer::drain_batch`: when
     #     `ring_len(head, tail) == max`, `<` vs `<=` only refreshes
     #     `cached_head` from `self.inner.head` (Acquire) before
     #     `available.min(max)` clamps `to_drain` to `max`; observable drained

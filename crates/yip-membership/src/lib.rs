@@ -10,6 +10,7 @@ pub mod ids;
 pub mod names;
 pub mod network_id;
 pub mod record;
+pub mod revocation;
 
 pub use cert::{
     verify_cert, Cert, CertError, RootSet, TAG_ADVERTISED_ROUTES_V4, TAG_DEVICE_NAME,
