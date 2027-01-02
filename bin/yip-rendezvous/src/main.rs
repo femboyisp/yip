@@ -310,6 +310,7 @@ async fn main() -> std::io::Result<()> {
     let mut roots_dir_path: Option<String> = None;
     // Capacity limits (#385); each refuses only NEW registrations/networks.
     let mut limits = Limits::default();
+    let mut relay_rate_limit = yip_rendezvous::server::MAX_MSGS_PER_WINDOW;
     let mut allow_unsigned = false;
     // Controller-pulled roots (#386): all four of --ctrl-url, --relay-id,
     // --relay-token-file and --ctrl-pubkey, with --roots-dir.
@@ -332,7 +333,7 @@ async fn main() -> std::io::Result<()> {
                      [--reality-replay-max-bucket <n>] [--reality-max-inflight <n>]]] \
                      [--roots <path> --network-id <hex32> | --roots-dir <dir> [--allow-unsigned] \
                      | --allow-unsigned] [--max-registrations <n>] [--max-peers-per-network <n>] \
-                     [--max-unsigned <n>] [--max-networks <n>] \
+                     [--max-unsigned <n>] [--max-networks <n>] [--relay-rate-limit <n>] \
                      [--ctrl-url <http(s)://host:port> --relay-id <id> --relay-token-file <path> \
                      --ctrl-pubkey <hex64> [--ctrl-ca-file <pem>]] | --roots-dir <dir> \
                      --unpin <network-id> [--nat-alt-port <port>] [--nat-alt-ip <ip>]\n\
@@ -344,7 +345,9 @@ async fn main() -> std::io::Result<()> {
                      --roots), rescanned every 10 s, and keeps networks apart; with --allow-unsigned \
                      it also accepts unsigned registrations, which never see mesh members; the --max-* \
                      limits (defaults 65536 / 8192 / 65536 / 100000) only ever refuse new node ids or \
-                     networks; without them, \
+                     networks; --relay-rate-limit <n> (default 64) sets the per-source relayed-data \
+                     (RelaySend) datagrams/sec cap for registered sources without loosening \
+                     lookup/registration or unregistered limits; without them, \
                      UDP registrations are refused unless --allow-unsigned accepts unsigned ones, \
                      in which anyone can claim any node id; --ctrl-url, --relay-id, \
                      --relay-token-file (mode 600) and --ctrl-pubkey come together with --roots-dir \
@@ -514,7 +517,8 @@ async fn main() -> std::io::Result<()> {
             "--max-registrations"
             | "--max-peers-per-network"
             | "--max-unsigned"
-            | "--max-networks" => {
+            | "--max-networks"
+            | "--relay-rate-limit" => {
                 let value = args.next().and_then(|v| v.parse::<usize>().ok());
                 let Some(value) = value.filter(|v| *v > 0) else {
                     eprintln!("{arg} requires a positive integer");
@@ -524,7 +528,8 @@ async fn main() -> std::io::Result<()> {
                     "--max-registrations" => limits.max_registrations = value,
                     "--max-peers-per-network" => limits.max_per_network = value,
                     "--max-unsigned" => limits.max_unsigned = value,
-                    _ => limits.max_networks = value,
+                    "--max-networks" => limits.max_networks = value,
+                    _ => relay_rate_limit = value,
                 }
             }
             "--roots-dir" => {
@@ -807,7 +812,8 @@ async fn main() -> std::io::Result<()> {
             RendezvousServer::new_with_roots(0, ca_pubkeys, network_id)
         }
     }
-    .with_limits(limits);
+    .with_limits(limits)
+    .with_relay_rate_limit(relay_rate_limit);
     // Shared per-network + global obfuscation key ring (#628).
     let obf_keys = tls_front::shared_obf_keys(obf_key);
     // TLS-front delivery routes, shared with the `--roots-dir` reload task so
@@ -1396,6 +1402,7 @@ async fn run_udp(
     }
     let mut sweep =
         tokio::time::interval_at(tokio::time::Instant::now() + SWEEP_INTERVAL, SWEEP_INTERVAL);
+    let mut last_relay_rate_dropped: u64 = 0;
     loop {
         tokio::select! {
             r = recv_udp(&sock, &mut rx) => {
@@ -1526,6 +1533,16 @@ async fn run_udp(
                 // final relay-forward count to assert *which path* carried
                 // traffic, without needing any extra IPC/metrics surface.
                 eprintln!("relay-forwarded={}", s.forwarded_count());
+                let dropped = s.relay_rate_dropped_count();
+                if dropped > last_relay_rate_dropped {
+                    let delta = dropped - last_relay_rate_dropped;
+                    last_relay_rate_dropped = dropped;
+                    eprintln!(
+                        "yip-rendezvous: dropped {delta} relayed datagram(s) from registered \
+                         sources over the per-source rate limit ({}/s; total {dropped}; raise with --relay-rate-limit)",
+                        s.relay_rate_limit()
+                    );
+                }
             }
         }
     }

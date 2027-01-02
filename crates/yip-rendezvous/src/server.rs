@@ -208,9 +208,17 @@ pub struct RendezvousServer {
     regs: HashMap<RegKey, Reg>,
     /// Per-source rate-limit state for unregistered traffic.
     rates: HashMap<SocketAddr, Rate>,
-    /// Reserved per-source rate-limit state for live registered members
-    /// (`scope != Scope::Unregistered`), bounded by `limits.max_registrations`.
+    /// Reserved per-source rate-limit state for live registered members'
+    /// control/lookup traffic (`scope != Scope::Unregistered`), bounded by
+    /// `limits.max_registrations`.
     reg_rates: HashMap<SocketAddr, Rate>,
+    /// Separate per-source rate-limit state for relayed data (`Message::RelaySend`)
+    /// from live registered members, bounded by `limits.max_registrations` and
+    /// capped at `max_relay_msgs_per_window` (defaults to [`MAX_MSGS_PER_WINDOW`]).
+    /// Kept separate from `reg_rates` so relayed data traffic cannot starve
+    /// lookups or registration refreshes, and operators of self-hosted relays can
+    /// raise the relayed data cap without loosening control/unregistered limits (#656).
+    relay_rates: HashMap<SocketAddr, Rate>,
     /// Dedicated rate-limit state checked only for cryptographically verified
     /// `RegisterSignedV2` proofs, bounded by `limits.max_registrations`.
     proven_reg_rates: HashMap<RegKey, Rate>,
@@ -246,6 +254,14 @@ pub struct RendezvousServer {
     /// a cloned handle ([`forwarded_handle`](Self::forwarded_handle)) without
     /// acquiring the global `server` mutex per relayed frame (#68).
     forwarded: Arc<AtomicU64>,
+    /// Registered sources' relayed datagrams (`Message::RelaySend`) dropped by
+    /// `max_relay_msgs_per_window` (#656). Unregistered sources are left out:
+    /// that limit does not apply to them, and anyone can send such datagrams.
+    relay_rate_dropped: Arc<AtomicU64>,
+    /// Per-window relayed-data cap for registered sources (`Message::RelaySend`).
+    /// Defaults to [`MAX_MSGS_PER_WINDOW`] (64/s); self-hosted relays can raise
+    /// it via [`with_relay_rate_limit`](Self::with_relay_rate_limit) (#656).
+    max_relay_msgs_per_window: usize,
     /// Trusted CA public keys per network ID. A `RegisterSigned` is verified
     /// against the entry for its own CA-signed `cert.network_id`; a record
     /// for a network with no entry is dropped.
@@ -306,6 +322,7 @@ impl RendezvousServer {
             regs: HashMap::new(),
             rates: HashMap::new(),
             reg_rates: HashMap::new(),
+            relay_rates: HashMap::new(),
             proven_reg_rates: HashMap::new(),
             unreg_rates: HashMap::new(),
             unreg_reg_rates: HashMap::new(),
@@ -315,6 +332,8 @@ impl RendezvousServer {
             udp_seen: HashMap::new(),
             udp_seen_per_net: HashMap::new(),
             forwarded: Arc::new(AtomicU64::new(0)),
+            relay_rate_dropped: Arc::new(AtomicU64::new(0)),
+            max_relay_msgs_per_window: MAX_MSGS_PER_WINDOW,
             roots: HashMap::new(),
             roots_gen: HashMap::new(),
             next_roots_gen: 1,
@@ -461,6 +480,20 @@ impl RendezvousServer {
         self.limits
     }
 
+    /// Set the per-window (`RATE_WINDOW_MS` = 1 s) relayed-data (`RelaySend`)
+    /// datagram budget for registered sources (#656). Clamped to at least 1.
+    /// Does not affect lookup/registration rate limits or unregistered sources,
+    /// which stay at [`MAX_MSGS_PER_WINDOW`].
+    pub fn with_relay_rate_limit(mut self, max_msgs_per_window: usize) -> Self {
+        self.max_relay_msgs_per_window = max_msgs_per_window.max(1);
+        self
+    }
+
+    /// Current per-window relayed-data cap for registered sources (#656).
+    pub fn relay_rate_limit(&self) -> usize {
+        self.max_relay_msgs_per_window
+    }
+
     /// Live registrations in `network_id` (`None`: unsigned), counting any
     /// that expired since the last [`sweep`](Self::sweep).
     pub fn registrations_in(&self, network_id: Option<[u8; 16]>) -> usize {
@@ -570,6 +603,8 @@ impl RendezvousServer {
         let addr_index = &self.addr_index;
         self.reg_rates
             .retain(|addr, _| addr_index.contains_key(addr));
+        self.relay_rates
+            .retain(|addr, _| addr_index.contains_key(addr));
         self.proven_reg_rates
             .retain(|key, _| key.0 != Some(*network_id));
         before - self.regs.len()
@@ -577,6 +612,17 @@ impl RendezvousServer {
 
     pub fn forwarded_count(&self) -> u64 {
         self.forwarded.load(Ordering::Relaxed)
+    }
+
+    /// Number of registered sources' `RelaySend` datagrams dropped by the
+    /// relayed-data limit since server start (#656).
+    pub fn relay_rate_dropped_count(&self) -> u64 {
+        self.relay_rate_dropped.load(Ordering::Relaxed)
+    }
+
+    /// Lock-free handle to the `relay_rate_dropped` counter (#656).
+    pub fn relay_rate_dropped_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.relay_rate_dropped)
     }
 
     /// A cheap clone of the shared forward-count handle, so a front that does
@@ -662,6 +708,7 @@ impl RendezvousServer {
         table: &mut HashMap<K, Rate>,
         key: K,
         max_rates: usize,
+        limit: usize,
         now_ms: u64,
     ) -> bool {
         if table.len() >= max_rates && !table.contains_key(&key) {
@@ -675,7 +722,7 @@ impl RendezvousServer {
             r.window_start_ms = now_ms;
             r.count = 0;
         }
-        if r.count >= MAX_MSGS_PER_WINDOW {
+        if r.count >= limit {
             return false;
         }
         r.count += 1;
@@ -704,16 +751,47 @@ impl RendezvousServer {
     fn note_refused_reg(&mut self, src: SocketAddr, now_ms: u64) {
         let max = self.limits.max_registrations.saturating_mul(2);
         let who = self.refused_as(src, now_ms);
-        let _ = Self::check_rate(&mut self.refused_reg_rates, who, max, now_ms);
+        let _ = Self::check_rate(
+            &mut self.refused_reg_rates,
+            who,
+            max,
+            MAX_MSGS_PER_WINDOW,
+            now_ms,
+        );
     }
 
     /// True iff `src` is within its per-window budget (and records the hit).
-    fn rate_ok(&mut self, src: SocketAddr, is_registration: bool, now_ms: u64) -> bool {
+    /// Registered sources use a separate relayed-data bucket (`relay_rates`,
+    /// capped at `max_relay_msgs_per_window`) for `Message::RelaySend` so
+    /// relayed data does not starve control/lookup traffic and self-hosted
+    /// relays can raise relayed throughput without loosening lookup/registration
+    /// or unregistered limits (#656).
+    fn rate_ok(
+        &mut self,
+        src: SocketAddr,
+        is_registration: bool,
+        is_relay_send: bool,
+        now_ms: u64,
+    ) -> bool {
         if self.scope_of(src, now_ms) != Scope::Unregistered {
+            if is_relay_send {
+                let ok = Self::check_rate(
+                    &mut self.relay_rates,
+                    src,
+                    self.limits.max_registrations,
+                    self.max_relay_msgs_per_window,
+                    now_ms,
+                );
+                if !ok {
+                    self.relay_rate_dropped.fetch_add(1, Ordering::Relaxed);
+                }
+                return ok;
+            }
             return Self::check_rate(
                 &mut self.reg_rates,
                 src,
                 self.limits.max_registrations,
+                MAX_MSGS_PER_WINDOW,
                 now_ms,
             );
         }
@@ -730,10 +808,8 @@ impl RendezvousServer {
         } else {
             &mut self.unreg_rates
         };
-        if !Self::check_rate(table, group, max_rates, now_ms) {
-            return false;
-        }
-        Self::check_rate(&mut self.rates, src, max_rates, now_ms)
+        Self::check_rate(table, group, max_rates, MAX_MSGS_PER_WINDOW, now_ms)
+            && Self::check_rate(&mut self.rates, src, max_rates, MAX_MSGS_PER_WINDOW, now_ms)
     }
 
     /// The local address the live registration at `addr` arrived on, if one
@@ -776,6 +852,10 @@ impl RendezvousServer {
             .retain(|addr, key| regs.get(key).is_some_and(|r| r.addr == *addr));
         let addr_index = &self.addr_index;
         self.reg_rates.retain(|addr, r| {
+            addr_index.contains_key(addr)
+                && now_ms.saturating_sub(r.window_start_ms) < RATE_WINDOW_MS
+        });
+        self.relay_rates.retain(|addr, r| {
             addr_index.contains_key(addr)
                 && now_ms.saturating_sub(r.window_start_ms) < RATE_WINDOW_MS
         });
@@ -825,6 +905,7 @@ impl RendezvousServer {
         shrink_if_sparse(&mut self.addr_index);
         shrink_if_sparse(&mut self.rates);
         shrink_if_sparse(&mut self.reg_rates);
+        shrink_if_sparse(&mut self.relay_rates);
         shrink_if_sparse(&mut self.proven_reg_rates);
         shrink_if_sparse(&mut self.unreg_rates);
         shrink_if_sparse(&mut self.unreg_reg_rates);
@@ -1106,7 +1187,7 @@ impl RendezvousServer {
         change: u8,
         now_ms: u64,
     ) -> Option<Message> {
-        if !self.rate_ok(src, false, now_ms) {
+        if !self.rate_ok(src, false, false, now_ms) {
             return None;
         }
         let caps = self.nat_caps;
@@ -1281,6 +1362,7 @@ impl RendezvousServer {
             &mut self.proven_reg_rates,
             key,
             self.limits.max_registrations,
+            MAX_MSGS_PER_WINDOW,
             now_ms,
         ) {
             self.note_refused_reg(src, now_ms);
@@ -1327,7 +1409,8 @@ impl RendezvousServer {
             );
         }
         let is_registration = matches!(msg, Message::Register { .. } | Message::RegChallengeReq);
-        if !self.rate_ok(src, is_registration, now_ms) {
+        let is_relay_send = matches!(msg, Message::RelaySend { .. });
+        if !self.rate_ok(src, is_registration, is_relay_send, now_ms) {
             return Vec::new();
         }
         match msg {
@@ -4754,10 +4837,11 @@ mod tests {
         s.handle(peer_src, msg_b, 1_000, 0);
         assert!(s.is_registered(&rec_a1.node_id, 1_000));
 
-        // Flood unproven packets, over MAX_MSGS_PER_WINDOW without the registrations,
+        // Flood unproven packets — enough of each kind to exhaust both the
+        // control/lookup (`reg_rates`) and relay-data (`relay_rates`) budgets —
         // with `member_src` as forged source:
         // Lookup, RelaySend, and forged (bad-nonce) RegisterSignedV2.
-        for i in 0..2 * MAX_MSGS_PER_WINDOW {
+        for i in 0..3 * MAX_MSGS_PER_WINDOW {
             let msg = match i % 3 {
                 0 => Message::Lookup {
                     node: rec_b.node_id,
@@ -5171,5 +5255,267 @@ mod tests {
         // Expired at exact expiry and after.
         assert_eq!(s.network_for_addr(src_a, 100 + REG_TTL_MS), None);
         assert_eq!(s.network_for_addr(src_a, 100 + REG_TTL_MS + 100), None);
+    }
+
+    #[test]
+    fn relay_rate_limit_default_drops_excess_and_counts_without_starving_lookups() {
+        let mut s = RendezvousServer::new_unsigned(0);
+        let node_a = [1u8; 16];
+        let node_b = [2u8; 16];
+        let addr_a = addr("198.51.100.1:4000");
+        let addr_b = addr("198.51.100.2:4000");
+
+        // Register both peers in an unsigned server.
+        let _ = s.handle(
+            addr_a,
+            Message::Register {
+                node: node_a,
+                counter: 1,
+            },
+            0,
+            0,
+        );
+        let _ = s.handle(
+            addr_b,
+            Message::Register {
+                node: node_b,
+                counter: 1,
+            },
+            0,
+            0,
+        );
+
+        // Default relay rate limit equals MAX_MSGS_PER_WINDOW (64/s).
+        assert_eq!(s.relay_rate_limit(), MAX_MSGS_PER_WINDOW);
+        for i in 0..MAX_MSGS_PER_WINDOW {
+            let out = s.handle(
+                addr_a,
+                Message::RelaySend {
+                    src: node_a,
+                    dst: node_b,
+                    payload: vec![i as u8],
+                },
+                10,
+                0,
+            );
+            assert_eq!(out.len(), 1, "relay packet {i} should forward");
+        }
+        assert_eq!(s.forwarded_count(), MAX_MSGS_PER_WINDOW as u64);
+        assert_eq!(s.relay_rate_dropped_count(), 0);
+
+        // 65th relayed datagram in the same 1s window is dropped and counted.
+        let dropped = s.handle(
+            addr_a,
+            Message::RelaySend {
+                src: node_a,
+                dst: node_b,
+                payload: vec![0xff],
+            },
+            10,
+            0,
+        );
+        assert!(dropped.is_empty());
+        assert_eq!(s.relay_rate_dropped_count(), 1);
+
+        // Lookups from the same registered source use the separate control budget
+        // and still succeed even after the relay data budget is exhausted.
+        let lookup = s.handle(addr_a, Message::Lookup { node: node_b }, 10, 0);
+        assert!(
+            lookup
+                .iter()
+                .any(|(to, m)| *to == addr_a && matches!(m, Message::PeerInfo { .. })),
+            "lookup should not be starved by relay data rate limit"
+        );
+
+        // Next 1s window resets the relay data budget.
+        let after_window = s.handle(
+            addr_a,
+            Message::RelaySend {
+                src: node_a,
+                dst: node_b,
+                payload: vec![0xaa],
+            },
+            10 + RATE_WINDOW_MS,
+            1,
+        );
+        assert_eq!(after_window.len(), 1);
+    }
+
+    #[test]
+    fn custom_relay_rate_limit_raises_registered_relay_without_loosening_lookups_or_unregistered() {
+        let custom_limit = MAX_MSGS_PER_WINDOW * 4;
+        let mut s = RendezvousServer::new_unsigned(0).with_relay_rate_limit(custom_limit);
+        let node_a = [3u8; 16];
+        let node_b = [4u8; 16];
+        let addr_a = addr("198.51.100.10:4000");
+        let addr_b = addr("198.51.100.11:4000");
+        let unreg = addr("198.51.100.99:4000");
+
+        let _ = s.handle(
+            addr_a,
+            Message::Register {
+                node: node_a,
+                counter: 1,
+            },
+            0,
+            0,
+        );
+        let _ = s.handle(
+            addr_b,
+            Message::Register {
+                node: node_b,
+                counter: 1,
+            },
+            0,
+            0,
+        );
+
+        // Registered source can forward up to `custom_limit` datagrams in one window.
+        for _ in 0..custom_limit {
+            let out = s.handle(
+                addr_a,
+                Message::RelaySend {
+                    src: node_a,
+                    dst: node_b,
+                    payload: vec![1, 2, 3],
+                },
+                10,
+                0,
+            );
+            assert_eq!(out.len(), 1);
+        }
+        assert_eq!(s.relay_rate_dropped_count(), 0);
+        assert!(s
+            .handle(
+                addr_a,
+                Message::RelaySend {
+                    src: node_a,
+                    dst: node_b,
+                    payload: vec![4],
+                },
+                10,
+                0,
+            )
+            .is_empty());
+        assert_eq!(s.relay_rate_dropped_count(), 1);
+
+        // Registered lookups are still capped at MAX_MSGS_PER_WINDOW (64/s).
+        for _ in 0..MAX_MSGS_PER_WINDOW {
+            let out = s.handle(addr_a, Message::Lookup { node: node_b }, 10, 0);
+            assert!(!out.is_empty());
+        }
+        assert!(s
+            .handle(addr_a, Message::Lookup { node: node_b }, 10, 0)
+            .is_empty());
+
+        // Unregistered RelaySend is still capped at MAX_MSGS_PER_WINDOW (64/s).
+        for _ in 0..MAX_MSGS_PER_WINDOW {
+            let out = s.handle(
+                unreg,
+                Message::RelaySend {
+                    src: [9u8; 16],
+                    dst: node_b,
+                    payload: vec![5],
+                },
+                10,
+                0,
+            );
+            assert_eq!(out.len(), 1);
+        }
+        assert!(s
+            .handle(
+                unreg,
+                Message::RelaySend {
+                    src: [9u8; 16],
+                    dst: node_b,
+                    payload: vec![6],
+                },
+                10,
+                0,
+            )
+            .is_empty());
+        // Raising the relayed-data limit would not have let that one through,
+        // so it is not counted.
+        assert_eq!(s.relay_rate_dropped_count(), 1);
+        // Shared lock-free handle observes the same drop count.
+        assert_eq!(s.relay_rate_dropped_handle().load(Ordering::Relaxed), 1);
+        // Zero limit clamps to 1.
+        assert_eq!(
+            RendezvousServer::new_unsigned(0)
+                .with_relay_rate_limit(0)
+                .relay_rate_limit(),
+            1
+        );
+
+        // Nor are unregistered lookups over the limit.
+        let unreg_lookup = addr("198.51.100.100:4000");
+        for _ in 0..=MAX_MSGS_PER_WINDOW {
+            let _ = s.handle(unreg_lookup, Message::Lookup { node: node_b }, 10, 0);
+        }
+        assert_eq!(s.relay_rate_dropped_count(), 1);
+
+        // Sweep keeps live relay_rates entries strictly before RATE_WINDOW_MS
+        // and removes them at exact RATE_WINDOW_MS.
+        s.sweep(10 + RATE_WINDOW_MS - 1);
+        assert!(
+            s.relay_rates.contains_key(&addr_a),
+            "live relay_rates entry must survive sweep before RATE_WINDOW_MS"
+        );
+        s.sweep(10 + RATE_WINDOW_MS);
+        assert!(s.relay_rates.is_empty());
+
+        // A freshly touched relay_rates entry whose registration has expired is
+        // still removed by sweep (`addr_index.contains_key(addr)`).
+        let _ = s.handle(
+            addr_a,
+            Message::RelaySend {
+                src: node_a,
+                dst: node_b,
+                payload: vec![7],
+            },
+            REG_TTL_MS - 10,
+            0,
+        );
+        assert!(s.relay_rates.contains_key(&addr_a));
+        s.sweep(REG_TTL_MS);
+        assert!(
+            s.relay_rates.is_empty(),
+            "expired registration must drop its relay_rates entry even within RATE_WINDOW_MS"
+        );
+    }
+
+    #[test]
+    fn remove_network_drops_relay_rates_only_for_removed_network() {
+        let mut s = RendezvousServer::new_multi_network(0, HashMap::new(), false);
+        let addr_a = addr("198.51.100.20:4000");
+        let addr_b = addr("198.51.100.21:4000");
+        assert!(s.register_if_fresh_udp_signed((Some(NET_A), [1u8; 16]), 1, addr_a, 0));
+        assert!(s.register_if_fresh_udp_signed((Some(NET_B), [2u8; 16]), 1, addr_b, 0));
+        let _ = s.handle(
+            addr_a,
+            Message::RelaySend {
+                src: [1u8; 16],
+                dst: [1u8; 16],
+                payload: vec![1],
+            },
+            10,
+            0,
+        );
+        let _ = s.handle(
+            addr_b,
+            Message::RelaySend {
+                src: [2u8; 16],
+                dst: [2u8; 16],
+                payload: vec![2],
+            },
+            10,
+            0,
+        );
+        assert!(s.relay_rates.contains_key(&addr_a));
+        assert!(s.relay_rates.contains_key(&addr_b));
+
+        s.remove_network(&NET_A);
+        assert!(!s.relay_rates.contains_key(&addr_a));
+        assert!(s.relay_rates.contains_key(&addr_b));
     }
 }

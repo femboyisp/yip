@@ -2103,6 +2103,20 @@ curl -X PUT -H "Authorization: Bearer $ADMIN_TOKEN" \
 - Visibility decides which peers `yip-ctrl` sends to a node. It is not a firewall: nodes that list each other in their own `[peer]` blocks still connect.
 - `--allow-all` takes only `true` or `false`. Any other value is refused, and no mesh is created.
 
+### `yip-rendezvous`: capacity and rate limits
+
+These apply to the UDP rendezvous and blind-relay server.
+
+| Option | Default | Effect |
+| :--- | :--- | :--- |
+| `--max-registrations <n>` | `65536` | Total live registrations across all networks; refuses new node IDs once reached. |
+| `--max-peers-per-network <n>` | `8192` | Live registrations within a single signed network. |
+| `--max-unsigned <n>` | `65536` | Live unsigned registrations when `--allow-unsigned` is enabled. |
+| `--max-networks <n>` | `100000` | Distinct signed networks served under `--roots-dir`. |
+| `--relay-rate-limit <n>` | `64` | Per-source relayed-data (`RelaySend`) datagrams per second for **registered** sources. Lookups, registrations, and unregistered sources always remain capped at `64` messages/s per source. |
+
+By default, each source is limited to **64 datagrams/s** (`RATE_WINDOW_MS = 1000 ms`), which applies to relayed UDP data as well as lookups and registrations. At ~1,300 bytes per datagram, the default `64`/s limit caps relayed throughput at roughly **80 kB/s per sender** (including FEC repair packets). That conservative default protects public or shared relays from abuse; on a self-hosted relay that carries bulk traffic for peers unable to establish a direct path, raise `--relay-rate-limit` (for example `--relay-rate-limit 2000` for ~2.5 MB/s per sender). When registered sources' relayed datagrams are dropped by this limit, `yip-rendezvous` increments its drop counter and logs a rate-limited summary line on stderr at most once every 5 seconds.
+
 ### `yip-rendezvous`: TLS, decoy and REALITY options
 
 These need `--listen-tcp <addr>`. The options for signed networks are under [pulling roots from `yip-ctrl`](#yip-rendezvous-pulling-roots-from-yip-ctrl), and a full REALITY example is [Scenario C](#scenario-c-censorship-circumvention-transport-reality--utls--daita).
