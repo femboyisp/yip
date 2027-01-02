@@ -554,6 +554,72 @@ fn packet_ticks_progress_during_blocked_dns_install_and_expiry() {
     ));
 }
 
+#[test]
+fn dropping_the_domain_sweeper_waits_for_its_worker() {
+    use std::sync::mpsc;
+
+    /// Blocks in `remove` so the sweeper's worker is still inside `sweep`.
+    struct BlockingRemove {
+        entered: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+    }
+
+    impl DomainRoutes for BlockingRemove {
+        fn add(&mut self, _: &[IpAddr]) -> Result<(), String> {
+            Ok(())
+        }
+        fn remove(&mut self, _: &[IpAddr]) -> Result<(), String> {
+            self.entered
+                .send(())
+                .map_err(|_| "sweeper test ended".to_owned())?;
+            let _ = self.release.recv_timeout(Duration::from_secs(5));
+            Ok(())
+        }
+    }
+
+    let (entered_tx, entered) = mpsc::channel();
+    let (release_tx, release) = mpsc::channel();
+    let hook = Arc::new(DomainSplit::new(
+        domains::DomainRules::parse(&["x.test".into()]).unwrap(),
+        Limits {
+            min_ttl: Duration::ZERO,
+            grace: Duration::ZERO,
+            ..Limits::default()
+        },
+        Arc::default(),
+        Box::new(BlockingRemove {
+            entered: entered_tx,
+            release,
+        }),
+    ));
+    let mut runtime = super::SplitRuntime {
+        domains: Some(hook.clone()),
+        sweeper: Some(super::DomainSweeper::spawn().unwrap()),
+        ..Default::default()
+    };
+    let mut reply = build_reply(
+        "x.test",
+        &[("x.test", 60, Rdata::A("192.0.2.7".parse().unwrap()))],
+    );
+    assert_eq!(hook.on_answer(&mut reply, Instant::now()), Verdict::Release);
+    hook.set_refused(Vec::new(), HashSet::from([ip("192.0.2.7")]));
+    assert!(runtime.tick(1000).is_some());
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let sweeper = runtime.sweeper.take().unwrap();
+    let (finished_tx, finished) = mpsc::channel();
+    std::thread::spawn(move || {
+        drop(sweeper);
+        finished_tx.send(()).unwrap();
+    });
+    assert!(
+        finished.recv_timeout(Duration::from_secs(2)).is_err(),
+        "dropping the sweeper returned while its worker was still updating routes"
+    );
+    release_tx.send(()).unwrap();
+    finished.recv_timeout(Duration::from_secs(5)).unwrap();
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_sweep_that_already_holds_the_old_policy_cannot_reinstall_it() {
