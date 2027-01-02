@@ -85,18 +85,24 @@ class TestWireFormatGenerator(unittest.TestCase):
         svg_str = generate_wire_format_module.generate_wire_format_svg()
         self.assertIn("PANEL B", svg_str)
         self.assertIn("Post-Quantum Hybrid Handshake", svg_str)
-        # Sizes from yip-crypto and yipd (handshake v2): 1 type byte +
-        # FLIGHT_1_BASE_LEN (1184) + 1 form byte + 12-byte TAI64N timestamp +
-        # 16-byte mac1; 1 type byte + FLIGHT_2_BASE_LEN (48).
-        self.assertIn("Message 1 (Initiator → Responder) — 1,214 Bytes + cert:", svg_str)
-        self.assertIn("ct (1088B)", svg_str)
-        self.assertIn("mac1", svg_str)
-        self.assertIn("e_i (32B)", svg_str)
-        self.assertIn("Enc(s_i)+Tag", svg_str)
-        self.assertIn("Message 2 (Responder → Initiator) — 49 Bytes + cert:", svg_str)
-        self.assertIn("e_r (32B)", svg_str)
+        self.assertIn("Handshake v3", svg_str)
+        # Unfragmented ML-KEM-768 messages without certificates or cookies.
+        # Both flights have a 16-byte payload tag. The Init also includes
+        # the form byte, a TAI64N timestamp and a trailing mac1.
+        init = 1 + (32 + 48 + 1088 + 1184 + 16) + 1 + 12 + 16
+        resp = 1 + (32 + 1088 + 16)
+        labels = [node.text for node in ET.fromstring(svg_str).iter("{http://www.w3.org/2000/svg}text")]
+        start = labels.index(f"Message 1 (Initiator → Responder) — {init:,} B + optional cert")
+        reply = labels.index(f"Message 2 (Responder → Initiator) — {resp:,} B + optional payload")
+        details = labels.index("Raw UDP at 1,400 B without certs • two Init fragments and one response")
+        # Each field has a name and a caption. Verify field order in both flights.
+        self.assertEqual(labels[start + 1:reply:2], [
+            "Type", "e_i (32B)", "Enc(s_i)+Tag", "ct_s (1088B)", "ek_i (1184B)", "Enc(payload)", "mac1",
+        ])
+        self.assertEqual(labels[reply + 1:details:2], [
+            "Type", "e_r (32B)", "ct_e (1088B)", "Enc(payload) + Tag",
+        ])
         self.assertIn("OBF_MTU_BUDGET", svg_str)
-        self.assertNotIn("ek_A", svg_str)
 
     def test_panel_c_epoch_ratchet(self):
         svg_str = generate_wire_format_module.generate_wire_format_svg()

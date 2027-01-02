@@ -844,14 +844,14 @@ impl PeerManager {
     /// all repeats went, it is not due yet, or the budget is spent (the
     /// tick tries again).
     pub(super) fn nat_retired_resend(&mut self, idx: usize, now_ms: u64) -> Vec<EgressDatagram> {
-        let due = self
-            .nat
-            .retired
-            .get(&self.peers[idx].pubkey)
-            .is_some_and(|r| {
-                now_ms < r.until && r.resends < RETIRED_RESENDS && now_ms >= r.next_resend_ms
-            });
-        if !due || !self.take_server_budget(idx, now_ms, true) {
+        let Some(r) = self.nat.retired.get(&self.peers[idx].pubkey) else {
+            return Vec::new();
+        };
+        if now_ms >= r.until
+            || r.resends >= RETIRED_RESENDS
+            || now_ms < r.next_resend_ms
+            || !self.take_relay_retry_budget(idx, now_ms, r.hs.init_pkt.len())
+        {
             return Vec::new();
         }
         let Some(r) = self.nat.retired.get_mut(&self.peers[idx].pubkey) else {
@@ -862,8 +862,8 @@ impl PeerManager {
         // Sent again: its answer no longer times a round trip (#558).
         r.hs.last_sent_ms = now_ms;
         let init = r.hs.init_pkt.clone();
-        let frag_len = super::handshake_frag_len_for(self.max_egress_len);
-        super::handshake_packets(&init, frag_len, &mut self.junk_rng)
+        let frag_len = super::handshake_frag_len_for_path(self.max_egress_len, true);
+        super::handshake_packets(&init, frag_len)
             .into_iter()
             .filter_map(|p| self.relay_wrap(idx, p))
             .collect()
@@ -1164,19 +1164,23 @@ mod tests {
         }
     }
 
-    /// Whether `d` is a handshake Init to `dst`. Not a relay message: the
-    /// relay's `Register` tag is the same byte as `HandshakeInit`.
+    /// A direct Init or one of its fragments. The relay's Register
+    /// tag shares the Init byte, so exclude the rendezvous server.
     fn is_init_to(d: &EgressDatagram, dst: SocketAddr) -> bool {
-        d.dst == dst && d.dst != mock_server() && d.bytes[0] == PacketType::HandshakeInit as u8
+        let init = u8::from(PacketType::HandshakeInit);
+        d.dst == dst
+            && d.dst != mock_server()
+            && (d.bytes.first() == Some(&init)
+                || d.bytes
+                    .starts_with(&[yip_wire::fragment::PACKET_TYPE_HANDSHAKE_FRAG, init]))
     }
 
     /// Tick `pm` at `now` (the path machine starts a handshake toward its
     /// candidate, as for any idle peer) and return its Init to `dst`.
     fn tick_init_to(pm: &mut PeerManager, now: u64, dst: SocketAddr) -> Option<Vec<u8>> {
-        pm.tick(now)?
-            .iter()
-            .find(|d| is_init_to(d, dst))
-            .map(|d| d.bytes.clone())
+        let out = pm.tick(now)?;
+        assert_ne!(dst, mock_server());
+        init_to(out, dst)
     }
 
     /// Answer the node's registration request as the relay at `from` does.
@@ -2049,21 +2053,15 @@ mod tests {
 
         // L's retry reaches S from L's new mapping, not where S punches.
         let out = udp_of(&pm_s.on_udp(l_new, &l_init, 1_000));
-        let s_init = out
-            .iter()
-            .find(|d| d.dst == l_new && d.bytes[0] == PacketType::HandshakeInit as u8)
-            .expect("the punch moves to where the peer's Init came from")
-            .bytes
-            .clone();
+        let s_init =
+            init_to(&out, l_new).expect("the punch moves to where the peer's Init came from");
 
         // A late lookup answer does not move it back, nor does the next
         // tick.
         let _ = pm_s.on_udp(mock_server(), &answer(&large.public, l_seen), 1_005);
         assert_eq!(pm_s.peers[0].path.candidate(), Some(l_new));
         let ticked = pm_s.tick(1_006).map(<[_]>::to_vec).unwrap_or_default();
-        assert!(!ticked
-            .iter()
-            .any(|d| d.dst == l_seen && d.bytes[0] == PacketType::HandshakeInit as u8));
+        assert!(!ticked.iter().any(|d| is_init_to(d, l_seen)));
         // The same Init again, from yet another port, a retry later: it is
         // not newer, so the punch stays.
         let l_other: SocketAddr = "198.51.100.50:30007".parse().unwrap();
@@ -2261,16 +2259,9 @@ mod tests {
 
     /// The payload of every handshake message `out` sends through the relay.
     fn relayed(out: &[EgressDatagram], ty: PacketType) -> Vec<Vec<u8>> {
-        out.iter()
-            .filter(|d| d.dst == mock_server())
-            .filter_map(|d| match decode(&d.bytes) {
-                Some(Message::RelaySend { payload, .. })
-                    if payload.first() == Some(&(ty as u8)) =>
-                {
-                    Some(payload)
-                }
-                _ => None,
-            })
+        relayed_handshakes(out.iter().filter(|d| d.dst == mock_server()))
+            .into_iter()
+            .filter(|msg| msg[0] == u8::from(ty))
             .collect()
     }
 
@@ -3844,21 +3835,23 @@ mod tests {
             &obs_bytes(seen, peer_obs_msg(&ca, &large, &[], 3)),
             now,
         );
+        // The observation opens the mapping. The lookup answer supplies
+        // the direct candidate to dial when the answer wait expires.
+        let _ = pm_s.on_udp(
+            mock_server(),
+            &peer_info(&ca, &large, seen, vec![seen]),
+            now + 1,
+        );
         assert!(pm_s.peers[0].pending_tun.is_empty());
         let mut dialed = None;
         for t in (now + 100..now + 10_000).step_by(100) {
-            let out = pm_s.tick(t).map(<[_]>::to_vec).unwrap_or_default();
-            if out.iter().any(|d| {
-                d.dst != mock_server()
-                    && d.bytes.first() == Some(&(PacketType::HandshakeInit as u8))
-            }) {
+            if tick_init_to(&mut pm_s, t, seen).is_some() {
                 dialed = Some(t - now);
                 break;
             }
         }
-        eprintln!("dialed {dialed:?} ms after the reopen");
         assert!(
-            dialed.is_some_and(|ms| ms <= ANSWER_WAIT_MS + 1_000),
+            dialed.is_some_and(|ms| (ANSWER_WAIT_MS..=ANSWER_WAIT_MS + 1_000).contains(&ms)),
             "{dialed:?}"
         );
     }
@@ -4336,6 +4329,7 @@ mod tests {
         a_relay: bool,
         b_relay: bool,
         a_sent_before_b: usize,
+        a_relayed_inits_before_b: usize,
         a_direct_inits_before_b: Vec<u64>,
     }
 
@@ -4364,6 +4358,7 @@ mod tests {
             a_relay: false,
             b_relay: false,
             a_sent_before_b: 0,
+            a_relayed_inits_before_b: 0,
             a_direct_inits_before_b: Vec::new(),
         };
         let route =
@@ -4396,10 +4391,9 @@ mod tests {
             let sent_a = pa.tick(t).map(<[_]>::to_vec).unwrap_or_default();
             if !b_up {
                 out.a_sent_before_b += sent_a.len();
-                for d in &sent_a {
-                    if is_init_to(d, b_addr) {
-                        out.a_direct_inits_before_b.push(t);
-                    }
+                out.a_relayed_inits_before_b += relayed(&sent_a, PacketType::HandshakeInit).len();
+                if init_to(&sent_a, b_addr).is_some() {
+                    out.a_direct_inits_before_b.push(t);
                 }
             }
             for d in &sent_a {
@@ -4464,19 +4458,15 @@ mod tests {
     /// The relay works and the peer is offline for longer than one relayed
     /// attempt: after it runs out, the next attempt tries the peer's
     /// address again, then goes back to the relay; the peer that comes
-    /// online later still gets a session. An offline peer costs about as
-    /// many datagrams as before: one 90 s relayed attempt per ~98 s, plus
-    /// a few direct Inits and a lookup.
+    /// online later still gets a session. An offline peer costs one 90 s
+    /// relayed attempt per ~98 s plus a few direct Inits and a lookup.
     #[test]
     fn after_an_unanswered_relayed_attempt_the_address_is_tried_again() {
         let r = late_pair(true, true, 200_000, 400_000);
-        // About one relayed Init a second plus registrations and lookups;
-        // the direct retries add 8 Inits per ~98 s round.
-        let per_s = r.a_sent_before_b as f64 / 200.0;
-        eprintln!(
-            "offline peer, relay up: {} datagrams in 200 s ({per_s:.2}/s), direct Inits at {:?}",
-            r.a_sent_before_b, r.a_direct_inits_before_b
-        );
+        // A bare v3 Init takes two datagrams on both paths. Keep the
+        // original budget of 1.5 messages/s over 200 s, allowing exactly
+        // one extra datagram per complete Init for its second fragment.
+        let inits = r.a_direct_inits_before_b.len() + r.a_relayed_inits_before_b;
         assert!(
             r.connected_at.is_some(),
             "the peer gets a session when it comes online"
@@ -4491,7 +4481,11 @@ mod tests {
             "the address is tried again: {:?}",
             r.a_direct_inits_before_b
         );
-        assert!(per_s < 1.5, "{per_s:.2} datagrams/s for one offline peer");
+        assert!(
+            r.a_sent_before_b < 300 + inits,
+            "{} datagrams for {inits} Inits in 200 s for one offline peer",
+            r.a_sent_before_b
+        );
     }
 
     /// Both behind symmetric NATs (which go to the relay at once), with an
@@ -5428,10 +5422,9 @@ mod tests {
             yip_crypto::derive_pq_keypair(&b.private, yip_crypto::PqKemAlgorithm::MlKem768);
         pm_ini.peers[0].pq_public_key = Some(b_ek.as_bytes().to_vec());
         let dgs = pm_ini.begin_handshake(0, mock_server(), true, 100).unwrap();
-        let init_payload = match yip_rendezvous::decode(&dgs[0].bytes).unwrap() {
-            yip_rendezvous::Message::RelaySend { payload, .. } => payload,
-            other => panic!("expected RelaySend, got {other:?}"),
-        };
+        let [init_payload]: [Vec<u8>; 1] = relayed_handshakes(&dgs)
+            .try_into()
+            .expect("one relayed Init");
         let (_est_r, resp_pkt, _, _) =
             HandshakeState::start_responder(&b.private, &init_payload, &[]).unwrap();
         let relay_resp = rdv_bytes(&yip_rendezvous::Message::RelayDeliver {
@@ -5553,8 +5546,13 @@ mod tests {
         let peer_cert = mk_cert(&ca, peer_kp.public, peer_sign.verifying_key().to_bytes());
         let mut peer_cert_bytes = Vec::new();
         peer_cert.encode(&mut peer_cert_bytes);
-        let (_est_r, resp_pkt, _, _) =
-            HandshakeState::start_responder(&peer_kp.private, &init_pkt, &peer_cert_bytes).unwrap();
+        let (_est_r, resp_pkt, _, _) = HandshakeState::start_responder_with_kem(
+            &peer_kp.private,
+            &init_pkt,
+            &peer_cert_bytes,
+            yip_crypto::PqKemAlgorithm::MlKem768,
+        )
+        .unwrap();
         let relayed_resp = rdv_bytes(&yip_rendezvous::Message::RelayDeliver {
             src: node_id(&peer_kp.public),
             payload: resp_pkt.clone(),

@@ -1,0 +1,82 @@
+---
+# Runs the ProVerif 2.05 symbolic verification model for handshake v3
+# (verify/handshake-v3/handshake.pv) and asserts all expected RESULT lines.
+name: ProVerif Symbolic Verification
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'verify/handshake-v3/**'
+      - 'crates/yip-crypto/src/lib.rs'
+      - 'crates/yip-crypto/src/handshake.rs'
+      - 'crates/yip-crypto/src/symmetric.rs'
+      - '.github/workflows/proverif.yml'
+  pull_request:
+  schedule:
+    - cron: '0 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: proverif-${{ github.event_name }}-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.event_name == 'workflow_dispatch' && github.run_id || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      proverif: ${{ steps.diff.outputs.proverif }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: diff
+        run: |
+          proverif=true
+          if [ "${{ github.event_name }}" = pull_request ] &&
+             files="$(git diff --name-only --no-renames "origin/${{ github.base_ref }}...HEAD")" &&
+             ! grep -qE '^(verify/handshake-v3/|crates/yip-crypto/src/(lib|handshake|symmetric)\.rs$|\.github/workflows/proverif\.yml$)' <<<"$files"; then
+            proverif=false
+          fi
+          echo "proverif=$proverif" | tee -a "$GITHUB_OUTPUT"
+
+  proverif-verify:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.proverif != 'false') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache ProVerif 2.05 binary
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/proverif-2.05
+          key: ubuntu-24.04-${{ runner.arch }}-proverif-2.05
+
+      - name: Install and build ProVerif 2.05
+        run: |
+          set -euo pipefail
+          if [ ! -x "$HOME/.local/proverif-2.05/proverif" ]; then
+            sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ocaml-nox
+            tmp="$(mktemp -d)"
+            trap 'rm -rf "$tmp"' EXIT
+            if ! curl -fsSL "https://bblanche.gitlabpages.inria.fr/proverif/proverif2.05.tar.gz" -o "$tmp/proverif2.05.tar.gz"; then
+              curl -fsSL "https://proverif.inria.fr/proverif2.05.tar.gz" -o "$tmp/proverif2.05.tar.gz"
+            fi
+            echo "4871f53c32ab4a04669a060c4886ba5d9080496963fb980a9a62d2c429ceabc4  $tmp/proverif2.05.tar.gz" | sha256sum -c -
+            tar -xzf "$tmp/proverif2.05.tar.gz" -C "$tmp"
+            (cd "$tmp/proverif2.05" && ./build -nointeract native)
+            test -x "$tmp/proverif2.05/proverif"
+            mkdir -p "$HOME/.local/proverif-2.05"
+            cp "$tmp/proverif2.05/proverif" "$HOME/.local/proverif-2.05/proverif"
+            chmod +x "$HOME/.local/proverif-2.05/proverif"
+          fi
+
+      - name: Verify handshake v3 model
+        run: |
+          export PATH="$HOME/.local/proverif-2.05:$PATH"
+          ./verify/handshake-v3/check.sh

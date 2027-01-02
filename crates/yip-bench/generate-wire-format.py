@@ -324,58 +324,58 @@ def generate_wire_format_svg() -> str:
     canvas.rect(546.0, 84.0, 82.0, 20.0, rx=4.0, fill=COLOR_PQ_BG, stroke=COLOR_PQ, stroke_width=1.0)
     canvas.text(587.0, 98.0, "PANEL B", fill=COLOR_PQ_LIGHT, font_size=9.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
     canvas.text(638.0, 98.0, "Post-Quantum Hybrid Handshake", fill=COLOR_TEXT_MAIN, font_size=13.0, font_weight="700")
-    canvas.text(546.0, 118.0, "Noise-IKpsk2 + ML-KEM-768 • One Round Trip", fill=COLOR_TEXT_MUTED, font_size=10.5)
+    canvas.text(546.0, 118.0, "Handshake v3 • Noise-IKpsk2 + ML-KEM-768 • One round trip", fill=COLOR_TEXT_MUTED, font_size=10.5)
 
-    # Message 1 (handshake v2, #566): type byte + Flight 1 (yip_crypto
-    # FLIGHT_1_BASE_LEN = 1184 for ML-KEM-768) + the payload's form byte and
-    # 12-byte TAI64N timestamp + the membership cert, if any + 16-byte mac1.
-    canvas.text(546.0, 137.0, "Message 1 (Initiator → Responder) — 1,214 Bytes + cert:", fill=COLOR_PQ_LIGHT, font_size=9.5, font_family=FONT_MONO, font_weight="700")
-    m1_y = 144.0
-    canvas.rect(546.0, m1_y, 34.0, 34.0, rx=3.0, fill=COLOR_CARD_BG, stroke=COLOR_OBF, stroke_width=1.0)
-    canvas.text(563.0, m1_y + 14.0, "Type", fill=COLOR_OBF_LIGHT, font_size=8.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
-    canvas.text(563.0, m1_y + 26.0, "1B", fill=COLOR_TEXT_MUTED, font_size=8.0, text_anchor="middle")
-    canvas.rect(582.0, m1_y, 70.0, 34.0, rx=3.0, fill=COLOR_NOISE_BG, stroke=COLOR_NOISE_LIGHT, stroke_width=1.0)
-    canvas.text(617.0, m1_y + 14.0, "e_i (32B)", fill=COLOR_NOISE_LIGHT, font_size=8.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
-    canvas.text(617.0, m1_y + 26.0, "Noise Ephem", fill=COLOR_TEXT_MUTED, font_size=8.0, text_anchor="middle")
-    canvas.rect(654.0, m1_y, 88.0, 34.0, rx=3.0, fill=COLOR_DATA_BG, stroke=COLOR_DATA, stroke_width=1.0)
-    canvas.text(698.0, m1_y + 14.0, "Enc(s_i)+Tag", fill=COLOR_DATA_LIGHT, font_size=8.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
-    canvas.text(698.0, m1_y + 26.0, "48B Static Key", fill=COLOR_TEXT_MUTED, font_size=8.0, text_anchor="middle")
-    canvas.rect(744.0, m1_y, 128.0, 34.0, rx=3.0, fill=COLOR_PQ_BG, stroke=COLOR_PQ, stroke_width=1.0)
-    canvas.text(808.0, m1_y + 14.0, "ct (1088B)", fill=COLOR_PQ_LIGHT, font_size=8.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
-    canvas.text(808.0, m1_y + 26.0, "Encaps to Responder pk", fill=COLOR_TEXT_MUTED, font_size=8.0, text_anchor="middle")
-    canvas.rect(874.0, m1_y, 76.0, 34.0, rx=3.0, fill=COLOR_DATA_BG, stroke=COLOR_DATA, stroke_width=1.0)
-    canvas.text(912.0, m1_y + 14.0, "Enc(payload)", fill=COLOR_DATA_LIGHT, font_size=8.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
-    canvas.text(912.0, m1_y + 26.0, "+16B Tag", fill=COLOR_TEXT_MUTED, font_size=8.0, text_anchor="middle")
-    canvas.rect(952.0, m1_y, 48.0, 34.0, rx=3.0, fill=COLOR_CARD_BG, stroke=COLOR_OBF, stroke_width=1.0)
-    canvas.text(976.0, m1_y + 14.0, "mac1", fill=COLOR_OBF_LIGHT, font_size=8.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
-    canvas.text(976.0, m1_y + 26.0, "16B", fill=COLOR_TEXT_MUTED, font_size=8.0, text_anchor="middle")
+    def handshake_row(y, fields):
+        x = 546.0
+        for width, name, caption, (bg, edge, text) in fields:
+            center = x + width / 2
+            canvas.rect(x, y, width, 34.0, rx=3.0, fill=bg, stroke=edge, stroke_width=1.0)
+            canvas.text(center, y + 14.0, name, fill=text, font_size=8.5, font_family=FONT_MONO,
+                        font_weight="700", text_anchor="middle")
+            canvas.text(center, y + 26.0, caption, fill=COLOR_TEXT_MUTED, font_size=8.0, text_anchor="middle")
+            x += width + 2.0
 
-    # Message 2: type byte + Flight 2 (FLIGHT_2_BASE_LEN = 48) + payload.
-    canvas.text(546.0, 193.0, "Message 2 (Responder → Initiator) — 49 Bytes + cert:", fill=COLOR_PQ_LIGHT, font_size=9.5, font_family=FONT_MONO, font_weight="700")
-    m2_y = 200.0
-    canvas.rect(546.0, m2_y, 34.0, 34.0, rx=3.0, fill=COLOR_CARD_BG, stroke=COLOR_OBF, stroke_width=1.0)
-    canvas.text(563.0, m2_y + 14.0, "Type", fill=COLOR_OBF_LIGHT, font_size=8.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
-    canvas.text(563.0, m2_y + 26.0, "1B", fill=COLOR_TEXT_MUTED, font_size=8.0, text_anchor="middle")
-    canvas.rect(582.0, m2_y, 70.0, 34.0, rx=3.0, fill=COLOR_NOISE_BG, stroke=COLOR_NOISE_LIGHT, stroke_width=1.0)
-    canvas.text(617.0, m2_y + 14.0, "e_r (32B)", fill=COLOR_NOISE_LIGHT, font_size=8.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
-    canvas.text(617.0, m2_y + 26.0, "Noise Ephem", fill=COLOR_TEXT_MUTED, font_size=8.0, text_anchor="middle")
-    canvas.rect(654.0, m2_y, 346.0, 34.0, rx=3.0, fill=COLOR_DATA_BG, stroke=COLOR_DATA, stroke_width=1.0)
-    canvas.text(827.0, m2_y + 14.0, "Enc(cert ‖ seen addr) + Tag", fill=COLOR_DATA_LIGHT, font_size=8.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
-    canvas.text(827.0, m2_y + 26.0, "Empty Without Membership; +16B Tag", fill=COLOR_TEXT_MUTED, font_size=8.0, text_anchor="middle")
+    framing = (COLOR_CARD_BG, COLOR_OBF, COLOR_OBF_LIGHT)
+    noise = (COLOR_NOISE_BG, COLOR_NOISE_LIGHT, COLOR_NOISE_LIGHT)
+    encrypted = (COLOR_DATA_BG, COLOR_DATA, COLOR_DATA_LIGHT)
+    kem = (COLOR_PQ_BG, COLOR_PQ, COLOR_PQ_LIGHT)
+
+    # Plain Init before fragmentation. Add the form, TAI64N and mac1 to
+    # Flight 1 and the type byte. A cookie retry adds two copies of the cookie.
+    canvas.text(546.0, 137.0, "Message 1 (Initiator → Responder) — 2,398 B + optional cert", fill=COLOR_PQ_LIGHT, font_size=9.5, font_family=FONT_MONO, font_weight="700")
+    handshake_row(144.0, [
+        (34, "Type", "1B", framing),
+        (60, "e_i (32B)", "X25519", noise),
+        (74, "Enc(s_i)+Tag", "32B + 16B tag", encrypted),
+        (80, "ct_s (1088B)", "To static key", kem),
+        (80, "ek_i (1184B)", "Ephemeral key", kem),
+        (72, "Enc(payload)", "+16B tag", encrypted),
+        (42, "mac1", "16B", framing),
+    ])
+
+    # Response before fragmentation. An empty payload still has a tag.
+    canvas.text(546.0, 193.0, "Message 2 (Responder → Initiator) — 1,137 B + optional payload", fill=COLOR_PQ_LIGHT, font_size=9.5, font_family=FONT_MONO, font_weight="700")
+    handshake_row(200.0, [
+        (34, "Type", "1B", framing),
+        (60, "e_r (32B)", "X25519", noise),
+        (154, "ct_e (1088B)", "To initiator’s ephemeral key", kem),
+        (200, "Enc(payload) + Tag", "Optional cert and observed address + 16B tag", encrypted),
+    ])
 
     # Technical Details Sub-card
     info_y = 246.0
     canvas.rect(546.0, info_y, 454.0, 90.0, rx=6.0, fill=COLOR_SUB_CARD_BG, stroke=COLOR_CANVAS_BORDER, stroke_width=1.0)
-    canvas.text(558.0, info_y + 17.0, "✓ Without a cert: Msg 1 1,214B, Msg 2 49B (< 1,420B OBF_MTU_BUDGET)", fill=COLOR_PQ_LIGHT, font_size=9.0, font_family=FONT_MONO, font_weight="700")
-    canvas.text(558.0, info_y + 33.0, "• The initiator encapsulates to the responder's static ML-KEM-768", fill=COLOR_TEXT_MUTED, font_size=9.0)
-    canvas.text(558.0, info_y + 46.0, "  key (pq_public_key); the responder decapsulates with its own.", fill=COLOR_TEXT_MUTED, font_size=9.0)
-    canvas.text(558.0, info_y + 61.0, "• Msg 1 payload: form byte ‖ 12B TAI64N ‖ cert (if any); then mac1.", fill=COLOR_PQ_LIGHT, font_size=9.0, font_weight="700")
-    canvas.text(558.0, info_y + 75.0, "• Msg 2 payload is empty without membership (yipd frame_resp_payload).", fill=COLOR_TEXT_DIM, font_size=8.5)
+    canvas.text(558.0, info_y + 17.0, "Raw UDP at 1,400 B without certs • two Init fragments and one response", fill=COLOR_PQ_LIGHT, font_size=9.0, font_family=FONT_MONO, font_weight="700")
+    canvas.text(558.0, info_y + 33.0, "• The plain Init payload starts with a form byte and a 12B TAI64N timestamp.", fill=COLOR_TEXT_MUTED, font_size=9.0)
+    canvas.text(558.0, info_y + 46.0, "• A cookie retry adds 24B before e_i and 24B inside the encrypted payload.", fill=COLOR_TEXT_MUTED, font_size=9.0)
+    canvas.text(558.0, info_y + 61.0, "• Both messages can fragment. Each fragment has a 12B header.", fill=COLOR_TEXT_MUTED, font_size=9.0)
+    canvas.text(558.0, info_y + 75.0, "• Sizes exclude fragmentation and obfuscation (1,420B OBF_MTU_BUDGET).", fill=COLOR_TEXT_DIM, font_size=8.5)
 
     # Outcome banner
     ob2_y = 344.0
     canvas.rect(546.0, ob2_y, 454.0, 24.0, rx=4.0, fill=COLOR_PQ_BG, stroke=COLOR_PQ, stroke_width=1.0)
-    canvas.text(773.0, ob2_y + 16.0, "Key exchange: hybrid X25519 + ML-KEM-768 (PQNoise_IKpsk2)", fill=COLOR_PQ_LIGHT, font_size=9.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
+    canvas.text(773.0, ob2_y + 16.0, "Session keys mix X25519 with both ML-KEM secrets", fill=COLOR_PQ_LIGHT, font_size=9.5, font_family=FONT_MONO, font_weight="700", text_anchor="middle")
 
     # =========================================================================
     # PANEL C: 120-SECOND EPOCH KEY RATCHET OVERLAP (ZERO-LOSS ROTATION)

@@ -2,6 +2,9 @@
 
 This guide walks through system requirements, installation workflows, production init service integration, and a complete end-to-end tutorial to establish your first encrypted, forward-error-corrected `yip` tunnel between two Linux hosts.
 
+> [!IMPORTANT]
+> This source tree uses the [draft v3 handshake](03-architecture.md#handshake-wire-message-breakdown). The 0.3.0 packages and images use v2. To test v3, build both endpoints from a matching revision and restart them together. Include any client app in that upgrade. A mixed pair cannot establish a session.
+
 For comprehensive configuration directives and wire protocol internals, refer to:
 - [migrating-from-wireguard.md](migrating-from-wireguard.md): Direct mapping guide for migrating existing Linux WireGuard tunnels to yip.
 - [02-configuration.md](02-configuration.md): Configuration syntax, every option, and the topology catalog (NAT traversal, mesh, relays).
@@ -184,7 +187,7 @@ sudo cp /usr/share/yip/example.config /etc/yip/yipd.conf   # and edit it
 sudo systemctl enable --now yipd                            # Alpine: rc-update add yipd && rc-service yipd start
 ```
 
-Upgrading a package (from v0.2.1 on) never restarts `yipd`, since that drops its tunnels, nor `yip-rendezvous` or `yip-ctrl`: they keep running the old binaries. The upgrade says which are still running and how to restart them, for example `yip: still running the version it was started with: yipd(pid 812).` followed by `When convenient: systemctl restart <service>`. Restart each when it suits you, except when going from 0.2.x to 0.3.0: then restart all nodes together, since a restarted node cannot connect to one still on 0.2.x. Read [Upgrading from 0.2.x](../CHANGELOG.md#upgrading-from-02x) first. Removing the package stops the services first (systemd, OpenRC, runit; on Void it also removes the `/var/service` links).
+Upgrading a package (from v0.2.1 on) never restarts `yipd`, since that drops its tunnels, nor `yip-rendezvous` or `yip-ctrl`: they keep running the old binaries. The upgrade says which are still running and how to restart them, for example `yip: still running the version it was started with: yipd(pid 812).` followed by `When convenient: systemctl restart <service>`. Coordinate restarts across a handshake version change. This applies both to 0.2.x → 0.3.0 and to a test deployment moving from 0.3.0 to the draft v3 handshake. Read [Upgrading from 0.2.x](../CHANGELOG.md#upgrading-from-02x) first. Removing the package stops the services first (systemd, OpenRC, runit; on Void it also removes the `/var/service` links).
 
 ### Nix and NixOS
 

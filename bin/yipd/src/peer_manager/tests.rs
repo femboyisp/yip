@@ -312,9 +312,7 @@ fn initiator_retransmits_same_init_within_total_window_then_gives_up() {
     );
 
     // Kick off a lazy handshake with an outbound TUN packet.
-    let init_out = pm.on_tun(&dummy_tun_pkt(), 0).to_vec();
-    assert_eq!(init_out.len(), 1);
-    let init_bytes = init_out[0].bytes.clone();
+    let init_bytes = single_handshake(pm.on_tun(&dummy_tun_pkt(), 0));
     assert_eq!(init_bytes[0], PacketType::HandshakeInit as u8);
     assert!(matches!(
         pm.peers[0].state,
@@ -328,24 +326,17 @@ fn initiator_retransmits_same_init_within_total_window_then_gives_up() {
     let mut t = 0u64;
     for _ in 0..20 {
         t += HANDSHAKE_RETRY_MS;
-        let out = pm.tick(t).map(<[_]>::to_vec).unwrap_or_default();
-        assert_eq!(out.len(), 1, "a retransmit is emitted every retry interval");
+        let retry = single_handshake(pm.tick(t).expect("a retransmit each retry interval"));
         assert_eq!(
-            crate::handshake::init_ephemeral(&out[0].bytes),
+            crate::handshake::init_ephemeral(&retry),
             Some(eph),
             "every retransmit keeps the attempt's ephemeral"
         );
         if t == 4_000 || t == 12_000 {
-            assert_ne!(
-                out[0].bytes, current,
-                "rebuilt with a new timestamp at {t} ms"
-            );
-            current = out[0].bytes.clone();
+            assert_ne!(retry, current, "rebuilt with a new timestamp at {t} ms");
+            current = retry;
         } else {
-            assert_eq!(
-                out[0].bytes, current,
-                "retransmit at {t} ms repeats the init"
-            );
+            assert_eq!(retry, current, "retransmit at {t} ms repeats the init");
         }
         assert!(
             matches!(pm.peers[0].state, PeerSessionState::Handshaking(_)),
@@ -412,7 +403,7 @@ fn handshaking_retransmit_chunks_large_init_datagram() {
 
 /// #533: over QUIC (`set_max_egress_len(1162)`), a handshake Init carrying a
 /// membership cert with a post-quantum key (ML-KEM-768 encaps key, 1184 B)
-/// is about 2.5 KB. Every packet of it, first send and retransmit, must fit
+/// exceeds 3.5 KB. Every packet of it, first send and retransmit, must fit
 /// the DATAGRAM budget, and the fragments must reassemble into the Init.
 /// Before, `PeerManager` cut it into 1400-byte fragments, which QUIC refused
 /// as too large on every attempt.
@@ -428,6 +419,13 @@ fn cert_bearing_init_is_split_to_the_transport_limit() {
     cert.tags
         .push((yip_membership::TAG_PQ_ENCAPS_KEY, vec![0x42; 1184]));
     cert.ca_sig = ca.sign(&cert_signing_body(&cert)).to_bytes();
+    let mut encoded = Vec::new();
+    cert.encode(&mut encoded);
+    let kem = yip_crypto::PqKemAlgorithm::MlKem768;
+    let init_len = 1
+        + kem.flight_1_base_len()
+        + crate::handshake::frame_member_init_payload(kem, &encoded, None).len()
+        + yip_wire::cookie::MAC1_LEN;
     let membership = Membership::new(
         vec![ca.verifying_key().to_bytes()],
         TEST_NET,
@@ -455,22 +453,8 @@ fn cert_bearing_init_is_split_to_the_transport_limit() {
     pm.set_max_egress_len(LIMIT);
 
     let check = |out: &[EgressDatagram]| {
-        let mut reassembler = yip_wire::fragment::HandshakeReassembler::new();
-        let mut init = None;
-        for dg in out {
-            assert!(dg.bytes.len() <= LIMIT, "a {}-byte packet", dg.bytes.len());
-            assert_eq!(dg.bytes[0], PacketType::HandshakeFrag as u8);
-            if let Ok(Some(full)) = reassembler.process_datagram_from(None, &dg.bytes) {
-                init = Some(full);
-            }
-        }
-        let init = init.expect("the fragments reassemble");
-        assert_eq!(init[0], PacketType::HandshakeInit as u8);
-        assert!(
-            init.len() > 2_000,
-            "the Init carries the cert ({} B)",
-            init.len()
-        );
+        let packets: Vec<_> = out.iter().map(|dg| dg.bytes.clone()).collect();
+        assert_flight_fits(&packets, init_len, LIMIT, "membership Init");
     };
     let first = pm.on_tun(&dummy_tun_pkt(), 0).to_vec();
     check(&first);
@@ -506,16 +490,18 @@ fn assert_flight_fits(pkts: &[Vec<u8>], init_len: usize, limit: usize, what: &st
         assert_eq!(pkts[0].len(), init_len, "{what}");
         return;
     }
-    assert!(
-        pkts.len() > 1,
-        "{what}: {init_len} B at limit {limit} is split"
+    assert_eq!(
+        pkts.len(),
+        (init_len - 1).div_ceil(limit - yip_wire::fragment::FRAGMENT_HEADER_LEN),
+        "{what}: {init_len} B at limit {limit}"
     );
     let mut reassembler = yip_wire::fragment::HandshakeReassembler::new();
     let mut init = None;
     for p in pkts {
         assert_eq!(p[0], PacketType::HandshakeFrag as u8, "{what}");
         assert!(p.len() <= limit, "{what}: a {}-byte fragment", p.len());
-        if let Ok(Some(full)) = reassembler.process_datagram_from(None, p) {
+        if let Some(full) = reassembler.process_datagram(p).expect("valid fragment") {
+            assert!(init.is_none(), "{what}: multiple messages");
             init = Some(full);
         }
     }
@@ -524,35 +510,80 @@ fn assert_flight_fits(pkts: &[Vec<u8>], init_len: usize, limit: usize, what: &st
     assert_eq!(init.len(), init_len, "{what}");
 }
 
-/// A handshake datagram of exactly `frag_len` bytes goes whole and draws no
-/// fragment id; one byte longer, it is split under one drawn id.
 #[test]
 fn handshake_packets_split_only_above_frag_len() {
-    let mut pkt: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+    let mut pkt = vec![42; 1000];
     pkt[0] = PacketType::HandshakeInit as u8;
-    for frag_len in [pkt.len() - 1, pkt.len(), pkt.len() + 1] {
-        let mut rng = yip_obf::XorShift64::from_seed(0x5eed);
-        let mut twin = rng.clone();
-        let out = handshake_packets(&pkt, frag_len, &mut rng);
-        if pkt.len() <= frag_len {
-            assert_eq!(out, vec![pkt.clone()], "fits {frag_len}");
-            assert_eq!(rng.next_u64(), twin.next_u64(), "no id drawn");
-        } else {
-            let id = twin.next_u64() as u32;
-            assert!(out.len() > 1);
-            for p in &out {
-                assert_eq!(p[0], PacketType::HandshakeFrag as u8);
-                assert!(p.len() <= frag_len);
-                assert_eq!(u32::from_be_bytes(p[2..6].try_into().unwrap()), id);
-            }
-            assert_eq!(rng.next_u64(), twin.next_u64(), "one id drawn");
-        }
+    for limit in [pkt.len() - 1, pkt.len(), pkt.len() + 1] {
+        let out = handshake_packets(&pkt, limit);
+        assert_flight_fits(&out, pkt.len(), limit, "boundary");
+        assert_eq!(
+            handshake_messages(out.iter().map(Vec::as_slice)).as_slice(),
+            std::slice::from_ref(&pkt)
+        );
     }
 }
 
-/// #533: a cold-start Init exactly as long as the egress limit goes whole,
-/// one byte over it is split; first send (`begin_handshake`) and
-/// retransmit (`tick`) alike.
+/// A retry can fill in a missing first or second half. Neither another
+/// version of the same round nor a changed layout can complete it.
+#[test]
+fn only_verbatim_retries_complete_a_partial_init() {
+    let a = generate_keypair();
+    let b = generate_keypair();
+    let (mut hs, init) = HandshakeState::start_initiator(
+        &a.private,
+        &b.public,
+        &crate::handshake::frame_init_payload(&[]),
+    )
+    .unwrap();
+    let rebuilt = hs.refresh_init(&[]).unwrap();
+    assert_eq!(
+        crate::handshake::init_ephemeral(&init),
+        crate::handshake::init_ephemeral(&rebuilt)
+    );
+
+    let initial = handshake_packets(&init, 1400);
+    let retry = handshake_packets(&init, 1400);
+    let changed = handshake_packets(&rebuilt, 1400);
+    let smaller = handshake_packets(&init, 1300);
+    assert_eq!(initial.len(), 2);
+    assert_eq!(initial, retry);
+    assert_eq!(smaller.len(), 2);
+    // The timed refresh also reserves space for a member response.
+    assert_eq!(changed.len(), 3);
+    for other in [&changed, &smaller] {
+        assert_ne!(initial[0][2..6], other[0][2..6]);
+    }
+
+    for first in [0, 1] {
+        let mut r = yip_wire::HandshakeReassembler::new();
+        let last = 1 - first;
+        assert_eq!(r.process_datagram(&initial[first]).unwrap(), None);
+        assert_eq!(r.process_datagram(&changed[last]).unwrap(), None);
+        assert_eq!(r.process_datagram(&smaller[last]).unwrap(), None);
+        assert_eq!(
+            r.process_datagram(&retry[last]).unwrap(),
+            Some(init.clone())
+        );
+        assert_eq!(r.process_datagram(&changed[first]).unwrap(), None);
+        assert_eq!(
+            r.process_datagram(&changed[2]).unwrap(),
+            Some(rebuilt.clone())
+        );
+        assert_eq!(
+            r.process_datagram(&smaller[first]).unwrap(),
+            Some(init.clone())
+        );
+    }
+}
+
+/// The v3 Init needs at least two packets. Exercise the exact boundary
+/// between two and three fragments, including both fragment headers.
+fn two_fragment_limit(init_len: usize) -> usize {
+    (init_len - 1).div_ceil(2) + yip_wire::fragment::FRAGMENT_HEADER_LEN
+}
+
+/// #533: both first send and retry must honor the egress limit.
 #[test]
 fn cold_start_init_is_split_only_above_the_egress_limit() {
     let kp_local = generate_keypair();
@@ -580,15 +611,10 @@ fn cold_start_init_is_split_only_above_the_egress_limit() {
     };
     let init_len = {
         let mut pm = mk(None);
-        let out = pm.on_tun(&dummy_tun_pkt(), 0).to_vec();
-        assert_eq!(out.len(), 1);
-        out[0].bytes.len()
+        single_handshake(pm.on_tun(&dummy_tun_pkt(), 0)).len()
     };
-    assert!(
-        init_len < 1400,
-        "the Init ({init_len} B) fits raw UDP whole"
-    );
-    for limit in [init_len - 1, init_len, init_len + 1] {
+    let split = two_fragment_limit(init_len);
+    for limit in [split - 1, split, split + 1, 1400] {
         let mut pm = mk(Some(limit));
         let first = handshake_flight(pm.on_tun(&dummy_tun_pkt(), 0));
         assert_flight_fits(&first, init_len, limit, "first send");
@@ -637,16 +663,22 @@ fn rekey_init_is_split_only_above_the_egress_limit() {
 
     let init_len = {
         let (first, retx) = triggered(None);
+        let first = handshake_messages(first.iter().map(Vec::as_slice));
         assert_eq!(first.len(), 1);
-        assert_eq!(retx, first, "the retransmit resends the Init");
-        assert_eq!(scheduled(None).len(), 1);
+        assert_eq!(
+            handshake_messages(retx.iter().map(Vec::as_slice)),
+            first,
+            "the retransmit resends the Init"
+        );
+        let scheduled = scheduled(None);
+        assert_eq!(
+            handshake_messages(scheduled.iter().map(Vec::as_slice)).len(),
+            1
+        );
         first[0].len()
     };
-    assert!(
-        init_len < 1400,
-        "the Init ({init_len} B) fits raw UDP whole"
-    );
-    for limit in [init_len - 1, init_len, init_len + 1] {
+    let split = two_fragment_limit(init_len);
+    for limit in [split - 1, split, split + 1, 1400] {
         let (first, retx) = triggered(Some(limit));
         assert_flight_fits(&first, init_len, limit, "trigger_rekey");
         assert_flight_fits(&retx, init_len, limit, "rekey retransmit");
@@ -773,14 +805,9 @@ fn peer_candidate_then_tick_probes_candidate_with_init() {
     // (Filter by dst — a `Register` control datagram to the server shares
     // the leading byte 0 with `HandshakeInit`, but goes to the server.)
     let out = pm.tick(1).map(<[_]>::to_vec).unwrap_or_default();
-    let init = out
-        .iter()
-        .find(|d| d.dst == candidate)
-        .expect("a handshake Init is emitted toward the candidate");
-    assert_eq!(
-        init.bytes[0],
-        PacketType::HandshakeInit as u8,
-        "the datagram to the candidate is a handshake Init"
+    assert!(
+        init_to(&out, candidate).is_some(),
+        "the candidate receives a complete Init"
     );
     assert!(matches!(
         pm.peers[0].state,
@@ -830,14 +857,9 @@ fn peer_candidate_with_valid_signed_record_is_accepted_and_probed() {
     );
 
     let out = pm.tick(1).map(<[_]>::to_vec).unwrap_or_default();
-    let init = out
-        .iter()
-        .find(|d| d.dst == candidate)
-        .expect("a handshake Init is emitted toward the verified candidate");
-    assert_eq!(
-        init.bytes[0],
-        PacketType::HandshakeInit as u8,
-        "the datagram to the candidate is a handshake Init"
+    assert!(
+        init_to(&out, candidate).is_some(),
+        "the candidate receives a complete Init"
     );
     assert!(matches!(
         pm.peers[0].state,
@@ -975,9 +997,11 @@ fn no_rendezvous_direct_endpoint_is_pure_2a() {
     );
 
     let out = pm.on_tun(&dummy_tun_pkt(), 0).to_vec();
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].dst, endpoint, "Init targets the configured endpoint");
-    assert_eq!(out[0].bytes[0], PacketType::HandshakeInit as u8);
+    assert!(out.iter().all(|d| d.dst == endpoint));
+    assert_eq!(
+        single_handshake(&out)[0],
+        u8::from(PacketType::HandshakeInit)
+    );
     assert!(matches!(
         pm.peers[0].state,
         PeerSessionState::Handshaking(_)
@@ -985,6 +1009,13 @@ fn no_rendezvous_direct_endpoint_is_pure_2a() {
     // No relay flag, no path commitment yet.
     assert!(!pm.peers[0].relay);
     assert_eq!(pm.peers[0].path_kind, None);
+}
+
+fn relayed_init_to_server(out: &[EgressDatagram]) -> Vec<u8> {
+    relayed_handshakes(out.iter().filter(|d| d.dst == mock_server()))
+        .into_iter()
+        .find(|msg| msg[0] == u8::from(PacketType::HandshakeInit))
+        .expect("the server receives a complete relayed Init")
 }
 
 /// (e) Escalation regression (the Critical fix): a rendezvous-only peer
@@ -1028,9 +1059,7 @@ fn punch_handshake_escalates_to_relay_at_punch_window_not_90s() {
     // peer transitions to Handshaking on a punch probe (dst = candidate).
     let out = pm.tick(1).map(<[_]>::to_vec).unwrap_or_default();
     assert!(
-        out.iter()
-            .any(|d| d.dst == candidate
-                && d.bytes.first() == Some(&(PacketType::HandshakeInit as u8))),
+        init_to(&out, candidate).is_some(),
         "punch Init is probed toward the candidate"
     );
     assert!(matches!(
@@ -1044,28 +1073,7 @@ fn punch_handshake_escalates_to_relay_at_punch_window_not_90s() {
     // candidate — NO server-addressed relay datagram appears until 90s.
     // Post-fix: it escalates to the relay now.
     let out = pm.tick(PUNCH_MS + 2).map(<[_]>::to_vec).unwrap_or_default();
-    let relayed = out.iter().find(|d| {
-        d.dst == mock_server()
-            && matches!(
-                yip_rendezvous::decode(&d.bytes),
-                Some(yip_rendezvous::Message::RelaySend { .. })
-            )
-    });
-    let relayed = relayed.expect(
-        "escalated to relay at ~PUNCH_MS: a RelaySend (relay-wrapped Init) is sent to the server",
-    );
-    // The relayed payload is the handshake Init itself.
-    if let Some(yip_rendezvous::Message::RelaySend { payload, .. }) =
-        yip_rendezvous::decode(&relayed.bytes)
-    {
-        assert_eq!(
-            payload.first(),
-            Some(&(PacketType::HandshakeInit as u8)),
-            "the relay-wrapped payload is a HandshakeInit"
-        );
-    } else {
-        unreachable!("matched RelaySend above");
-    }
+    let _ = relayed_init_to_server(&out);
     // The escalation flipped the peer onto the relay, still handshaking.
     assert!(pm.peers[0].relay, "peer is now relay-reached");
     assert!(matches!(
@@ -1114,11 +1122,8 @@ fn punch_relay_retarget_draws_fresh_ephemeral_even_if_relay_flag_preset() {
         DispatchOut::None
     ));
     let out = pm.tick(1).map(<[_]>::to_vec).unwrap_or_default();
-    let punch_init = out
-        .iter()
-        .find(|d| d.dst == candidate && d.bytes.first() == Some(&(PacketType::HandshakeInit as u8)))
-        .expect("punch Init is probed toward the candidate");
-    let e1 = crate::handshake::init_ephemeral(&punch_init.bytes).expect("E1 ephemeral");
+    let punch_init = init_to(&out, candidate).expect("punch Init is probed toward the candidate");
+    let e1 = crate::handshake::init_ephemeral(&punch_init).expect("E1 ephemeral");
     assert!(matches!(
         pm.peers[0].state,
         PeerSessionState::Handshaking(_)
@@ -1132,22 +1137,7 @@ fn punch_relay_retarget_draws_fresh_ephemeral_even_if_relay_flag_preset() {
     // Escalate just past the punch window. The relay-wrapped Init MUST carry
     // a fresh ephemeral E2 != E1, not a re-wrapped retransmit of E1.
     let out = pm.tick(PUNCH_MS + 2).map(<[_]>::to_vec).unwrap_or_default();
-    let relay_init = out
-        .iter()
-        .find_map(|d| {
-            if d.dst != mock_server() {
-                return None;
-            }
-            match yip_rendezvous::decode(&d.bytes) {
-                Some(yip_rendezvous::Message::RelaySend { payload, .. })
-                    if payload.first() == Some(&(PacketType::HandshakeInit as u8)) =>
-                {
-                    Some(payload)
-                }
-                _ => None,
-            }
-        })
-        .expect("a relay-wrapped Init is emitted on escalation");
+    let relay_init = relayed_init_to_server(&out);
     let e2 = crate::handshake::init_ephemeral(&relay_init).expect("E2 ephemeral");
     assert_ne!(
         e1, e2,
@@ -1164,22 +1154,7 @@ fn punch_relay_retarget_draws_fresh_ephemeral_even_if_relay_flag_preset() {
         .tick(PUNCH_MS + 2 + HANDSHAKE_RETRY_MS + 1)
         .map(<[_]>::to_vec)
         .unwrap_or_default();
-    let relay_retx = out
-        .iter()
-        .find_map(|d| {
-            if d.dst != mock_server() {
-                return None;
-            }
-            match yip_rendezvous::decode(&d.bytes) {
-                Some(yip_rendezvous::Message::RelaySend { payload, .. })
-                    if payload.first() == Some(&(PacketType::HandshakeInit as u8)) =>
-                {
-                    Some(payload)
-                }
-                _ => None,
-            }
-        })
-        .expect("a relay-wrapped Init retransmit is emitted");
+    let relay_retx = relayed_init_to_server(&out);
     let e3 = crate::handshake::init_ephemeral(&relay_retx).expect("retransmit ephemeral");
     assert_eq!(
         e2, e3,
@@ -1232,9 +1207,7 @@ fn late_punch_reply_after_relay_escalation_does_not_poison_relay() {
     ));
     let out = pm.tick(1).map(<[_]>::to_vec).unwrap_or_default();
     assert!(
-        out.iter()
-            .any(|d| d.dst == candidate
-                && d.bytes.first() == Some(&(PacketType::HandshakeInit as u8))),
+        init_to(&out, candidate).is_some(),
         "punch Init is probed toward the candidate C"
     );
     assert!(matches!(
@@ -1380,8 +1353,14 @@ fn endpoint_peer_emits_lookup_and_punches_after_direct_window() {
     // (still within DIRECT_MS at t=0) returns Probe(endpoint) — the peer
     // starts Handshaking on the direct endpoint, exactly like 2a.
     let out = pm.on_tun(&dummy_tun_pkt(), 0).to_vec();
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].dst, endpoint, "Init targets the configured endpoint");
+    assert!(
+        out.iter().all(|d| d.dst == endpoint),
+        "Init targets the configured endpoint"
+    );
+    assert_eq!(
+        single_handshake(&out)[0],
+        u8::from(PacketType::HandshakeInit)
+    );
     assert!(matches!(
         pm.peers[0].state,
         PeerSessionState::Handshaking(_)
@@ -1450,9 +1429,7 @@ fn endpoint_peer_emits_lookup_and_punches_after_direct_window() {
         .map(<[_]>::to_vec)
         .unwrap_or_default();
     assert!(
-        out.iter()
-            .any(|d| d.dst == candidate
-                && d.bytes.first() == Some(&(PacketType::HandshakeInit as u8))),
+        init_to(&out, candidate).is_some(),
         "the peer re-targets to the punch candidate: a fresh Init is sent \
          to it, proving the punch path is reachable for an \
          endpoint-configured peer"
@@ -1513,9 +1490,11 @@ fn on_tun_unknown_addr_resolves_admits_and_handshakes() {
     assert_eq!(pm.peers[0].pubkey, peer.public);
     assert_eq!(pm.peers[0].endpoint, Some(peer_ep));
     // … and a handshake Init was emitted toward its endpoint.
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].dst, peer_ep);
-    assert_eq!(out[0].bytes[0], PacketType::HandshakeInit as u8);
+    assert!(out.iter().all(|d| d.dst == peer_ep));
+    assert_eq!(
+        single_handshake(&out)[0],
+        u8::from(PacketType::HandshakeInit)
+    );
     assert!(matches!(
         pm.peers[0].state,
         PeerSessionState::Handshaking(_)
@@ -1561,9 +1540,11 @@ fn on_tun_unknown_member_ipv4_resolves_admits_and_handshakes() {
     let out = pm.on_tun(&ipv4_pkt_to_arr([10, 99, 0, 3]), 0).to_vec();
     assert_eq!(pm.peers.len(), 1, "resolve+admit created one peer");
     assert_eq!(pm.peers[0].pubkey, peer.public);
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].dst, peer_ep);
-    assert_eq!(out[0].bytes[0], PacketType::HandshakeInit as u8);
+    assert!(out.iter().all(|d| d.dst == peer_ep));
+    assert_eq!(
+        single_handshake(&out)[0],
+        u8::from(PacketType::HandshakeInit)
+    );
 
     // An address no member's cert grants is still dropped.
     let out = pm.on_tun(&ipv4_pkt_to_arr([10, 99, 0, 9]), 0).to_vec();
@@ -1642,14 +1623,13 @@ fn on_tun_single_known_peer_still_resolves_a_different_dst() {
     assert_eq!(pm.peers.len(), 2, "resolve+admit created a second peer");
     assert_eq!(pm.peers[1].pubkey, peer.public);
     assert_eq!(pm.peers[1].endpoint, Some(peer_ep));
-    assert_eq!(
-        out.len(),
-        1,
-        "a handshake Init toward the resolved peer's endpoint was emitted"
+    assert!(
+        out.iter().all(|d| d.dst == peer_ep),
+        "only the resolved peer is targeted"
     );
     assert_eq!(
-        out[0].dst, peer_ep,
-        "must target the resolved peer, not the root"
+        single_handshake(&out)[0],
+        u8::from(PacketType::HandshakeInit)
     );
 }
 
@@ -2010,8 +1990,8 @@ fn obf_on_garbage_is_dropped_no_panic() {
 /// unrecognized-ptype path rather than the dedicated `JUNK_TYPE` arm.
 /// Assert every datagram actually on the wire recovers under exactly one
 /// `yip_obf::deobfuscate(&network_key, _)` call, that at least
-/// `JUNK_BURST_MIN` of them decode to `JUNK_TYPE`, and exactly one
-/// decodes to a non-empty `HandshakeInit`.
+/// `JUNK_BURST_MIN` of them decode to `JUNK_TYPE`, and the remaining
+/// datagrams reassemble into one `HandshakeInit`.
 #[test]
 fn junk_burst_is_single_wrapped_end_to_end() {
     let peer = peer_cfg(12, "10.0.0.12:12000");
@@ -2032,7 +2012,7 @@ fn junk_burst_is_single_wrapped_end_to_end() {
     assert!(!wire.is_empty(), "the first TUN packet starts a handshake");
 
     let mut junk_count = 0usize;
-    let mut init_count = 0usize;
+    let mut fragments = Vec::new();
     for d in &wire {
         assert!(
             d.bytes.len() <= OBF_MTU_BUDGET,
@@ -2046,9 +2026,10 @@ fn junk_burst_is_single_wrapped_end_to_end() {
         );
         if ptype == yip_obf::JUNK_TYPE {
             junk_count += 1;
-        } else if ptype == PacketType::HandshakeInit as u8 {
-            init_count += 1;
-            assert!(!body.is_empty(), "the real Init carries msg1 bytes");
+        } else if ptype == u8::from(PacketType::HandshakeFrag) {
+            let mut packet = vec![ptype];
+            packet.extend_from_slice(&body);
+            fragments.push(packet);
         } else {
             panic!(
                 "unexpected ptype {ptype} on the wire — this is exactly the \
@@ -2061,7 +2042,11 @@ fn junk_burst_is_single_wrapped_end_to_end() {
         junk_count >= usize::try_from(JUNK_BURST_MIN).expect("fits usize"),
         "at least JUNK_BURST_MIN junk datagrams, got {junk_count}"
     );
-    assert_eq!(init_count, 1, "exactly one real HandshakeInit");
+    let [init]: [Vec<u8>; 1] = handshake_messages(fragments.iter().map(Vec::as_slice))
+        .try_into()
+        .expect("exactly one real HandshakeInit");
+    assert_eq!(init[0], u8::from(PacketType::HandshakeInit));
+    assert!(init.len() > yip_crypto::FLIGHT_1_BASE_LEN);
 }
 
 /// (d) With obfuscation OFF (no `set_obf_psk`), `on_udp` runs the unchanged
@@ -2713,8 +2698,11 @@ fn dynamic_add_peer_updates_mappings_and_routes() {
     pkt[0] = 0x60; // IPv6
     pkt[24..40].copy_from_slice(&target_addr.octets());
     let egress = pm.on_tun(&pkt, 1_000).to_vec();
-    assert_eq!(egress.len(), 1);
-    assert_eq!(egress[0].dst, new_ep);
+    assert!(egress.iter().all(|d| d.dst == new_ep));
+    assert_eq!(
+        single_handshake(&egress)[0],
+        u8::from(PacketType::HandshakeInit)
+    );
 }
 
 #[test]
@@ -2805,56 +2793,36 @@ fn test_peer_manager_pq_hybrid_handshake_datagrams_fit_mtu_budget() {
     let ca = test_ca();
     pm_a.membership = Some(membership_for(&ca, pm_a.local_pub));
 
-    // Verify rekey payload construction (HandshakeInit with cert)
-    let rekey_pkt = rekey_init_with_payload(&pm_a, 0, &valid_cert_bytes(&pm_a, 0));
-    assert!(
-        rekey_pkt.len() <= OBF_MTU_BUDGET,
-        "rekey Init with cert must stay within OBF_MTU_BUDGET, got {}",
-        rekey_pkt.len()
-    );
+    let cert = valid_cert_bytes(&pm_a, 0);
+    let rekey_pkt = rekey_init_with_payload(&pm_a, 0, &cert);
     assert_eq!(rekey_pkt[0], PacketType::HandshakeInit as u8);
-    // Msg 1 contains: 1 ptype + 32 Noise ephemeral + 48 encrypted static + 12 TAI64N + 1184 ML-KEM-768 ek + cert + 16 Poly1305 MAC tag
-    assert!(
-        rekey_pkt.len() >= 1345 && rekey_pkt.len() <= 1400,
-        "rekey Init with cert should be around 1,345-1,400 bytes, got {}",
-        rekey_pkt.len()
+    assert_eq!(
+        rekey_pkt.len(),
+        1 + yip_crypto::FLIGHT_1_BASE_LEN
+            + crate::handshake::frame_member_init_payload(pm_a.peers[0].kem, &cert, None).len()
+            + yip_wire::cookie::MAC1_LEN
     );
 
-    // Verify responder processes Init and builds HandshakeResp with cert
-    let out = pm_a.on_udp(b_addr, &rekey_pkt, now);
-    let resp = resp_bytes(&out);
+    // Deliver the fragments as sent on UDP and check each masked size.
+    let (mut pm_obf_a, ..) = established_pm_pair_with_obf(100, [0x42u8; 32]);
+    let fragments = handshake_packets(&rekey_pkt, handshake_frag_len_for(None));
+    assert_eq!(fragments.len(), 3);
+    let mut resp = Vec::new();
+    for frag in fragments {
+        resp.extend(resp_bytes(&pm_a.on_udp(b_addr, &frag, now)));
+        assert!(pm_obf_a.obf_envelope(frag, now).len() <= OBF_MTU_BUDGET);
+    }
     assert_eq!(resp.len(), 1, "rekey init must produce one resp");
     let resp_pkt = &resp[0];
     assert_eq!(resp_pkt[0], PacketType::HandshakeResp as u8);
-    assert!(
-        resp_pkt.len() <= OBF_MTU_BUDGET,
-        "rekey Resp with cert must stay within OBF_MTU_BUDGET, got {}",
-        resp_pkt.len()
+    let own_cert = pm_a.membership.as_ref().unwrap().own_cert_bytes();
+    let payload = crate::handshake::frame_resp_payload(&own_cert, Some(b_addr));
+    assert_eq!(
+        resp_pkt.len(),
+        1 + yip_crypto::FLIGHT_2_BASE_LEN + payload.len()
     );
-    // Msg 2 contains: 1 ptype + 32 Noise ephemeral + cert (~164) + 16 Poly1305 MAC tag
-    assert!(
-        (180..=350).contains(&resp_pkt.len()),
-        "rekey Resp with cert should be around 212 bytes, got {}",
-        resp_pkt.len()
-    );
-
-    // Verify with obfuscation
-    let (mut pm_obf_a, ..) = established_pm_pair_with_obf(100, [0x42u8; 32]);
-    let rekey_obf = rekey_init_with_payload(&pm_obf_a, 0, &valid_cert_bytes(&pm_obf_a, 0));
-    let wrapped = pm_obf_a.obf_envelope(rekey_obf, now);
-    assert!(
-        wrapped.len() <= OBF_MTU_BUDGET,
-        "obfuscated rekey datagram must stay within OBF_MTU_BUDGET, got {}",
-        wrapped.len()
-    );
-
-    // Verify obfuscated response fits within OBF_MTU_BUDGET
-    let wrapped_resp = pm_obf_a.obf_envelope(resp_pkt.clone(), now);
-    assert!(
-        wrapped_resp.len() <= OBF_MTU_BUDGET,
-        "obfuscated rekey Resp datagram must stay within OBF_MTU_BUDGET, got {}",
-        wrapped_resp.len()
-    );
+    assert!(resp_pkt.len() <= OBF_MTU_BUDGET);
+    assert!(pm_obf_a.obf_envelope(resp_pkt.clone(), now).len() <= OBF_MTU_BUDGET);
 
     // Peer B is established
     assert!(pm_b.is_peer_established(&pm_a.local_pub));
@@ -3580,7 +3548,7 @@ fn test_peer_manager_metrics_relayed_traffic() {
         .insert(kp_a.public, (kp_a.private, [0xAA; 32]));
 
     // Perform handshake to establish session between pm_a and pm_b
-    let init = pm_a.on_tun(&dummy_tun_pkt(), 0)[0].bytes.clone();
+    let init = single_handshake(pm_a.on_tun(&dummy_tun_pkt(), 0));
     let resp = resp_bytes(&pm_b.on_udp(ep_a, &init, 0));
     assert_eq!(resp.len(), 1, "cold-start init must produce one resp");
     pm_a.on_udp(ep_b, &resp[0], 0);
@@ -3661,10 +3629,9 @@ fn test_trigger_rekey_and_crypto_status() {
     // 2. Trigger rekey
     let rekey_res = pm.trigger_rekey(&peer_hex, 5000).expect("trigger_rekey ok");
     assert!(rekey_res.contains("epoch 1"));
-    assert_eq!(pm.tick_egress.len(), 1);
-    assert_eq!(pm.tick_egress[0].dst, ep);
+    assert!(pm.tick_egress.iter().all(|d| d.dst == ep));
     assert_eq!(
-        pm.tick_egress[0].bytes.first(),
+        single_handshake(&pm.tick_egress).first(),
         Some(&(PacketType::HandshakeInit as u8))
     );
 
@@ -4275,7 +4242,7 @@ impl ShardedPair {
             ep_a,
             ep_b,
         };
-        let init = pair.a[0].on_tun(&dummy_tun_pkt(), 0)[0].bytes.clone();
+        let init = single_handshake(pair.a[0].on_tun(&dummy_tun_pkt(), 0));
         let resp = resp_bytes(&pair.b[0].on_udp(ep_a, &init, 0));
         pair.a[0].on_udp(ep_b, &resp[0], 0);
         pair.sync(0);
@@ -5226,7 +5193,7 @@ fn rendezvous_traffic_is_paced_and_reaches_every_peer() {
     }
     // Registration refreshes (one per 16-24 s) and the self-lookups (one per
     // 2 s at most) ride on top of the budget.
-    let limit = super::SERVER_SEND_BUDGET_PER_SEC as usize + 2;
+    let limit = usize::try_from(super::SERVER_SEND_BUDGET_PER_SEC).unwrap() + 2;
     let worst = to_server.values().copied().max().unwrap_or(0);
     assert!(
         worst <= limit,
@@ -5237,6 +5204,194 @@ fn rendezvous_traffic_is_paced_and_reaches_every_peer() {
         wanted.len(),
         "every peer was looked up or relayed to within 30 s"
     );
+}
+
+/// A bare relay Init grows from two packets to three on its first
+/// timed refresh. Spend fewer retries without delaying any refresh.
+#[test]
+fn padded_offline_relay_retries_keep_the_refresh_schedule() {
+    let local = generate_keypair();
+    let peer = PeerConfig::new(generate_keypair().public, None);
+    let (mut pm, _) = pm_with_mock_rdv(&local, &[peer]);
+    pm.relay_only = true;
+    assert!(pm.peers[0].path.skip_to_relay(0));
+    let mut last = Vec::new();
+    let mut versions = Vec::new();
+    for t in (0..HANDSHAKE_TOTAL_MS).step_by(HANDSHAKE_RETRY_MS.try_into().unwrap()) {
+        let packets = pm.tick(t).unwrap_or_default();
+        let inits = relayed_handshakes(packets);
+        if t > 4_000 && !t.is_multiple_of(2_000) {
+            assert!(inits.is_empty(), "early retry at {t}");
+            continue;
+        }
+        assert_eq!(inits.len(), 1, "one complete Init due at {t}");
+        let init = &inits[0];
+        assert_eq!(init[0], u8::from(PacketType::HandshakeInit));
+        assert_eq!(init.len(), if t < 4_000 { 2398 } else { 3536 });
+        if init != &last {
+            versions.push(t);
+            last.clone_from(init);
+        }
+    }
+    assert_eq!(versions, [0, 4_000, 12_000, 28_000, 60_000]);
+}
+
+/// Each bare v3 Init takes two relay datagrams. All twenty peers fit
+/// in the first window, then only ten fit per retry window. The second
+/// retry window must serve the peers that missed the first one.
+#[test]
+fn relayed_init_retries_rotate_whole_flights_under_the_server_budget() {
+    let local = generate_keypair();
+    let peers: Vec<_> = (0..20)
+        .map(|_| PeerConfig::new(generate_keypair().public, None))
+        .collect();
+    let (mut pm, _) = pm_with_mock_rdv(&local, &peers);
+    // Isolate handshake pacing. NAT probes otherwise share the first window.
+    pm.relay_only = true;
+    for peer in &mut pm.peers {
+        assert!(peer.path.skip_to_relay(0));
+    }
+
+    let mut sent = |now, budget: u32| {
+        let out = pm.tick(now).expect("relay traffic due");
+        let mut fragments = std::collections::HashMap::new();
+        let mut packets = 0_u32;
+        for msg in rdv_msgs_to(out, mock_server()) {
+            if let yip_rendezvous::Message::RelaySend { dst, payload, .. } = msg {
+                fragments.entry(dst).or_insert_with(Vec::new).push(payload);
+                packets += 1;
+            }
+        }
+        assert_eq!(packets, budget, "relay datagrams at {now} ms");
+        for parts in fragments.values() {
+            assert_eq!(parts.len(), 2, "a whole Init per peer");
+            let messages = handshake_messages(parts.iter().map(Vec::as_slice));
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0][0], u8::from(PacketType::HandshakeInit));
+        }
+        fragments
+    };
+    let initial = sent(0, SERVER_SEND_BUDGET_PER_SEC);
+    assert_eq!(initial.len(), peers.len());
+    let mut retries = sent(1_000, SERVER_RETRY_BUDGET_PER_SEC);
+    retries.extend(sent(2_000, SERVER_RETRY_BUDGET_PER_SEC));
+    for (peer, flight) in initial {
+        assert!(
+            retries.get(&peer) == Some(&flight),
+            "peer {peer:?} missed its retry"
+        );
+    }
+}
+
+/// Established peers must share the retry allowance, leave room for new
+/// starts, and get their turn before earlier peers can resend again.
+#[test]
+fn relayed_rekeys_yield_to_cold_starts_and_rotate_whole_flights() {
+    const ESTABLISHED: usize = 33;
+    let peers: Vec<_> = (0..ESTABLISHED + 10)
+        .map(|_| PeerConfig::new(generate_keypair().public, None))
+        .collect();
+    let (mut pm, _) = pm_with_mock_rdv(&generate_keypair(), &peers);
+    pm.relay_only = true;
+    pm.rekey_interval_ms = 100;
+    // All sessions have carried data and are now idle.
+    const START: u64 = 10_000;
+    for (i, peer) in pm.peers.iter_mut().enumerate() {
+        if i >= ESTABLISHED {
+            assert!(peer.path.skip_to_relay(START));
+            continue;
+        }
+        let tag = u64::try_from(i + 1).unwrap();
+        let dp = fake_established_dataplane(tag, mock_server());
+        dp.note_data();
+        let epochs = crate::epoch::EpochSet::new(Box::new(dp), 0);
+        peer.state = PeerSessionState::Established(Box::new(epochs));
+        peer.relay = true;
+        peer.path.committed(PathKind::Relayed);
+    }
+
+    let mut reached = HashSet::new();
+    for offset in [0, 1_000, 2_000, 3_000] {
+        let now = START + offset;
+        let mut fragments = HashMap::new();
+        for msg in rdv_msgs_to(pm.tick(now).unwrap(), mock_server()) {
+            if let yip_rendezvous::Message::RelaySend { dst, payload, .. } = msg {
+                if payload.first() == Some(&yip_wire::fragment::PACKET_TYPE_HANDSHAKE_FRAG) {
+                    fragments.entry(dst).or_insert_with(Vec::new).push(payload);
+                }
+            }
+        }
+        assert_eq!(pm.server_retries_in_window, SERVER_RETRY_BUDGET_PER_SEC);
+        let expected = if offset == 0 {
+            SERVER_SEND_BUDGET_PER_SEC
+        } else {
+            SERVER_RETRY_BUDGET_PER_SEC
+        };
+        assert_eq!(pm.lookups_in_window, expected);
+        assert_eq!(fragments.len() * 2, usize::try_from(expected).unwrap());
+        for (dst, parts) in fragments {
+            assert_eq!(parts.len(), 2);
+            let joined = handshake_messages(parts.iter().map(Vec::as_slice));
+            assert_eq!(joined.len(), 1);
+            assert_eq!(joined[0][0], u8::from(PacketType::HandshakeInit));
+            reached.insert(dst);
+        }
+        let _ = pm.tick(now + 10);
+        if offset == 0 {
+            assert!(pm.peers[ESTABLISHED..]
+                .iter()
+                .all(|p| reached.contains(&p.node)));
+            assert_eq!(pm.relay_retry_cursor, Some((now, 10)));
+        } else if offset == 1_000 {
+            // The denied scheduled rekeys sleep on the intervening tick.
+            // A later cold retry must not take the next window's first turn.
+            assert_eq!(pm.relay_retry_cursor, Some((now, 20)));
+        }
+    }
+    assert_eq!(reached.len(), peers.len());
+}
+
+/// A budget with room for only two of three fragments leaves the live
+/// session alone. The first send and retry each remain due until they fit.
+#[test]
+fn relayed_rekey_budget_defers_without_starting_or_advancing_timers() {
+    let (mut pm, _, peer, tag) = established_relay_pm(u64::MAX);
+    pm.relay_only = true;
+    // Both the bare Init and a padded refresh need three relay datagrams.
+    pm.set_max_egress_len(1_232);
+    let key = crate::config::hex_encode(&peer.public);
+    pm.charge_server_budget(true, SERVER_RETRY_BUDGET_PER_SEC - 2);
+    assert!(pm.trigger_rekey(&key, 0).is_err());
+    assert!(pm.tick_egress.is_empty());
+    let PeerSessionState::Established(epochs) = &mut pm.peers[0].state else {
+        panic!("lost session");
+    };
+    assert!(epochs.rekey.is_none());
+    epochs.force_rekey = true;
+    assert!(!has_relayed_handshake_init(pm.tick(0)));
+    assert!(rekey_forced(&pm));
+    assert_eq!(pm.lookups_in_window, SERVER_RETRY_BUDGET_PER_SEC - 2);
+
+    assert!(has_relayed_handshake_init(pm.tick(1_000)));
+    assert_eq!(pm.server_retries_in_window, 3);
+    assert!(!rekey_forced(&pm));
+    let retry_at = 1_000 + INIT_REFRESH_FIRST_GAP_MS;
+    pm.lookup_window_start_ms = retry_at;
+    pm.server_retries_in_window = SERVER_RETRY_BUDGET_PER_SEC - 2;
+    pm.lookups_in_window = pm.server_retries_in_window;
+    assert!(!has_relayed_handshake_init(pm.tick(retry_at)));
+    let PeerSessionState::Established(epochs) = &pm.peers[0].state else {
+        panic!("lost session");
+    };
+    let rk = epochs.rekey.as_ref().unwrap();
+    assert_eq!(rk.started_ms, 1_000);
+    assert_eq!(rk.last_sent_ms, 1_000);
+    assert_eq!(rk.hs.init_refreshes(), 0);
+    assert_eq!(pm.server_retries_in_window, SERVER_RETRY_BUDGET_PER_SEC - 2);
+
+    assert!(has_relayed_handshake_init(pm.tick(retry_at + 1_000)));
+    assert_eq!(pm.server_retries_in_window, 3);
+    assert_eq!(established_tag(&pm, 0), Some(tag));
 }
 
 /// #388: an idle established peer is ticked at most every IDLE_PEER_TICK_MS,
@@ -5923,7 +6078,7 @@ fn a_new_session_forgets_the_capability_on_every_shard() {
     }
 
     pair.a[0].drop_session(0, 1_000);
-    let init = pair.a[0].on_tun(&dummy_tun_pkt(), 1_001)[0].bytes.clone();
+    let init = single_handshake(pair.a[0].on_tun(&dummy_tun_pkt(), 1_001));
     let resp = resp_bytes(&pair.b[0].on_udp(pair.ep_a, &init, 1_002));
     pair.a[0].on_udp(pair.ep_b, &resp[0], 1_003);
     pair.sync(1_003);
@@ -6034,6 +6189,7 @@ fn idle_run(ratchet: bool, minutes: u64) -> IdleRun {
             let first = d.bytes.first().copied();
             if first == Some(PacketType::HandshakeInit as u8)
                 || first == Some(PacketType::HandshakeResp as u8)
+                || first == Some(u8::from(PacketType::HandshakeFrag))
             {
                 handshakes += 1;
             } else {
@@ -6529,7 +6685,7 @@ fn desynced_relayed_peer_forces_a_rekey() {
             .unwrap()
             .insert(kp.public, (kp.private, [0xAB; 32]));
     }
-    let init = pm_a.on_tun(&dummy_tun_pkt(), 0)[0].bytes.clone();
+    let init = single_handshake(pm_a.on_tun(&dummy_tun_pkt(), 0));
     let resp = resp_bytes(&pm_b.on_udp(ep_a, &init, 0));
     pm_a.on_udp(ep_b, &resp[0], 0);
     assert!(established_tag(&pm_b, 0).is_some());
@@ -7041,6 +7197,161 @@ fn is_shard0_control_datagram_obf_types_rdv_and_roam_budget() {
         pm65.is_shard0_control_datagram(unknown_src, &obf_first),
         "1st peer must be found within MAX_ROAM_PEEK_KEYS budget"
     );
+}
+
+/// The responder still sends under the old keys until it sees confirmation.
+/// A worker can open that data before the dispatcher processes the response
+/// at the front of the same batch.
+#[test]
+fn pipeline_delivers_old_epoch_data_batched_with_a_rekey_reply_once() {
+    use yip_io::pipeline::{Batch, Direction, StageWork};
+    use yip_io::poll::Dispatch;
+
+    let (mut a, mut b, ep_a, ep_b, _, kp_b) = established_pm_pair(u64::MAX);
+    let old = established_tag(&a, 0);
+    a.trigger_rekey(&crate::config::hex_encode(&kp_b.public), 100)
+        .unwrap();
+    let mut batch = Batch::new();
+    for init in a.drain_tick_egress() {
+        if let DispatchOut::Udp(response) = b.on_udp(ep_a, &init.bytes, 101) {
+            for dg in response {
+                assert!(batch.push(&dg.bytes, ep_b));
+            }
+        }
+    }
+    let data_index = batch.count;
+    assert!(data_index > 0);
+    let inner = dummy_tun_pkt();
+    let old_data = b.on_tun(&inner, 102)[0].bytes.clone();
+    assert!(batch.push(&old_data, ep_b));
+    assert!(batch.push(&old_data, ep_b));
+    Dispatch::prepare_inbound_batch(&mut a, &mut batch);
+    crate::pipeline_work::PipelineStageWork.process(Direction::Inbound, &mut batch);
+    assert_eq!(
+        &batch.bufs[data_index][..inner.len()],
+        inner,
+        "worker opened the old packet"
+    );
+
+    let mut out = Vec::new();
+    for i in 0..data_index {
+        Dispatch::on_udp_batch_item(&mut a, ep_b, &mut batch, i, 103, &mut out);
+    }
+    assert_ne!(established_tag(&a, 0), old);
+    a.idle_until_ms[0] = 1000;
+    let opened = Dispatch::on_udp_batch_item(&mut a, ep_b, &mut batch, data_index, 104, &mut out);
+    assert!(matches!(opened, DispatchOut::Tun(p) | DispatchOut::Both(p, _) if p == inner));
+    assert_eq!(a.peers[0].last_activity_ms, 104);
+    assert_eq!(a.idle_until_ms[0], 0);
+    a.idle_until_ms[0] = 1000;
+    let duplicate =
+        Dispatch::on_udp_batch_item(&mut a, ep_b, &mut batch, data_index + 1, 105, &mut out);
+    assert!(matches!(duplicate, DispatchOut::None));
+    assert_eq!(a.peers[0].last_activity_ms, 104);
+    assert_eq!(a.idle_until_ms[0], 1000);
+    assert!(matches!(a.on_udp(ep_b, &old_data, 106), DispatchOut::None));
+}
+
+/// Reusing the peer's slot, public key, epoch number and even connection
+/// tag must not admit worker output from a retired session.
+#[test]
+fn pipeline_rejects_a_replaced_session_with_the_same_epoch_number() {
+    use yip_io::pipeline::{Batch, Direction, StageWork};
+    use yip_io::poll::Dispatch;
+    let (mut a, mut b, ep_a, _, _, _) = established_pm_pair(u64::MAX);
+    let mut batch = Batch::new();
+    assert!(batch.push(&a.on_tun(&dummy_tun_pkt(), 10)[0].bytes, ep_a));
+    Dispatch::prepare_inbound_batch(&mut b, &mut batch);
+    crate::pipeline_work::PipelineStageWork.process(Direction::Inbound, &mut batch);
+    let tag = established_tag(&b, 0).unwrap();
+    let replacement = fake_established_dataplane(tag, ep_a);
+    b.peers[0].state = PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(
+        Box::new(replacement),
+        11,
+    )));
+    let rx = b.peers[0].rx_packets;
+    let mut out = Vec::new();
+    assert!(matches!(
+        Dispatch::on_udp_batch_item(&mut b, ep_a, &mut batch, 0, 12, &mut out),
+        DispatchOut::None
+    ));
+    assert_eq!(b.peers[0].rx_packets, rx);
+}
+
+fn opened_data_pair(
+    a: &mut PeerManager,
+    b: &mut PeerManager,
+    ep_a: SocketAddr,
+) -> Box<yip_io::pipeline::Batch> {
+    use yip_io::pipeline::{Batch, Direction, StageWork};
+    use yip_io::poll::Dispatch;
+    let mut batch = Batch::new();
+    let inner = dummy_tun_pkt();
+    for t in [10, 11] {
+        assert!(batch.push(&a.on_tun(&inner, t)[0].bytes, ep_a));
+    }
+    Dispatch::prepare_inbound_batch(b, &mut batch);
+    crate::pipeline_work::PipelineStageWork.process(Direction::Inbound, &mut batch);
+    for i in 0..batch.count {
+        assert_eq!(&batch.bufs[i][..inner.len()], inner, "worker opened packet");
+    }
+    batch
+}
+
+fn assert_worker_grace_deadline(
+    b: &mut PeerManager,
+    ep_a: SocketAddr,
+    batch: &mut yip_io::pipeline::Batch,
+    expires: u64,
+) {
+    use yip_io::poll::Dispatch;
+    let mut out = Vec::new();
+    assert!(matches!(
+        Dispatch::on_udp_batch_item(b, ep_a, batch, 0, expires - 1, &mut out),
+        DispatchOut::Tun(_) | DispatchOut::Both(_, _)
+    ));
+    assert!(matches!(
+        Dispatch::on_udp_batch_item(b, ep_a, batch, 1, expires, &mut out),
+        DispatchOut::None
+    ));
+}
+
+/// If workers pick up a batch after promotion, the previous session's
+/// packets take the normal receive path. It has the same expiry instant.
+#[test]
+fn pipeline_fallback_obeys_previous_deadline_before_the_retirement_tick() {
+    use yip_io::pipeline::{Batch, Direction, StageWork};
+    use yip_io::poll::Dispatch;
+    let (mut a, mut b, ep_a, ep_b, _, _) = established_pm_pair(u64::MAX);
+    let mut batch = Batch::new();
+    for t in [10, 11] {
+        assert!(batch.push(&a.on_tun(&dummy_tun_pkt(), t)[0].bytes, ep_a));
+    }
+    rekey_pair(&mut b, &mut a, ep_b, 20);
+    Dispatch::prepare_inbound_batch(&mut b, &mut batch);
+    crate::pipeline_work::PipelineStageWork.process(Direction::Inbound, &mut batch);
+    let expires = 20 + crate::epoch::PREVIOUS_EPOCH_GRACE_MS;
+    assert_worker_grace_deadline(&mut b, ep_a, &mut batch, expires);
+}
+
+#[test]
+fn pipeline_refuses_a_previous_epoch_at_its_grace_deadline() {
+    let (mut a, mut b, ep_a, ep_b, _, _) = established_pm_pair(u64::MAX);
+    let mut batch = opened_data_pair(&mut a, &mut b, ep_a);
+    rekey_pair(&mut b, &mut a, ep_b, 20);
+    let expires = 20 + crate::epoch::PREVIOUS_EPOCH_GRACE_MS;
+    assert_worker_grace_deadline(&mut b, ep_a, &mut batch, expires);
+}
+
+#[test]
+fn pipeline_refuses_a_previous_key_phase_at_its_grace_deadline() {
+    let (mut a, mut b, ep_a, _, _, _) = established_pm_pair(u64::MAX);
+    current_dp_mut(&mut b).settle_capabilities();
+    let mut batch = opened_data_pair(&mut a, &mut b, ep_a);
+    let step =
+        crate::epoch::rekey_interval_for(crate::dataplane::RATCHET_MS, current_dp(&b).conn_tag());
+    let expires = step + crate::dataplane::PHASE_GRACE_MS;
+    assert_worker_grace_deadline(&mut b, ep_a, &mut batch, expires);
 }
 
 #[test]
@@ -10449,11 +10760,10 @@ fn an_unanswered_handshake_moves_through_the_members_endpoints() {
             .tick(n * HANDSHAKE_RETRY_MS + n)
             .map(<[_]>::to_vec)
             .unwrap_or_default();
-        if let Some(dg) = out
-            .iter()
-            .find(|d| d.bytes[0] == PacketType::HandshakeInit as u8)
-        {
-            seen.push(dg.dst);
+        for dst in [public, private] {
+            if init_to(&out, dst).is_some() {
+                seen.push(dst);
+            }
         }
     }
     assert!(
@@ -14470,9 +14780,9 @@ fn a_silent_restarted_peer_is_reached_again() {
     let (mut reached, mut inits) = (None, 0);
     for now in (1_000..40_000).step_by(100) {
         let mut to_b = a.tick(now).map(<[_]>::to_vec).unwrap_or_default();
-        inits += to_b
+        inits += handshake_messages(to_b.iter().map(|d| d.bytes.as_slice()))
             .iter()
-            .filter(|d| d.bytes[0] == PacketType::HandshakeInit as u8)
+            .filter(|msg| msg[0] == u8::from(PacketType::HandshakeInit))
             .count();
         if now % 500 == 0 {
             to_b.extend(a.on_tun(&dummy_tun_pkt(), now).to_vec());
@@ -14493,7 +14803,10 @@ fn a_silent_restarted_peer_is_reached_again() {
     assert!((15_000..18_000).contains(&at), "after {at} ms");
     assert_ne!(established_tag(&a, 0), old);
     assert_eq!(established_tag(&a, 0), established_tag(&b, 0));
-    assert!(inits < 10, "one handshake, not one every tick: {inits}");
+    assert!(
+        (1..10).contains(&inits),
+        "one handshake, not one every tick: {inits}"
+    );
 }
 
 /// #618: a worker shard's data goes unanswered: it asks shard 0, once.
@@ -14536,7 +14849,6 @@ fn crossing_rekeys_end_on_one_epoch() {
             }
         }
         let link_back = if silence { 20_000 } else { 0 };
-        let is_init = |d: &EgressDatagram| d.bytes[0] == PacketType::HandshakeInit as u8;
         // What is on its way to each side; a round trip is two steps.
         let (mut to_a, mut to_b) = (Vec::new(), Vec::new());
         let (mut a_heard, mut b_heard, mut crossed_at) = (0, 0, None);
@@ -14548,7 +14860,7 @@ fn crossing_rekeys_end_on_one_epoch() {
                 in_a.clear();
                 in_b.clear();
             }
-            let crossed = in_a.iter().any(is_init) && in_b.iter().any(is_init);
+            let crossed = has_handshake_init(Some(&in_a)) && has_handshake_init(Some(&in_b));
             for (pm, from, arrived, out, got) in [
                 (&mut a, ep_b, in_a, &mut to_b, &mut a_heard),
                 (&mut b, ep_a, in_b, &mut to_a, &mut b_heard),
@@ -14772,6 +15084,107 @@ fn confirmed_rekey_duplicate_does_not_spend_the_next_challenge() {
         assert_eq!(b.peers[0].last_accepted_init_ts, Some(ahead));
         duplicate = Some(retry);
     }
+}
+
+#[test]
+fn handshake_packet_count_exact_boundary() {
+    use yip_wire::fragment::FRAGMENT_HEADER_LEN;
+    let limit = 100;
+    let chunk = limit - FRAGMENT_HEADER_LEN;
+    // (pkt_len - 1).div_ceil(chunk) == 2, whereas (pkt_len / 1).div_ceil(chunk) == 3.
+    assert_eq!(super::handshake_packet_count(1 + 2 * chunk, limit), Some(2));
+    assert_eq!(super::handshake_packet_count(2 + 2 * chunk, limit), Some(3));
+}
+
+#[test]
+fn relayed_handshaking_retry_stays_at_base_interval_without_growth() {
+    let local = generate_keypair();
+    let peer_kp = generate_keypair();
+    let (ek, _) =
+        yip_crypto::derive_pq_keypair(&peer_kp.private, yip_crypto::PqKemAlgorithm::MlKem768);
+    let peer = PeerConfig {
+        public_key: peer_kp.public,
+        endpoint: None,
+        alias: None,
+        kem: None,
+        pq_public_key: Some(ek.as_bytes().to_vec()),
+    };
+    let (mut pm, _sent) = pm_with_mock_rdv(&local, &[peer]);
+    let _ = pm.begin_handshake(0, mock_server(), true, 1_000).unwrap();
+    // Case 1: pkts.len() > initial_packets, but init_refreshes() == 0 -> stays at base.
+    if let PeerSessionState::Handshaking(h) = &mut pm.peers[0].state {
+        h.initial_packets = 1;
+    }
+    let _ = pm.tick(1_000 + HANDSHAKE_RETRY_MS);
+    let PeerSessionState::Handshaking(h) = &mut pm.peers[0].state else {
+        panic!("still handshaking");
+    };
+    assert_eq!(h.hs.init_refreshes(), 0);
+    assert_eq!(h.retry_ms, HANDSHAKE_RETRY_MS);
+
+    // Case 2: init_refreshes() > 0, but pkts.len() == initial_packets -> stays at base.
+    let frag_len = handshake_frag_len_for_path(pm.max_egress_len, true);
+    let t_refresh = 1_000 + INIT_REFRESH_FIRST_GAP_MS;
+    let _ = pm.tick(t_refresh);
+    let PeerSessionState::Handshaking(h) = &mut pm.peers[0].state else {
+        panic!("still handshaking after refresh");
+    };
+    assert!(h.hs.init_refreshes() > 0);
+    let refreshed_pkts = handshake_packets(&h.init_pkt, frag_len).len();
+    h.initial_packets = refreshed_pkts;
+    let next_retry = h.retry_ms;
+    let _ = pm.tick(t_refresh + next_retry);
+    let PeerSessionState::Handshaking(h) = &pm.peers[0].state else {
+        panic!("still handshaking after equal-packet retry");
+    };
+    assert_eq!(h.retry_ms, HANDSHAKE_RETRY_MS);
+}
+
+#[test]
+fn obf_egress_clamps_only_resp_fragments_not_init_fragments() {
+    let mut pm = test_peer_manager();
+    pm.set_obf_psk(Some([0xABu8; 32]));
+    pm.set_traffic_defense(TrafficDefenseConfig {
+        preset: yip_obf::TrafficDefensePreset::Balanced,
+        buckets: vec![1280],
+        ..Default::default()
+    });
+    let ep: SocketAddr = "10.0.0.1:1000".parse().unwrap();
+    let mut init_frag = vec![
+        PacketType::HandshakeFrag as u8,
+        PacketType::HandshakeInit as u8,
+    ];
+    init_frag.resize(64, 0x11);
+    let mut resp_frag = vec![
+        PacketType::HandshakeFrag as u8,
+        PacketType::HandshakeResp as u8,
+    ];
+    resp_frag.resize(64, 0x22);
+    let mut out = vec![
+        EgressDatagram {
+            fate: 0,
+            dst: ep,
+            bytes: init_frag,
+            df_clear: false,
+        },
+        EgressDatagram {
+            fate: 0,
+            dst: ep,
+            bytes: resp_frag,
+            df_clear: false,
+        },
+    ];
+    pm.obf_egress_by(&mut out, |_| Some(0));
+    assert!(
+        out[0].bytes.len() > 64 + super::handshake::REPLY_FRAGMENT_PAD_MAX + 64,
+        "HandshakeInit fragment must not be clamped to REPLY_FRAGMENT_PAD_MAX: {}",
+        out[0].bytes.len()
+    );
+    assert!(
+        out[1].bytes.len() <= 64 + super::handshake::REPLY_FRAGMENT_PAD_MAX + 64,
+        "HandshakeResp fragment must stay within REPLY_FRAGMENT_PAD_MAX: {}",
+        out[1].bytes.len()
+    );
 }
 
 /// A relayed established peer must drop a stale direct-addressed rekey Init

@@ -48,9 +48,7 @@ fn initiate_and_answer(
     addr_a: SocketAddr,
     t0: u64,
 ) -> (Vec<u8>, Vec<u8>) {
-    let init_dgs = pm_a.on_tun(&dummy_tun_pkt(), t0).to_vec();
-    assert_eq!(init_dgs.len(), 1);
-    let init_pkt = init_dgs[0].bytes.clone();
+    let init_pkt = single_handshake(pm_a.on_tun(&dummy_tun_pkt(), t0));
 
     let resp_dgs = match pm_b.on_udp(addr_a, &init_pkt, t0) {
         DispatchOut::Udp(dgs) => dgs.to_vec(),
@@ -145,13 +143,9 @@ fn rekey_cached_resp_respects_source_ip_and_immutable_expiry() {
         .as_established_mut()
         .unwrap()
         .trigger_rekey();
-    let rekey_init = pm_a.tick(rekey_t).expect("rekey Init expected").to_vec();
-    let rekey_init_pkt = rekey_init
-        .iter()
-        .find(|d| d.bytes.first() == Some(&(PacketType::HandshakeInit as u8)))
-        .expect("expected HandshakeInit in tick output")
-        .bytes
-        .clone();
+    let rekey_init = pm_a.tick(rekey_t).expect("rekey Init expected");
+    let rekey_init_pkt =
+        init_to(rekey_init, addr_b).expect("expected HandshakeInit in tick output");
 
     // B installs `next` and answers at t = 10_000.
     let rekey_resp = match pm_b.on_udp(addr_a, &rekey_init_pkt, rekey_t) {

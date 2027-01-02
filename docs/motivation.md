@@ -463,8 +463,8 @@ If your goal is auditing the cryptographic foundations, session ratchets, threat
    - Verify primitive selections: X25519, ML-KEM-768 (Kyber-768, FIPS 203, with 1024/512 support), BLAKE3, ChaCha20-Poly1305, and SipHash-1-3.
 2. **Post-Quantum Hybrid Key Exchange:**
    - Study [04-security-and-threat-model.md#2-post-quantum-hybrid-handshake-architecture](04-security-and-threat-model.md#2-post-quantum-hybrid-handshake-architecture) and [03-architecture.md#2-out-of-band-cryptographic-control-plane](03-architecture.md#2-out-of-band-cryptographic-control-plane).
-   - Review the Noise-IKpsk2 handshake extension incorporating ML-KEM to defend against Harvest-Now-Decrypt-Later (HNDL) quantum attacks.
-   - Note the sizes: Message 1 is 1,214 bytes plus the certificate; a flight over 1,400 bytes is split into `HandshakeFrag` packets.
+   - Review the draft v3 key schedule and the scope of its forward secrecy goal. The responder encapsulates to a fresh ML-KEM public key carried in the Init.
+   - With ML-KEM-768 the plain Init is 2,398 bytes and the response is 1,137 bytes before optional fields. See [fragmentation and other parameter sets](03-architecture.md#handshake-wire-message-breakdown).
 3. **Continuous Forward Secrecy and Rekeying:**
    - Review [04-security-and-threat-model.md#4-120-second-epoch-ratchet--memory-hygiene](04-security-and-threat-model.md#4-120-second-epoch-ratchet--memory-hygiene).
    - Examine the epoch rekey (at an epoch age of 96–120 s) and the 15 s window in which the old epoch still opens late or reordered packets.

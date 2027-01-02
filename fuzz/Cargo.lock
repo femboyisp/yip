@@ -2578,6 +2578,7 @@ version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "serde_json",
+ "yip-crypto",
  "yip-dns",
  "yip-io",
  "yip-membership",

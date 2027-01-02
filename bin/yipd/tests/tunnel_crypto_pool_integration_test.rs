@@ -8,6 +8,8 @@
 
 #![forbid(unsafe_code)]
 
+mod common;
+
 use std::net::SocketAddr;
 use yip_crypto::generate_keypair;
 use yip_io::poll::DispatchOut;
@@ -64,24 +66,7 @@ fn setup_established_crypto_pair(
     pm_a.set_crypto_workers(crypto_workers);
     pm_b.set_crypto_workers(crypto_workers);
 
-    // Initial dummy TUN packet initiates handshake from A to B
-    let dummy_ip = vec![0x45u8; 40];
-    let dgs_init = pm_a.on_tun(&dummy_ip, 0);
-    let init_dg = dgs_init
-        .last()
-        .expect("handshake init emitted")
-        .bytes
-        .clone();
-
-    // B processes HandshakeInit and emits HandshakeResp
-    let out_b = pm_b.on_udp(ep_a, &init_dg, 0);
-    let resp_dg = match out_b {
-        DispatchOut::Udp(e) | DispatchOut::Both(_, e) => {
-            assert_eq!(e.len(), 1, "expected exactly 1 response datagram");
-            e[0].bytes.clone()
-        }
-        _ => panic!("expected UDP egress for handshake response"),
-    };
+    let resp_dg = common::handshake_response(&mut pm_a, &mut pm_b, ep_a, &[0x45; 40]);
 
     // A processes HandshakeResp -> both are now Established!
     let out_a = pm_a.on_udp(ep_b, &resp_dg, 0);

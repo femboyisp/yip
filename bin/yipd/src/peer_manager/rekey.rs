@@ -35,7 +35,7 @@ impl PeerManager {
     /// review, Important). The relay path only ever needs `.bytes` (the
     /// inner `fate` rides inside the `RelaySend` payload; the outer
     /// `RelaySend`'s own fate is `relay_wrap`'s, moot for the inner one).
-    fn push_rekey_egress(&mut self, idx: usize, dg: EgressDatagram, via_relay: bool) {
+    pub(super) fn push_rekey_egress(&mut self, idx: usize, dg: EgressDatagram, via_relay: bool) {
         self.egress_peer = Some(idx);
         if via_relay {
             if let Some(mut d) = self.relay_wrap(idx, dg.bytes) {
@@ -45,6 +45,138 @@ impl PeerManager {
         } else {
             self.egress.push(dg);
         }
+    }
+
+    /// Scheduled and on-demand rekeys share the relay retry allowance.
+    /// Check before constructing an Init and count only complete flights.
+    /// A deferred attempt has no in-flight state or running timers.
+    fn start_rekey_flight(
+        &mut self,
+        idx: usize,
+        target: SocketAddr,
+        relay: bool,
+        now_ms: u64,
+    ) -> Result<Option<crate::epoch::RekeyInFlight>, String> {
+        if relay && !self.has_server_budget(idx, now_ms, true, 2) {
+            return Ok(None);
+        }
+        let pubkey = self.peers[idx].pubkey;
+        let cert = self
+            .membership
+            .as_ref()
+            .map(Membership::own_cert_bytes)
+            .unwrap_or_default();
+        let kem = self.peers[idx].kem;
+        let payload = crate::handshake::member_payload(
+            kem,
+            &cert,
+            None,
+            self.peers[idx].admitted_cert_not_after.is_some(),
+        )
+        .map_err(|e| format!("failed to frame rekey handshake: {e}"))?;
+        if relay {
+            let limit = handshake_frag_len_for_path(self.max_egress_len, true);
+            let len = rekey_init_wire_len(kem, payload.len());
+            let packets = handshake_packet_count(len, limit)
+                .ok_or_else(|| "rekey Init exceeds relay transport limit".to_owned())?;
+            if !self.has_server_budget(idx, now_ms, true, packets) {
+                return Ok(None);
+            }
+        }
+        let remote_pq_ek = self.peers[idx]
+            .pq_public_key
+            .as_deref()
+            .or_else(|| self.membership.as_ref().and_then(|m| m.pq_key_for(&pubkey)));
+        #[cfg(test)]
+        let test_ek_holder;
+        #[cfg(test)]
+        let remote_pq_ek = if remote_pq_ek.is_none() {
+            if let Some(&(privkey, _)) = testutil::peer_test_key_registry()
+                .lock()
+                .unwrap()
+                .get(&pubkey)
+            {
+                let (ek, _) = yip_crypto::derive_pq_keypair(&privkey, kem);
+                test_ek_holder = Some(ek.as_bytes().to_vec());
+                test_ek_holder.as_deref()
+            } else if let Some(privkey) = yip_crypto::lookup_test_peer_key(&pubkey) {
+                let (ek, _) = yip_crypto::derive_pq_keypair(&privkey, kem);
+                test_ek_holder = Some(ek.as_bytes().to_vec());
+                test_ek_holder.as_deref()
+            } else {
+                let (ek, _dk) = yip_crypto::derive_pq_keypair(&pubkey, kem);
+                yip_crypto::register_test_peer_key(pubkey, pubkey);
+                test_ek_holder = Some(ek.as_bytes().to_vec());
+                test_ek_holder.as_deref()
+            }
+        } else {
+            remote_pq_ek
+        };
+        let (hs, init_pkt) = HandshakeState::start_initiator_with_kem_and_pq_ek(
+            &self.local_priv,
+            &pubkey,
+            &payload,
+            kem,
+            remote_pq_ek,
+        )
+        .map_err(|e| format!("failed to start rekey handshake: {e}"))?;
+        if !self.queue_rekey_flight(idx, target, relay, &init_pkt, now_ms) {
+            return Ok(None);
+        }
+        let retry_ms = if self.obf_key.is_some() {
+            jitter_ms(HANDSHAKE_RETRY_MS)
+        } else {
+            HANDSHAKE_RETRY_MS
+        };
+        Ok(Some(crate::epoch::RekeyInFlight {
+            hs,
+            init_pkt,
+            started_ms: now_ms,
+            last_sent_ms: now_ms,
+            sent_us: (self.ping_clock)(),
+            retry_ms,
+            target,
+            via_relay: relay,
+        }))
+    }
+
+    /// Enqueue the whole Init or leave the queue and budget unchanged.
+    fn queue_rekey_flight(
+        &mut self,
+        idx: usize,
+        target: SocketAddr,
+        relay: bool,
+        init_pkt: &[u8],
+        now_ms: u64,
+    ) -> bool {
+        let limit = handshake_frag_len_for_path(self.max_egress_len, relay);
+        let Some(count) = handshake_packet_count(init_pkt.len(), limit) else {
+            return false;
+        };
+        if relay && !self.has_server_budget(idx, now_ms, true, count) {
+            return false;
+        }
+        let start = self.tick_egress.len();
+        for bytes in handshake_packets(init_pkt, limit) {
+            if relay {
+                let Some(dg) = self.relay_wrap(idx, bytes) else {
+                    self.tick_egress.truncate(start);
+                    return false;
+                };
+                self.tick_egress.push(dg);
+            } else {
+                self.tick_egress.push(EgressDatagram {
+                    fate: 0,
+                    dst: target,
+                    bytes,
+                    df_clear: true,
+                });
+            }
+        }
+        if relay {
+            self.charge_server_budget(true, count);
+        }
+        true
     }
 
     /// Mid-session rekey scheduler (9a Task 3, relay-completed in #91 Task
@@ -71,17 +203,15 @@ impl PeerManager {
     /// `relay_wrap` (a `RelaySend` to the rendezvous server) instead of a raw
     /// datagram to a direct endpoint, and `RekeyInFlight.target` is set to
     /// `self.server_addr()` (nominal — `rekey_resp_core` uses `server_addr()`
-    /// as a relay peer's `peer_addr` too). A `relay_wrap` `None` (no
-    /// rendezvous configured — should not happen for a peer marked `relay`)
-    /// skips *this send only*: `RekeyInFlight` is still installed/retried, so
-    /// the round is not aborted (fail-closed, same spirit as the rest of this
-    /// function).
+    /// as a relay peer's `peer_addr` too). Defer a whole flight if the relay
+    /// cannot carry it. The next pass begins at the first deferred peer.
     pub(super) fn drive_rekey_schedule(
         &mut self,
         idx: usize,
         relay: bool,
         epochs: &mut crate::epoch::EpochSet,
         now_ms: u64,
+        first_refused: &mut Option<usize>,
     ) {
         if self.num_shards > 1 && self.shard_id != 0 {
             return;
@@ -114,88 +244,15 @@ impl PeerManager {
                     None => return,
                 }
             };
-            let pubkey = self.peers[idx].pubkey;
-            let cert = self
-                .membership
-                .as_ref()
-                .map(Membership::own_cert_bytes)
-                .unwrap_or_default();
-            // #34: frame the msg1 payload as [ts || cert] (see begin_handshake).
-            let payload = crate::handshake::frame_init_payload(&cert);
-            let kem = self.peers[idx].kem;
-            let remote_pq_ek = self.peers[idx]
-                .pq_public_key
-                .as_deref()
-                .or_else(|| self.membership.as_ref().and_then(|m| m.pq_key_for(&pubkey)));
-            #[cfg(test)]
-            let test_ek_holder;
-            #[cfg(test)]
-            let remote_pq_ek = if remote_pq_ek.is_none() {
-                if let Some(&(privkey, _)) = testutil::peer_test_key_registry()
-                    .lock()
-                    .unwrap()
-                    .get(&pubkey)
-                {
-                    let (ek, _) = yip_crypto::derive_pq_keypair(&privkey, kem);
-                    test_ek_holder = Some(ek.as_bytes().to_vec());
-                    test_ek_holder.as_deref()
-                } else if let Some(privkey) = yip_crypto::lookup_test_peer_key(&pubkey) {
-                    let (ek, _) = yip_crypto::derive_pq_keypair(&privkey, kem);
-                    test_ek_holder = Some(ek.as_bytes().to_vec());
-                    test_ek_holder.as_deref()
-                } else {
-                    let (ek, _dk) = yip_crypto::derive_pq_keypair(&pubkey, kem);
-                    yip_crypto::register_test_peer_key(pubkey, pubkey);
-                    test_ek_holder = Some(ek.as_bytes().to_vec());
-                    test_ek_holder.as_deref()
+            match self.start_rekey_flight(idx, target, relay, now_ms) {
+                Ok(Some(flight)) => {
+                    epochs.rekey = Some(flight);
+                    epochs.force_rekey = false;
                 }
-            } else {
-                remote_pq_ek
-            };
-            let (hs, init_pkt) = match HandshakeState::start_initiator_with_kem_and_pq_ek(
-                &self.local_priv,
-                &pubkey,
-                &payload,
-                kem,
-                remote_pq_ek,
-            ) {
-                Ok(t) => t,
-                Err(e) => {
-                    eprintln!("peer_manager: failed to start rekey handshake: {e}");
-                    return;
+                Ok(None) => {
+                    first_refused.get_or_insert(idx);
                 }
-            };
-            let retry_ms = if self.obf_key.is_some() {
-                jitter_ms(HANDSHAKE_RETRY_MS)
-            } else {
-                HANDSHAKE_RETRY_MS
-            };
-            epochs.rekey = Some(crate::epoch::RekeyInFlight {
-                hs,
-                init_pkt: init_pkt.clone(),
-                started_ms: now_ms,
-                last_sent_ms: now_ms,
-                sent_us: (self.ping_clock)(),
-                retry_ms,
-                target,
-                via_relay: relay,
-            });
-            epochs.force_rekey = false;
-            let frag_len = handshake_frag_len_for(self.max_egress_len);
-            let pkts = handshake_packets(&init_pkt, frag_len, &mut self.junk_rng);
-            for p in pkts {
-                if relay {
-                    if let Some(d) = self.relay_wrap(idx, p) {
-                        self.tick_egress.push(d);
-                    }
-                } else {
-                    self.tick_egress.push(EgressDatagram {
-                        fate: 0,
-                        dst: target,
-                        bytes: p,
-                        df_clear: true,
-                    });
-                }
+                Err(e) => eprintln!("peer_manager: {e}"),
             }
             return;
         }
@@ -205,58 +262,46 @@ impl PeerManager {
         // `HANDSHAKE_TOTAL_MS` elapses. `current` is never touched by either
         // path — abandoning just clears `epochs.rekey`, leaving the live
         // session exactly as it was; `needs_rekey` tries again next interval.
-        let Some((started_ms, last_sent_ms, retry_ms, target, rk_via_relay)) =
-            epochs.rekey.as_ref().map(|rekey| {
-                (
-                    rekey.started_ms,
-                    rekey.last_sent_ms,
-                    rekey.retry_ms,
-                    rekey.target,
-                    rekey.via_relay,
-                )
-            })
-        else {
-            return;
-        };
-        if now_ms.saturating_sub(started_ms) >= HANDSHAKE_TOTAL_MS {
-            epochs.rekey = None;
-            return;
-        }
-        if now_ms.saturating_sub(last_sent_ms) < retry_ms {
-            return;
-        }
         let Some(rekey) = epochs.rekey.as_mut() else {
             return;
         };
-        self.refresh_init_if_due(&mut rekey.hs, &mut rekey.init_pkt, started_ms, now_ms);
-        // Resend `init_pkt` verbatim, relay-wrapped when `rk_via_relay`
-        // (a `relay_wrap` `None` skips this send only — the round stays in
-        // flight and retries again next tick), else direct to `target`.
-        let frag_len = handshake_frag_len_for(self.max_egress_len);
-        let pkts = handshake_packets(&rekey.init_pkt, frag_len, &mut self.junk_rng);
-        for p in pkts {
-            if rk_via_relay {
-                if let Some(d) = self.relay_wrap(idx, p) {
-                    self.tick_egress.push(d);
-                }
-            } else {
-                self.tick_egress.push(EgressDatagram {
-                    fate: 0,
-                    dst: target,
-                    bytes: p,
-                    df_clear: true,
-                });
+        if now_ms.saturating_sub(rekey.started_ms) >= HANDSHAKE_TOTAL_MS {
+            epochs.rekey = None;
+            return;
+        }
+        if now_ms.saturating_sub(rekey.last_sent_ms) < rekey.retry_ms {
+            return;
+        }
+        // Refuse before a costly refresh if the current Init cannot fit.
+        // A refresh can change its size, so queue_rekey_flight checks again.
+        if rekey.via_relay {
+            let limit = handshake_frag_len_for_path(self.max_egress_len, true);
+            let Some(count) = handshake_packet_count(rekey.init_pkt.len(), limit) else {
+                return;
+            };
+            if !self.has_server_budget(idx, now_ms, true, count) {
+                first_refused.get_or_insert(idx);
+                return;
             }
         }
-        let new_retry_ms = if self.obf_key.is_some() {
-            jitter_ms(HANDSHAKE_RETRY_MS)
-        } else {
-            HANDSHAKE_RETRY_MS
-        };
-        if let Some(rk) = epochs.rekey.as_mut() {
-            rk.last_sent_ms = now_ms;
-            rk.retry_ms = new_retry_ms;
+        self.refresh_init_if_due(&mut rekey.hs, &mut rekey.init_pkt, rekey.started_ms, now_ms);
+        if !self.queue_rekey_flight(idx, rekey.target, rekey.via_relay, &rekey.init_pkt, now_ms) {
+            if rekey.via_relay {
+                first_refused.get_or_insert(idx);
+            }
+            return;
         }
+        rekey.last_sent_ms = now_ms;
+        let packets = rekey.via_relay.then(|| {
+            let limit = handshake_frag_len_for_path(self.max_egress_len, true);
+            handshake_packet_count(rekey.init_pkt.len(), limit)
+        });
+        let base_retry_ms = rekey_retry_base_ms(rekey.hs.init_refreshes(), packets.flatten());
+        rekey.retry_ms = if self.obf_key.is_some() {
+            jitter_ms(base_retry_ms)
+        } else {
+            base_retry_ms
+        };
     }
 
     /// Start a direct-path upgrade rekey for a relayed `Established` peer
@@ -286,7 +331,6 @@ impl PeerManager {
             .as_ref()
             .map(Membership::own_cert_bytes)
             .unwrap_or_default();
-        let payload = crate::handshake::frame_init_payload(&cert);
         let kem = self.peers[idx].kem;
         let remote_pq_ek = self.peers[idx]
             .pq_public_key
@@ -317,12 +361,13 @@ impl PeerManager {
         } else {
             remote_pq_ek
         };
-        let (hs, init_pkt) = match HandshakeState::start_initiator_with_kem_and_pq_ek(
+        let (hs, init_pkt) = match HandshakeState::start_member_initiator(
             &self.local_priv,
             &pubkey,
-            &payload,
+            &cert,
             kem,
             remote_pq_ek,
+            self.peers[idx].admitted_cert_not_after.is_some(),
         ) {
             Ok(t) => t,
             Err(e) => {
@@ -348,8 +393,8 @@ impl PeerManager {
             target,
             via_relay: false,
         });
-        let frag_len = handshake_frag_len_for(self.max_egress_len);
-        handshake_packets(&init_pkt, frag_len, &mut self.junk_rng)
+        let frag_len = handshake_frag_len_for_path(self.max_egress_len, false);
+        handshake_packets(&init_pkt, frag_len)
             .into_iter()
             .map(|p| EgressDatagram {
                 fate: 0,
@@ -402,90 +447,17 @@ impl PeerManager {
             }
         };
 
-        let cert = self
-            .membership
-            .as_ref()
-            .map(Membership::own_cert_bytes)
-            .unwrap_or_default();
-        let payload = crate::handshake::frame_init_payload(&cert);
-        let kem = self.peers[idx].kem;
-        let remote_pq_ek = self.peers[idx]
-            .pq_public_key
-            .as_deref()
-            .or_else(|| self.membership.as_ref().and_then(|m| m.pq_key_for(&pubkey)));
-        #[cfg(test)]
-        let test_ek_holder;
-        #[cfg(test)]
-        let remote_pq_ek = if remote_pq_ek.is_none() {
-            if let Some(&(privkey, _)) = testutil::peer_test_key_registry()
-                .lock()
-                .unwrap()
-                .get(&pubkey)
-            {
-                let (ek, _) = yip_crypto::derive_pq_keypair(&privkey, kem);
-                test_ek_holder = Some(ek.as_bytes().to_vec());
-                test_ek_holder.as_deref()
-            } else if let Some(privkey) = yip_crypto::lookup_test_peer_key(&pubkey) {
-                let (ek, _) = yip_crypto::derive_pq_keypair(&privkey, kem);
-                test_ek_holder = Some(ek.as_bytes().to_vec());
-                test_ek_holder.as_deref()
-            } else {
-                let (ek, _dk) = yip_crypto::derive_pq_keypair(&pubkey, kem);
-                yip_crypto::register_test_peer_key(pubkey, pubkey);
-                test_ek_holder = Some(ek.as_bytes().to_vec());
-                test_ek_holder.as_deref()
-            }
-        } else {
-            remote_pq_ek
+        let flight = self
+            .start_rekey_flight(idx, target_ep, relay, now_ms)?
+            .ok_or_else(|| {
+                format!("cannot send a complete rekey for peer {peer_hex} now, retry later")
+            })?;
+        let PeerSessionState::Established(epochs) = &mut self.peers[idx].state else {
+            unreachable!()
         };
-        let (hs, init_pkt) = HandshakeState::start_initiator_with_kem_and_pq_ek(
-            &self.local_priv,
-            &pubkey,
-            &payload,
-            kem,
-            remote_pq_ek,
-        )
-        .map_err(|e| format!("failed to start rekey handshake: {e}"))?;
-
-        let retry_ms = if self.obf_key.is_some() {
-            jitter_ms(HANDSHAKE_RETRY_MS)
-        } else {
-            HANDSHAKE_RETRY_MS
-        };
-
-        let epoch_num = match &mut self.peers[idx].state {
-            PeerSessionState::Established(epochs) => {
-                epochs.rekey = Some(crate::epoch::RekeyInFlight {
-                    hs,
-                    init_pkt: init_pkt.clone(),
-                    started_ms: now_ms,
-                    last_sent_ms: now_ms,
-                    sent_us: (self.ping_clock)(),
-                    retry_ms,
-                    target: target_ep,
-                    via_relay: relay,
-                });
-                epochs.epoch()
-            }
-            _ => unreachable!(),
-        };
-
-        let frag_len = handshake_frag_len_for(self.max_egress_len);
-        let pkts = handshake_packets(&init_pkt, frag_len, &mut self.junk_rng);
-        for p in pkts {
-            if relay {
-                if let Some(d) = self.relay_wrap(idx, p) {
-                    self.tick_egress.push(d);
-                }
-            } else {
-                self.tick_egress.push(EgressDatagram {
-                    fate: 0,
-                    dst: target_ep,
-                    bytes: p,
-                    df_clear: true,
-                });
-            }
-        }
+        epochs.rekey = Some(flight);
+        epochs.force_rekey = false;
+        let epoch_num = epochs.epoch();
 
         Ok(format!(
             "rekey initiated for peer {peer_hex} (epoch {epoch_num})"
@@ -630,6 +602,13 @@ impl PeerManager {
         };
 
         if self.peers[idx].cached_resp_init_eph == Some(init_eph) {
+            if self.peers[idx]
+                .cached_resp
+                .as_ref()
+                .is_some_and(|resp| !self.handshake_reply_fits(resp.len(), init_len, via_relay))
+            {
+                return DispatchOut::None;
+            }
             let trusted = self.repeat_is_trusted(idx, canon_src, &init_ts);
             self.note_repeated_init(idx, init_ts, cookie_issued, now_ms);
             let peer = &mut self.peers[idx];
@@ -646,16 +625,7 @@ impl PeerManager {
             return match self.peers[idx].cached_resp.clone() {
                 Some(resp) => {
                     self.egress.clear();
-                    self.push_rekey_egress(
-                        idx,
-                        EgressDatagram {
-                            fate: 0,
-                            dst: reply_dst,
-                            bytes: resp,
-                            df_clear: true,
-                        },
-                        via_relay,
-                    );
+                    self.emit_handshake_reply(idx, reply_dst, &resp, via_relay);
                     if self.egress.is_empty() {
                         DispatchOut::None
                     } else {
@@ -670,7 +640,10 @@ impl PeerManager {
             unreachable!("rekey_init_core is only called for an Established peer")
         };
 
-        if epochs.next_cached_resp_for(&init_eph).is_some() {
+        if let Some(cached) = epochs.next_cached_resp_for(&init_eph) {
+            if !self.handshake_reply_fits(cached.len(), init_len, via_relay) {
+                return DispatchOut::None;
+            }
             let trusted = self.repeat_is_trusted(idx, canon_src, &init_ts);
             self.note_repeated_init(idx, init_ts, cookie_issued, now_ms);
             let from = (!via_relay).then_some(canon_src);
@@ -681,16 +654,7 @@ impl PeerManager {
                 return DispatchOut::None;
             };
             self.egress.clear();
-            self.push_rekey_egress(
-                idx,
-                EgressDatagram {
-                    fate: 0,
-                    dst: reply_dst,
-                    bytes: cached,
-                    df_clear: true,
-                },
-                via_relay,
-            );
+            self.emit_handshake_reply(idx, reply_dst, &cached, via_relay);
             return if self.egress.is_empty() {
                 DispatchOut::None
             } else {
@@ -767,16 +731,7 @@ impl PeerManager {
         }
 
         self.egress.clear();
-        self.push_rekey_egress(
-            idx,
-            EgressDatagram {
-                fate: 0,
-                dst: reply_dst,
-                bytes: resp_pkt,
-                df_clear: true,
-            },
-            via_relay,
-        );
+        self.emit_handshake_reply(idx, reply_dst, &resp_pkt, via_relay);
         if self.egress.is_empty() {
             DispatchOut::None
         } else {
@@ -964,6 +919,22 @@ impl PeerManager {
     }
 }
 
+/// Wire length of a v3 rekey Init datagram before fragmentation.
+fn rekey_init_wire_len(kem: yip_crypto::PqKemAlgorithm, payload_len: usize) -> usize {
+    1 + kem.flight_1_base_len() + payload_len + yip_wire::cookie::MAC1_LEN
+}
+
+/// Base retransmit interval for an in-flight rekey Init. A relayed Init that
+/// was refreshed (it grew to fund a member reply) and now needs more than two
+/// relay datagrams is retried every other second.
+fn rekey_retry_base_ms(refreshes: usize, relay_packets: Option<u32>) -> u64 {
+    if refreshes > 0 && relay_packets.is_some_and(|n| n > 2) {
+        2 * HANDSHAKE_RETRY_MS
+    } else {
+        HANDSHAKE_RETRY_MS
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1134,12 +1105,7 @@ mod tests {
         let (mut pm, tag, ep) = pm_with_established_peer([1u8; 32], [2u8; 32], 100);
 
         let out = pm.tick(100).map(<[EgressDatagram]>::to_vec).unwrap();
-        let first_init = out
-            .iter()
-            .find(|d| d.bytes.first() == Some(&(PacketType::HandshakeInit as u8)))
-            .expect("rekey Init on the triggering tick")
-            .bytes
-            .clone();
+        let first_init = init_to(&out, ep).expect("rekey Init on the triggering tick");
 
         // Before HANDSHAKE_RETRY_MS (obf off => exactly 1000ms) elapses: no
         // retransmit.
@@ -1155,12 +1121,9 @@ mod tests {
             .tick(100 + HANDSHAKE_RETRY_MS)
             .map(<[EgressDatagram]>::to_vec)
             .unwrap();
-        let retransmit = out2
-            .iter()
-            .find(|d| d.bytes.first() == Some(&(PacketType::HandshakeInit as u8)) && d.dst == ep)
-            .expect("retransmitted rekey Init");
+        let retransmit = init_to(&out2, ep).expect("retransmitted rekey Init");
         assert_eq!(
-            retransmit.bytes, first_init,
+            retransmit, first_init,
             "retransmit must resend the exact same Init bytes"
         );
         assert_eq!(established_tag(&pm, 0), Some(tag));
@@ -1409,13 +1372,22 @@ mod tests {
         .unwrap();
 
         // First delivery: B installs `next`, replies.
-        let resp1 = resp_bytes(&pm_b.on_udp(ep_a, &init_pkt_1, 100));
+        pm_b.set_max_egress_len(600);
+        let first = pm_b.on_udp(ep_a, &init_pkt_1, 100);
+        assert!(
+            matches!(&first, DispatchOut::Udp(dgs) if dgs.len()==2 && dgs.iter().all(|d|d.bytes.len()<=600))
+        );
+        let resp1 = resp_bytes(&first);
         assert_eq!(resp1.len(), 1, "a genuine rekey Init must produce a Resp");
         let next_tag_1 = next_conn_tag(&pm_b);
 
         // RETRANSMIT: the exact same Init bytes again, later. Must resend
         // the SAME cached Resp and must NOT rebuild `next`.
-        let resp2 = resp_bytes(&pm_b.on_udp(ep_a, &init_pkt_1, 150));
+        let repeated = pm_b.on_udp(ep_a, &init_pkt_1, 150);
+        assert!(
+            matches!(&repeated, DispatchOut::Udp(dgs) if dgs.len()==2 && dgs.iter().all(|d|d.bytes.len()<=600))
+        );
+        let resp2 = resp_bytes(&repeated);
         assert_eq!(
             resp2, resp1,
             "a retransmitted rekey Init must resend the cached Resp verbatim"
@@ -1678,14 +1650,23 @@ mod tests {
         )
         .unwrap();
 
-        let resp1 = resp_bytes(&pm_r.on_udp(ep_i, &init_pkt, 0));
+        pm_r.set_max_egress_len(600);
+        let first = pm_r.on_udp(ep_i, &init_pkt, 0);
+        assert!(
+            matches!(&first, DispatchOut::Udp(dgs) if dgs.len()==2 && dgs.iter().all(|d|d.bytes.len()<=600))
+        );
+        let resp1 = resp_bytes(&first);
         assert_eq!(resp1.len(), 1, "first init must produce one HandshakeResp");
         let tag1 = established_tag(&pm_r, 0).expect("responder must be Established");
 
         // Retransmit of the SAME cold-start Init, arriving at t=70 — past
         // interval/2 (50). It is NOT a plausible rekey: it must resend the
         // cached original reply and must NOT install a `next`.
-        let resp2 = resp_bytes(&pm_r.on_udp(ep_i, &init_pkt, 70));
+        let repeated = pm_r.on_udp(ep_i, &init_pkt, 70);
+        assert!(
+            matches!(&repeated, DispatchOut::Udp(dgs) if dgs.len()==2 && dgs.iter().all(|d|d.bytes.len()<=600))
+        );
+        let resp2 = resp_bytes(&repeated);
         assert_eq!(
             resp2, resp1,
             "a cold-start retransmit past interval/2 must still resend the ORIGINAL cached resp"
@@ -1835,7 +1816,12 @@ mod tests {
             .collect();
         for t in (10..interval * 4).step_by(5) {
             for (from_a, d) in std::mem::take(&mut wire) {
-                if d.bytes.first() == Some(&(PacketType::HandshakeInit as u8)) {
+                if d.bytes.first() == Some(&u8::from(PacketType::HandshakeInit))
+                    || (d.bytes.starts_with(&[
+                        u8::from(PacketType::HandshakeFrag),
+                        u8::from(PacketType::HandshakeInit),
+                    ]) && d.bytes.get(6) == Some(&0))
+                {
                     inits += 1;
                 }
                 let back = if from_a {
@@ -1883,5 +1869,135 @@ mod tests {
         // Where the relay sees the peer will do too.
         pm.nat_note_seen(0, "198.51.100.1:443".parse().unwrap(), elsewhere, 0);
         assert!(pm.repeat_is_trusted(0, elsewhere, &[5; 12]));
+    }
+
+    #[test]
+    fn rekey_init_wire_len_adds_type_base_payload_and_mac1() {
+        let kem = yip_crypto::PqKemAlgorithm::MlKem768;
+        let base = kem.flight_1_base_len();
+        let mac1 = yip_wire::cookie::MAC1_LEN;
+        assert_eq!(rekey_init_wire_len(kem, 10), 1 + base + 10 + mac1);
+        assert_eq!(rekey_init_wire_len(kem, 0), 1 + base + mac1);
+    }
+
+    #[test]
+    fn start_rekey_flight_relay_budget_uses_exact_init_length() {
+        let (mut pm, _, _) = established_pair_for_roaming();
+        let kem = pm.peers[0].kem;
+        let payload = crate::handshake::member_payload(
+            kem,
+            &[],
+            None,
+            pm.peers[0].admitted_cert_not_after.is_some(),
+        )
+        .unwrap();
+        let exact_len = 1 + kem.flight_1_base_len() + payload.len() + yip_wire::cookie::MAC1_LEN;
+        // `handshake_packet_count(len, limit)` chunks the `len - 1` bytes after
+        // the packet-type discriminant. Pick `frag_payload_cap` so `exact_len`
+        // needs 3 packets while `exact_len - 1` fits in 2 packets.
+        let frag_payload_cap = (exact_len - 2) / 2;
+        let relay_overhead = usize::try_from(super::relay::RELAY_SEND_OVERHEAD).unwrap();
+        let frag_hdr = yip_wire::fragment::FRAGMENT_HEADER_LEN;
+        pm.max_egress_len = Some(frag_payload_cap + frag_hdr + relay_overhead);
+        let limit = handshake_frag_len_for_path(pm.max_egress_len, true);
+        assert_eq!(handshake_packet_count(exact_len, limit), Some(3));
+        assert_eq!(handshake_packet_count(exact_len - 1, limit), Some(2));
+
+        // Leave exactly 2 packets of relay retry budget: 3 packets must return
+        // Ok(None), whereas any shorter-length mutant (<=2 packets) would start
+        // and any overflow mutant would return Err.
+        let now_ms = 5_000;
+        pm.lookup_window_start_ms = now_ms;
+        pm.server_retries_in_window = SERVER_RETRY_BUDGET_PER_SEC - 2;
+        let target = mock_server();
+        let res = pm.start_rekey_flight(0, target, true, now_ms);
+        assert!(
+            matches!(res, Ok(None)),
+            "expected Ok(None) when 3-packet rekey Init exceeds 2-packet budget"
+        );
+    }
+
+    #[test]
+    fn rekey_retry_base_doubles_only_when_refreshed_and_over_two_packets() {
+        assert_eq!(rekey_retry_base_ms(0, None), HANDSHAKE_RETRY_MS);
+        assert_eq!(rekey_retry_base_ms(1, None), HANDSHAKE_RETRY_MS);
+        assert_eq!(rekey_retry_base_ms(0, Some(3)), HANDSHAKE_RETRY_MS);
+        assert_eq!(rekey_retry_base_ms(1, Some(1)), HANDSHAKE_RETRY_MS);
+        assert_eq!(rekey_retry_base_ms(1, Some(2)), HANDSHAKE_RETRY_MS);
+        assert_eq!(rekey_retry_base_ms(1, Some(3)), 2 * HANDSHAKE_RETRY_MS);
+        assert_eq!(rekey_retry_base_ms(5, Some(9)), 2 * HANDSHAKE_RETRY_MS);
+    }
+
+    #[test]
+    fn drive_rekey_schedule_relay_retry_doubles_only_when_refreshed_and_over_two_packets() {
+        let local = generate_keypair();
+        let peer_kp = generate_keypair();
+        let (ek, _) =
+            yip_crypto::derive_pq_keypair(&peer_kp.private, yip_crypto::PqKemAlgorithm::MlKem768);
+        let mut peer = PeerConfig::new(peer_kp.public, Some("198.51.100.2:443".parse().unwrap()));
+        peer.pq_public_key = Some(ek.as_bytes().to_vec());
+        let (mut pm, _sent) = pm_with_mock_rdv(&local, &[peer]);
+        let (dp, _) = crate::dataplane::test_dataplane_pair(crate::mode::TunnelMode::L3Tun, false);
+        pm.peers[0].state =
+            PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(Box::new(dp), 0)));
+        pm.peers[0].relay = true;
+        let target = mock_server();
+        let t0 = 10_000;
+
+        // Helper: run one retry tick of drive_rekey_schedule with a specific
+        // max_egress_len and timestamp, returning the resulting retry_ms.
+        let run_case =
+            |pm: &mut PeerManager, max_egress: Option<usize>, now_ms: u64| -> (u32, bool, u64) {
+                pm.max_egress_len = max_egress;
+                pm.lookup_window_start_ms = 0;
+                pm.lookups_in_window = 0;
+                pm.server_retries_in_window = 0;
+                let mut rekey = pm.start_rekey_flight(0, target, true, t0).unwrap().unwrap();
+                let mut first_refused = None;
+                let PeerSessionState::Established(mut epochs) =
+                    std::mem::replace(&mut pm.peers[0].state, PeerSessionState::Idle)
+                else {
+                    panic!("expected Established");
+                };
+                rekey.last_sent_ms = now_ms.saturating_sub(rekey.retry_ms);
+                epochs.rekey = Some(rekey);
+                pm.drive_rekey_schedule(0, true, &mut epochs, now_ms, &mut first_refused);
+                let rk = epochs.rekey.as_ref().expect("rekey still in flight");
+                let limit = handshake_frag_len_for_path(pm.max_egress_len, true);
+                let pkts = handshake_packet_count(rk.init_pkt.len(), limit).unwrap();
+                let out = (pkts, rk.hs.init_refreshes() > 0, rk.retry_ms);
+                epochs.rekey = None;
+                pm.peers[0].state = PeerSessionState::Established(epochs);
+                out
+            };
+
+        // Sweep egress sizes so relayed Inits span 2, 3 and more packets, both
+        // before and after the first refresh. The retry doubles only when the
+        // Init was refreshed AND now needs more than 2 packets.
+        let mut seen = std::collections::BTreeSet::new();
+        for max_egress in (500..=1400).step_by(50) {
+            for (now_ms, _) in [
+                (t0 + HANDSHAKE_RETRY_MS, false),
+                (t0 + INIT_REFRESH_FIRST_GAP_MS, true),
+            ] {
+                let (pkts, refreshed, retry_ms) = run_case(&mut pm, Some(max_egress), now_ms);
+                let want = if refreshed && pkts > 2 {
+                    2 * HANDSHAKE_RETRY_MS
+                } else {
+                    HANDSHAKE_RETRY_MS
+                };
+                assert_eq!(
+                    retry_ms, want,
+                    "egress {max_egress}, {pkts} pkts, refreshed {refreshed}"
+                );
+                seen.insert((pkts.min(3), refreshed));
+            }
+        }
+        for key in [(3, true), (3, false)] {
+            assert!(
+                seen.contains(&key),
+                "sweep never produced {key:?}: {seen:?}"
+            );
+        }
     }
 }

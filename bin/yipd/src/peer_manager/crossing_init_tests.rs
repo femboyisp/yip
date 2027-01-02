@@ -57,12 +57,8 @@ fn a_repeat_of_an_init_that_lost_the_tie_opens_nothing() {
     pm_a.set_handshake_cookie_on_stale(Some(false));
 
     // Simultaneous open: both A and B emit Init.
-    let init_a = pm_a.on_tun(&dummy_tun_pkt(), 1_000).to_vec()[0]
-        .bytes
-        .clone();
-    let init_b = pm_b.on_tun(&dummy_tun_pkt(), 1_000).to_vec()[0]
-        .bytes
-        .clone();
+    let init_a = single_handshake(pm_a.on_tun(&dummy_tun_pkt(), 1_000));
+    let init_b = single_handshake(pm_b.on_tun(&dummy_tun_pkt(), 1_000));
 
     // A (smaller key) drops B's competing Init during glare.
     assert!(matches!(
@@ -151,9 +147,7 @@ fn a_rekey_keeps_the_peers_address_until_a_packet_opens() {
     );
 
     // Establish A -> B.
-    let init_a = pm_a.on_tun(&dummy_tun_pkt(), 1_000).to_vec()[0]
-        .bytes
-        .clone();
+    let init_a = single_handshake(pm_a.on_tun(&dummy_tun_pkt(), 1_000));
     let resp_b = match pm_b.on_udp(addr_a, &init_a, 1_000) {
         DispatchOut::Udp(dgs) => dgs[0].bytes.clone(),
         _ => panic!("expected resp"),
@@ -172,14 +166,8 @@ fn a_rekey_keeps_the_peers_address_until_a_packet_opens() {
         .as_established_mut()
         .unwrap()
         .trigger_rekey();
-    let rekey_init = pm_a
-        .tick(10_000)
-        .expect("expected rekey tick")
-        .iter()
-        .find(|d| d.bytes.first() == Some(&(PacketType::HandshakeInit as u8)))
-        .expect("expected HandshakeInit")
-        .bytes
-        .clone();
+    let rekey_init = init_to(pm_a.tick(10_000).expect("expected rekey tick"), addr_b)
+        .expect("expected HandshakeInit");
 
     // Deliver A's fresh rekey Init to B from another address.
     let _ = pm_b.on_udp(elsewhere, &rekey_init, 10_010);
@@ -351,12 +339,8 @@ fn glare_dial_timeout_to_idle_accepts_retransmitted_peer_init() {
     );
 
     // Simultaneous open: both A and B emit Init.
-    let _init_a = pm_a.on_tun(&dummy_tun_pkt(), 1_000).to_vec()[0]
-        .bytes
-        .clone();
-    let init_b = pm_b.on_tun(&dummy_tun_pkt(), 1_000).to_vec()[0]
-        .bytes
-        .clone();
+    let _init_a = single_handshake(pm_a.on_tun(&dummy_tun_pkt(), 1_000));
+    let init_b = single_handshake(pm_b.on_tun(&dummy_tun_pkt(), 1_000));
 
     // A (smaller key) drops B's competing Init during glare.
     assert!(matches!(

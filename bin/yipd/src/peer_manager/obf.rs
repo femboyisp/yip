@@ -380,6 +380,20 @@ impl PeerManager {
                 } else {
                     random_pad(obf_pad_max(yip_obf::RDV_TYPE, d.bytes.len() + 1))
                 };
+                let relay_offset = relay::RELAY_SEND_OVERHEAD_USIZE;
+                let pad = if d.bytes.get(relay_offset..).is_some_and(|inner| {
+                    inner.starts_with(&[
+                        u8::from(PacketType::HandshakeFrag),
+                        u8::from(PacketType::HandshakeResp),
+                    ])
+                }) && matches!(
+                    yip_rendezvous::decode(&d.bytes),
+                    Some(yip_rendezvous::Message::RelaySend { .. })
+                ) {
+                    pad.min(super::handshake::REPLY_FRAGMENT_PAD_MAX)
+                } else {
+                    pad
+                };
                 if yip_obf::obfuscate_into(
                     &key,
                     yip_obf::RDV_TYPE,
@@ -445,6 +459,10 @@ impl PeerManager {
                 // at the cap).
                 let pad = if ptype == PacketType::HandshakeCookie as u8 {
                     self.cookie_reply_pad(raw_wire, defense_active)
+                } else if ptype == u8::from(PacketType::HandshakeFrag)
+                    && d.bytes.get(1) == Some(&u8::from(PacketType::HandshakeResp))
+                {
+                    pad.min(super::handshake::REPLY_FRAGMENT_PAD_MAX)
                 } else {
                     pad
                 };
@@ -938,9 +956,7 @@ mod tests {
         dgs.into_iter().map(|d| d.bytes).collect()
     }
 
-    /// #327: a hello too large for one datagram (one carrying a membership
-    /// certificate) arrives as masked `HandshakeFrag`s and must still produce a
-    /// response.
+    /// #327: the Init arrives as masked fragments and still produces a response.
     #[test]
     fn fragmented_init_establishes_with_obfuscation() {
         let psk = [0x27u8; 32];
@@ -977,23 +993,28 @@ mod tests {
         let mut pm_a = build(&kp_a, &kp_b, ep_b);
         let mut pm_b = build(&kp_b, &kp_a, ep_a);
 
-        let init = pm_a
+        let mut init = pm_a
             .begin_handshake(0, ep_b, false, 0)
-            .expect("handshake starts")
-            .pop()
-            .expect("init is the last datagram")
-            .bytes;
-        assert_eq!(init[0], PacketType::HandshakeInit as u8);
-
-        let mut resp = None;
-        for frag in masked_fragments(&mut pm_a, ep_b, &init) {
-            assert!(resp.is_none(), "responded before the last fragment");
-            if let DispatchOut::Udp(e) | DispatchOut::Both(_, e) = pm_b.on_udp(ep_a, &frag, 0) {
-                resp = e.first().map(|d| d.bytes.clone());
+            .expect("handshake starts");
+        init.retain(|d| d.bytes[0] != yip_obf::JUNK_TYPE);
+        assert!(init.len() > 1);
+        assert_eq!(
+            single_handshake(&init)[0],
+            u8::from(PacketType::HandshakeInit)
+        );
+        pm_a.obf_egress(&mut init);
+        let mut resp = Vec::new();
+        for frag in init {
+            assert!(resp.is_empty(), "responded before the last fragment");
+            if let DispatchOut::Udp(e) | DispatchOut::Both(_, e) = pm_b.on_udp(ep_a, &frag.bytes, 0)
+            {
+                resp.extend_from_slice(e);
             }
         }
-        let resp = resp.expect("a fragmented init must be answered");
-        pm_a.on_udp(ep_b, &resp, 0);
+        assert!(!resp.is_empty(), "a fragmented init must be answered");
+        for datagram in resp {
+            pm_a.on_udp(ep_b, &datagram.bytes, 0);
+        }
         assert!(established_tag(&pm_a, 0).is_some());
         assert_eq!(established_tag(&pm_a, 0), established_tag(&pm_b, 0));
     }
@@ -1352,7 +1373,7 @@ mod tests {
         );
         let init = pm.begin_handshake(0, ep, false, 0).unwrap();
         let (_, resp, _, _) =
-            HandshakeState::start_responder(&peer.private, &init[0].bytes, &[]).unwrap();
+            HandshakeState::start_responder(&peer.private, &single_handshake(&init), &[]).unwrap();
         pm.set_num_shards(2);
         pm.set_shard_id(1);
         assert!(matches!(pm.on_udp(ep, &resp, 1), DispatchOut::None));
@@ -1791,6 +1812,31 @@ mod tests {
             pm_b.on_udp_for_shard(1, ep_a, &plain_data, 106),
             ShardUdpOutcome::Local(_)
         ));
+    }
+
+    #[test]
+    fn relay_padding_cap_applies_only_to_reply_fragments() {
+        let (mut pm, _, _, _) = established_relay_pm(100);
+        pm.set_obf_psk(Some([7; 32]));
+        pm.set_traffic_defense(TrafficDefenseConfig {
+            preset: yip_obf::TrafficDefensePreset::Balanced,
+            buckets: vec![OBF_MTU_BUDGET],
+            ..Default::default()
+        });
+        for kind in [PacketType::HandshakeInit, PacketType::HandshakeResp] {
+            let mut msg = vec![0; 200];
+            msg[0] = u8::from(kind);
+            let part = handshake_packets(&msg, 120).pop().unwrap();
+            let mut out = vec![pm.relay_wrap(0, part).unwrap()];
+            let wire = out[0].bytes.len() + yip_obf::MIN_ENVELOPE;
+            pm.obf_egress(&mut out);
+            let expected = if kind == PacketType::HandshakeResp {
+                wire + super::super::handshake::REPLY_FRAGMENT_PAD_MAX
+            } else {
+                OBF_MTU_BUDGET
+            };
+            assert_eq!(out[0].bytes.len(), expected);
+        }
     }
 
     #[test]

@@ -152,7 +152,7 @@ fn the_responder_reports_where_a_direct_init_came_from() {
     else {
         panic!("a is handshaking");
     };
-    let resp = resp_bytes(&r1.pm.on_udp(nat(), &dgs.last().unwrap().bytes, 0));
+    let resp = resp_bytes(&r1.pm.on_udp(nat(), &single_handshake(&dgs), 0));
     let (_, payload) = hs.hs.read_response(&resp[0]).unwrap();
     let (cert, observed) = crate::handshake::parse_resp_payload(&payload);
     assert_eq!(observed, Some(nat()));
@@ -508,20 +508,16 @@ fn a_relayed_handshake_admits_a_member_only_with_a_cert() {
             pm_with_mock_rdv_and_membership(&local, &[cfg], membership_for(&ca, local.public));
         let idx = pm.index_of_pubkey(&peer.public).unwrap();
         let dgs = pm.begin_handshake(idx, mock_server(), true, 0).unwrap();
-        let init = dgs
-            .iter()
-            .find_map(|d| match yip_rendezvous::decode(&d.bytes) {
-                Some(yip_rendezvous::Message::RelaySend { payload, .. })
-                    if payload.first() == Some(&(PacketType::HandshakeInit as u8)) =>
-                {
-                    Some(payload)
-                }
-                _ => None,
-            })
-            .expect("a relayed Init");
+        let [init]: [Vec<u8>; 1] = relayed_handshakes(&dgs).try_into().expect("a relayed Init");
+        assert_eq!(init[0], u8::from(PacketType::HandshakeInit));
         let payload = crate::handshake::frame_resp_payload(&cert, Some(nat()));
-        let (_, resp, _, _) =
-            HandshakeState::start_responder(&peer.private, &init, &payload).unwrap();
+        let (_, resp, _, _) = HandshakeState::start_responder_with_kem(
+            &peer.private,
+            &init,
+            &payload,
+            yip_crypto::PqKemAlgorithm::MlKem768,
+        )
+        .unwrap();
         let _ = pm.on_udp(mock_server(), &relay_deliver(&peer, resp), 0);
         assert_eq!(
             matches!(pm.peers[idx].state, PeerSessionState::Established(_)),
@@ -851,46 +847,39 @@ fn a_member_that_fails_the_cert_check_contributes_nothing() {
     let mut cert = Vec::new();
     mk_cert(&untrusted, b.public, [5u8; 32]).encode(&mut cert);
     let payload = crate::handshake::frame_resp_payload(&cert, Some(nat()));
-    let (_, resp, _, _) =
-        HandshakeState::start_responder(&b.private, &dgs.last().unwrap().bytes, &payload).unwrap();
+    let (_, resp, _, _) = HandshakeState::start_responder_with_kem(
+        &b.private,
+        &single_handshake(&dgs),
+        &payload,
+        yip_crypto::PqKemAlgorithm::MlKem768,
+    )
+    .unwrap();
     let _ = a.pm.on_udp("203.0.113.8:443".parse().unwrap(), &resp, 0);
     assert!(matches!(a.pm.peers[i].state, PeerSessionState::Idle));
     assert_eq!(a.pm.reflexive.observers(), 0);
 }
 
-/// An obfuscated handshake from a NATed member to a root whose cert carries
-/// its PQ key, the Init arriving from `seen_as`. Returns both nodes and the
-/// root's msg2 as sent (under the network key), with its type and body
-/// length.
-fn obf_msg2_from_pq_root(seen_as: &str) -> (Node, Node, Vec<u8>, u8, usize) {
-    obf_msg2_from_root(seen_as, 0)
-}
-
-/// Like [`obf_msg2_from_pq_root`], the root's cert also advertising
-/// `routes` IPv4 subnets (each makes it larger).
-fn obf_msg2_from_root(seen_as: &str, routes: u8) -> (Node, Node, Vec<u8>, u8, usize) {
-    let mut r1 = node_with_cert(
+/// A root whose v3 response has room for an IPv4 report and padding.
+/// With 17 routes the cert is 252 bytes, so adding an IPv6 report instead
+/// would use all 1420 bytes of the obfuscated datagram.
+fn root_near_padding_limit() -> Node {
+    node_with_cert(
         18,
         "203.0.113.1:443",
         vec!["203.0.113.1:443".parse().unwrap()],
         &[],
         false,
-        |kp, cert| {
-            let (ek, _) =
-                yip_crypto::derive_pq_keypair(&kp.private, yip_crypto::PqKemAlgorithm::default());
-            cert.tags.push((
-                yip_membership::cert::TAG_PQ_ENCAPS_KEY,
-                ek.as_bytes().to_vec(),
-            ));
-            if routes > 0 {
-                let subnets: Vec<_> = (0..routes)
-                    .map(|i| (Ipv4Addr::new(10, 60, i, 0), 24))
-                    .collect();
-                cert.set_advertised_routes_v4(&subnets);
-            }
+        |_, cert| {
+            let subnets: Vec<_> = (0..17).map(|i| (Ipv4Addr::new(10, 60, i, 0), 24)).collect();
+            cert.set_advertised_routes_v4(&subnets);
         },
-    );
-    let mut a = node(19, "192.168.1.2:443", Vec::new(), &[(&r1, ())]);
+    )
+}
+
+/// Exchange both flights through the real obfuscation and reassembly
+/// paths. Check every datagram of the response under the network key.
+fn obf_msg2_from_root(r1: &mut Node, seen_as: &str, fragmented: bool) -> Node {
+    let mut a = node(19, "192.168.1.2:443", Vec::new(), &[(r1, ())]);
     let psk = [0x42u8; 32];
     a.pm.set_obf_psk(Some(psk));
     r1.pm.set_obf_psk(Some(psk));
@@ -905,67 +894,60 @@ fn obf_msg2_from_root(seen_as: &str, routes: u8) -> (Node, Node, Vec<u8>, u8, us
         }
     }
     let key = yip_obf::derive_key(&psk);
-    let (wire, ptype, body_len) = sent
-        .into_iter()
-        .find_map(|w| {
-            let (ptype, body_len, _) = yip_obf::peek_strict(&key, &w)?;
-            (ptype == PacketType::HandshakeResp as u8).then_some((w, ptype, body_len))
-        })
-        .expect("r1 answers with a msg2 under the network key");
-    (a, r1, wire, ptype, body_len)
+    let expected = if fragmented {
+        assert!(sent.len() > 1);
+        PacketType::HandshakeFrag
+    } else {
+        assert_eq!(sent.len(), 1);
+        PacketType::HandshakeResp
+    };
+    for wire in sent {
+        let (ptype, body_len, _) =
+            yip_obf::peek_strict(&key, &wire).expect("r1 answers under the network key");
+        assert_eq!(ptype, u8::from(expected));
+        assert!(wire.len() <= OBF_MTU_BUDGET, "{} bytes", wire.len());
+        assert!(obf_pad_max(ptype, body_len + 1) > 0, "room for padding");
+        let _ = a.pm.on_udp(r1.ep, &wire, 0);
+    }
+    assert!(matches!(
+        a.pm.peers[idx].state,
+        PeerSessionState::Established(_)
+    ));
+    a
 }
 
-/// #527 review: the observed-address field must not push an obfuscated
-/// msg2 past `OBF_MTU_BUDGET`, where it gets no padding and the network
-/// key's wrapping can no longer be told apart (#472). With a PQ cert, an
-/// IPv6 field would (1430 bytes); the root leaves it out.
+/// #527: leave out the IPv6 report if it alone costs msg2 its padding.
 #[test]
 fn an_obfuscated_msg2_keeps_room_for_padding_with_an_ipv6_initiator() {
-    let (_, r1, wire, ptype, body_len) = obf_msg2_from_pq_root("[2001:db8:1::10]:443");
-    assert!(wire.len() <= OBF_MTU_BUDGET, "{} bytes", wire.len());
+    let mut r1 = root_near_padding_limit();
+    let a = obf_msg2_from_root(&mut r1, "[2606:4700::10]:443", false);
     assert!(r1.pm.obf_report_dropped_logged, "the drop is logged");
-    assert!(
-        obf_pad_max(ptype, body_len + 1) > 0,
-        "room for padding: a {body_len}-byte msg2"
-    );
+    assert!(!a.pm.reflexive.has_report(&r1.kp.public));
 }
 
-/// A cert too large for an obfuscated msg2 to be padded anyway (a PQ key
-/// and advertised routes): the address field costs no padding there, so it
-/// stays, and the initiator still learns its address.
+/// A PQ cert already requires fragmentation. The root keeps the report
+/// and the initiator learns its address after reassembling the response.
 #[test]
 fn an_obfuscated_msg2_past_the_budget_anyway_keeps_the_report() {
-    let (mut a, r1, wire, ptype, body_len) = obf_msg2_from_root("[2606:4700::10]:443", 3);
-    assert!(wire.len() > OBF_MTU_BUDGET, "{} bytes", wire.len());
-    assert_eq!(obf_pad_max(ptype, body_len + 1), 0, "no padding either way");
-    assert!(!r1.pm.obf_report_dropped_logged, "nothing dropped");
-    let _ = a.pm.on_udp(r1.ep, &wire, 0);
-    let i = a.pm.index_of_pubkey(&r1.kp.public).unwrap();
-    assert!(matches!(
-        a.pm.peers[i].state,
-        PeerSessionState::Established(_)
-    ));
-    assert!(
-        a.pm.reflexive.has_report(&r1.kp.public),
-        "r1 reported a's address"
+    let mut r1 = node_with_pq_cert(
+        18,
+        "203.0.113.1:443",
+        vec!["203.0.113.1:443".parse().unwrap()],
+        &[],
+        true,
     );
+    let a = obf_msg2_from_root(&mut r1, "[2606:4700::10]:443", true);
+    assert!(!r1.pm.obf_report_dropped_logged, "nothing dropped");
+    assert!(a.pm.reflexive.has_report(&r1.kp.public));
 }
 
-/// The smaller IPv4 field still fits next to a PQ cert: the root reports it.
+/// The smaller IPv4 field still leaves enough room for padding.
 #[test]
 fn an_obfuscated_msg2_still_reports_an_ipv4_address_that_fits() {
-    let (mut a, r1, wire, ptype, body_len) = obf_msg2_from_pq_root(A_NAT);
-    assert!(obf_pad_max(ptype, body_len + 1) > 0);
-    let _ = a.pm.on_udp(r1.ep, &wire, 0);
-    let i = a.pm.index_of_pubkey(&r1.kp.public).unwrap();
-    assert!(matches!(
-        a.pm.peers[i].state,
-        PeerSessionState::Established(_)
-    ));
-    assert!(
-        a.pm.reflexive.has_report(&r1.kp.public),
-        "r1 reported a's address"
-    );
+    let mut r1 = root_near_padding_limit();
+    let a = obf_msg2_from_root(&mut r1, A_NAT, false);
+    assert!(!r1.pm.obf_report_dropped_logged);
+    assert!(a.pm.reflexive.has_report(&r1.kp.public));
 }
 
 /// #527 review: a peer added at runtime with an endpoint (`yipctl
@@ -1067,16 +1049,20 @@ fn a_member_revoked_on_rekey_takes_its_report_at_once() {
 fn resp_pkt_len_is_the_length_start_responder_produces() {
     let r = generate_keypair();
     let i = generate_keypair();
-    let (_, init) = HandshakeState::start_initiator(
-        &i.private,
-        &r.public,
-        &crate::handshake::frame_init_payload(&[]),
-    )
-    .unwrap();
-    for n in [0usize, 9, 1349] {
-        let payload = vec![7u8; n];
-        let (_, resp, _, _) = HandshakeState::start_responder(&r.private, &init, &payload).unwrap();
-        assert_eq!(resp.len(), crate::handshake::resp_pkt_len(n));
+    for kem in [
+        yip_crypto::PqKemAlgorithm::MlKem512,
+        yip_crypto::PqKemAlgorithm::MlKem768,
+        yip_crypto::PqKemAlgorithm::MlKem1024,
+    ] {
+        let request = crate::handshake::frame_member_init_payload(kem, &[7; 163], None);
+        let (_, init) =
+            HandshakeState::start_initiator_with_kem(&i.private, &r.public, &request, kem).unwrap();
+        for n in [0usize, 9, 1349] {
+            let payload = vec![7u8; n];
+            let (_, resp, _, _) =
+                HandshakeState::start_responder_with_kem(&r.private, &init, &payload, kem).unwrap();
+            assert_eq!(resp.len(), crate::handshake::resp_pkt_len(n, kem));
+        }
     }
 }
 
@@ -1097,11 +1083,21 @@ fn a_plain_msg2_reports_an_ipv6_address_next_to_a_pq_cert() {
     let seen_as: SocketAddr = "[2606:4700::10]:443".parse().unwrap();
     let mut resp = Vec::new();
     for d in dgs {
-        resp.extend(resp_bytes(&r1.pm.on_udp(seen_as, &d.bytes, 0)));
+        let (_, _, sent) = own_dispatch(r1.pm.on_udp(seen_as, &d.bytes, 0));
+        resp.extend(sent);
     }
-    let wire = resp.first().expect("r1 answers");
-    assert!(obf_pad_max(wire[0], wire.len()) == 0, "past the obf budget");
-    let _ = a.pm.on_udp(r1.ep, wire, 0);
+    assert!(resp.len() > 1, "the PQ cert requires fragmentation");
+    // A later fragment may arrive first. The observation only counts
+    // once the authenticated response has been fully reassembled.
+    for d in resp.iter().rev() {
+        assert!(matches!(
+            a.pm.peers[idx].state,
+            PeerSessionState::Handshaking(_)
+        ));
+        assert!(!a.pm.reflexive.has_report(&r1.kp.public));
+        assert_eq!(d.bytes[0], u8::from(PacketType::HandshakeFrag));
+        let _ = a.pm.on_udp(r1.ep, &d.bytes, 0);
+    }
     assert!(a.pm.reflexive.has_report(&r1.kp.public));
 }
 

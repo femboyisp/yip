@@ -13,6 +13,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 serde_json = "1"
+yip-crypto = { path = "../crates/yip-crypto" }
 yip-dns = { path = "../crates/yip-dns" }
 yip-io = { path = "../crates/yip-io" }
 yip-membership = { path = "../crates/yip-membership" }

@@ -995,7 +995,7 @@ for variant in "7b symmetric_seq_after 15" "7b symmetric_seq_after 15.4" \
     again=no; answered=no; crossed=no
     # A tried a direct path again, or (A's relayed handshake crossed B's
     # lookup) B moved from the relayed session to the direct one — or B's
-    # boot-floor gate refused A's crossing relayed Init (2 fragments) before
+    # boot-floor gate refused A's fragmented relayed Init before
     # the direct punch took over: then the relay carried a few datagrams.
     logged yipA "trying a direct path again" && again=yes
     logged yipB "answered on the direct path: moved to it" && again=yes && crossed=yes

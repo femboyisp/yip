@@ -44,6 +44,9 @@ Under the hood, yip pairs proactive loss recovery with a **threaded data plane**
 
 ## Start Here
 
+> [!IMPORTANT]
+> **Handshake v3 is a draft.** This source tree and the 0.3.0 release use incompatible handshakes. Test with matching v3 builds on both endpoints, including any client app. There is no fallback. The [new pattern](docs/04-security-and-threat-model.md#2-post-quantum-hybrid-handshake-architecture) still needs independent cryptographic review.
+
 Find the fastest path to what you need:
 
 | Persona | Immediate Next Steps | Recommended Guide |
@@ -80,7 +83,7 @@ yip is engineered as a modern, direct successor to WireGuard for Linux and Andro
 | **Point-to-Point Simplicity** | Short static `wg0.conf` | Short static `yipd.conf` (Mode 1) | No CA or mesh required for simple tunnels |
 | **Clean-Path Throughput** | 1.51 Gbit/s TCP, 1 stream (WAN); 2.45 Gbit/s, 4 streams on one computer | 2.25 Gbit/s TCP, 1 stream (WAN); 3.66 Gbit/s, 4 streams on one computer | yip was faster in both tests, and uses more CPU for it (23% of the sender against 5% in the WAN run) |
 | **Lossy Links (1%–10% Loss)** | 2.4 Mbit/s at 1%, 0.7 at 5%, 0.5 at 10% (WAN) | 1,733 Mbit/s at 1%, 586 at 5%, 651 at 10% (WAN) | Cauchy RS-FEC and fast retransmission repair drops before TCP sees them |
-| **Post-Quantum Cryptography** | Vulnerable (Classical Curve25519) | NIST FIPS 203 ML-KEM-768/1024/512 Hybrid | Immune to store-now-decrypt-later attacks against Curve25519 |
+| **Post-Quantum Cryptography** | Vulnerable (Classical Curve25519) | NIST FIPS 203 ML-KEM-768/1024/512 Hybrid | Combines X25519 with static and ephemeral ML-KEM in the v3 draft |
 | **Censorship & DPI Resistance** | None (Trivially fingerprinted & filtered) | 4 Anti-DPI Modes (TLS mimicry, QUIC, Obf, Blind Relays) | Tested against 5 DPI engines with stock rules; no external wrappers needed |
 | **NAT Traversal & Roaming** | Roaming only (Requires open ports) | Hole-punching through a `yip-rendezvous` server, blind relay fallback, authenticated roaming | Reaches peers behind NAT, falling back to a relay when punching fails |
 | **Zero-Trust Mesh & Certificate Renewal** | None (Static keys manually distributed) | Optional decentralized *t*-of-*n* threshold CA with automated renewal | Scales from 2 nodes to enterprise meshes without single point of failure |
@@ -462,8 +465,8 @@ flowchart TD
 - **Flat Open-Addressing Tables**: Replaces dynamic pointer maps with bounded flat slot tables using SplitMix64 fast hashing and backward-shift deletion with zero tombstones.
 
 ### 4. Post-Quantum Cryptography & Identity
-- **Single-RTT Hybrid Handshake**: Blends native zero-allocation PQNoise_IKpsk2 (Curve25519) with NIST FIPS 203 ML-KEM-768 (Kyber) by default, supporting ML-KEM-1024 and ML-KEM-512.
-- **120-Second Epoch Ratcheting**: With a peer running this version, every data and control key a session uses, idle or not, is replaced within about 120 s of its last use. With an older peer, including the Android `yip_core` engine, keys last until the next full handshake, up to about 10 minutes while idle. Forward secrecy only; the [threat model](docs/04-security-and-threat-model.md#continuous-forward-secrecy--cadence) lists what the ratchet does not cover. The key it replaces is kept 15 s so reordered packets still open. A full post-quantum handshake also runs within 120 s of data, or every 10 minutes while idle, which is what recovers a session after a key compromise. The old epoch also stays open for receiving for 15 s after such a handshake.
+- **One round trip.** Both peers contribute an ML-KEM secret alongside X25519. The initiator sends a fresh ML-KEM public key so the responder can encapsulate a secret for this session. The default is ML-KEM-768, with ML-KEM-512 and ML-KEM-1024 available. The [wire layout](docs/03-architecture.md#handshake-wire-message-breakdown) shows the extra bytes and UDP fragments.
+- **Key rotation.** Once both endpoints confirm key stepping, data and control keys in use change within about 120 seconds of their last use. A 15-second receive window accommodates reordered packets. A full handshake adds fresh key material within about 120 seconds of data or every 8–10 minutes while idle. See the [limits of the ratchet](docs/04-security-and-threat-model.md#continuous-forward-secrecy--cadence).
 - **Rigorous Memory Hygiene**: Cryptographic secrets implement explicit `Zeroize` traits to purge private key material from memory buffers immediately upon drop.
 - **Self-Certifying IPv6 Addressing**: Cryptographic BLAKE3 key derivation derives immutable, anti-spoofing overlay addresses in the `fd00::/8` ULA space directly from node public keys.
 
@@ -634,9 +637,11 @@ The `yip` workspace publishes a unified facade crate [`yip-mesh`](crates/yip-mes
 yip-mesh = { version = "0.3", features = ["full"] }
 ```
 
+The published 0.3.0 crate uses handshake v2. For v3 interoperability tests, use the `yip-mesh` crate from the same checkout as the peer.
+
 ### Modular Feature Flags
 
-- **`crypto`** (default): AEAD ciphers (ChaCha20-Poly1305), native zero-alloc PQNoise handshakes, BLAKE3 keyed ratchets, and key derivations.
+- **`crypto`** (default): AEAD ciphers (ChaCha20-Poly1305), PQNoise handshakes, BLAKE3 keyed ratchets, and key derivations.
 - **`wire`** (default): Zero-allocation framing, wire codec parsing, header obfuscation, and control frame encoding.
 - **`transport`** (default): Slotted Reed-Solomon Forward Error Correction (FEC), sliding window packet reassembly, and selective ARQ.
 - **`membership`** (default): Cryptographic node identity, self-certifying IPv6 mesh addresses, certificate verification, root sets, and anti-entropy gossip.

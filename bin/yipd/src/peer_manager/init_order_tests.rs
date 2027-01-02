@@ -264,17 +264,26 @@ impl Fixture {
             .pm
             .begin_handshake(0, target, self.relayed, now_ms)
             .expect("an Init goes out");
-        match yip_rendezvous::decode(&dgs[0].bytes) {
-            Some(yip_rendezvous::Message::RelaySend { payload, .. }) if self.relayed => payload,
-            _ => dgs[0].bytes.clone(),
+        if self.relayed {
+            let [init]: [Vec<u8>; 1] = relayed_handshakes(&dgs)
+                .try_into()
+                .expect("one relayed Init");
+            init
+        } else {
+            single_handshake(&dgs)
         }
     }
 
     /// The peer answers that handshake with its current certificate.
     fn answer(&mut self, init: &[u8], now_ms: u64) {
         let payload = crate::handshake::frame_resp_payload(&self.valid_cert(), None);
-        let (_, resp, _, _) =
-            HandshakeState::start_responder(&self.peer.private, init, &payload).unwrap();
+        let (_, resp, _, _) = HandshakeState::start_responder_with_kem(
+            &self.peer.private,
+            init,
+            &payload,
+            yip_crypto::PqKemAlgorithm::MlKem768,
+        )
+        .unwrap();
         if self.relayed {
             let dg = relay_deliver(&self.peer, resp);
             let _ = self.pm.on_udp(mock_server(), &dg, now_ms);

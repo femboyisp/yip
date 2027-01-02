@@ -735,18 +735,13 @@ impl QuicEndpoint {
 
     /// Hand one yip egress datagram to the connection for `dst`.
     ///
-    /// `PeerManager` already splits handshake Inits to the DATAGRAM budget
-    /// ([`PeerManager::set_max_egress_len`]), and those `HandshakeFrag`
-    /// packets go as they are. Two kinds of datagram can still exceed the
-    /// 1162-byte budget, and they are split here into `HandshakeFrag` packets
-    /// that the peer's `PeerManager` reassembles:
-    /// - a `HandshakeResp` (about 1196 B with ML-KEM-768), which `PeerManager`
-    ///   sends whole;
-    /// - an `EncryptedControl` frame carrying a single gossip record too large
-    ///   for one datagram (a cert with a post-quantum key is about 1.5 KB).
+    /// [`PeerManager::set_max_egress_len`] lets the manager split both
+    /// handshake flights to the QUIC DATAGRAM budget. Existing fragments
+    /// go through unchanged. This also handles a whole flight queued before
+    /// the budget was known, and oversized encrypted control frames such as
+    /// gossip records with post-quantum certificates.
     ///
-    /// A `HandshakeInit` sent before the budget was known is split the same
-    /// way. The fragment `message_id` is derived from the datagram's bytes,
+    /// The fragment `message_id` is derived from the datagram's bytes,
     /// so a retransmitted flight reuses it and its fragments complete one
     /// reassembly instead of starting another. Anything else goes as is
     /// ([`QuicEndpoint::send_datagram`]), and is refused if too large.
@@ -1667,56 +1662,72 @@ mod tests {
         assert_eq!(mtu_after, QUIC_MTU);
     }
 
-    /// Handshake flights (ML-KEM-768 Init about 1336 B, Resp about 1196 B) and
-    /// a gossip frame with one post-quantum record are larger than the
-    /// 1162-byte DATAGRAM budget. The QUIC egress splits them into
-    /// `HandshakeFrag` packets that fit, and they reassemble into the
-    /// original. Without this the inner handshake was refused as `TooLarge`,
-    /// and the tunnel never came up wherever quinn could not raise its MTU (a
-    /// narrow, ICMP-filtered path).
+    fn handshake_and_control_flights() -> Vec<Vec<u8>> {
+        use crate::handshake::{frame_init_payload, HandshakeState};
+        use yip_crypto::PqKemAlgorithm::{MlKem1024, MlKem512, MlKem768};
+
+        let a = yip_crypto::generate_keypair();
+        let b = yip_crypto::generate_keypair();
+        let mut flights = Vec::new();
+        for kem in [MlKem512, MlKem768, MlKem1024] {
+            let (mut state, init) = HandshakeState::start_initiator_with_kem(
+                &a.private,
+                &b.public,
+                &frame_init_payload(&[]),
+                kem,
+            )
+            .unwrap();
+            let (_, resp, _, _) =
+                HandshakeState::start_responder_with_kem(&b.private, &init, &[], kem).unwrap();
+            let retry = state
+                .rebuild_with_cookie(&[42; yip_wire::cookie::COOKIE_LEN], &[])
+                .unwrap();
+            flights.extend([init, retry, resp]);
+        }
+        // A gossip frame holding one record with a post-quantum cert.
+        let mut control = vec![42; 1520];
+        control[0] = u8::from(PacketType::EncryptedControl);
+        flights.push(control);
+        flights
+    }
+
+    /// Even on the narrowest QUIC path, a whole v3 handshake flight
+    /// queued before the budget was known must reach the other side.
+    /// All Inits need splitting. Only the largest bare response does.
     #[test]
     fn oversized_handshake_flights_are_split_to_fit_a_datagram() {
+        let flights = handshake_and_control_flights();
         for (client, server) in [("127.0.0.1:1", "127.0.0.1:2"), ("[::1]:1", "[::1]:2")] {
             let mut pair = TestPair::with_addrs(client, server);
             pair.run(300);
             assert!(pair.established(), "handshake must complete first");
             let mds = pair.client_max_datagram().expect("established MDS");
 
-            for (ptype, len) in [
-                (PacketType::HandshakeInit, 1336usize),
-                // #566: an Init rebuilt with a cookie is 24 bytes longer.
-                (PacketType::HandshakeInitCookie, 1360),
-                (PacketType::HandshakeResp, 1196),
-                // A gossip frame holding one record with a post-quantum cert.
-                (PacketType::EncryptedControl, 1520),
-            ] {
-                let mut flight: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
-                flight[0] = ptype as u8;
+            for flight in &flights {
                 pair.recvd.clear();
-                pair.send_client_yip(&flight)
-                    .expect("an oversized handshake flight is split, not refused");
+                pair.send_client_yip(flight).expect("flight accepted");
                 pair.run(30);
 
                 let mut reassembler = yip_wire::fragment::HandshakeReassembler::new();
-                let mut assembled = None;
+                let mut assembled = Vec::new();
                 for (_, bytes) in &pair.recvd {
                     assert!(
                         bytes.len() <= mds,
-                        "a {}-byte fragment over {mds}",
+                        "a {}-byte datagram over {mds}",
                         bytes.len()
                     );
-                    if bytes.len() == flight.len() {
-                        assembled = Some(bytes.clone());
-                    } else if let Ok(Some(full)) =
-                        reassembler.process_datagram_from(Some(pair.client_addr), bytes)
+                    if let Some(full) = reassembler
+                        .process_datagram_from(Some(pair.client_addr), bytes)
+                        .unwrap()
                     {
-                        assembled = Some(full);
+                        assembled.push(full);
                     }
                 }
+                assert_eq!(pair.recvd.len() > 1, flight.len() > mds);
                 assert_eq!(
-                    assembled.as_deref(),
-                    Some(flight.as_slice()),
-                    "{ptype:?} of {len} B over {client} (budget {mds})"
+                    assembled,
+                    std::slice::from_ref(flight),
+                    "over {client} (budget {mds})"
                 );
             }
 

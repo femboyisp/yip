@@ -121,7 +121,7 @@ The `yip` codebase is organized into modular Rust crates with strict interface b
 | Crate | Responsibility | Unsafe Code |
 | :--- | :--- | :--- |
 | [`crates/yip-mesh`](../crates/yip-mesh) | Primary unified SDK facade crate exposing modular feature flags (`crypto`, `wire`, `transport`, `membership`, `device`, `io`, etc.). | `#![forbid(unsafe_code)]` |
-| [`crates/yip-crypto`](../crates/yip-crypto) | Native zero-alloc PQNoise-IKpsk2 state machine, ML-KEM-768/1024/512 post-quantum KDF, BLAKE3 ratchets, ChaCha20-Poly1305 AEAD, sliding replay window. | `#![forbid(unsafe_code)]` |
+| [`crates/yip-crypto`](../crates/yip-crypto) | PQNoise-IKpsk2 v3 state machine, ML-KEM-768/1024/512 post-quantum KDF, BLAKE3 ratchets, ChaCha20-Poly1305 AEAD, sliding replay window. | `#![forbid(unsafe_code)]` |
 | [`crates/yip-wire`](../crates/yip-wire) | Frame serialization, SipHash-1-3 coverage authentication, keyed header obfuscation. | `#![forbid(unsafe_code)]` |
 | [`crates/yip-transport`](../crates/yip-transport) | Flow classification, GF(256) Cauchy Reed-Solomon FEC, optional sliding-window RLC and RLNC, thin ARQ, PLPMTU discovery. | `#![deny(unsafe_code)]`; `unsafe` only in `rs_simd` (SIMD GF(256) kernels and their dispatch) |
 | [`crates/yip-membership`](../crates/yip-membership) | Cryptographic identity certificates, RootSets, epidemic anti-entropy gossip, and TAI64N replay freshness. | `#![forbid(unsafe_code)]` |
@@ -154,94 +154,68 @@ Nodes prove authorization via signed certificates issued by a private root CA (`
 
 ### PQNoise-IKpsk2 Handshake with Hybrid ML-KEM-768 / 1024 / 512
 
-`yip` implements a post-quantum hybrid cryptographic handshake (`PQNoise_IKpsk2_25519_MLKEM768_ChaChaPoly_BLAKE3`, also supporting `MLKEM1024` and `MLKEM512`). It builds on the Noise Protocol Framework pattern **Noise-IKpsk2** (Initiator knows Responder static key beforehand, one round-trip mutual authentication, with pre-shared key slot 2) augmented with NIST FIPS 203 **ML-KEM** and native BLAKE3 keyed XOF ratchets:
+**Handshake v3 is a draft wire change** ([#620](https://github.com/femboyisp/yip/issues/620)). Both endpoints must implement v3 and agree on the ML-KEM parameter set. Upgrade them together, including any client engine. An endpoint running the v2 handshake from 0.3.0 cannot connect. There is no version negotiation or fallback.
+
+The initiator already knows the responder's static X25519 and ML-KEM public keys. It encapsulates to the static ML-KEM key and sends the ciphertext alongside a fresh ML-KEM public key `ek_i`. The responder can then contribute a second shared secret without adding a flight. The two ML-KEM operations use the same parameter set.
 
 ```text
-Initiator (Host A)                                      Responder (Host B)
---------------------------------------------------------------------------
-Generate ephemeral e_A (X25519)
-Encapsulate against Responder static ML-KEM ek_B:
-  (ct, ss_pq) = pq_encaps(ek_B)
-Noise Step: e, es, s, ss, skem
-Ratchet: MixKey(ss_pq) -> k_3
-                      Message 1: Init (1,214+ B, ends in mac1)
-                      ---------------------------->
-                                                       Parse e_A, decrypt s_A
-                                                       Decapsulate: ss_pq = pq_decaps(dk_B, ct)
-                                                       Ratchet: MixKey(ss_pq) -> k_3
-                                                       Verify payload MAC under k_3
-                                                       Generate ephemeral e_B (X25519)
-                                                       Noise Step: e, ee, se
-                                                       Encrypt response payload
-                      Message 2: Response (Flight 2: 49+ B)
-                      <----------------------------
-Parse e_B, decrypt payload
-Noise Step: e, ee, se
-Split: (CipherState_Tx, CipherState_Rx)
+Initiator                                                  Responder
+Generate X25519 e_i and ephemeral ML-KEM pair
+Encapsulate to the responder's static key
+            Init (ct_s and ek_i) ------------------------>
+                                                Authenticate the Init
+                                                Generate X25519 e_r
+                                                Encapsulate to ek_i
+            <------------------------ Response (ct_e)
+Decapsulate ct_e and authenticate the response
 ```
 
-#### Post-Quantum Zero-Round-Trip Design
+The default protocol name is `PQNoise_IKpsk2_25519_MLKEM768_ChaChaPoly_BLAKE3_v3`. The other sets use `MLKEM512` or `MLKEM1024` in place of `MLKEM768`. All three use the Noise prologue `yip handshake v3`. These values enter the transcript locally. They add no version bytes to the packets.
 
-To achieve post-quantum confidentiality without requiring multi-round key exchange or out-of-band pre-handshakes, the Initiator encapsulates against the Responder's known static ML-KEM encapsulation key (`ek_B`) directly in Message 1 (`skem` token). The resulting ML-KEM ciphertext `ct` is transmitted inside Message 1 immediately following the encrypted static key:
-- **Zero Round-Trip Penalty**: Classical forward secrecy and post-quantum confidentiality in a single RTT ($1.0 \times \text{RTT}$). The ML-KEM key is long-lived, so there is no post-quantum forward secrecy ([guarantee 2](04-security-and-threat-model.md#7-formal-threat-model--security-boundaries)).
-- **FIPS 203 §7.2 Compliance**: The responder's encapsulation key is modulus-checked ($c_i < 3329$) before encapsulation; a tampered ciphertext gets ML-KEM's implicit rejection (IND-CCA2).
-- **Configurable Parameter Sets**: Defaults to `mlkem768` (NIST Category 3, 128-bit quantum security margin), with full support for `mlkem1024` (NIST Category 5) and `mlkem512` (NIST Category 1).
+The [key schedule](04-security-and-threat-model.md#native-post-quantum-handshake-key-derivation) binds both ciphertexts and the ephemeral public key to the transcript. The new secret first enters the schedule in the response. The [forward secrecy goal](04-security-and-threat-model.md#harvest-now-decrypt-later-hndl-resistance) applies to subsequent session traffic. The first message predates that secret.
 
 ### Handshake Wire Message Breakdown
 
-A flight over 1,400 bytes (or the transport's limit) is split into `HandshakeFrag` packets; with `obf_psk`, handshakes are padded up to `OBF_MTU_BUDGET = 1420` bytes where they fit. A membership certificate adds its own, varying length:
+The following fields appear in wire order before fragmentation and transport wrapping. The numbers are lengths in bytes.
 
-#### Message 1 (Initiator $\to$ Responder): 1,214 Bytes for ML-KEM-768, plus the Certificate
+| Field | `HandshakeInit` | `HandshakeResp` |
+| --- | --- | --- |
+| Packet type | 1 (value 0) | 1 (value 1) |
+| Ephemeral X25519 public key | 32 (`e_i`) | 32 (`e_r`) |
+| Encrypted initiator static key and tag | 48 | — |
+| ML-KEM ciphertext | `ct_s` to the responder's static key | `ct_e` to the initiator's ephemeral key |
+| Ephemeral ML-KEM public key | `ek_i` in cleartext | — |
+| Encrypted payload | 1 form byte + 12 TAI64N bytes + optional cookie and certificate fields | Optional certificate and observed address |
+| Payload tag | 16 | 16 |
+| `mac1` | 16 | — |
 
-```text
- 0                   1                   2                   3
- 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|       Packet Type (1 B)       |                               |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+                               +
-|                 Noise Ephemeral Public Key e_A (32 B)         |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|       Encrypted Static Public Key s_A + Poly1305 Tag (48 B)   |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                                                               |
-+                   ML-KEM Ciphertext                           +
-|        ct (1,088 B for ML-KEM-768 / 1,568 B for ML-KEM-1024)   |
-|                   (768 B for ML-KEM-512)                      |
-|                                                               |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|  Encrypted Payload: Form (1 B) + TAI64N (12 B) + Cert (if any)|
-|                       + Poly1305 Tag (16 B)                   |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|            mac1 (16 B, keyed from the responder's key)        |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-```
+The base lengths in [`yip-crypto`](../crates/yip-crypto/src/handshake.rs) include the payload tag but exclude the payload and outer framing. An Init without optional fields adds 30 bytes to the first base length. An empty response adds one byte to the second. The numbers below exclude certificates, cookies and observed addresses.
 
-*Without a certificate* (handshake v2, #566):
-- `mlkem768` (Default): 1 + 32 + 48 + 1,088 + 13 + 16 + 16 = 1,214 Bytes
-- `mlkem1024`: 1 + 32 + 48 + 1,568 + 13 + 16 + 16 = 1,694 Bytes
-- `mlkem512`: 1 + 32 + 48 + 768 + 13 + 16 + 16 = 894 Bytes
+| Parameter set | `ek_i` | Each ciphertext | Flight 1 base | Flight 2 base | Init | Response | UDP datagrams (Init / response) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `mlkem512` | 800 | 768 | 1,664 | 816 | 1,694 | 817 | 2 / 1 |
+| `mlkem768` (default) | 1,184 | 1,088 | 2,368 | 1,136 | 2,398 | 1,137 | 2 / 1 |
+| `mlkem1024` | 1,568 | 1,568 | 3,232 | 1,616 | 3,262 | 1,617 | 3 / 2 |
 
-A retry with a cookie (`HandshakeInitCookie`) carries the 24-byte cookie twice, in the clear after the type byte and inside the payload: 48 bytes more.
+A `HandshakeInitCookie` retry (type 11) adds 48 bytes. The 24-byte cookie appears immediately after the packet type and again inside the encrypted payload after the timestamp. The responder may append a 9-byte IPv4 or 21-byte IPv6 observed-address field to its certificate.
 
-#### Message 2 (Responder $\to$ Initiator): 49 Bytes, plus Certificate and Seen Address When Membership Is On
+The encrypted form byte distinguishes plain Inits (0 or 2) from cookie retries (1 or 3). Forms 0 and 1 carry any certificate directly after the timestamp or echoed cookie. Forms 2 and 3 carry a two-byte big-endian certificate length, the certificate and zero padding. A length of zero means the whole field is padding. The receiver checks its exact width for the configured parameter set. The same certificate and root admission rules apply to every form.
 
-```text
- 0                   1                   2                   3
- 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|       Packet Type (1 B)       |                               |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+                               +
-|                 Noise Ephemeral Public Key e_B (32 B)         |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|       Encrypted Payload (Responder Cert) + Poly1305 (16+ B)   |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-```
+A root without a certificate starts with a compact Init when it has no record of the peer’s certificate. If the member’s full reply would exceed the request budget, the member stays silent. The existing timed refresh (normally after four seconds) reserves space for a full reply by sending form 2 or 3 with a certificate length of zero. A subsequent cookie challenge retains that space. If the padding adds relay fragments, the daemon spaces subsequent cold-start retries two seconds apart before jitter. Rekeys to a known member reserve space from the first request, both directly and over a relay.
 
-*Base Framing*: 1 + 32 + 16 = 49 Bytes (all KEM parameter sets)
+| Parameter set | Minimum certificate plus padding (bytes) | Minimum Init with a padded certificate, no cookie (bytes) |
+| --- | ---: | ---: |
+| `mlkem512` | 1,520 | 3,216 |
+| `mlkem768` | 1,136 | 3,536 |
+| `mlkem1024` | 752 | 4,016 |
+
+For longer certificates, the field holds the full certificate and no padding. The certificate limit is 2,048 bytes.
+
+The datagram counts use the raw UDP limit of 1,400 bytes. [`handshake_frag_len_for_path`](../bin/yipd/src/peer_manager/mod.rs) also respects a smaller transport limit. If the flight exceeds the limit, each [`HandshakeFrag`](../crates/yip-wire/src/fragment.rs) uses a 12-byte header that includes the original packet type. For example, a 2,398-byte Init leaves 2,397 bytes to split into 1,388 and 1,009 bytes, for datagrams of 1,400 and 1,021 bytes. Both fragments must arrive for the handshake to proceed. On a relayed path, each fragment leaves 33 bytes for the `RelaySend` envelope. Loss can therefore add retries even though the exchange still takes one round trip on a clean path without a cookie challenge.
 
 ### 120-Second Epoch Ratchet & Rekey Overlap Window
 
-To guarantee forward secrecy and protect against key compromise over long-lived sessions, every data and control key a session uses, idle or not, is replaced within about 120 s of its last use (15 s grace for reordered packets), when both peers run this version. With an older peer, including the Android `yip_core` engine, keys last until the next full handshake, up to about 10 minutes while idle. This is forward secrecy only; the threat model lists what it does not cover. A full post-quantum handshake also runs within 120 s of data, or every 10 minutes while idle, which is what recovers a session after a key compromise (see [the threat model](04-security-and-threat-model.md#continuous-forward-secrecy--cadence)).
+Once both endpoints confirm key stepping, each data and control key in use changes within about 120 s of its last use. A full handshake introduces fresh X25519 and ML-KEM secrets within about 120 s of data or every 8–10 minutes while idle. See the [ratchet and compromise limits](04-security-and-threat-model.md#continuous-forward-secrecy--cadence).
 
 If both ends switched keys at the same instant, packets still in flight under the old key would fail to open. `yip` keeps the old epoch open for receiving for **15 s** after a switch (`PREVIOUS_EPOCH_GRACE_MS` in [`bin/yipd/src/epoch.rs`](../bin/yipd/src/epoch.rs)):
 
@@ -878,10 +852,7 @@ Most tunnelled packets fit one FEC symbol, and a one-symbol object can only be p
 
 ### Post-Quantum Security Margin
 
-`yip` is built to withstand the emergence of Cryptanalytically Relevant Quantum Computers (CRQC) and "Harvest Now, Decrypt Later" adversaries:
-- **Classical Floor**: 128-bit classical security via Curve25519 and ChaCha20-Poly1305.
-- **Quantum Ceiling**: Category 3 post-quantum security via NIST FIPS 203 ML-KEM-768 default (with support for ML-KEM-1024 Category 5 and ML-KEM-512 Category 1; lattice-based Module Learning With Errors).
-- **Hybrid Construction**: Breaking the session key requires simultaneously compromising *both* the classical discrete-log hardness (X25519) and the module lattice hardness (ML-KEM).
+The v3 draft combines X25519 with ML-KEM-768 by default. ML-KEM-512, -768 and -1024 correspond to [NIST security categories 1, 3 and 5](https://doi.org/10.6028/NIST.FIPS.203). These categories describe the KEM alone. The combined protocol still needs independent cryptographic review and an updated formal model. See the [threat model](04-security-and-threat-model.md#7-formal-threat-model--security-boundaries).
 
 ### Sliding Bitmap Replay Protection
 
@@ -898,40 +869,40 @@ To defeat packet replay attacks across high-speed connections, `crates/yip-crypt
 
 ### Blind Packet Injection & DoS Defense
 
-1. **State-Free Discard**: Forged UDP packets injected by third parties fail the 8-byte SipHash-1-3 tag check and are dropped without allocating heap memory or modifying session state. The MAC alone costs 16.7 ns over 63 B on a Ryzen 5 7640U (isolated bench).
-2. **Amplification Prevention**: Message 2 is 49 bytes plus the responder's certificate and the address it saw; Message 1 is 1,214 bytes plus the initiator's certificate (ML-KEM-768), and only an Init that ends in a valid `mac1` gets a reply. Senders cannot use `yipd` nodes as reflection amplification vectors.
-3. **Stateless Responder Cookie** (#566): a responder answers an Init with a 41-byte `HandshakeCookie` (type 10) instead of a handshake, and keeps no state about it, in two cases:
+1. **Data packet filtering.** The receiver drops data packets that fail the 8-byte SipHash-1-3 tag check before modifying session state. The MAC alone costs 16.7 ns over 63 B on a Ryzen 5 7640U (isolated bench).
+2. **Reply size.** The default plain Init and response are 2,398 and 1,137 bytes respectively before optional fields. The receiver checks `mac1` on the reassembled Init before replying. The [peer manager](../bin/yipd/src/peer_manager/handshake.rs) limits new and cached responses to the size of the reassembled Init, excluding any outer cookie, fragment headers and transport envelopes. Each response fragment costs 12 bytes for the header, plus 33 bytes if relayed. With `obf_psk`, each fragment also needs 11 bytes for the envelope and up to 24 bytes of padding.
+3. **Stateless responder cookie** (#566). A responder can answer a direct Init with a 41-byte `HandshakeCookie` (type 10). It stores no challenge state. Two conditions can trigger the challenge.
    - **Load.** More than `YIP_HANDSHAKE_COOKIE_THRESHOLD` Inits (default 128) arrive in the current or previous second. Every direct Init without a valid cookie then gets a cookie before any X25519 or ML-KEM work is done.
    - **Timestamp-window miss** (`YIP_HANDSHAKE_COOKIE_ON_STALE`; on by default without `obf_psk`, off with it). The Init's TAI64N label is not newer than the boot floor, or than the last label accepted from that peer, for example an RTC-less router or a clock that stepped back. This is known only once msg1 is decrypted, so only an admitted initiator is answered. Off, such an Init is dropped silently as before: under `obf_psk` a cookie for a replayed captured Init would confirm to an active prober that this is a yip node.
 
-   **`mac1`.** Every Init, plain or with a cookie, ends in a 16-byte MAC over all of its bytes, keyed from the responder's public key (`yip_crypto::cookie::Mac1Key`). It is checked before anything else, so an Init without it gets no reply at all, not even a cookie: only a sender that knows the node's public key can make it answer. It authenticates nothing (the key is public) and does not stop a replay of a captured Init.
+   **`mac1`.** Every Init ends in a 16-byte MAC over its preceding bytes, keyed from the responder's public key (`yip_crypto::cookie::Mac1Key`). The responder checks it after reassembly and before any cookie response or handshake key exchange. This filters blind traffic. Anyone with the public key can generate the MAC, and an observer can replay a captured Init.
 
    **The cookie** is `issued ‖ MAC16`.
-   - The MAC is keyed BLAKE3, under a secret that rotates every 2 minutes with the previous one kept, over the issue time, the source address and port, and the initiator's ephemeral key.
+   - The MAC is keyed BLAKE3, under a secret that rotates every 2 minutes with the previous one kept, over the issue time, the source address and port, and the initiator's X25519 ephemeral key.
    - The issue time is the responder's monotonic milliseconds plus a random offset drawn at start, so it does not show uptime.
    - It is valid for 120 s.
    - The reply carries a tag that binds it to the Init in flight, so the initiator ignores replies from anyone who has not seen that Init.
 
-   **The retry.** The initiator sends a `HandshakeInitCookie` (type 11): the cookie in the clear, then a msg1 rebuilt with the same ephemeral key and fresh ML-KEM randomness, whose encrypted payload carries the cookie again, then `mac1`. This costs one extra round trip.
-   - The outer type byte is not authenticated: anyone who knows the responder's public key can recompute `mac1`. So msg1's encrypted payload starts with a form byte, `0` for `form ‖ ts ‖ cert` and `1` for `form ‖ ts ‖ cookie ‖ cert`. An Init whose payload form does not match its outer type is dropped, on the direct and the relay path, before its certificate is read. The form is not bound into the Noise prologue: the rebuild keeps the ephemeral key, so a different prologue would seal the static key twice under one key and nonce.
+   **The retry.** A cookie challenge costs one extra round trip. The initiator sends a `HandshakeInitCookie` (type 11) with the same X25519 public key `e_i`. A rebuild for a cookie or a timestamp refresh uses fresh randomness for the static encapsulation and generates a fresh ephemeral ML-KEM pair. A byte-for-byte retransmission reuses the existing flight.
+   - Anyone who knows the responder's public key can recompute `mac1`. Both direct and relayed paths therefore check that the outer type matches the [encrypted form byte](#handshake-wire-message-breakdown) before reading the certificate. The form stays out of the Noise prologue so a rebuild with the same X25519 ephemeral keeps the encrypted static key and its associated data unchanged.
    - With membership on, an Init whose certificate field does not decode as a certificate at all is dropped; only a certificate that decodes and fails verification ends a live session.
    - The clear copy is checked before any DH. It is the load shield. Each source address and port may then spend 4 such Inits at once, refilled one per 250 ms, so one address cannot resend a cookie for a full handshake each time for its whole lifetime. Peers behind one NAT address use different ports and have separate budgets.
    - Only the copy inside msg1, which a replayer cannot seal without the initiator's static key, lets an Init past the timestamp gate. Every accepted Init, fresh or let in by a cookie, spends every cookie issued up to then (`last_cookie_issued_ms` moves to the time of acceptance), so a cookie gets an Init past the timestamp gate at most once and never after a later accept. The freshness watermark never goes down.
    - A cookie-bearing Init that arrives over the relay (the initiator moved there mid-attempt) is answered like a plain one: its cookie grants nothing there. Its payload must still be the cookie form, carrying the same cookie as outside; otherwise it is dropped.
 
-   **Replays of one Init.** A fixed table of 4096 slots, indexed by a keyed hash of the Init's ephemeral key, gives each ephemeral 8 sightings at once and one more each 250 ms. A real initiator sends one ephemeral a handful of times (a retransmit a second, at most three cookie rebuilds). The table applies only to Inits without a cookie valid for their source; those with one are limited per source as above. Past its budget a direct Init is not counted toward the load threshold. The ephemeral key is not authenticated, so a replayer can spend the real initiator's budget; an over-budget Init is therefore not simply dropped:
+   **Replays of one Init.** A fixed table of 4,096 slots, indexed by a keyed hash of the Init's X25519 ephemeral key, gives each such key eight sightings at once and one more each 250 ms. Each retry of a round keeps that key. The table applies only to Inits without a cookie valid for their source; those with one are limited per source as above. Past its budget a direct Init is not counted toward the load threshold. A replay can use up the initiator's allowance before the handshake authenticates. The following limits apply to over-budget Inits.
    - each source address and port may send 2 of them at once, then one per second; past that they are dropped;
    - under load, it gets a cookie, and the initiator's retry with that cookie is judged by the cookie;
    - not under load, up to 16 a second (all sources together) are handled like any Init, so a stale replay meets the timestamp gate and a real retransmit gets its handshake;
    - past that allowance it is answered as a stale Init would be: a cookie without `obf_psk`, nothing with it.
 
-   A new ephemeral always gets a full budget (a collision only resets the slot to full).
+   A new X25519 ephemeral key starts with the full budget even on a slot collision.
 
    **Size.** The reply is never larger than the Init it answers: 41 bytes plain. With `obf_psk` it is masked like every other handshake datagram, with padding drawn uniformly up to 512 bytes on the wire (or the Init's length if that is smaller); with traffic-defense buckets it is padded to a bucket drawn from those that fit under that bound, else under the Init's length.
 
    **Not covered.**
    - Relayed handshakes: their source is the relay, so a cookie proves nothing. They keep the timestamp gate's silent drop and are never asked for a cookie.
-   - The handshake fragment reassembler runs before the cookie check, so its state is not covered by "no state". It is bounded: at most 256 reassembly sessions (`MAX_REASSEMBLY_SESSIONS`, [`crates/yip-wire/src/fragment.rs`](../crates/yip-wire/src/fragment.rs)).
+   - [Fragment reassembly](../crates/yip-wire/src/fragment.rs) runs before cookie verification. Each reassembler tracks at most 256 incomplete messages, with a default five-second idle timeout. An Init or response can have at most 64 fragments and an 8 KiB reassembled body.
    - Under load, a replayed captured Init (from any address) still gets cookie replies, over-budget replays included: 2 at once per source address and port, then 1 a second, so the total grows with the number of source ports. `mac1` cannot tell a replay.
    - The load counter is global: a flood makes every honest initiator pay the extra round trip while it lasts.
    - A sender with many source ports gets a cookie budget per port, and its own ports that share a slot refill each other on eviction, so cycling enough ports it can resend its cookies for their whole lifetime: its rate of full handshakes is bounded by its bandwidth, not by the table.

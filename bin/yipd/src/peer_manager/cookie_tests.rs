@@ -94,14 +94,58 @@ fn ptype_of(pm: &mut PeerManager, src: SocketAddr, dg: &[u8]) -> u8 {
     }
 }
 
-/// The Init the initiator sends first (after any junk burst).
-fn first_init(p: &mut Pair) -> Vec<u8> {
-    p.pm_i
+/// All the datagrams carrying the first Init, excluding the optional junk
+/// burst so wire-size comparisons charge only the Init itself.
+fn first_flight(p: &mut Pair) -> Vec<EgressDatagram> {
+    let key = p.pm_i.obf_key;
+    let flight: Vec<_> = p
+        .pm_i
         .on_tun(&dummy_tun_pkt(), 0)
-        .last()
-        .expect("an Init")
-        .bytes
-        .clone()
+        .iter()
+        .filter(|d| {
+            key.is_none_or(|k| {
+                yip_obf::peek_header(&k, &d.bytes)
+                    .expect("network envelope")
+                    .0
+                    != yip_obf::JUNK_TYPE
+            })
+        })
+        .cloned()
+        .collect();
+    assert!(flight.len() > 1, "the v3 Init spans multiple datagrams");
+    flight
+}
+
+fn wire_len(flight: &[EgressDatagram]) -> usize {
+    flight.iter().map(|d| d.bytes.len()).sum()
+}
+
+/// Exercise the real fragment and envelope handling, collecting every reply.
+fn send_flight(
+    pm: &mut PeerManager,
+    src: SocketAddr,
+    flight: &[EgressDatagram],
+    now: u64,
+) -> Vec<EgressDatagram> {
+    flight
+        .iter()
+        .flat_map(|d| udp(pm.on_udp(src, &d.bytes, now)))
+        .collect()
+}
+
+/// Tests inspecting or modifying fields need the complete plaintext flight.
+fn first_init(p: &mut Pair) -> Vec<u8> {
+    assert!(p.pm_i.obf_key.is_none());
+    single_handshake(&first_flight(p))
+}
+
+fn cookie_retry(out: DispatchOut<'_>) -> Vec<u8> {
+    let retry = single_handshake(&udp(out));
+    assert_eq!(
+        retry[0],
+        yip_wire::cookie::PACKET_TYPE_HANDSHAKE_INIT_COOKIE
+    );
+    retry
 }
 
 /// `[HandshakeInitCookie] ‖ cookie ‖ msg1 ‖ mac1`, msg1 taken from the plain
@@ -144,18 +188,18 @@ fn spoofed_source_flood_under_load_allocates_no_session_state() {
     for obf in [false, true] {
         let mut p = pair(obf);
         p.pm_r.set_handshake_cookie_threshold(0);
-        let legit = first_init(&mut p);
+        let legit = first_flight(&mut p);
+        let sent = wire_len(&legit);
         for n in 0..512u32 {
             let src = SocketAddr::from(([198, 18, (n >> 8) as u8, n as u8], 40_000 + n as u16));
-            let dg = &legit;
-            let out = udp(p.pm_r.on_udp(src, dg, u64::from(n)));
+            let out = send_flight(&mut p.pm_r, src, &legit, u64::from(n));
             assert_eq!(out.len(), 1, "one reply per Init (obf {obf})");
             assert_eq!(out[0].dst, src, "the reply goes where the Init came from");
             assert!(
-                out[0].bytes.len() <= dg.len(),
+                out[0].bytes.len() <= sent,
                 "a cookie reply ({}) must not outgrow its Init ({})",
                 out[0].bytes.len(),
-                dg.len()
+                sent
             );
             assert_eq!(
                 ptype_of(&mut p.pm_r, p.ep_i, &out[0].bytes),
@@ -174,14 +218,14 @@ fn spoofed_source_flood_under_load_allocates_no_session_state() {
 #[test]
 fn replaying_one_capture_under_obfuscation_does_not_load_the_node_or_draw_replies() {
     let mut p = pair(true);
-    let captured = first_init(&mut p);
-    let resp = udp(p.pm_r.on_udp(p.ep_i, &captured, 0));
+    let captured = first_flight(&mut p);
+    let resp = send_flight(&mut p.pm_r, p.ep_i, &captured, 0);
     assert_eq!(resp.len(), 1, "the real handshake");
     p.pm_r.drop_session(0, 1);
     let attacker: SocketAddr = "203.0.113.70:7070".parse().unwrap();
     let mut replies = 0;
     for n in 0..1_000u64 {
-        replies += udp(p.pm_r.on_udp(attacker, &captured, 10 + n / 2)).len();
+        replies += send_flight(&mut p.pm_r, attacker, &captured, 10 + n / 2).len();
     }
     assert_eq!(replies, 0, "a replayed capture draws nothing");
     let counted = p.pm_r.handshake_load.current;
@@ -202,11 +246,11 @@ fn an_init_without_our_mac1_gets_no_reply_even_under_load() {
         let mut p = pair(obf);
         p.pm_r.set_handshake_cookie_threshold(0);
         // A well-formed Init for some other responder.
-        let stranger = first_init(&mut pair(obf));
+        let stranger = first_flight(&mut pair(obf));
         let src: SocketAddr = "198.18.9.9:9999".parse().unwrap();
         for n in 0..64u64 {
             assert!(
-                udp(p.pm_r.on_udp(src, &stranger, n)).is_empty(),
+                send_flight(&mut p.pm_r, src, &stranger, n).is_empty(),
                 "an Init for another key is not answered (obf {obf})"
             );
         }
@@ -235,32 +279,39 @@ fn legit_initiator_under_load_completes_after_one_extra_round_trip() {
     for obf in [false, true] {
         let mut p = pair(obf);
         p.pm_r.set_handshake_cookie_threshold(0);
-        let init = first_init(&mut p);
+        let init = first_flight(&mut p);
 
         // Round trip 1: a cookie, and nothing kept.
-        let reply = udp(p.pm_r.on_udp(p.ep_i, &init, 10));
+        let reply = send_flight(&mut p.pm_r, p.ep_i, &init, 10);
         assert_eq!(reply.len(), 1);
-        assert!(reply[0].bytes.len() <= init.len());
+        assert!(reply[0].bytes.len() <= wire_len(&init));
         assert_no_session_state(&p.pm_r, None);
 
         // The initiator answers with the cookie at once.
         let retry = udp(p.pm_i.on_udp(p.ep_r, &reply[0].bytes, 20));
-        assert_eq!(retry.len(), 1, "one Init with the cookie (obf {obf})");
-        assert_eq!(retry[0].dst, p.ep_r);
-        assert_eq!(
-            ptype_of(&mut p.pm_r, p.ep_i, &retry[0].bytes),
-            PacketType::HandshakeInitCookie as u8
-        );
+        assert!(retry.len() > 1);
+        assert!(retry.iter().all(|d| d.dst == p.ep_r));
+        let plain = retry
+            .iter()
+            .map(|d| match p.pm_r.obf_key {
+                Some(_) => p.pm_r.deobf_ingress(p.ep_i, &d.bytes).expect("unmasks"),
+                None => d.bytes.clone(),
+            })
+            .collect::<Vec<_>>();
         match &p.pm_i.peers[0].state {
             PeerSessionState::Handshaking(h) => {
                 assert_eq!(h.init_pkt[0], PacketType::HandshakeInitCookie as u8);
+                assert_eq!(
+                    handshake_messages(plain.iter().map(Vec::as_slice)).as_slice(),
+                    std::slice::from_ref(&h.init_pkt)
+                );
                 assert_eq!(h.hs.cookie_rebuilds(), 1);
             }
             _ => panic!("still handshaking"),
         }
 
         // Round trip 2: the handshake.
-        let resp = udp(p.pm_r.on_udp(p.ep_i, &retry[0].bytes, 30));
+        let resp = send_flight(&mut p.pm_r, p.ep_i, &retry, 30);
         assert_eq!(resp.len(), 1);
         assert_eq!(
             ptype_of(&mut p.pm_i, p.ep_r, &resp[0].bytes),
@@ -302,9 +353,8 @@ fn clock_behind_the_boot_floor_gets_in_by_cookie_without_lowering_the_watermark(
     assert_eq!(reply[0].bytes[0], PacketType::HandshakeCookie as u8);
     assert_no_session_state(&p.pm_r, None);
 
-    let retry = udp(p.pm_i.on_udp(p.ep_r, &reply[0].bytes, 20));
-    assert_eq!(retry.len(), 1);
-    let resp = resp_bytes(&p.pm_r.on_udp(p.ep_i, &retry[0].bytes, 30));
+    let retry = cookie_retry(p.pm_i.on_udp(p.ep_r, &reply[0].bytes, 20));
+    let resp = resp_bytes(&p.pm_r.on_udp(p.ep_i, &retry, 30));
     assert_eq!(
         resp.len(),
         1,
@@ -323,7 +373,7 @@ fn clock_behind_the_boot_floor_gets_in_by_cookie_without_lowering_the_watermark(
     // The cookie-bearing Init replayed after the session is gone: its cookie
     // was spent, so it gets no second pass.
     p.pm_r.drop_session(0, 50);
-    let replay = udp(p.pm_r.on_udp(p.ep_i, &retry[0].bytes, 60));
+    let replay = udp(p.pm_r.on_udp(p.ep_i, &retry, 60));
     assert!(
         replay
             .iter()
@@ -370,10 +420,8 @@ fn rekey_with_a_clock_that_went_back_completes_by_cookie() {
     assert_eq!(reply[0].bytes[0], PacketType::HandshakeCookie as u8);
     assert_eq!(established_tag(&pm_b, 0), Some(old_tag));
 
-    let retry = udp(pm_a.on_udp(ep_b, &reply[0].bytes, 110));
-    assert_eq!(retry.len(), 1);
-    assert_eq!(retry[0].bytes[0], PacketType::HandshakeInitCookie as u8);
-    let resp = resp_bytes(&pm_b.on_udp(ep_a, &retry[0].bytes, 120));
+    let retry = cookie_retry(pm_a.on_udp(ep_b, &reply[0].bytes, 110));
+    let resp = resp_bytes(&pm_b.on_udp(ep_a, &retry, 120));
     assert_eq!(resp.len(), 1, "the rekey goes through on the retry");
     let _ = pm_a.on_udp(ep_b, &resp[0], 130);
     let new_tag = established_tag(&pm_a, 0).unwrap();
@@ -391,15 +439,10 @@ fn a_handshake_completed_by_cookie_times_no_round_trip() {
         if load {
             p.pm_r.set_handshake_cookie_threshold(0);
         }
-        let mut to_r = vec![first_init(&mut p)];
-        while let Some(dg) = to_r.pop() {
-            for out in udp(p.pm_r.on_udp(p.ep_i, &dg, 0)) {
-                to_r.extend(
-                    udp(p.pm_i.on_udp(p.ep_r, &out.bytes, 0))
-                        .into_iter()
-                        .map(|e| e.bytes),
-                );
-            }
+        let mut to_r = first_flight(&mut p);
+        while !to_r.is_empty() {
+            let to_i = send_flight(&mut p.pm_r, p.ep_i, &to_r, 0);
+            to_r = send_flight(&mut p.pm_i, p.ep_r, &to_i, 0);
         }
         assert!(established_tag(&p.pm_i, 0).is_some(), "load {load}");
         assert_eq!(p.pm_i.peers[0].rtt_us.is_some(), !load, "load {load}");
@@ -436,8 +479,8 @@ fn a_rekey_completed_by_cookie_times_no_round_trip() {
     let old_tag = established_tag(&pm_a, 0).unwrap();
     let reply = udp(pm_b.on_udp(ep_a, &init_pkt, 100));
     assert_eq!(reply[0].bytes[0], PacketType::HandshakeCookie as u8);
-    let retry = udp(pm_a.on_udp(ep_b, &reply[0].bytes, 100));
-    let resp = resp_bytes(&pm_b.on_udp(ep_a, &retry[0].bytes, 100));
+    let retry = cookie_retry(pm_a.on_udp(ep_b, &reply[0].bytes, 100));
+    let resp = resp_bytes(&pm_b.on_udp(ep_a, &retry, 100));
     assert_eq!(resp.len(), 1);
     let _ = pm_a.on_udp(ep_b, &resp[0], 100);
     assert_ne!(established_tag(&pm_a, 0).unwrap(), old_tag);
@@ -452,10 +495,7 @@ fn an_expired_or_misbound_cookie_is_refused() {
     p.pm_r.set_handshake_cookie_threshold(0);
     let init = first_init(&mut p);
     let reply = udp(p.pm_r.on_udp(p.ep_i, &init, 0));
-    let retry = udp(p.pm_i.on_udp(p.ep_r, &reply[0].bytes, 1))
-        .pop()
-        .unwrap()
-        .bytes;
+    let retry = cookie_retry(p.pm_i.on_udp(p.ep_r, &reply[0].bytes, 1));
 
     let other: SocketAddr = "10.5.66.9:1000".parse().unwrap();
     for (src, at) in [(other, 2), ("10.5.66.1:1001".parse().unwrap(), 2)] {
@@ -495,10 +535,7 @@ fn an_expired_cookie_is_refused() {
     p.pm_r.set_handshake_cookie_threshold(0);
     let init = first_init(&mut p);
     let reply = udp(p.pm_r.on_udp(p.ep_i, &init, 0));
-    let retry = udp(p.pm_i.on_udp(p.ep_r, &reply[0].bytes, 1))
-        .pop()
-        .unwrap()
-        .bytes;
+    let retry = cookie_retry(p.pm_i.on_udp(p.ep_r, &reply[0].bytes, 1));
     let late = yip_crypto::cookie::COOKIE_LIFETIME_MS + 1;
     let out = udp(p.pm_r.on_udp(p.ep_i, &retry, late));
     assert_eq!(out.len(), 1);
@@ -557,21 +594,18 @@ fn a_cookie_reply_never_outgrows_its_init_on_the_wire() {
                     ..Default::default()
                 });
         }
-        let init = first_init(&mut p);
+        let init = first_flight(&mut p);
+        let sent = wire_len(&init);
         // One Init many times, to draw padding: lift the repeat limit.
         p.pm_r.init_repeats = super::cookie_limit::InitRepeatLimit::unlimited();
         let mut largest = 0;
         for n in 0..400u64 {
             let src = SocketAddr::from(([198, 19, 0, (n % 250) as u8], 5000 + n as u16));
-            let out = udp(p.pm_r.on_udp(src, &init, n));
+            let out = send_flight(&mut p.pm_r, src, &init, n);
             assert_eq!(out.len(), 1);
             let wire = out[0].bytes.len();
             largest = largest.max(wire);
-            assert!(
-                wire <= init.len(),
-                "{wire} > {} (buckets {buckets:?})",
-                init.len()
-            );
+            assert!(wire <= sent, "{wire} > {sent} (buckets {buckets:?})");
             assert!(
                 wire <= COOKIE_REPLY_MAX_WIRE,
                 "{wire} (buckets {buckets:?})"
@@ -617,11 +651,9 @@ fn the_initiator_ignores_a_forged_or_stray_cookie() {
     }
     // The genuine one is taken, but only so many times per attempt.
     for n in 0..crate::handshake::MAX_COOKIE_REBUILDS {
-        let r = udp(p.pm_r.on_udp(p.ep_i, &init, 2 + n as u64))
-            .pop()
-            .unwrap()
-            .bytes;
-        assert_eq!(udp(p.pm_i.on_udp(p.ep_r, &r, 2 + n as u64)).len(), 1);
+        let at = 2 + u64::try_from(n).unwrap();
+        let r = udp(p.pm_r.on_udp(p.ep_i, &init, at)).pop().unwrap().bytes;
+        cookie_retry(p.pm_i.on_udp(p.ep_r, &r, at));
     }
     let r = udp(p.pm_r.on_udp(p.ep_i, &init, 9)).pop().unwrap().bytes;
     assert!(udp(p.pm_i.on_udp(p.ep_r, &r, 9)).is_empty());
@@ -640,7 +672,7 @@ fn a_reply_to_the_init_before_the_cookie_still_completes() {
     p.pm_r.set_handshake_cookie_threshold(0);
     let reply = udp(p.pm_r.on_udp(p.ep_i, &init, 1)).pop().unwrap().bytes;
     assert_eq!(reply[0], PacketType::HandshakeCookie as u8);
-    assert_eq!(udp(p.pm_i.on_udp(p.ep_r, &reply, 2)).len(), 1);
+    cookie_retry(p.pm_i.on_udp(p.ep_r, &reply, 2));
     // Now the first reply arrives.
     let _ = p.pm_i.on_udp(p.ep_r, &resp[0], 3);
     assert!(established_tag(&p.pm_i, 0).is_some());
@@ -694,7 +726,7 @@ fn a_cookie_carried_by_a_fresh_init_is_spent_when_it_is_accepted() {
     p.pm_r.set_handshake_cookie_threshold(0);
     let init = first_init(&mut p);
     let reply = udp(p.pm_r.on_udp(p.ep_i, &init, 10)).pop().unwrap().bytes;
-    let retry = udp(p.pm_i.on_udp(p.ep_r, &reply, 20)).pop().unwrap().bytes;
+    let retry = cookie_retry(p.pm_i.on_udp(p.ep_r, &reply, 20));
     let resp = resp_bytes(&p.pm_r.on_udp(p.ep_i, &retry, 30));
     assert_eq!(resp.len(), 1, "accepted, its timestamp fresh");
     assert!(
@@ -725,7 +757,7 @@ fn a_spent_cookie_installs_no_next_epoch_in_a_later_session() {
     p.pm_r.set_handshake_cookie_threshold(0);
     let init = first_init(&mut p);
     let reply = udp(p.pm_r.on_udp(p.ep_i, &init, 10)).pop().unwrap().bytes;
-    let retry = udp(p.pm_i.on_udp(p.ep_r, &reply, 20)).pop().unwrap().bytes;
+    let retry = cookie_retry(p.pm_i.on_udp(p.ep_r, &reply, 20));
     assert_eq!(resp_bytes(&p.pm_r.on_udp(p.ep_i, &retry, 30)).len(), 1);
     p.pm_r
         .set_handshake_cookie_threshold(DEFAULT_COOKIE_THRESHOLD);
@@ -887,8 +919,8 @@ fn the_cookie_for_a_stale_init_defaults_off_under_obfuscation() {
         let mut p = pair(obf);
         p.pm_r.set_handshake_cookie_on_stale(setting);
         p.pm_r.boot_floor_ts = (0..3600).fold(crate::handshake::now_tai64n(), |t, _| newer_ts(t));
-        let init = first_init(&mut p);
-        let out = udp(p.pm_r.on_udp(p.ep_i, &init, 10));
+        let init = first_flight(&mut p);
+        let out = send_flight(&mut p.pm_r, p.ep_i, &init, 10);
         assert_eq!(!out.is_empty(), answered, "obf {obf}, setting {setting:?}");
         if answered {
             assert_eq!(
@@ -909,7 +941,7 @@ fn a_source_resending_a_valid_cookie_is_rate_limited() {
     p.pm_r.set_handshake_cookie_threshold(0);
     let init = first_init(&mut p);
     let reply = udp(p.pm_r.on_udp(p.ep_i, &init, 10)).pop().unwrap().bytes;
-    let retry = udp(p.pm_i.on_udp(p.ep_r, &reply, 20)).pop().unwrap().bytes;
+    let retry = cookie_retry(p.pm_i.on_udp(p.ep_r, &reply, 20));
     for n in 0..super::cookie_limit::BURST {
         let out = udp(p.pm_r.on_udp(p.ep_i, &retry, 30));
         assert_eq!(out.len(), 1, "Init {n} within the burst is handled");
@@ -948,12 +980,13 @@ fn a_fragmented_cookie_bearing_init_completes() {
     let mut p = pair(false);
     p.pm_r.set_handshake_cookie_threshold(0);
     p.pm_i.set_max_egress_len(500);
-    let init_frags = p.pm_i.on_tun(&dummy_tun_pkt(), 0).to_vec();
-    assert!(init_frags.len() > 1, "the Init itself is fragmented");
-    let mut reply = Vec::new();
-    for f in &init_frags {
-        reply = udp(p.pm_r.on_udp(p.ep_i, &f.bytes, 1));
-    }
+    p.pm_r.set_max_egress_len(500);
+    let init_frags = first_flight(&mut p);
+    let (last, partial) = init_frags.split_last().unwrap();
+    assert!(send_flight(&mut p.pm_r, p.ep_i, partial, 1).is_empty());
+    assert_no_session_state(&p.pm_r, None);
+    assert_eq!(p.pm_r.handshake_load.current, 0);
+    let reply = udp(p.pm_r.on_udp(p.ep_i, &last.bytes, 1));
     assert_eq!(reply.len(), 1);
     assert_eq!(reply[0].bytes[0], PacketType::HandshakeCookie as u8);
     let retry = udp(p.pm_i.on_udp(p.ep_r, &reply[0].bytes, 2));
@@ -961,14 +994,17 @@ fn a_fragmented_cookie_bearing_init_completes() {
     assert!(retry
         .iter()
         .all(|d| d.bytes[0] == PacketType::HandshakeFrag as u8));
-    let mut resp = Vec::new();
-    for f in &retry {
-        resp = udp(p.pm_r.on_udp(p.ep_i, &f.bytes, 3));
-    }
-    assert!(!resp.is_empty(), "the reassembled Init is answered");
-    for f in &resp {
-        let _ = p.pm_i.on_udp(p.ep_r, &f.bytes, 4);
-    }
+    let (last, partial) = retry.split_last().unwrap();
+    assert!(send_flight(&mut p.pm_r, p.ep_i, partial, 3).is_empty());
+    assert_no_session_state(&p.pm_r, None);
+    let resp = udp(p.pm_r.on_udp(p.ep_i, &last.bytes, 3));
+    assert!(resp.len() > 1, "the response also spans datagrams");
+    assert!(wire_len(&resp) < wire_len(&retry));
+    assert!(resp.iter().all(|d| d.bytes.len() <= 500));
+    let (first, rest) = resp.split_first().unwrap();
+    send_flight(&mut p.pm_i, p.ep_r, rest, 4);
+    assert!(established_tag(&p.pm_i, 0).is_none());
+    let _ = p.pm_i.on_udp(p.ep_r, &first.bytes, 4);
     assert!(established_tag(&p.pm_i, 0).is_some());
     assert_eq!(established_tag(&p.pm_i, 0), established_tag(&p.pm_r, 0));
 }
@@ -1106,22 +1142,29 @@ fn a_cookie_round_trip_across_real_shards_completes() {
 
     // Every handshake datagram the worker gets goes to shard 0.
     let ep_i = p.ep_i;
-    let via_worker = |pm_r: &mut PeerManager, worker: &mut PeerManager, dg: &[u8], at| {
-        assert!(udp(worker.on_udp(ep_i, dg, at)).is_empty());
-        match crate::sharding::forward_peer_datagram_to_shard0(1, dg, ep_i) {
-            Some(crate::sharding::ShardMsg::PeerDatagram(bytes, src)) => {
-                udp(pm_r.on_udp(src, &bytes, at))
-            }
-            _ => panic!("type {} not forwarded to shard 0", dg[0]),
-        }
+    let mut via_worker = |pm_r: &mut PeerManager, flight: &[EgressDatagram], at| {
+        assert!(flight.len() > 1);
+        flight
+            .iter()
+            .flat_map(|d| {
+                let dg = d.bytes.as_slice();
+                assert!(udp(worker.on_udp(ep_i, dg, at)).is_empty());
+                match crate::sharding::forward_peer_datagram_to_shard0(1, dg, ep_i) {
+                    Some(crate::sharding::ShardMsg::PeerDatagram(bytes, src)) => {
+                        udp(pm_r.on_udp(src, &bytes, at))
+                    }
+                    _ => panic!("type {} not forwarded to shard 0", dg[0]),
+                }
+            })
+            .collect::<Vec<_>>()
     };
-    let init = first_init(&mut p);
-    let reply = via_worker(&mut p.pm_r, &mut worker, &init, 1);
+    let init = first_flight(&mut p);
+    let reply = via_worker(&mut p.pm_r, &init, 1);
     assert_eq!(reply[0].bytes[0], PacketType::HandshakeCookie as u8);
     // The cookie reply reaching an initiator's worker shard is forwarded too.
     assert!(crate::sharding::forward_peer_datagram_to_shard0(1, &reply[0].bytes, p.ep_r).is_some());
     let retry = udp(p.pm_i.on_udp(p.ep_r, &reply[0].bytes, 2));
-    let resp = via_worker(&mut p.pm_r, &mut worker, &retry[0].bytes, 3);
+    let resp = via_worker(&mut p.pm_r, &retry, 3);
     assert_eq!(resp[0].bytes[0], PacketType::HandshakeResp as u8);
     let _ = p.pm_i.on_udp(p.ep_r, &resp[0].bytes, 4);
     assert!(established_tag(&p.pm_i, 0).is_some());
@@ -1135,16 +1178,16 @@ fn a_cookie_round_trip_across_real_shards_completes() {
 fn obfuscated_cookie_replies_are_spread_out_and_on_bucket() {
     let mut p = pair(true);
     p.pm_r.set_handshake_cookie_threshold(0);
-    let init = first_init(&mut p);
+    let init = first_flight(&mut p);
     // One Init many times, to draw padding: lift the repeat limit.
     p.pm_r.init_repeats = super::cookie_limit::InitRepeatLimit::unlimited();
     let mut sizes = Vec::new();
     for n in 0..2_000u64 {
         let src = SocketAddr::from(([198, 20, (n >> 8) as u8, n as u8], 7000));
-        let out = udp(p.pm_r.on_udp(src, &init, n / 64));
+        let out = send_flight(&mut p.pm_r, src, &init, n / 64);
         sizes.push(out[0].bytes.len());
     }
-    let max = COOKIE_REPLY_MAX_WIRE.min(init.len());
+    let max = COOKIE_REPLY_MAX_WIRE.min(wire_len(&init));
     let at_max = sizes.iter().filter(|&&s| s == max).count();
     assert!(at_max < 40, "{at_max} of 2000 replies at the cap");
     let mid = (yip_obf::MIN_ENVELOPE + yip_wire::cookie::COOKIE_REPLY_LEN - 1 + max) / 2;
@@ -1164,14 +1207,14 @@ fn obfuscated_cookie_replies_are_spread_out_and_on_bucket() {
             buckets: buckets.clone(),
             ..Default::default()
         });
-    let init = first_init(&mut p);
+    let init = first_flight(&mut p);
     p.pm_r.init_repeats = super::cookie_limit::InitRepeatLimit::unlimited();
     let mut seen = std::collections::BTreeSet::new();
     for n in 0..600u64 {
         let src = SocketAddr::from(([198, 21, (n >> 8) as u8, n as u8], 7000));
-        let wire = udp(p.pm_r.on_udp(src, &init, n / 64))[0].bytes.len();
+        let wire = send_flight(&mut p.pm_r, src, &init, n / 64)[0].bytes.len();
         assert!(buckets.contains(&wire), "{wire} is not a bucket");
-        assert!(wire <= init.len());
+        assert!(wire <= wire_len(&init));
         seen.insert(wire);
     }
     assert_eq!(
@@ -1191,10 +1234,7 @@ fn a_captured_cookie_init_rewrapped_with_a_new_cookie_does_not_hijack() {
     p.pm_r.set_handshake_cookie_threshold(0);
     let init = first_init(&mut p);
     let reply = udp(p.pm_r.on_udp(p.ep_i, &init, 0));
-    let retry = udp(p.pm_i.on_udp(p.ep_r, &reply[0].bytes, 1))
-        .pop()
-        .unwrap()
-        .bytes;
+    let retry = cookie_retry(p.pm_i.on_udp(p.ep_r, &reply[0].bytes, 1));
     let resp = resp_bytes(&p.pm_r.on_udp(p.ep_i, &retry, 2));
     assert_eq!(resp.len(), 1, "the real handshake completes");
     p.pm_r.drop_session(0, 3);
@@ -1260,7 +1300,12 @@ fn a_cookie_form_init_sent_as_plain_leaves_the_session_alone() {
 fn a_plain_init_sent_with_a_cookie_type_leaves_the_session_alone() {
     let (mut pm, tag) = pm_mesh_established_peer([33u8; 32], [34u8; 32], 100_000);
     let cert = valid_cert_bytes(&pm, 0);
-    let plain = rekey_init_with_payload(&pm, 0, &cert);
+    let (_hs, plain) = HandshakeState::start_initiator(
+        &mesh_peer_priv(&pm),
+        &pm.local_pub,
+        &crate::handshake::frame_init_payload(&cert),
+    )
+    .unwrap();
     let outer: yip_crypto::cookie::Cookie =
         cert[..yip_crypto::cookie::COOKIE_LEN].try_into().unwrap();
     let flipped = echo_cookie(&outer, &plain, &pm.local_pub);
@@ -1412,16 +1457,16 @@ fn a_cookie_retry_completes_after_another_address_spends_the_ephemeral() {
     for obf in [false, true] {
         let mut p = pair(obf);
         p.pm_r.set_handshake_cookie_threshold(0);
-        let init = first_init(&mut p);
-        let reply = udp(p.pm_r.on_udp(p.ep_i, &init, 10));
+        let init = first_flight(&mut p);
+        let reply = send_flight(&mut p.pm_r, p.ep_i, &init, 10);
         assert_eq!(reply.len(), 1);
         let attacker: SocketAddr = "203.0.113.71:7171".parse().unwrap();
         for n in 0..50u64 {
-            let _ = p.pm_r.on_udp(attacker, &init, 11 + n);
+            send_flight(&mut p.pm_r, attacker, &init, 11 + n);
         }
         let retry = udp(p.pm_i.on_udp(p.ep_r, &reply[0].bytes, 70));
-        assert_eq!(retry.len(), 1);
-        let resp = udp(p.pm_r.on_udp(p.ep_i, &retry[0].bytes, 80));
+        assert!(retry.len() > 1);
+        let resp = send_flight(&mut p.pm_r, p.ep_i, &retry, 80);
         assert_eq!(resp.len(), 1, "the retry is answered (obf {obf})");
         assert_eq!(
             ptype_of(&mut p.pm_i, p.ep_r, &resp[0].bytes),
@@ -1448,13 +1493,13 @@ fn an_initiator_without_a_cookie_completes_while_its_ephemeral_is_replayed() {
             if loaded {
                 p.pm_r.set_handshake_cookie_threshold(0);
             }
-            let init = first_init(&mut p);
+            let init = first_flight(&mut p);
             // The reply to the first Init (a handshake or a cookie) is lost.
-            assert_eq!(udp(p.pm_r.on_udp(p.ep_i, &init, 0)).len(), 1);
+            assert_eq!(send_flight(&mut p.pm_r, p.ep_i, &init, 0).len(), 1);
             let attacker: SocketAddr = "203.0.113.72:7272".parse().unwrap();
             let mut done_at = None;
             for t in (10..=3_000u64).step_by(10) {
-                let _ = p.pm_r.on_udp(attacker, &init, t);
+                send_flight(&mut p.pm_r, attacker, &init, t);
                 let out = p.pm_i.tick(t).map(<[EgressDatagram]>::to_vec);
                 deliver_both_ways(&mut p, out.unwrap_or_default(), t);
                 if established_tag(&p.pm_i, 0).is_some() {
@@ -1561,8 +1606,8 @@ fn inits_without_our_mac1_are_counted_and_logged_once_a_minute() {
 fn a_capture_replayed_from_many_ports_meets_the_stale_fallback() {
     for obf in [false, true] {
         let mut p = pair(obf);
-        let captured = first_init(&mut p);
-        assert_eq!(udp(p.pm_r.on_udp(p.ep_i, &captured, 0)).len(), 1);
+        let captured = first_flight(&mut p);
+        assert_eq!(send_flight(&mut p.pm_r, p.ep_i, &captured, 0).len(), 1);
         p.pm_r.drop_session(0, 1);
         let mut replies = 0usize;
         let mut cookies = 0usize;
@@ -1571,7 +1616,7 @@ fn a_capture_replayed_from_many_ports_meets_the_stale_fallback() {
         for n in 0..(8 + 80u16) {
             let port = 20_000 + n / 2;
             let src = SocketAddr::from(([203, 0, 113, 80], port));
-            for d in udp(p.pm_r.on_udp(src, &captured, 10)) {
+            for d in send_flight(&mut p.pm_r, src, &captured, 10) {
                 replies += 1;
                 if !obf && d.bytes[0] == PacketType::HandshakeCookie as u8 {
                     cookies += 1;
@@ -1621,11 +1666,7 @@ fn a_repeated_init_also_moves_the_freshness_limit() {
     p.pm_r.set_handshake_cookie_threshold(0);
     let reply = udp(p.pm_r.on_udp(p.ep_i, &init, 1000)).pop().unwrap().bytes;
     assert_eq!(reply[0], PacketType::HandshakeCookie as u8);
-    let rebuilt = udp(p.pm_i.on_udp(p.ep_r, &reply, 1001))
-        .pop()
-        .unwrap()
-        .bytes;
-    assert_eq!(rebuilt[0], PacketType::HandshakeInitCookie as u8);
+    let rebuilt = cookie_retry(p.pm_i.on_udp(p.ep_r, &reply, 1001));
     let resp = resp_bytes(&p.pm_r.on_udp(p.ep_i, &rebuilt, 1002));
     assert_eq!(resp.len(), 1, "Init 2 answered from the cache");
     let _ = p.pm_i.on_udp(p.ep_r, &resp[0], 1003);
@@ -1838,11 +1879,7 @@ fn an_init_one_byte_short_of_a_whole_flight_1_is_dropped_and_counted() {
     assert_eq!(reply.len(), 1, "a whole one gets its cookie");
     assert_eq!(p.pm_r.short_inits, (0, Some(0)));
 
-    let retry = udp(p.pm_i.on_udp(p.ep_r, &reply[0].bytes, 2))
-        .pop()
-        .unwrap()
-        .bytes;
-    assert_eq!(retry[0], PacketType::HandshakeInitCookie as u8);
+    let retry = cookie_retry(p.pm_i.on_udp(p.ep_r, &reply[0].bytes, 2));
     let short_retry = one_byte_shorter(&retry, &r_pub);
     assert!(udp(p.pm_r.on_udp(p.ep_i, &short_retry, 3)).is_empty());
     assert_eq!(p.pm_r.short_inits, (1, Some(0)), "counted, not logged");
@@ -1866,7 +1903,6 @@ fn an_init_one_byte_short_of_a_whole_flight_1_is_dropped_and_counted() {
 /// response completes the rekey it answers.
 #[test]
 fn handshakes_put_together_from_relayed_fragments_are_handled_by_type() {
-    let mut rng = yip_obf::XorShift64::from_seed(7);
     let local = generate_keypair();
     let peer_kp = generate_keypair();
     let cfg_peer = PeerConfig {
@@ -1886,7 +1922,7 @@ fn handshakes_put_together_from_relayed_fragments_are_handled_by_type() {
     let rebuilt = hs
         .rebuild_with_cookie(&[0xAB; yip_crypto::cookie::COOKIE_LEN], &[])
         .unwrap();
-    let frags = super::handshake_packets(&rebuilt, 400, &mut rng);
+    let frags = super::handshake_packets(&rebuilt, 400);
     assert!(frags.len() > 1);
     let mut answered = false;
     for f in frags {
@@ -1921,7 +1957,7 @@ fn handshakes_put_together_from_relayed_fragments_are_handled_by_type() {
         HandshakeState::start_responder(&peer_kp.private, &init_pkt, &[]).unwrap();
     // As small as fragments go: whatever its length, the Resp arrives as
     // fragments and is put together.
-    let frags = super::handshake_packets(&resp_pkt, 1, &mut rng);
+    let frags = super::handshake_packets(&resp_pkt, yip_wire::fragment::FRAGMENT_HEADER_LEN + 64);
     assert!(frags.iter().all(|f| f[0] != resp_pkt[0]), "fragments");
     for f in frags {
         let _ = pm.on_udp(mock_server(), &relay_deliver(&peer_kp, f), 100);
@@ -2033,8 +2069,11 @@ fn a_lost_answer_is_resent_for_the_refreshed_init() {
         v2 = tick_out(&mut p, t);
     }
     assert_ne!(init_in_flight(&p.pm_i), v1, "refreshed");
-    assert_eq!(v2, [init_in_flight(&p.pm_i)]);
-    let again = resp_bytes(&p.pm_r.on_udp(p.ep_i, &v2[0], 4_001));
+    assert_eq!(
+        handshake_messages(v2.iter().map(Vec::as_slice)),
+        [init_in_flight(&p.pm_i)]
+    );
+    let again = deliver(&mut p, &v2, 4_001);
     assert_eq!(again, lost, "the same answer");
     assert_eq!(established_tag(&p.pm_r, 0), Some(tag));
     match &p.pm_r.peers[0].state {
