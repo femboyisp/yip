@@ -201,6 +201,25 @@ impl RoastCoordinator {
         Some((session_id, signing_package, slot_map))
     }
 
+    fn enqueue_replenish(
+        &mut self,
+        signer_id: frost::Identifier,
+        session_id: u128,
+        replenish: Option<(NonceSlotId, frost::round1::SigningCommitments)>,
+    ) {
+        if let Some(rep) = replenish {
+            if !self.refresh_in_progress
+                && !self.banished_signers.contains(&signer_id)
+                && session_id >= self.min_epoch_session_id
+            {
+                self.commitment_queues
+                    .entry(signer_id)
+                    .or_default()
+                    .push_back(rep);
+            }
+        }
+    }
+
     /// Receives and verifies a partial SignatureShare from `signer_id`.
     /// Immediately isolates culprits via `verify_signature_share`, returns honest signers
     /// to the responsive pool, and completes signing as soon as any session gathers `threshold` shares.
@@ -216,17 +235,7 @@ impl RoastCoordinator {
             None => {
                 // The session ended first; keep the signer's pool full unless
                 // fenced, banished, or replying to a pre-refresh session.
-                if let Some(rep) = replenish {
-                    if !self.refresh_in_progress
-                        && !self.banished_signers.contains(&signer_id)
-                        && session_id >= self.min_epoch_session_id
-                    {
-                        self.commitment_queues
-                            .entry(signer_id)
-                            .or_default()
-                            .push_back(rep);
-                    }
-                }
+                self.enqueue_replenish(signer_id, session_id, replenish);
                 return Ok(None);
             }
         };
@@ -254,33 +263,26 @@ impl RoastCoordinator {
             return Err(err);
         }
 
-        // Replenish commitment and return signer to responsive set
-        if let Some(rep) = replenish {
-            if !self.refresh_in_progress
-                && !self.banished_signers.contains(&signer_id)
-                && session_id >= self.min_epoch_session_id
-            {
-                self.commitment_queues
-                    .entry(signer_id)
-                    .or_default()
-                    .push_back(rep);
-            }
-        }
-        self.signer_to_session.remove(&signer_id);
-        self.responsive_signers.insert(signer_id);
-
+        // Record share and aggregate once threshold is reached, then release
+        // the `session` borrow before mutating coordinator queues.
         session.collected_shares.insert(signer_id, share);
 
-        if session.collected_shares.len() == self.threshold {
-            let final_sig = frost::aggregate(
+        let final_sig = if session.collected_shares.len() == self.threshold {
+            Some(frost::aggregate(
                 &session.signing_package,
                 &session.collected_shares,
                 &self.pubkey_package,
-            )?;
-            return Ok(Some(final_sig));
-        }
+            )?)
+        } else {
+            None
+        };
 
-        Ok(None)
+        // Replenish commitment and return signer to responsive set.
+        self.enqueue_replenish(signer_id, session_id, replenish);
+        self.signer_to_session.remove(&signer_id);
+        self.responsive_signers.insert(signer_id);
+
+        Ok(final_sig)
     }
 
     /// A participant refused to sign session `session_id` (its policy check
@@ -294,17 +296,7 @@ impl RoastCoordinator {
         reason: String,
         replenish: Option<(NonceSlotId, frost::round1::SigningCommitments)>,
     ) {
-        if let Some(rep) = replenish {
-            if !self.refresh_in_progress
-                && !self.banished_signers.contains(&signer_id)
-                && session_id >= self.min_epoch_session_id
-            {
-                self.commitment_queues
-                    .entry(signer_id)
-                    .or_default()
-                    .push_back(rep);
-            }
-        }
+        self.enqueue_replenish(signer_id, session_id, replenish);
         if let Some(session) = self.active_sessions.get_mut(&session_id) {
             if session.participants.contains(&signer_id) {
                 session.refusal.get_or_insert(reason);
@@ -449,12 +441,48 @@ mod tests {
             );
         }
         let (sid2, pkg2, slots2) = coord.try_spawn_session().expect("post-refresh spawn");
+        assert_eq!(sid2, coord.min_epoch_session_id);
         let mut sig = None;
-        for id in slots2.keys() {
+        for (rep_seq, id) in slots2.keys().enumerate() {
             let n = nonces.remove(id).unwrap();
             let share = frost::round2::sign(&pkg2, &n, &refreshed[id]).unwrap();
-            sig = coord.receive_share(sid2, *id, share, None).unwrap();
+            let (_, rep_comm) = frost::round1::commit(refreshed[id].signing_share(), &mut rng);
+            let rep_slot = NonceSlotId {
+                boot_epoch_id: 2,
+                sequence_idx: 100 + rep_seq as u64,
+            };
+            sig = coord
+                .receive_share(sid2, *id, share, Some((rep_slot, rep_comm)))
+                .unwrap();
+            assert_eq!(coord.commitment_queues.get(id).map(VecDeque::len), Some(1));
         }
         assert!(sig.is_some());
+
+        // Replenish commitments for current epoch are dropped while fenced or banished.
+        coord.end_session(sid2);
+        coord.commitment_queues.clear();
+        let (_, fresh_rep) = frost::round1::commit(refreshed[&first_id].signing_share(), &mut rng);
+        let fresh_slot = NonceSlotId {
+            boot_epoch_id: 2,
+            sequence_idx: 300,
+        };
+        coord.begin_refresh().unwrap();
+        coord.receive_refusal(
+            sid2,
+            first_id,
+            "fenced".into(),
+            Some((fresh_slot, fresh_rep)),
+        );
+        assert!(coord.commitment_queues.is_empty());
+        coord.abort_refresh();
+
+        coord.banished_signers.insert(first_id);
+        coord.receive_refusal(
+            sid2,
+            first_id,
+            "banished".into(),
+            Some((fresh_slot, fresh_rep)),
+        );
+        assert!(coord.commitment_queues.is_empty());
     }
 }

@@ -323,6 +323,14 @@ fn start_notes(config: &Config) -> Vec<String> {
 /// returns and what this process changed on the host is undone; with
 /// `driver=xdp` that includes detaching the XDP program.
 pub fn run(mut config: Config) -> io::Result<()> {
+    // Each new session offers the configured mode to its peer.
+    crate::dataplane::set_fec_offer(config.fec_codec);
+    if config.fec_codec != yip_transport::FecCodec::Rs {
+        eprintln!(
+            "yipd: offering {:?} FEC to peers with a matching configuration",
+            config.fec_codec
+        );
+    }
     if config.local_pq_seed.is_none() {
         eprintln!(
             "yipd: warning: local_pq_seed is not set; deriving ML-KEM static key from \

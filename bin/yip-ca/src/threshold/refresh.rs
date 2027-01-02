@@ -159,8 +159,7 @@ pub fn verify_refreshed_shares(
         }
         return Ok(());
     }
-    if all_ids.len() > t {
-        let replacement = all_ids[t];
+    if let Some(&replacement) = all_ids.get(t) {
         for j in 0..t {
             let mut alt = s0.to_vec();
             alt[j] = replacement;
@@ -441,6 +440,101 @@ mod tests {
         assert!(matches!(
             verify_refreshed_shares(&wrong_secret, pkp.verifying_key(), 2),
             Err(ThresholdError::VerifiableAbort { .. })
+        ));
+
+        // Valid and wrong-secret 2-of-2 (len == threshold) cases.
+        let (pkp_22, kps_22) = dealer_generate(2, 2).unwrap();
+        let refreshed_22 = proactive_refresh(&kps_22, 2).unwrap();
+        assert!(verify_refreshed_shares(&refreshed_22, pkp_22.verifying_key(), 2).is_ok());
+        let (_other_pkp_22, other_kps_22) = dealer_generate(2, 2).unwrap();
+        let wrong_22: BTreeMap<Identifier, KeyPackage> = other_kps_22
+            .iter()
+            .map(|(&id, okp)| {
+                (
+                    id,
+                    KeyPackage::new(
+                        id,
+                        *okp.signing_share(),
+                        *okp.verifying_share(),
+                        *pkp_22.verifying_key(),
+                        2,
+                    ),
+                )
+            })
+            .collect();
+        assert!(matches!(
+            verify_refreshed_shares(&wrong_22, pkp_22.verifying_key(), 2),
+            Err(ThresholdError::VerifiableAbort { .. })
+        ));
+
+        // Off-polynomial culprit inside s0 (index 1 of 2-of-3) blames s0[1].
+        let mut off_s0 = proactive_refresh(&kps, 2).unwrap();
+        let culprit_s0 = *off_s0.keys().nth(1).unwrap();
+        let foreign_s0 = &other_kps[&culprit_s0];
+        off_s0.insert(
+            culprit_s0,
+            KeyPackage::new(
+                culprit_s0,
+                *foreign_s0.signing_share(),
+                *foreign_s0.verifying_share(),
+                *pkp.verifying_key(),
+                2,
+            ),
+        );
+        assert!(matches!(
+            verify_refreshed_shares(&off_s0, pkp.verifying_key(), 2),
+            Err(ThresholdError::VerifiableAbort { culprit, .. }) if culprit == culprit_s0
+        ));
+
+        // Single-field metadata mismatches on a non-first entry in proactive_refresh.
+        let id1 = *kps.keys().nth(1).unwrap();
+        let kp1 = &kps[&id1];
+        let mut bad_in_id = kps.clone();
+        bad_in_id.insert(
+            id1,
+            KeyPackage::new(
+                id0,
+                *kp1.signing_share(),
+                *kp1.verifying_share(),
+                *pkp.verifying_key(),
+                2,
+            ),
+        );
+        assert!(matches!(
+            proactive_refresh(&bad_in_id, 2),
+            Err(ThresholdError::InvalidParams(_))
+        ));
+
+        let mut bad_in_vk = kps.clone();
+        bad_in_vk.insert(
+            id1,
+            KeyPackage::new(
+                id1,
+                *kp1.signing_share(),
+                *kp1.verifying_share(),
+                *other_pkp.verifying_key(),
+                2,
+            ),
+        );
+        assert!(matches!(
+            proactive_refresh(&bad_in_vk, 2),
+            Err(ThresholdError::InvalidParams(_))
+        ));
+
+        let mut bad_in_t = kps.clone();
+        bad_in_t.insert(
+            id1,
+            KeyPackage::new(
+                id1,
+                *kp1.signing_share(),
+                *kp1.verifying_share(),
+                *pkp.verifying_key(),
+                3,
+            ),
+        );
+        assert!(matches!(
+            proactive_refresh(&bad_in_t, 2),
+            Err(ThresholdError::InvalidParams(_))
         ));
     }
 }
