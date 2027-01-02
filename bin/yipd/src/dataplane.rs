@@ -3736,9 +3736,12 @@ impl DataPlane {
         if !own_fresh {
             if let Some(loss_ppm) = hint.loss_ppm {
                 let loss = (loss_ppm as f32) / 1_000_000.0;
-                self.transport.observe_loss(FlowClass::Realtime, loss);
-                self.transport.observe_loss(FlowClass::Bulk, loss);
-                self.transport.observe_loss(FlowClass::Default, loss);
+                self.transport
+                    .observe_loss_at(FlowClass::Realtime, loss, now_ms);
+                self.transport
+                    .observe_loss_at(FlowClass::Bulk, loss, now_ms);
+                self.transport
+                    .observe_loss_at(FlowClass::Default, loss, now_ms);
             }
             self.transport
                 .observe_unprotected(FlowClass::Bulk, hint.bare_lost, hint.bare_sent);

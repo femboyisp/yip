@@ -1863,6 +1863,33 @@ fn hybrid_adaptive_default_ages_loss_from_feedback_arrival() {
 }
 
 #[test]
+fn hybrid_idle_shard_ages_loss_from_the_arrival_of_a_path_hint() {
+    let (mut a, _b) = pair_offers(FecCodec::Hybrid, FecCodec::Hybrid);
+    a.transport.clear_fec_repair_floor();
+    a.rtt.reset();
+    for id in 0..100 {
+        let _ = a.on_tun_packet(&adaptive_packet(id, 300), 100);
+    }
+    // Another shard measured the loss long after the last send here.
+    let hint = PathHint {
+        peer_addr: a.peer_addr,
+        rtt_sample_ms: Some(50),
+        loss_ppm: Some(50_000),
+        bare_lost: 0,
+        bare_sent: 0,
+        saw_loss: true,
+    };
+    a.on_shared_path_hint(&hint, 5_000);
+    for id in 100..356 {
+        let _ = a.on_tun_packet(&adaptive_packet(id, 300), 5_001);
+    }
+    assert!(a.transport.default_sliding_source());
+    let mut extra = Vec::new();
+    a.take_copies(5_004, &mut extra);
+    assert!(a.transport.rlc_repairs_built() > 0);
+}
+
+#[test]
 fn hybrid_adaptive_default_retries_are_timely_single_symbol_and_authenticated() {
     for pipeline in [false, true] {
         let (mut a, mut b) = pair_offers(FecCodec::Hybrid, FecCodec::Hybrid);
