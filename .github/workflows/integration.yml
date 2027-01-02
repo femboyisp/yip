@@ -862,6 +862,7 @@ jobs:
         # from either side, TCP both ways, no 1350-byte ping lost. (3) A
         # 1450-byte link at A: cut locally at once, same checks.
         run: |
+          bash bin/yipd/tests/test-mtu-upload-cleanup.sh
           sudo bash bin/yipd/tests/run-netns-mtu-blackhole.sh \
             "$(pwd)/target/release/yipd" | tee /tmp/mtu-blackhole-poll.log
           if grep -q "^SKIP run-netns-mtu-blackhole" /tmp/mtu-blackhole-poll.log; then

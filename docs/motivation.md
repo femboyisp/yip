@@ -444,7 +444,7 @@ If you are evaluating mathematical models of forward error correction, validatin
 1. **Galois Field Vector Arithmetic:**
    - Consult [05-benchmarking-and-performance.md#4-vector-galois-field-arithmetic--microbenchmarks](05-benchmarking-and-performance.md#4-vector-galois-field-arithmetic--microbenchmarks).
    - Analyze microbenchmark throughput comparisons of AVX-512, AVX2, and ARM NEON implementations against scalar baselines.
-   - Review the benchmark comparing systematic Cauchy Reed-Solomon with rateless Random Linear Network Coding (RLNC, library only).
+   - Review the benchmark comparing systematic Cauchy Reed-Solomon with rateless Random Linear Network Coding (RLNC) in the library benchmark.
 2. **Mathematical Modeling of TCP Throughput:**
    - Read [05-benchmarking-and-performance.md#1-benchmark-reading-guide--mental-model](05-benchmarking-and-performance.md#1-benchmark-reading-guide--mental-model).
    - Compare empirical testbed results against Mathis equation predictions across symmetric drop rates from 0.0% to 10.0%.

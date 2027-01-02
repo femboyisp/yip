@@ -161,6 +161,7 @@ pub(super) fn not_applied(running: &Config, new: &Config) -> Vec<&'static str> {
         shard_cpu_offset,
         pipeline,
         pipeline_workers,
+        fec_codec,
         control_socket,
         mtu,
         metrics_listen,
@@ -257,6 +258,7 @@ pub(super) fn not_applied(running: &Config, new: &Config) -> Vec<&'static str> {
     );
     flag(*pipeline != r.pipeline, "pipeline");
     flag(*pipeline_workers != r.pipeline_workers, "pipeline_workers");
+    flag(*fec_codec != r.fec_codec, "fec_codec");
     flag(*driver != r.driver, "driver");
     flag(*xdp != r.xdp, "xdp");
     flag(*xdp_ifname != r.xdp_ifname, "xdp_ifname");
