@@ -2466,7 +2466,7 @@ impl DataPlane {
     ) -> bool {
         // Delivery already runs step_keys. Only a negotiated step or its
         // grace deadline can invalidate this cipher before that point.
-        if self.ratcheting() && self.ratchet_clock(now_ms) >= self.next_key_event {
+        if self.ratcheting() {
             self.step_keys(now_ms);
         }
         (Arc::ptr_eq(cipher, &self.recv_cipher)

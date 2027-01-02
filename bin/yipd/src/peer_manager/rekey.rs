@@ -64,7 +64,7 @@ impl PeerManager {
         .map_err(|e| format!("failed to frame rekey handshake: {e}"))?;
         if relay {
             let limit = handshake_frag_len_for_path(self.max_egress_len, true);
-            let len = 1 + kem.flight_1_base_len() + payload.len() + yip_wire::cookie::MAC1_LEN;
+            let len = rekey_init_wire_len(kem, payload.len());
             let packets = handshake_packet_count(len, limit)
                 .ok_or_else(|| "rekey Init exceeds relay transport limit".to_owned())?;
             if !self.has_server_budget(idx, now_ms, true, packets) {
@@ -901,6 +901,11 @@ impl PeerManager {
             DispatchOut::Udp(&self.egress)
         }
     }
+}
+
+/// Wire length of a v3 rekey Init datagram before fragmentation.
+fn rekey_init_wire_len(kem: yip_crypto::PqKemAlgorithm, payload_len: usize) -> usize {
+    1 + kem.flight_1_base_len() + payload_len + yip_wire::cookie::MAC1_LEN
 }
 
 /// Base retransmit interval for an in-flight rekey Init. A relayed Init that
@@ -1848,6 +1853,15 @@ mod tests {
         // Where the relay sees the peer will do too.
         pm.nat_note_seen(0, "198.51.100.1:443".parse().unwrap(), elsewhere, 0);
         assert!(pm.repeat_is_trusted(0, elsewhere, &[5; 12]));
+    }
+
+    #[test]
+    fn rekey_init_wire_len_adds_type_base_payload_and_mac1() {
+        let kem = yip_crypto::PqKemAlgorithm::MlKem768;
+        let base = kem.flight_1_base_len();
+        let mac1 = yip_wire::cookie::MAC1_LEN;
+        assert_eq!(rekey_init_wire_len(kem, 10), 1 + base + 10 + mac1);
+        assert_eq!(rekey_init_wire_len(kem, 0), 1 + base + mac1);
     }
 
     #[test]
