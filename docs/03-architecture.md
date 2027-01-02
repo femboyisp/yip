@@ -853,6 +853,63 @@ remaining rows in one pass. Overlapping repairs retain their own deadlines
 without storing a second copy of the ciphertexts. Every recovered ciphertext
 goes through normal packet authentication and replay checks before delivery.
 
+On a sender shard that exhausts the 5,000 packet/s allowance for Default
+traffic, matching hybrid peers with RLC support can share a repair across
+packets that have no copy of their own. The sender budgets in sealed bytes.
+It starts with one spare row per 16 packets plus 1.5 times the measured
+loss fraction, capped at five rows per 16 packets. Without further loss
+reports the fraction decreases by 1/16 every 250 ms. A standing queue
+stops this extra protection.
+
+A repair can only include packets up to its own size. To keep shorter
+packets from spending the entire budget, the sender reserves credit for
+the longest unpaid target. Short repairs can spend surplus bytes. After
+16 shorter packets in a row the reservation expires. A same-path rekey
+keeps the loss estimate on its original decay clock, including reports
+received while the new epoch negotiates. The new epoch starts with fresh
+packet history and earns its own repair and retry credit. An address
+change also clears the estimate.
+
+The receiver can also report gaps through the existing authenticated
+feedback channel. A fast Default stream can borrow up to 8,192 spare
+slots from the 32,768-entry retransmission history. Ordinary entries
+always get priority when the buffer is full. A retry must
+fit the current MTU and leave a full smoothed RTT before the packet's
+100 ms deadline. At most three retries are allowed, spaced by at least
+one RTT. One eighth of eligible source bytes pays for these retries,
+with a 32 KiB burst limit and the existing session budget as an outer
+bound. Ordinary ARQ keeps priority for as long as it has packets in
+history. Once those packets expire, new high-rate earnings that would
+overflow the full budget can replace up to 256 symbols of stale credit.
+The total budget stays capped at 16,384 symbols.
+
+`yip_default_retry_total` counts selected decisions on authenticated
+Default NACKs across all peers and epochs in the daemon. Repeated
+requests count again. Compare deltas by decision over the same interval.
+A scheduled retry gives no guarantee of delivery.
+
+The sender retains packets during rate detection, including the first
+50 tokens and refills consumed during the first 10 ms of a burst. A
+scheduled copy can itself be lost or coded with other missing packets,
+so these sources remain eligible for a selective retry too.
+After an idle gap of at least 10 ms, the first isolated packet
+from a full bucket skips this extra work once the initial 50 are spent.
+These tentative entries earn no retry credit. A fast sender keeps recent
+sources for its first 100 ms, then keeps them only while responding to
+loss. A standing queue blocks retries and erases accumulated byte credit.
+Only fresh earnings after the queue clears can recover a packet that
+still meets the deadline. Completed worker batches earn credit exactly
+once, even when the last packets finish after the TUN read loop ends.
+If shard steering expires during sealing, the worker's completed packets
+use ordinary copy planning when framed.
+
+A lost final packet becomes visible when the receiver sees a higher
+counter. After a fast, lossy Default stream goes quiet, the sender can
+advance one periodic feedback report to a third of its usual interval
+(10 ms without jitter). This requires fresh retry credit and time for
+the report, gap detection and retry. Any intervening control packet
+already advances the counter and cancels the early report.
+
 ---
 
 ### Thin Reactive ARQ Backstop

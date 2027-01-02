@@ -185,6 +185,14 @@ fn class_index(c: FlowClass) -> usize {
     }
 }
 
+/// Per-packet TCP hints for the repair planner. Outbound workers carry
+/// these alongside the flow class while other packets are classified.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PacketProtection {
+    handshake: bool,
+    young: bool,
+}
+
 /// The FEC transport: classifies, encodes sealed frames into symbols, and
 /// reassembles received symbols back into frames.
 pub struct Transport {
@@ -199,12 +207,7 @@ pub struct Transport {
     symbol_size: u16,
     /// Timestamp of the latest classified packet, pacing duplicate emission.
     now_ms: u64,
-    /// The latest classified packet was a TCP SYN or SYN-ACK; its object gets
-    /// [`HANDSHAKE_REPAIRS`] repair symbols at least.
-    handshake: bool,
-    /// The latest classified packet belongs to a young TCP connection: it gets
-    /// [`HANDSHAKE_REPAIRS`] too while the link shows loss.
-    young_tcp: bool,
+    protection: PacketProtection,
     /// Source symbols planned for sending, all classes (#522).
     source_symbols_planned: u64,
     /// Repair symbols planned for sending, all classes: the wire cost of FEC
@@ -225,6 +228,10 @@ pub struct Transport {
     copies_built: u64,
     /// The codec this session codes copies with (#570).
     fec_codec: FecCodec,
+    /// Shared-window budget for a peer that announced RLC and can steer repairs.
+    sliding: Option<control::SlidingCredit>,
+    /// Loss observed while waiting for this epoch's codec confirmation.
+    pending_sliding_rate: control::SlidingRate,
     /// RLNC repairs sent in place of copies, for [`Self::total_symbols_tx`].
     rlnc_repairs_built: u64,
     /// Members of RLNC repairs recovered and opened, for
@@ -259,8 +266,7 @@ impl Transport {
             reassemblers: [None, None, None, None],
             symbol_size,
             now_ms: 0,
-            handshake: false,
-            young_tcp: false,
+            protection: PacketProtection::default(),
             source_symbols_planned: 0,
             repair_symbols_planned: 0,
             retransmit_symbols: 0,
@@ -270,6 +276,8 @@ impl Transport {
             copy_encoder: FecEncoder::with_arena_capacity(0, 0),
             copies_built: 0,
             fec_codec: FecCodec::Rs,
+            sliding: None,
+            pending_sliding_rate: control::SlidingRate::default(),
             rlnc_repairs_built: 0,
             rlnc_recovered: 0,
             rlc_repairs_built: 0,
@@ -282,12 +290,77 @@ impl Transport {
     /// caller picks it per peer after matching the two offers.
     pub fn set_fec_codec(&mut self, codec: FecCodec) {
         self.fec_codec = codec;
+        if codec != FecCodec::Hybrid {
+            self.reset_sliding_path();
+        }
+    }
+
+    /// Enable shared Default repair credit for a matched hybrid peer only
+    /// while it accepts RLC-v1 and can route a repair to its members.
+    pub fn set_sliding_default(&mut self, enabled: bool) {
+        let c = &self.controllers[class_index(FlowClass::Default)];
+        if enabled
+            && self.fec_codec == FecCodec::Hybrid
+            && c.min_ratio() <= f32::EPSILON
+            && c.max_ratio() > f32::EPSILON
+        {
+            // The RLC announcement may arrive after a queue has formed.
+            // Enabling windows must not clear the path's existing backoff.
+            let bulk = &self.controllers[class_index(FlowClass::Bulk)];
+            self.sliding.get_or_insert_with(|| {
+                control::SlidingCredit::for_path(bulk, self.pending_sliding_rate)
+            });
+        } else if let Some(old) = self.sliding.take() {
+            self.pending_sliding_rate = old.estimate;
+        }
+    }
+
+    /// A new path or policy must earn its own repair and retry budgets.
+    pub fn reset_sliding_path(&mut self) {
+        self.sliding = None;
+        self.pending_sliding_rate = control::SlidingRate::default();
+    }
+
+    /// A one-symbol Default packet with no individual copy must be kept
+    /// for the shared repair windows of the preceding packets.
+    #[must_use]
+    pub fn default_sliding_source(&self) -> bool {
+        self.sliding.as_ref().is_some_and(|s| s.member)
     }
 
     /// The codec copies are coded with.
     #[must_use]
     pub fn fec_codec(&self) -> FecCodec {
         self.fec_codec
+    }
+
+    /// Did the last packet use the high-rate Default plan? A source
+    /// earns credit for this mode even if a clean path needs no copies.
+    #[must_use]
+    pub fn fast_sliding_default(&self) -> bool {
+        self.sliding.as_ref().is_some_and(|s| s.fast)
+    }
+
+    /// Whether the latest Default packet qualifies for timely selective
+    /// retry. The caller retains that packet under this epoch only.
+    #[must_use]
+    pub fn retain_sliding_default(&self) -> bool {
+        self.sliding.as_ref().is_some_and(|s| s.retain)
+    }
+
+    /// Check eligibility without charging a retry that may fail to seal.
+    #[must_use]
+    pub fn can_slide_retry(&self, len: u16, now_ms: u64) -> bool {
+        self.sliding
+            .as_ref()
+            .is_some_and(|s| s.can_retry(len, now_ms))
+    }
+
+    /// Charge one timely Default retry against recent high-rate traffic.
+    pub fn take_sliding_retry(&mut self, len: u16, now_ms: u64) -> bool {
+        self.sliding
+            .as_mut()
+            .is_some_and(|s| s.take_retry(len, now_ms))
     }
 
     /// Count one RLNC repair sent in place of a copy.
@@ -390,7 +463,7 @@ impl Transport {
         let source = u32::try_from(ciphertext.len().div_ceil(usize::from(params.symbol_size)))
             .unwrap_or(u32::MAX)
             .max(1);
-        let repair = self.next_repairs(class, source);
+        let repair = self.next_repairs(class, source, ciphertext.len());
         let syms = self.encoder.encode(ciphertext, params, repair);
         (class, syms)
     }
@@ -419,10 +492,23 @@ impl Transport {
     /// ```
     pub fn classify(&mut self, inner: &[u8], l2: bool, now_ms: u64) -> FlowClass {
         self.now_ms = now_ms;
-        self.handshake = is_tcp_handshake(inner, l2);
         let class = self.classifier.classify(inner, l2, now_ms);
-        self.young_tcp = self.classifier.young_tcp();
+        self.protection = PacketProtection {
+            handshake: is_tcp_handshake(inner, l2),
+            young: self.classifier.young_tcp(),
+        };
         class
+    }
+
+    /// Save the latest classification's hints when sealing asynchronously.
+    pub fn take_packet_protection(&mut self) -> PacketProtection {
+        std::mem::take(&mut self.protection)
+    }
+
+    /// Restore a completed packet's hints immediately before framing it.
+    pub fn restore_packet_protection(&mut self, protection: PacketProtection, now_ms: u64) {
+        self.protection = protection;
+        self.now_ms = now_ms;
     }
 
     /// Whether any class has measured loss on the link (see [`YOUNG_TCP_MIN_LOSS`]).
@@ -438,14 +524,30 @@ impl Transport {
     /// With [`Self::set_defer_copies`] on, the caller schedules eligible
     /// one-symbol copies via [`Self::take_deferred_copies`]. A TCP handshake
     /// segment keeps its copies inline.
-    fn next_repairs(&mut self, class: FlowClass, source: u32) -> u32 {
+    fn next_repairs(&mut self, class: FlowClass, source: u32, len: usize) -> u32 {
+        let PacketProtection { handshake, young } = self.take_packet_protection();
         let controller = &mut self.controllers[class_index(class)];
-        let repair = controller.next_repair_count(source, self.now_ms);
-        // FEC off (#560) is off for handshakes too: no raise, but both flags
-        // are still cleared so they never carry over to a later object.
+        let mut repair = controller.next_repair_count(source, self.now_ms);
+        if let Some(sliding) = &mut self.sliding {
+            sliding.fast = false;
+            sliding.member = false;
+            sliding.retain = false;
+            if self.defer_copies
+                && class == FlowClass::Default
+                && source == 1
+                && len > 0
+                && len <= rlnc_window::MAX_CODED_LEN
+                && controller.min_ratio() <= f32::EPSILON
+                && controller.max_ratio() > f32::EPSILON
+                && !handshake
+                && !young
+            {
+                repair = sliding.plan(repair, len, self.now_ms);
+            }
+        }
+        // FEC off (#560) is off for handshakes too.
         let off = controller.max_ratio() <= f32::EPSILON;
-        let young = std::mem::take(&mut self.young_tcp) && self.link_shows_loss();
-        let handshake = std::mem::take(&mut self.handshake);
+        let young = young && self.link_shows_loss();
         let repair = if (handshake || young) && !off {
             repair.max(HANDSHAKE_REPAIRS)
         } else {
@@ -560,7 +662,7 @@ impl Transport {
         let source = u32::try_from(ciphertext_len.div_ceil(usize::from(params.symbol_size)))
             .unwrap_or(u32::MAX)
             .max(1);
-        let repair = self.next_repairs(class, source);
+        let repair = self.next_repairs(class, source, ciphertext_len);
         let object_id = self.encoder.advance_object_id();
         (object_id, repair, params)
     }
@@ -595,7 +697,7 @@ impl Transport {
         let source = u32::try_from(ciphertext.len().div_ceil(usize::from(params.symbol_size)))
             .unwrap_or(u32::MAX)
             .max(1);
-        let repair = self.next_repairs(class, source);
+        let repair = self.next_repairs(class, source, ciphertext.len());
         self.encoder.encode_scratch(ciphertext, params, repair)
     }
 
@@ -611,7 +713,7 @@ impl Transport {
         let source = u32::try_from(ciphertext.len().div_ceil(usize::from(params.symbol_size)))
             .unwrap_or(u32::MAX)
             .max(1);
-        let repair = self.next_repairs(class, source);
+        let repair = self.next_repairs(class, source, ciphertext.len());
         let deferred = self.take_deferred_copies();
         (
             deferred,
@@ -735,15 +837,38 @@ impl Transport {
         syms
     }
 
-    /// Feed an observed loss fraction into `class`'s controller.
+    /// Feed loss at the current packet time. For asynchronous feedback,
+    /// pass the time of receipt to [`Self::observe_loss_at`].
     pub fn observe_loss(&mut self, class: FlowClass, loss: f32) {
-        self.controllers[class_index(class)].observe_loss(loss);
+        self.observe_loss_at(class, loss, self.now_ms);
+    }
+
+    /// Apply a loss report at its arrival time, even after an idle period.
+    pub fn observe_loss_at(&mut self, class: FlowClass, loss: f32, now_ms: u64) {
+        let c = &mut self.controllers[class_index(class)];
+        c.observe_loss(loss);
+        if class == FlowClass::Default
+            && c.min_ratio() <= f32::EPSILON
+            && c.max_ratio() > f32::EPSILON
+        {
+            if let Some(sliding) = &mut self.sliding {
+                sliding.observe(loss, now_ms);
+            } else {
+                let queued = self.controllers[class_index(FlowClass::Bulk)].queue_standing();
+                self.pending_sliding_rate.observe(loss, now_ms, queued);
+            }
+        }
     }
 
     /// Carry adaptive FEC/loss controller state from a superseded epoch
     /// (`rekey`) so the new epoch keeps the measured path loss and ratio.
     pub fn adopt_controllers_from(&mut self, old: &Self) {
         self.controllers = old.controllers.clone();
+        self.sliding = None;
+        self.pending_sliding_rate = old
+            .sliding
+            .as_ref()
+            .map_or(old.pending_sliding_rate, |s| s.estimate);
         // The session's FEC counters carry on across the rekey (#522).
         self.source_symbols_planned = old.source_symbols_planned;
         self.repair_symbols_planned = old.repair_symbols_planned;
@@ -785,10 +910,14 @@ impl Transport {
     /// See [`AdaptiveController::set_queue_standing`].
     pub fn set_queue_standing(&mut self, standing: bool) {
         self.controllers[class_index(FlowClass::Bulk)].set_queue_standing(standing);
+        if let Some(sliding) = &mut self.sliding {
+            sliding.set_queue_standing(standing);
+        }
     }
 
     /// Dynamically override the repair ratio across all flow class controllers.
     pub fn set_fec_repair_ratio(&mut self, ratio: f32) {
+        self.reset_sliding_path();
         for c in &mut self.controllers {
             c.set_max_ratio(1.0);
             c.set_ratio(ratio);
@@ -800,6 +929,7 @@ impl Transport {
     /// any loss, until [`Self::set_fec_repair_ratio`] or
     /// [`Self::clear_fec_repair_floor`] (#560).
     pub fn set_fec_off(&mut self) {
+        self.reset_sliding_path();
         for c in &mut self.controllers {
             c.set_max_ratio(0.0);
         }
@@ -815,6 +945,7 @@ impl Transport {
     /// Remove any parity floor set by [`Self::set_fec_repair_ratio`], returning
     /// every class to its own adaptive controller defaults.
     pub fn clear_fec_repair_floor(&mut self) {
+        self.reset_sliding_path();
         self.controllers = Self::default_controllers();
     }
 
@@ -930,6 +1061,155 @@ mod tests {
         p.extend_from_slice(&[0xff, 0xff, 0, 0, 0, 0]);
         p.resize(usize::from(total), 0xaa);
         p
+    }
+
+    #[test]
+    fn sliding_credit_requires_a_current_hybrid_offer_and_an_unqueued_path() {
+        let mut t = Transport::new(vec![], 1200);
+        t.set_defer_copies(true);
+        for codec in [FecCodec::Rs, FecCodec::Rlnc] {
+            t.set_fec_codec(codec);
+            t.set_sliding_default(true);
+            assert!(t.sliding.is_none());
+            assert!(!t.can_slide_retry(1, 0));
+        }
+        t.set_fec_codec(FecCodec::Hybrid);
+        t.set_queue_standing(true);
+        t.set_sliding_default(true);
+        for _ in 0..64 {
+            t.plan_encode_with_class(500, FlowClass::Default);
+        }
+        assert!(!t.fast_sliding_default());
+        t.set_queue_standing(false);
+        assert!(!t.can_slide_retry(1, 1));
+        for _ in 0..16 {
+            t.plan_encode_with_class(500, FlowClass::Default);
+        }
+        // Repeating the same offer preserves earned credit. Backing off
+        // or reverting to an older codec invalidates it immediately.
+        t.set_fec_codec(FecCodec::Hybrid);
+        t.set_sliding_default(true);
+        assert!(t.take_sliding_retry(500, 1));
+        assert!(t.can_slide_retry(500, 1));
+        t.set_queue_standing(true);
+        t.set_queue_standing(false);
+        assert!(!t.can_slide_retry(1, 1));
+        t.set_fec_codec(FecCodec::Rlnc);
+        assert!(t.sliding.is_none());
+        assert!(!t.take_sliding_retry(1, 1));
+        t.set_fec_codec(FecCodec::Hybrid);
+        t.set_sliding_default(true);
+        t.set_sliding_default(false);
+        assert!(t.sliding.is_none());
+    }
+
+    #[test]
+    fn sliding_default_honors_the_floor_and_cap_at_each_decision() {
+        let eps = f32::EPSILON;
+        for (floor, cap, allowed) in [
+            (0.0, 1.0, true),
+            (eps, 1.0, true),
+            (2.0 * eps, 1.0, false),
+            (0.0, 2.0 * eps, true),
+            (0.0, eps, false),
+            (0.0, 0.0, false),
+        ] {
+            let policy = |t: &mut Transport| {
+                let c = &mut t.controllers[class_index(FlowClass::Default)];
+                c.set_max_ratio(cap);
+                c.set_min_ratio(floor);
+            };
+            let mut t = Transport::new(vec![], 1200);
+            t.set_fec_codec(FecCodec::Hybrid);
+            t.set_defer_copies(true);
+            policy(&mut t);
+            t.set_sliding_default(true);
+            assert_eq!(t.sliding.is_some(), allowed, "agreement at {floor}..{cap}");
+
+            // Exercise planning and feedback independently of negotiation.
+            // A report received under a floor or with FEC off must not
+            // create a sliding repair obligation once the limit is lifted.
+            t.clear_fec_repair_floor();
+            t.set_sliding_default(true);
+            policy(&mut t);
+            t.observe_loss(FlowClass::Default, 0.125);
+            for _ in 0..64 {
+                t.plan_encode_with_class(500, FlowClass::Default);
+            }
+            assert_eq!(t.fast_sliding_default(), allowed, "plan at {floor}..{cap}");
+            t.controllers = Transport::default_controllers();
+            for _ in 0..64 {
+                t.plan_encode_with_class(500, FlowClass::Default);
+            }
+            assert_eq!(
+                t.default_sliding_source(),
+                allowed,
+                "loss at {floor}..{cap}"
+            );
+        }
+    }
+
+    #[test]
+    fn sliding_sources_are_nonempty_single_symbols_within_the_coding_limit() {
+        let limit = rlnc_window::MAX_CODED_LEN;
+        // Leave room for one uncodable byte within a single symbol.
+        let mut t = Transport::new(vec![], u16::try_from(limit + 1).unwrap());
+        t.set_fec_codec(FecCodec::Hybrid);
+        t.set_defer_copies(true);
+        t.set_sliding_default(true);
+        for _ in 0..64 {
+            t.plan_encode_with_class(500, FlowClass::Default);
+        }
+        assert!(t.fast_sliding_default());
+        t.observe_loss(FlowClass::Bulk, 0.125);
+        t.plan_encode_with_class(500, FlowClass::Default);
+        assert!(!t.default_sliding_source());
+        t.observe_loss(FlowClass::Default, 0.125);
+        for (len, allowed) in [(1, true), (0, false), (limit, true), (limit + 1, false)] {
+            t.plan_encode_with_class(len, FlowClass::Default);
+            assert_eq!(t.default_sliding_source(), allowed, "length {len}");
+            assert_eq!(t.retain_sliding_default(), allowed, "length {len}");
+            assert_eq!(t.fast_sliding_default(), allowed, "length {len}");
+        }
+        t.set_symbol_size(500);
+        t.plan_encode_with_class(501, FlowClass::Default);
+        assert!(!t.default_sliding_source());
+        t.plan_encode_with_class(500, FlowClass::Bulk);
+        assert!(!t.default_sliding_source());
+        t.set_defer_copies(false);
+        t.plan_encode_with_class(500, FlowClass::Default);
+        assert!(!t.default_sliding_source());
+    }
+
+    #[test]
+    fn async_tcp_hints_keep_handshakes_and_young_segments_out_of_sliding_default() {
+        // The policy selects Default before the young-flow heuristic runs.
+        // A FIN on a second flow exercises the young flag independently.
+        // It carries no payload that would qualify it for early Bulk ARQ.
+        let rule = PolicyRule {
+            proto: Some(6),
+            dst_port: Some(443),
+            class: FlowClass::Default,
+        };
+        let mut t = Transport::new(vec![rule], 1200);
+        t.set_fec_codec(FecCodec::Hybrid);
+        t.set_defer_copies(true);
+        t.set_sliding_default(true);
+        let mut syn = tcp_with_flags(0x02, 0);
+        syn[22..24].copy_from_slice(&443u16.to_be_bytes());
+        assert_eq!(t.classify(&syn, false, 1), FlowClass::Default);
+        let handshake = t.take_packet_protection();
+        let fin = tcp_with_flags(0x11, 0);
+        assert_eq!(t.classify(&fin, false, 2), FlowClass::Default);
+        let young = t.take_packet_protection();
+        assert!(young.young && !young.handshake);
+        for (hints, inline) in [(handshake, 3), (young, 1)] {
+            t.restore_packet_protection(hints, 3);
+            let (owed, symbols) = t.encode_scratch_deferring(&[0; 96], FlowClass::Default);
+            assert_eq!((owed, symbols.len()), (0, inline));
+            assert!(!t.retain_sliding_default());
+            assert_eq!(t.take_packet_protection(), PacketProtection::default());
+        }
     }
 
     #[test]

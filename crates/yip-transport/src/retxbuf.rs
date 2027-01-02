@@ -1,13 +1,21 @@
 //! Bounded sender retransmit buffer.
 //!
 //! Holds at most `max` ciphertext objects keyed by send-counter, evicting the
-//! oldest entry (by insertion order) when the cap is reached.  Entries older
-//! than `ttl_ms` are considered expired and are not returned by `get`.
+//! oldest timely Default entry before touching ordinary ARQ history. A
+//! separate FIFO makes that priority independent of cross-class send order.
 
 use crate::counter_map::CounterMap;
 use crate::FlowClass;
 use std::collections::VecDeque;
 use zeroize::Zeroize;
+
+// A subset of shared capacity, up to 100 ms of 80k packets/s.
+// The default class deadline and the buffer TTL both apply.
+const MAX_TIMELY: usize = 8192;
+
+fn timely_ttl_ms() -> u64 {
+    u64::try_from(FlowClass::Default.params().deadline.as_millis()).unwrap_or(u64::MAX)
+}
 
 struct Entry {
     ciphertext: Vec<u8>,
@@ -15,9 +23,38 @@ struct Entry {
     object_id: u16,
     inserted_ms: u64,
     last_retx_ms: Option<u64>,
+    default_retries: Option<u8>,
     is_plaintext: bool,
     /// Symbol size the object was cut at when sent; 0 if not recorded.
     symbol_size: u16,
+}
+
+impl Entry {
+    fn new(
+        payload: Vec<u8>,
+        class: FlowClass,
+        object_id: u16,
+        now_ms: u64,
+        is_plaintext: bool,
+    ) -> Self {
+        Self {
+            ciphertext: payload,
+            class,
+            object_id,
+            inserted_ms: now_ms,
+            last_retx_ms: None,
+            default_retries: None,
+            is_plaintext,
+            symbol_size: 0,
+        }
+    }
+
+    fn recycle(mut self) -> Vec<u8> {
+        if self.is_plaintext {
+            self.ciphertext.zeroize();
+        }
+        std::mem::take(&mut self.ciphertext)
+    }
 }
 
 impl Drop for Entry {
@@ -38,9 +75,12 @@ impl Drop for Entry {
 pub struct RetxBuffer {
     map: CounterMap<Entry>,
     order: VecDeque<u64>,
+    // Allocates only when a negotiated high-rate Default stream is active.
+    timely: VecDeque<u64>,
     max: usize,
     ttl_ms: u64,
     plaintext_count: usize,
+    arq_count: usize,
 }
 
 impl RetxBuffer {
@@ -50,9 +90,11 @@ impl RetxBuffer {
         Self {
             map: CounterMap::default(),
             order: VecDeque::new(),
+            timely: VecDeque::new(),
             max: max.max(1),
             ttl_ms,
             plaintext_count: 0,
+            arq_count: 0,
         }
     }
 
@@ -71,6 +113,13 @@ impl RetxBuffer {
         self.map.is_empty()
     }
 
+    /// Only entries eligible for ordinary ARQ reserve retry credit.
+    /// The same FIFO can also contain deferred copies of other classes.
+    #[must_use]
+    pub fn has_arq_history(&self) -> bool {
+        self.arq_count != 0
+    }
+
     /// Store a sent object.  If the buffer is already at capacity the oldest
     /// entry is evicted to make room.
     ///
@@ -85,7 +134,10 @@ impl RetxBuffer {
         object_id: u16,
         now_ms: u64,
     ) -> Option<Vec<u8>> {
-        self.put_inner(counter, ciphertext, class, object_id, now_ms, false)
+        self.put_inner(
+            counter,
+            Entry::new(ciphertext, class, object_id, now_ms, false),
+        )
     }
 
     /// Store a sent object whose payload is still plaintext (for deferred
@@ -99,72 +151,83 @@ impl RetxBuffer {
         object_id: u16,
         now_ms: u64,
     ) -> Option<Vec<u8>> {
-        self.put_inner(counter, plaintext, class, object_id, now_ms, true)
+        self.put_inner(
+            counter,
+            Entry::new(plaintext, class, object_id, now_ms, true),
+        )
     }
 
-    fn put_inner(
+    /// Retain one negotiated high-rate Default source in spare slots only.
+    /// A full ordinary history rejects this source, returning its buffer
+    /// (wiped for deferred-seal plaintext) for reuse.
+    pub fn put_sliding_default(
         &mut self,
         counter: u64,
         payload: Vec<u8>,
-        class: FlowClass,
         object_id: u16,
         now_ms: u64,
         is_plaintext: bool,
     ) -> Option<Vec<u8>> {
-        // Defensive: if this counter already exists, update it in place without
-        // pushing to the order deque again (which would create a phantom entry).
-        if let Some(existing) = self.map.get_mut(&counter) {
-            let mut old = std::mem::replace(&mut existing.ciphertext, payload);
-            if existing.is_plaintext {
-                old.zeroize();
-                self.plaintext_count = self.plaintext_count.saturating_sub(1);
-            }
-            if is_plaintext {
-                self.plaintext_count += 1;
-            }
-            existing.class = class;
-            existing.object_id = object_id;
-            existing.inserted_ms = now_ms;
-            existing.last_retx_ms = None;
-            existing.is_plaintext = is_plaintext;
-            existing.symbol_size = 0;
-            return Some(old);
+        let mut entry = Entry::new(payload, FlowClass::Default, object_id, now_ms, is_plaintext);
+        entry.default_retries = Some(3);
+        self.put_inner(counter, entry)
+    }
+
+    fn remove(&mut self, counter: u64) -> Option<Vec<u8>> {
+        let old = self.map.remove(&counter)?;
+        self.arq_count -= usize::from(old.class.params().arq);
+        if old.is_plaintext {
+            self.plaintext_count -= 1;
         }
+        Some(old.recycle())
+    }
 
-        // Evict any entries that have passed their TTL before checking capacity.
-        let mut recycled = self.evict_expired(now_ms);
-
-        if self.map.len() >= self.max {
-            if let Some(old) = self.order.pop_front() {
-                if let Some(mut entry) = self.map.remove(&old) {
-                    if entry.is_plaintext {
-                        entry.ciphertext.zeroize();
-                        entry.is_plaintext = false;
-                        self.plaintext_count = self.plaintext_count.saturating_sub(1);
-                    }
-                    if recycled.is_none() {
-                        recycled = Some(std::mem::take(&mut entry.ciphertext));
-                    }
+    #[expect(
+        clippy::expect_used,
+        reason = "a full buffer with no timely entry has an ordered one"
+    )]
+    fn put_inner(&mut self, counter: u64, entry: Entry) -> Option<Vec<u8>> {
+        let timely = entry.default_retries.is_some();
+        // Counters are unique in production. On duplicate inserts keep a
+        // single FIFO slot and never replace ordinary history with a retry.
+        if let Some(existing) = self.map.get_mut(&counter) {
+            if existing.default_retries.is_none() {
+                if timely {
+                    return Some(entry.recycle());
+                }
+            } else {
+                self.timely.retain(|&c| c != counter);
+                if timely {
+                    self.timely.push_back(counter);
+                } else {
+                    self.order.push_back(counter);
                 }
             }
+            self.plaintext_count -= usize::from(existing.is_plaintext);
+            self.plaintext_count += usize::from(entry.is_plaintext);
+            self.arq_count -= usize::from(existing.class.params().arq);
+            self.arq_count += usize::from(entry.class.params().arq);
+            return Some(std::mem::replace(existing, entry).recycle());
         }
 
-        if is_plaintext {
-            self.plaintext_count += 1;
+        let mut recycled = self.evict_expired(entry.inserted_ms);
+        if self.map.len() >= self.max || (timely && self.timely.len() >= MAX_TIMELY) {
+            let victim = match self.timely.pop_front() {
+                Some(old) => old,
+                None if timely => return Some(entry.recycle()),
+                None => self.order.pop_front().expect("full retransmit buffer"),
+            };
+            recycled = self.remove(victim).or(recycled);
         }
-        self.map.insert(
-            counter,
-            Entry {
-                ciphertext: payload,
-                class,
-                object_id,
-                inserted_ms: now_ms,
-                last_retx_ms: None,
-                is_plaintext,
-                symbol_size: 0,
-            },
-        );
-        self.order.push_back(counter);
+
+        self.plaintext_count += usize::from(entry.is_plaintext);
+        self.arq_count += usize::from(entry.class.params().arq);
+        self.map.insert(counter, entry);
+        if timely {
+            self.timely.push_back(counter);
+        } else {
+            self.order.push_back(counter);
+        }
         recycled
     }
 
@@ -186,7 +249,8 @@ impl RetxBuffer {
         now_ms: u64,
     ) -> Option<(&[u8], FlowClass, u16, bool)> {
         let entry = self.map.get(&counter)?;
-        if now_ms.saturating_sub(entry.inserted_ms) > self.ttl_ms {
+        let age = now_ms.saturating_sub(entry.inserted_ms);
+        if age > self.ttl_ms || (entry.default_retries.is_some() && age > timely_ttl_ms()) {
             return None;
         }
         Some((
@@ -216,6 +280,35 @@ impl RetxBuffer {
             .filter(|&s| s > 0)
     }
 
+    /// Reserve a full smoothed round trip for arrival within the class
+    /// deadline and respect the original entry's expiry.
+    #[must_use]
+    pub fn default_retry_timely(&self, counter: u64, now_ms: u64, rtt_ms: u64) -> bool {
+        self.default_retry_in_window(counter, now_ms, 0, rtt_ms)
+    }
+
+    /// Check a probe or retry against the original send time. Packets
+    /// received in the opposite direction cannot restart this timer.
+    #[must_use]
+    pub fn default_retry_in_window(
+        &self,
+        counter: u64,
+        now_ms: u64,
+        min_age_ms: u64,
+        needed_ms: u64,
+    ) -> bool {
+        self.map.get(&counter).is_some_and(|entry| {
+            let Some(age) = now_ms.checked_sub(entry.inserted_ms) else {
+                return false;
+            };
+            entry.default_retries.is_some_and(|n| n > 0)
+                && age >= min_age_ms
+                && age <= self.ttl_ms
+                && u128::from(age.saturating_add(needed_ms))
+                    <= FlowClass::Default.params().deadline.as_millis()
+        })
+    }
+
     pub fn recently_retransmitted(&self, counter: u64, now_ms: u64, min_gap_ms: u64) -> bool {
         self.map
             .get(&counter)
@@ -234,36 +327,66 @@ impl RetxBuffer {
     pub fn mark_retransmitted(&mut self, counter: u64, now_ms: u64) {
         if let Some(e) = self.map.get_mut(&counter) {
             e.last_retx_ms = Some(now_ms);
+            if let Some(left) = &mut e.default_retries {
+                *left = left.saturating_sub(1);
+            }
         }
     }
 
-    /// Evict all entries whose age exceeds `ttl_ms`.
-    fn evict_expired(&mut self, now_ms: u64) -> Option<Vec<u8>> {
-        let mut evicted = None;
-        while let Some(front) = self.order.front() {
-            let expired = self
+    fn evict_timely(&mut self, now_ms: u64) -> Option<Vec<u8>> {
+        let mut recycled = None;
+        let ttl = self.ttl_ms.min(timely_ttl_ms());
+        while let Some(&counter) = self.timely.front() {
+            if self
                 .map
-                .get(front)
-                .is_none_or(|e| now_ms.saturating_sub(e.inserted_ms) > self.ttl_ms);
-            if expired {
-                let Some(k) = self.order.pop_front() else {
-                    break;
-                };
-                if let Some(mut entry) = self.map.remove(&k) {
-                    if entry.is_plaintext {
-                        entry.ciphertext.zeroize();
-                        entry.is_plaintext = false;
-                        self.plaintext_count = self.plaintext_count.saturating_sub(1);
-                    }
-                    if evicted.is_none() {
-                        evicted = Some(std::mem::take(&mut entry.ciphertext));
-                    }
-                }
-            } else {
+                .get(&counter)
+                .is_some_and(|e| now_ms.saturating_sub(e.inserted_ms) <= ttl)
+            {
                 break;
             }
+            self.timely.pop_front();
+            recycled = self.remove(counter).or(recycled);
         }
-        evicted
+        recycled
+    }
+
+    /// Reclaim expired Default retry memory even if no more packets arrive.
+    pub fn sweep_sliding_default(&mut self, now_ms: u64) {
+        if self.timely.capacity() == 0 {
+            return;
+        }
+        self.evict_timely(now_ms);
+        if self.timely.is_empty() {
+            self.timely = VecDeque::new();
+            self.map.shrink_to_fit();
+        }
+    }
+
+    /// Discard timely retries when their epoch is retired. Ordinary ARQ
+    /// entries still belong to that epoch and can answer feedback as before.
+    pub fn clear_sliding_default(&mut self) {
+        while let Some(counter) = self.timely.pop_front() {
+            self.remove(counter);
+        }
+        self.sweep_sliding_default(0);
+    }
+
+    /// Expire each FIFO independently so a fresh ordinary object cannot
+    /// hold expired Default sources in the buffer.
+    fn evict_expired(&mut self, now_ms: u64) -> Option<Vec<u8>> {
+        let mut recycled = self.evict_timely(now_ms);
+        while let Some(&counter) = self.order.front() {
+            if self
+                .map
+                .get(&counter)
+                .is_some_and(|e| now_ms.saturating_sub(e.inserted_ms) <= self.ttl_ms)
+            {
+                break;
+            }
+            self.order.pop_front();
+            recycled = self.remove(counter).or(recycled);
+        }
+        recycled
     }
 }
 
@@ -451,6 +574,27 @@ mod tests {
     }
 
     #[test]
+    fn only_live_arq_records_reserve_retry_credit() {
+        let mut b = RetxBuffer::new(3, 100);
+        b.put(1, vec![0], FlowClass::Realtime, 1, 0);
+        b.put_sliding_default(2, vec![0], 2, 0, false);
+        assert!(!b.has_arq_history());
+        b.put_plaintext(2, vec![0], FlowClass::Bulk, 2, 1);
+        assert!(b.has_arq_history());
+        b.put(2, vec![0], FlowClass::Ack, 2, 2);
+        assert!(!b.has_arq_history());
+        b.put(3, vec![0], FlowClass::Bulk, 3, 3);
+        b.put(4, vec![0], FlowClass::Bulk, 4, 4);
+        assert_eq!(b.arq_count, 2);
+        b.put_sliding_default(3, vec![0], 3, 5, true);
+        assert_eq!(b.arq_count, 2);
+        b.put(5, vec![0], FlowClass::Default, 5, 104);
+        assert_eq!(b.arq_count, 1);
+        b.put(6, vec![0], FlowClass::Realtime, 6, 105);
+        assert!(!b.has_arq_history());
+    }
+
+    #[test]
     fn duplicate_put_updates_plaintext_count_accurately() {
         let mut b = RetxBuffer::new(10, 2_000_000);
         // Overwriting a ciphertext entry with a plaintext entry must increment plaintext_count
@@ -481,5 +625,105 @@ mod tests {
         assert_eq!(b.symbol_size(7), Some(1120));
         assert_eq!(b.symbol_size(8), None);
         assert_eq!(b.symbol_size(9), None, "no entry");
+    }
+
+    #[test]
+    fn sliding_default_uses_only_spare_history_and_never_reorders_bulk() {
+        let mut b = RetxBuffer::new(4, 2_000);
+        for c in 1..=2 {
+            b.put(c, vec![1], FlowClass::Bulk, 1, 1);
+        }
+        b.put_sliding_default(3, vec![3; 40], 1, 2, true);
+        b.put_sliding_default(4, vec![4], 1, 3, false);
+        let reused = b.put_sliding_default(5, vec![5], 1, 4, false).unwrap();
+        assert!(reused.is_empty() && reused.capacity() >= 40);
+        assert!(b.get(3, 4).is_none());
+        assert!(!b.has_plaintext());
+        for c in 6..=7 {
+            b.put(c, vec![1], FlowClass::Bulk, 1, c);
+            assert!(b.get(c - 2, c).is_none());
+        }
+        for c in [8, 1] {
+            let refused = b.put_sliding_default(c, vec![9; 40], 1, 8, true).unwrap();
+            assert!(refused.is_empty() && refused.capacity() >= 40);
+        }
+        assert_eq!(b.order, [1, 2, 6, 7]);
+        assert!(b.timely.is_empty());
+        assert_eq!(b.len(), 4);
+        assert!(!b.has_plaintext());
+        assert_eq!(b.get(1, 8).unwrap().1, FlowClass::Bulk);
+        b.put(9, vec![1], FlowClass::Bulk, 1, 9);
+        assert_eq!(b.order, [2, 6, 7, 9]);
+        assert!(b.get(1, 9).is_none());
+    }
+
+    #[test]
+    fn sliding_default_is_bounded_and_releases_idle_payloads_and_capacity() {
+        let mut b = RetxBuffer::new(32_768, 2_000);
+        let count = u64::try_from(MAX_TIMELY).unwrap() + 1;
+        for c in 1..=count {
+            b.put_sliding_default(c, vec![1], 1, 100, true);
+        }
+        assert_eq!(b.len(), MAX_TIMELY);
+        assert!(b.get(1, 100).is_none());
+        assert!(!b.default_retry_timely(2, 99, 1));
+        assert!(b.default_retry_timely(2, 100, 1));
+        assert!(!b.default_retry_in_window(2, 109, 10, 25));
+        assert!(b.default_retry_in_window(2, 110, 10, 25));
+        assert!(b.default_retry_in_window(2, 175, 10, 25));
+        assert!(!b.default_retry_in_window(2, 176, 10, 25));
+        assert!(b.default_retry_timely(2, 190, 10));
+        assert!(!b.default_retry_timely(2, 191, 10));
+        for t in [110, 120, 130] {
+            assert!(b.default_retry_timely(2, t, 1));
+            b.mark_retransmitted(2, t);
+        }
+        assert!(!b.default_retry_timely(2, 140, 1));
+        b.sweep_sliding_default(200);
+        assert!(b.get(2, 200).is_some());
+        assert!(b.get(2, 201).is_none());
+        b.sweep_sliding_default(201);
+        assert!(b.is_empty() && !b.has_plaintext());
+        assert_eq!(b.timely.capacity(), 0);
+        assert_eq!(b.map.capacity(), 0);
+    }
+
+    #[test]
+    fn sliding_default_limit_still_admits_ordinary_sends_without_eviction() {
+        let mut b = RetxBuffer::new(MAX_TIMELY + 1, 2_000);
+        let count = u64::try_from(MAX_TIMELY).unwrap();
+        for c in 1..=count {
+            b.put_sliding_default(c, vec![1, 2], 1, 100, false);
+        }
+        assert!(b.put(count + 1, vec![9], FlowClass::Bulk, 2, 100).is_none());
+        assert_eq!(b.len(), MAX_TIMELY + 1);
+        assert_eq!(b.evict_timely(201), Some(vec![1, 2]));
+        assert_eq!(b.len(), 1);
+        assert_eq!(b.get(count + 1, 201).unwrap().0, [9]);
+    }
+
+    #[test]
+    fn sliding_default_duplicate_replacement_and_rollback_preserve_ordinary_history() {
+        let mut b = RetxBuffer::new(3, 20);
+        b.put_sliding_default(4, vec![2], 1, 9, true);
+        assert!(b
+            .put_sliding_default(4, vec![3], 2, 10, false)
+            .unwrap()
+            .is_empty());
+        assert_eq!(b.timely, [4]);
+        assert_eq!(
+            b.put_plaintext(4, vec![4], FlowClass::Bulk, 3, 11),
+            Some(vec![3])
+        );
+        assert!(b.timely.is_empty() && b.has_plaintext());
+        assert!(!b.default_retry_timely(4, 12, 1));
+        b.put_sliding_default(5, vec![7], 4, 12, true);
+        assert!(b.default_retry_timely(5, 32, 1));
+        assert!(!b.default_retry_timely(5, 33, 1));
+        b.clear_sliding_default();
+        assert_eq!(b.timely.capacity(), 0);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b.get(4, 16).unwrap().1, FlowClass::Bulk);
+        assert_eq!(b.plaintext_count, 1);
     }
 }

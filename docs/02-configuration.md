@@ -696,7 +696,9 @@ fec_codec=hybrid
 
 The classifier honors policy and DSCP first. For example, EF selects Realtime immediately. It also recognizes frequent small flows such as a 200-byte voice packet every 20 ms after four observations. A TCP flow with a moving average above 1,000 bytes enters Bulk.
 
-All three codecs share one repair budget. The original packet leaves immediately. When a proactive copy falls due, the sender uses only packets already available. A repair replaces one copy of the same size. A window with only one member keeps its RS copy. `fec_preset=off` disables proactive repairs.
+The original packet leaves immediately. When a proactive copy falls due, the sender uses only packets already available. A coded repair replaces one copy of the same size. A window with only one member keeps its RS copy.
+
+On a busy link, matching hybrid peers that support RLC can protect more Default packets than they can copy individually. The sender adjusts the number of repairs to measured loss. If the receiver reports a gap, the sender may retry a single missing packet while a round trip still fits in the 100 ms Default deadline. A standing queue stops the extra work. These repairs use bandwidth, and missed deadlines or long bursts can still cause loss. `fec_preset=off` disables this behavior. A configured positive repair floor keeps the existing copy policy.
 
 The `rlnc` and `hybrid` offers have distinct capability bits. A peer without the matching offer, or a path without the required shard steering, keeps RS. Each sender keeps sending RS copies until it receives the matching offer with an acknowledgement for the current epoch. A receiver can already decode sliding repairs as soon as the offers match. In `hybrid` mode each sender also waits for an authenticated RLC announcement from its peer before using RLC. If that announcement never arrives, the sender keeps using RLNC for Default traffic. No extra setting is required.
 

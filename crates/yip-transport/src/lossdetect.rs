@@ -58,12 +58,26 @@ const WIDEN_AT_FRACTION_PCT: u64 = 80;
 struct Nacked {
     /// Times reported so far.
     count: u8,
+    /// Most recent report, including a delayed repeat.
+    last_ms: u64,
     /// When to report it again.
     next_ms: u64,
     /// When the counter was first seen or implied missing.
     opened_ms: u64,
     /// When it was first reported.
     reported_ms: u64,
+}
+
+impl Nacked {
+    fn retry_at(&self, interval_ms: u64) -> u64 {
+        let quick = QUICK_REPEAT_MS.min(interval_ms);
+        let wait = if self.count % 2 == 1 {
+            quick
+        } else {
+            interval_ms.saturating_sub(quick)
+        };
+        self.last_ms.saturating_add(wait.max(1))
+    }
 }
 
 /// Receiver-side loss detector.
@@ -266,9 +280,24 @@ impl LossDetector {
     }
 
     /// Set the interval at which an undelivered counter is reported again.
-    /// `0` (the default) reports each counter once.
+    /// `0` (the default) cancels repeats and reports each new counter once.
     pub fn set_retry_ms(&mut self, retry_ms: u64) {
-        self.retry_ms = retry_ms;
+        let old = std::mem::replace(&mut self.retry_ms, retry_ms);
+        if retry_ms == 0 {
+            self.nacked.clear();
+            self.next_retry_ms = u64::MAX;
+        } else if retry_ms.cmp(&old).is_lt() {
+            // The first RTT sample can arrive after both opening reports
+            // went out. Their old timer can exceed the packet deadline.
+            // Advance from the actual last send, never postpone a repeat
+            // or reset the number of attempts when estimates fluctuate.
+            // A delivered counter can still own the cached minimum.
+            self.next_retry_ms = u64::MAX;
+            for n in self.nacked.values_mut() {
+                n.next_ms = n.next_ms.min(n.retry_at(retry_ms));
+                self.next_retry_ms = self.next_retry_ms.min(n.next_ms);
+            }
+        }
     }
 
     /// Set the path's round trip, `None` while unknown. The recent minimum
@@ -612,13 +641,8 @@ impl LossDetector {
             if due.len() < room {
                 due.push(c);
                 n.count += 1;
-                let quick = QUICK_REPEAT_MS.min(retry_ms);
-                let wait = if n.count % 2 == 1 {
-                    quick
-                } else {
-                    retry_ms.saturating_sub(quick)
-                };
-                n.next_ms = now_ms.saturating_add(wait.max(1));
+                n.last_ms = now_ms;
+                n.next_ms = n.retry_at(retry_ms);
             }
             true
         });
@@ -660,6 +684,7 @@ impl LossDetector {
                     c,
                     Nacked {
                         count: 1,
+                        last_ms: now_ms,
                         next_ms,
                         opened_ms,
                         reported_ms: now_ms,
@@ -1145,6 +1170,70 @@ mod tests {
             d.on_delivered(c);
         }
         d
+    }
+
+    #[test]
+    fn a_shorter_path_advances_an_outstanding_retry_without_restarting_the_rounds() {
+        let mut d = one_hole(100);
+        assert_eq!(d.report(5).missing, [1]);
+        assert_eq!(d.report(15).missing, [1]);
+        // New RTT information arrives after both copies of the first
+        // report were lost. Waiting until 105 ms would miss the deadline.
+        d.set_retry_ms(20);
+        assert!(!d.has_expired_pending(24));
+        assert!(d.has_expired_pending(25));
+        assert_eq!(d.report(25).missing, [1]);
+        // An increase applies to future rounds, not a scheduled repeat.
+        d.set_retry_ms(100);
+        assert!(!d.has_expired_pending(34));
+        assert_eq!(d.report(35).missing, [1]);
+        assert!(d.report(64).missing.is_empty());
+        d.set_retry_ms(40);
+        assert!(!d.has_expired_pending(64));
+        assert_eq!(d.report(65).missing, [1]);
+        for now in [75, 105, 115] {
+            assert_eq!(d.report(now).missing, [1]);
+        }
+        assert!(d.report(200).missing.is_empty());
+        assert!(!d.has_outstanding());
+    }
+
+    #[test]
+    fn a_shorter_retry_forgets_a_delivered_counters_cached_timer() {
+        let mut d = one_hole(100);
+        assert_eq!(d.report(5).missing, [1]);
+        assert_eq!(d.report(15).missing, [1]);
+        d.on_control(4, 50);
+        assert_eq!(d.report(55).missing, [3]);
+        assert_eq!(d.report(65).missing, [3]);
+        d.on_delivered(1);
+        d.set_retry_ms(80);
+        assert!(!d.has_expired_pending(105));
+        assert!(!d.has_expired_pending(134));
+        assert!(d.has_expired_pending(135));
+        assert_eq!(d.report(135).missing, [3]);
+    }
+
+    #[test]
+    fn a_late_repeat_keeps_its_spacing_after_several_rtt_changes() {
+        let mut d = one_hole(100);
+        assert_eq!(d.report(5).missing, [1]);
+        assert_eq!(d.report(32).missing, [1]);
+        for interval in [40, 100, 60, 40] {
+            d.set_retry_ms(interval);
+            assert!(!d.has_expired_pending(61));
+            assert!(d.has_expired_pending(62));
+        }
+        assert_eq!(d.report(62).missing, [1]);
+        d.set_retry_ms(4);
+        assert!(!d.has_expired_pending(65));
+        assert_eq!(d.report(66).missing, [1]);
+        assert!(d.report(66).missing.is_empty());
+        assert_eq!(d.report(67).missing, [1]);
+        d.set_retry_ms(0);
+        assert!(!d.has_outstanding());
+        assert!(!d.has_expired_pending(1_000));
+        assert!(d.report(1_000).missing.is_empty());
     }
 
     #[test]

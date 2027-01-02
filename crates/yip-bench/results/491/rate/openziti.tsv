@@ -1,0 +1,4 @@
+trial	tool	loss	target_mbps	offered_mbps	goodput_mbps	wire_mbps	sent	missing	duplicates	corrupt	residual_pct	measured_pct	problems	rlc_rlnc_sent	rx_bytes	cpu_pct	ping_rx	ping_ms	flows	seed	seconds	delay_ms	ping_tx	reverse_pct	reverse_packets	reverse_problems	receiver_udp_rx_err	receiver_udp_tx_err	receiver_link_drop	sender_udp_rx_err	sender_udp_tx_err	sender_link_drop	first_one_pct_missing	last_one_pct_missing
+lossy	openziti	10	200	198.15	0.00	0.03	62500	62500	0	0	100.00000	9.375	loss	-	14680064	31.70	273	0.248	2	57003	3	5	273	17.857	28	loss	0	0	0	0	0	0	624	624
+clean	openziti	0	200	195.76	0.00	0.03	62500	62500	0	0	100.00000	0.000	-	-	14680064	29.36	273	0.205	2	57003	3	5	273	0.000	21	-	0	0	0	0	0	0	624	624
+clean-long	openziti	0	20	19.92	0.00	2.65	16666	16666	0	0	100.00000	0.000	-	-	14680064	12.82	713	0.102	2	57011	8	5	713	0.000	1471	-	0	0	0	0	0	0	166	166

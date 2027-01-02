@@ -205,6 +205,51 @@ jobs:
             echo '```' >> $GITHUB_STEP_SUMMARY
           fi
 
+  tcp-rate:
+    name: tcp-rate (CUBIC and BBR, IPv4 and IPv6)
+    needs: [build-yipd]
+    runs-on: ubuntu-24.04
+    # 28 sequential ten-second trials plus tunnel setup and loss recovery.
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install networking tools
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update
+          sudo apt-get install -y --no-install-recommends iproute2 iputils-ping iperf3 ethtool wireguard-tools python3
+          sudo modprobe tcp_bbr || echo "[note] tcp_bbr module unavailable"
+          sudo modprobe wireguard || echo "[note] wireguard module unavailable"
+      - name: Download prebuilt yipd release binary
+        uses: actions/download-artifact@v4
+        with:
+          name: yipd-release-bin
+          path: target/release
+      - name: Run TCP matrix on the same binary
+        run: |
+          chmod +x target/release/yipd
+          python3 -B crates/yip-bench/tests/rate/test_udp_wire.py
+          python3 -B crates/yip-bench/tests/rate/test_tcp.py
+          # Probe only on a fresh loopback device. Older tc versions lack seed.
+          seed=58201
+          if ! sudo unshare --net tc qdisc replace dev lo root netem loss 10% seed "$seed"; then
+            sudo unshare --net tc qdisc replace dev lo root netem loss 10%
+            echo "::notice::Fixed netem seed unavailable. Recording independent loss draws."
+            seed=random
+          fi
+          sudo env SEED="$seed" python3 -B crates/yip-bench/tests/rate/tcp_matrix.py target/release/yipd > tcp-rate.tsv
+      - name: Upload TCP trials
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tcp-rate
+          path: tcp-rate.tsv
+      - name: Publish individual TCP results
+        if: always()
+        run: |
+          if [ -s tcp-rate.tsv ]; then
+            python3 -B crates/yip-bench/tests/rate/tcp_matrix.py --summary < tcp-rate.tsv >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   high-rtt-netem:
     name: high-rtt-netem (${{ matrix.rtt }} ms, ${{ matrix.cc }})
     needs: [build-yipd]

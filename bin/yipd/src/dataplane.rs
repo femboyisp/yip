@@ -152,6 +152,27 @@ static RLNC_RECOVERED: AtomicU64 = AtomicU64::new(0);
 static RLC_REPAIRS_SENT: AtomicU64 = AtomicU64::new(0);
 static RLC_RECOVERED: AtomicU64 = AtomicU64::new(0);
 
+// Process-wide decisions on authenticated Default NACKs across all peers
+// and epochs. Each repeated request counts again.
+static DEFAULT_NO_HISTORY: AtomicU64 = AtomicU64::new(0);
+static DEFAULT_PATH: AtomicU64 = AtomicU64::new(0);
+static DEFAULT_WINDOW: AtomicU64 = AtomicU64::new(0);
+static DEFAULT_BUDGET: AtomicU64 = AtomicU64::new(0);
+static DEFAULT_CREDIT: AtomicU64 = AtomicU64::new(0);
+static DEFAULT_SCHEDULED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn default_retry_totals() -> [(&'static str, u64); 6] {
+    [
+        ("no_history", &DEFAULT_NO_HISTORY),
+        ("path", &DEFAULT_PATH),
+        ("window", &DEFAULT_WINDOW),
+        ("budget", &DEFAULT_BUDGET),
+        ("credit", &DEFAULT_CREDIT),
+        ("scheduled", &DEFAULT_SCHEDULED),
+    ]
+    .map(|(name, count)| (name, count.load(Ordering::Relaxed)))
+}
+
 /// RLC-v1 repairs sent and authenticated recoveries, across all sessions.
 pub fn rlc_totals() -> (u64, u64) {
     (
@@ -936,10 +957,15 @@ pub struct DataPlane {
     /// Counters the peer has already reported missing, so a repeated NACK is
     /// not counted as fresh loss. Bounded to `SENT_LOG_CAPACITY`.
     reported_missing: BTreeSet<u64>,
-    /// Bare losses reported but not yet counted against sent traffic.
+    /// Delayed bare losses awaiting a window of sent packets on this path.
     bare_lost: u32,
+    /// The current queue has a separate loss estimate and pending count.
+    queued_bare_lost: u32,
     /// Remaining retransmission budget, in `RETX_COST_PER_SYMBOL` units.
     retx_budget: u32,
+    /// The part earned by ordinary traffic, including the full starting burst.
+    /// Only the original ARQ classes may draw on these symbols.
+    retx_reserved: u32,
     /// Last timestamp (`now_ms`) when a feedback report reported missing packets
     /// (used to skip per-packet `retx` copies on sustained 0%-loss flows).
     last_loss_seen_ms: Option<u64>,
@@ -977,13 +1003,13 @@ fn rlnc_keep_into(
     class: FlowClass,
     bytes: &[u8],
     sealed: bool,
-    owed: u32,
+    eligible: bool,
+    fallback_oid: Option<u16>,
     symbol_size: u16,
     now_ms: u64,
 ) {
-    // Only a packet with its own copy can join another packet's window.
-    // In particular an active ring does not need to hold unprotected data.
-    if owed == 0
+    // The shared Default rate budget also covers packets without a copy.
+    if !eligible
         || !codec.codes_copies(class)
         || !rlnc_glue::fits_one_symbol(rlnc_glue::ct_len(bytes.len(), sealed), symbol_size)
     {
@@ -991,7 +1017,9 @@ fn rlnc_keep_into(
     }
     let class_idx = wire_glue::class_to_flags(class) & 0x03;
     ring.mark_active(now_ms);
-    ring.keep(counter, phase, class_idx, bytes, sealed, 0);
+    if let Some(source) = ring.keep(counter, phase, class_idx, bytes, sealed, 0) {
+        source.copy_layout = fallback_oid.map(|oid| (oid, symbol_size));
+    }
 }
 
 /// Write a source or repair into its final datagram buffer.
@@ -1044,7 +1072,7 @@ fn frame_symbols_with_class_into(
     df_clear: bool,
     now_ms: u64,
     out: &mut Vec<yip_io::poll::EgressDatagram>,
-) -> u32 {
+) -> (u32, Option<u16>) {
     // Everything but the frame itself keeps the plain counter.
     let (counter, _) = split_wire_counter(wire_counter);
     let sent_symbol_size = transport.params_for(class).symbol_size;
@@ -1065,24 +1093,7 @@ fn frame_symbols_with_class_into(
         sent_log.mark_bare(counter);
     }
 
-    // A deferred copy is built from this buffer, whatever the class.
-    if class.params().arq || deferred > 0 {
-        if let Some(oid) = symbols.first().map(|s| s.object_id) {
-            let mut buf = retx_buf_pool
-                .pop()
-                .unwrap_or_else(|| Vec::with_capacity(ciphertext.len()));
-            buf.clear();
-            buf.extend_from_slice(ciphertext);
-            if let Some(mut recycled) = retx.put(counter, buf, class, oid, now_ms) {
-                recycled.clear();
-                if retx_buf_pool.len() < 512 {
-                    retx_buf_pool.push(recycled);
-                }
-            }
-            retx.set_symbol_size(counter, sent_symbol_size);
-        }
-    }
-
+    let first_oid = symbols.first().map(|s| s.object_id);
     for sym in symbols {
         let mut dg = egress_pool
             .pop()
@@ -1107,7 +1118,32 @@ fn frame_symbols_with_class_into(
         let _ = &wire_payload_scratch;
         out.push(dg);
     }
-    deferred
+    // The source ring also keeps a scheduled Default copy when retry
+    // history has no spare slot.
+    let timely = transport.retain_sliding_default();
+    if class.params().arq || deferred > 0 || timely {
+        if let Some(oid) = first_oid {
+            let mut buf = retx_buf_pool
+                .pop()
+                .unwrap_or_else(|| Vec::with_capacity(ciphertext.len()));
+            buf.clear();
+            buf.extend_from_slice(ciphertext);
+            let recycled = if timely {
+                retx.put_sliding_default(counter, buf, oid, now_ms, false)
+            } else {
+                retx.put(counter, buf, class, oid, now_ms)
+            };
+            if let Some(mut recycled) = recycled {
+                recycled.clear();
+                if retx_buf_pool.len() < 512 {
+                    retx_buf_pool.push(recycled);
+                }
+            }
+            retx.set_symbol_size(counter, sent_symbol_size);
+        }
+    }
+
+    (deferred, first_oid.filter(|_| deferred > 0))
 }
 
 #[expect(
@@ -1132,9 +1168,9 @@ fn frame_symbols_into(
     df_clear: bool,
     now_ms: u64,
     out: &mut Vec<yip_io::poll::EgressDatagram>,
-) -> (FlowClass, u32) {
+) -> (FlowClass, u32, Option<u16>) {
     let class = transport.classify(effective_inner, l2, now_ms);
-    let deferred = frame_symbols_with_class_into(
+    let (deferred, copy_oid) = frame_symbols_with_class_into(
         transport,
         sent_log,
         retx,
@@ -1152,7 +1188,7 @@ fn frame_symbols_into(
         now_ms,
         out,
     );
-    (class, deferred)
+    (class, deferred, copy_oid)
 }
 
 impl DataPlane {
@@ -1398,7 +1434,9 @@ impl DataPlane {
             gap_feedback_interval_ms: MIN_GAP_FEEDBACK_INTERVAL_MS,
             reported_missing: BTreeSet::new(),
             bare_lost: 0,
+            queued_bare_lost: 0,
             retx_budget: RETX_BUDGET_START,
+            retx_reserved: RETX_BUDGET_START,
             last_loss_seen_ms: None,
             // Scratch buffers are sized on first use (`warm_drained`) and then
             // reused, so a session that never receives holds no 2 KB buffers.
@@ -1490,7 +1528,11 @@ impl DataPlane {
                 // A new path: back to DF set; the check finds out again.
                 self.set_df_clear(false);
                 self.df_raise = DfClearRaise::default();
+                self.transport.reset_sliding_path();
+                self.retx.clear_sliding_default();
                 self.rtt.reset();
+                self.bare_lost = 0;
+                self.refresh_bulk_protection();
                 self.detector.set_retry_ms(NACK_RETRY_DEFAULT_MS);
                 self.detector.reset_reorder();
                 self.pending_path_hint = None;
@@ -1513,9 +1555,17 @@ impl DataPlane {
     /// A fresh session already starts fully adaptive, so `None` is only an
     /// effective change when a floor had been set earlier.
     pub fn apply_fec_config(&mut self, config: &yip_proto::control::FecConfig) {
+        self.retx.clear_sliding_default();
         match config.parity_floor_pct() {
             Some(pct) => self.transport.set_fec_repair_ratio(f32::from(pct) / 100.0),
-            None => self.transport.clear_fec_repair_floor(),
+            None => {
+                // Fresh controllers have no pending loss history. Restore
+                // the live path's backoff before another window can open.
+                self.transport.clear_fec_repair_floor();
+                self.bare_lost = 0;
+                self.queued_bare_lost = 0;
+                self.refresh_bulk_protection();
+            }
         }
         // `off` is a ceiling of zero (#560), not a floor loss can raise.
         if config.is_off() {
@@ -1644,11 +1694,17 @@ impl DataPlane {
         // Another address, another path: from a relay to direct, say.
         if old.peer_addr == self.peer_addr {
             self.rtt = old.rtt.for_new_counters();
+            self.detector.adopt_reorder_from(&old.detector);
+            self.refresh_nack_interval();
             self.last_own_feedback_ms = old.last_own_feedback_ms;
             self.last_path_hint_ms = old.last_path_hint_ms;
         }
-        self.detector.adopt_reorder_from(&old.detector);
         self.transport.adopt_controllers_from(&old.transport);
+        if old.peer_addr != self.peer_addr {
+            self.transport.reset_sliding_path();
+        }
+        // The cloned controllers may describe a different path.
+        self.refresh_bulk_protection();
         // The loss runs carry over; copies owed under the old keys do not.
         self.copy_line.adopt_from(&mut old.copy_line);
         old.copy_out.clear();
@@ -1686,6 +1742,8 @@ impl DataPlane {
         }
         self.gap_feedback_interval_ms = old.gap_feedback_interval_ms;
         self.last_loss_seen_ms = old.last_loss_seen_ms;
+        old.transport.reset_sliding_path();
+        old.retx.clear_sliding_default();
         old.reorder_passthrough = true;
         self.held_for_previous = false;
         self.set_held_for_previous(old.has_outstanding_repairs());
@@ -2187,21 +2245,47 @@ impl DataPlane {
         out: &mut Vec<yip_io::poll::EgressDatagram>,
     ) {
         self.refresh_egress_df_clear();
-        let before = out.len();
         self.seal_and_frame(inner, now_ms, out);
-        let symbols = u32::try_from(out.len().saturating_sub(before)).unwrap_or(u32::MAX);
-        self.retx_budget = self
-            .retx_budget
-            .saturating_add(symbols.saturating_mul(RETX_EARN_PER_SYMBOL))
-            .min(RETX_BUDGET_MAX);
         // Copies this packet made due go out behind it.
         out.append(&mut self.copy_out);
+    }
+
+    /// All sends still pay into the same 2/5 budget. A high-rate Default
+    /// flow may spend only its own share, even when a feedback report
+    /// names its missing packets before Bulk. Ordinary ARQ can spend both.
+    fn earn_retx(&mut self, symbols: u32, fast: u32) {
+        let ordinary = symbols
+            .saturating_sub(fast)
+            .saturating_mul(RETX_EARN_PER_SYMBOL);
+        let funded = self
+            .retx_budget
+            .saturating_add(ordinary)
+            .min(RETX_BUDGET_MAX);
+        self.retx_reserved = self.retx_reserved.saturating_add(ordinary).min(funded);
+        let fresh = fast.min(symbols).saturating_mul(RETX_EARN_PER_SYMBOL);
+        let room = RETX_BUDGET_MAX - funded;
+        self.retx_budget = funded + fresh.min(room);
+
+        // A long queued period can fill the entire budget with ordinary
+        // credit. Once that history is gone, let otherwise discarded
+        // earnings replace at most one startup allowance of stale credit.
+        // Neither the total budget nor the byte limit increases.
+        const FLOOR: u32 = RETX_BUDGET_MAX - RETX_BUDGET_START;
+        let replaceable = self.retx_reserved.saturating_sub(FLOOR);
+        if !self.retx.has_arq_history() {
+            self.retx_reserved -= fresh.saturating_sub(room).min(replaceable);
+        }
     }
 
     /// An object went to the peer owing `copies` copies: schedule them on the
     /// copy line, and build any copies now due.
     fn object_sent(&mut self, counter: u64, copies: u32, now_ms: u64) {
         self.copy_line.on_sent(1);
+        // Even a bare packet can release an older copy or need to wake the
+        // sender for an already framed one. An idle line has neither.
+        if copies == 0 && self.copy_line.is_empty() && self.copy_out.is_empty() {
+            return;
+        }
         for now in self.copy_line.schedule(counter, copies, false, now_ms) {
             self.emit_copy(now, now_ms);
         }
@@ -2249,8 +2333,8 @@ impl DataPlane {
         }
     }
 
-    /// Build `copy` from the packet kept for it. A packet the retransmit
-    /// buffer no longer holds gets no copy.
+    /// Build `copy` from the retransmit buffer or, for a proactive
+    /// Default copy, the same bounded window already kept for coding.
     ///
     /// With RLNC in use (#570), a proactive copy goes out as an RLNC repair
     /// over the packet and the shorter one-symbol packets sent after it
@@ -2259,13 +2343,32 @@ impl DataPlane {
         if !copy.retransmit && self.emit_rlnc_repair(copy.counter, now_ms) {
             return;
         }
-        let Some((ct, class, oid)) = self.sealed_for_resend(copy.counter, now_ms) else {
-            return;
-        };
-        let size = self
-            .retx
-            .symbol_size(copy.counter)
-            .unwrap_or_else(|| self.transport.params_for(class).symbol_size);
+        let (ct, class, oid, size) =
+            if let Some((ct, class, oid)) = self.sealed_for_resend(copy.counter, now_ms) {
+                let size = self
+                    .retx
+                    .symbol_size(copy.counter)
+                    .unwrap_or_else(|| self.transport.params_for(class).symbol_size);
+                (ct, class, oid, size)
+            } else {
+                // Ordinary ARQ owns its slots even when this source owes a
+                // repair. The last packet in a burst has no following member
+                // to code with. Use its original RS layout from the window.
+                if copy.retransmit {
+                    return;
+                }
+                let Some(source) = self.rlnc_tx.get(copy.counter) else {
+                    return;
+                };
+                let Some((oid, size)) = source.copy_layout else {
+                    return;
+                };
+                let mut ct = rlnc_glue::copy_with_tag_room(&source.bytes);
+                if !source.sealed && !self.seal_sent_plaintext(copy.counter, &mut ct) {
+                    return;
+                }
+                (ct, FlowClass::Default, oid, size)
+            };
         let Some(sym) = self
             .transport
             .copy_symbol_at(&ct, class, oid, copy.index, size)
@@ -2378,18 +2481,20 @@ impl DataPlane {
     }
 
     /// Keep an eligible one-symbol packet just sent for RLNC
-    /// repairs over it, while repairs flow (`owed` copies mark that). `bytes`
-    /// is its ciphertext, or its plaintext when `!sealed`.
+    /// repairs over it. A deferred copy carries its original object id.
+    /// `bytes` is its ciphertext, or its plaintext when `!sealed`.
     fn rlnc_keep_sent(
         &mut self,
         counter: u64,
         class: FlowClass,
         bytes: &[u8],
         sealed: bool,
-        owed: u32,
+        copy_oid: Option<u16>,
         now_ms: u64,
     ) {
-        if !self.rlnc_send_ok(now_ms) {
+        let eligible = copy_oid.is_some()
+            || (class == FlowClass::Default && self.transport.default_sliding_source());
+        if !eligible || !self.rlnc_send_ok(now_ms) {
             return;
         }
         let phase = self.sent_wire_counter(counter) & PHASE_BIT != 0;
@@ -2402,7 +2507,8 @@ impl DataPlane {
             class,
             bytes,
             sealed,
-            owed,
+            eligible,
+            copy_oid.filter(|_| self.transport.retain_sliding_default()),
             symbol_size,
             now_ms,
         );
@@ -2416,8 +2522,7 @@ impl DataPlane {
     /// Only packets no longer than this one are members, so the repair, as
     /// long as its longest member, costs the bytes of the copy it replaces: a
     /// small packet is never padded up to a full-size one. Longer packets are
-    /// covered by their own repairs, whose windows take this one in. Only
-    /// packets owed a copy of their own are members.
+    /// covered by the windows of packets that can pay for them.
     #[expect(
         clippy::expect_used,
         reason = "the window was planned from entries the ring holds"
@@ -2440,7 +2545,7 @@ impl DataPlane {
         let stride = self.session.stride();
         let mut members = [0u64; MAX_WINDOW];
         let ring = &self.rlnc_tx;
-        // Only packets owed their own copy enter the ring. Keep a hybrid
+        // Adaptive Default credit may cover other members too. Keep a hybrid
         // window within its class so a Default repair never expands the
         // Realtime window. A short packet cannot pay for a longer member.
         let eligible = |c| {
@@ -2563,6 +2668,18 @@ impl DataPlane {
         buf_idx: usize,
         now_ms: u64,
     ) -> Option<crate::pipeline_work::OutboundWorkItem> {
+        self.prepare_outbound_with_symbols(inner, buf_idx, now_ms)
+            .map(|(item, _)| item)
+    }
+
+    /// Include the symbol count already computed for retransmission credit.
+    /// Deferred copies are counted only when they leave the copy line.
+    pub(crate) fn prepare_outbound_with_symbols(
+        &mut self,
+        inner: &[u8],
+        buf_idx: usize,
+        now_ms: u64,
+    ) -> Option<(crate::pipeline_work::OutboundWorkItem, u32)> {
         self.step_keys(now_ms);
         self.refresh_egress_df_clear();
         if !inner.is_empty() {
@@ -2570,6 +2687,8 @@ impl DataPlane {
             self.note_data();
             self.note_sent(now_ms);
         }
+        self.transport
+            .set_sliding_default(self.caps.rlc && self.rlnc_send_ok(now_ms));
         let data_type = self.data_type(now_ms) as u8;
         if self.l2 {
             if let Some(src_mac) = source_mac_from_ethernet_frame(inner) {
@@ -2618,8 +2737,11 @@ impl DataPlane {
         // connections at 10-48 Mbit/s).
         const CLEAN_RETX_WARMUP_PACKETS: u64 = 1024;
         const CLEAN_RETX_COOLDOWN_MS: u64 = 10_000;
-        // A deferred copy is built from this buffer, whatever the class.
+        // The source ring also keeps a scheduled Default copy when retry
+        // history has no spare slot.
+        let timely = self.transport.retain_sliding_default();
         let buffer_retx = deferred > 0
+            || timely
             || (class.params().arq
                 && (!self.short_path()
                     || counter < CLEAN_RETX_WARMUP_PACKETS
@@ -2634,10 +2756,14 @@ impl DataPlane {
                 .unwrap_or_else(|| Vec::with_capacity(ct_len));
             buf.clear();
             buf.extend_from_slice(effective_inner);
-            if let Some(mut recycled) = self
-                .retx
-                .put_plaintext(counter, buf, class, object_id, now_ms)
-            {
+            let recycled = if timely {
+                self.retx
+                    .put_sliding_default(counter, buf, object_id, now_ms, true)
+            } else {
+                self.retx
+                    .put_plaintext(counter, buf, class, object_id, now_ms)
+            };
+            if let Some(mut recycled) = recycled {
                 recycled.clear();
                 if self.retx_buf_pool.len() < 512 {
                     self.retx_buf_pool.push(recycled);
@@ -2647,16 +2773,20 @@ impl DataPlane {
         }
 
         let sym_count = u32::try_from(total_symbols).unwrap_or(u32::MAX);
-        self.retx_budget = self
-            .retx_budget
-            .saturating_add(sym_count.saturating_mul(RETX_EARN_PER_SYMBOL))
-            .min(RETX_BUDGET_MAX);
+        self.earn_retx(sym_count, u32::from(self.transport.fast_sliding_default()));
         // The worker seals it; kept as plaintext (one symbol only, which
         // `rlnc_keep_into` checks), sealed again only if a repair covers it.
-        self.rlnc_keep_sent(counter, class, effective_inner, false, deferred, now_ms);
+        self.rlnc_keep_sent(
+            counter,
+            class,
+            effective_inner,
+            false,
+            (deferred > 0).then_some(object_id),
+            now_ms,
+        );
         self.object_sent(counter, deferred, now_ms);
 
-        Some(crate::pipeline_work::OutboundWorkItem {
+        let item = crate::pipeline_work::OutboundWorkItem {
             buf_idx,
             pt_len,
             clamped_syn,
@@ -2671,7 +2801,8 @@ impl DataPlane {
             params,
             codec: self.send_codec,
             cipher: Arc::clone(&self.send_cipher),
-        })
+        };
+        Some((item, sym_count))
     }
 
     /// Snapshot of keys and symbol sizes needed by inbound pipeline workers.
@@ -2699,6 +2830,8 @@ impl DataPlane {
             self.note_data();
             self.note_sent(now_ms);
         }
+        self.transport
+            .set_sliding_default(self.caps.rlc && self.rlnc_send_ok(now_ms));
         let data_type = self.data_type(now_ms);
         if self.l2 {
             if let Some(src_mac) = source_mac_from_ethernet_frame(inner) {
@@ -2732,6 +2865,7 @@ impl DataPlane {
                 conn_tag: self.conn_tag,
                 cipher: Arc::clone(&self.send_cipher),
                 class,
+                protection: self.transport.take_packet_protection(),
                 len: inner_len,
                 payload: [0u8; MAX_OUTBOUND_LEN],
             };
@@ -2757,7 +2891,8 @@ impl DataPlane {
         };
         self.rtt.on_send(counter, now_ms);
         let wire_counter = self.session.wire_counter(counter);
-        let (class, deferred) = frame_symbols_into(
+        let start = out.len();
+        let (class, deferred, copy_oid) = frame_symbols_into(
             &mut self.transport,
             &mut self.sent_log,
             &mut self.retx,
@@ -2778,10 +2913,12 @@ impl DataPlane {
         );
         if self.fec_offer != FecCodec::Rs {
             let sealed = std::mem::take(&mut self.seal_buf);
-            self.rlnc_keep_sent(counter, class, &sealed, true, deferred, now_ms);
+            self.rlnc_keep_sent(counter, class, &sealed, true, copy_oid, now_ms);
             self.seal_buf = sealed;
         }
         self.object_sent(counter, deferred, now_ms);
+        let symbols = u32::try_from(out.len().saturating_sub(start)).unwrap_or(u32::MAX);
+        self.earn_retx(symbols, u32::from(self.transport.fast_sliding_default()));
     }
 
     /// Frame every packet the outbound crypto pool has finished, in order.
@@ -2791,6 +2928,10 @@ impl DataPlane {
         let Some(ref mut pool) = self.outbound_pool else {
             return;
         };
+        // Steering can expire between dispatch and finish_tun. Plan from
+        // the same state that decides whether the ring can keep a source.
+        self.transport.set_sliding_default(self.caps.rlc && rlnc_on);
+        let mut fast = 0u32;
         let transport = &mut self.transport;
         let sent_log = &mut self.sent_log;
         let retx = &mut self.retx;
@@ -2805,7 +2946,8 @@ impl DataPlane {
         let mut sent = std::mem::take(&mut self.sealed_sent);
         let rlnc_tx = &mut self.rlnc_tx;
         pool.drain_completed(|dg| {
-            let deferred = frame_symbols_with_class_into(
+            transport.restore_packet_protection(dg.protection, now_ms);
+            let (deferred, copy_oid) = frame_symbols_with_class_into(
                 transport,
                 sent_log,
                 retx,
@@ -2824,6 +2966,7 @@ impl DataPlane {
                 now_ms,
                 out,
             );
+            fast = fast.saturating_add(u32::from(transport.fast_sliding_default()));
             let (counter, phase) = split_wire_counter(dg.counter);
             if rlnc_on {
                 let symbol_size = transport.params_for(dg.class).symbol_size;
@@ -2835,7 +2978,9 @@ impl DataPlane {
                     dg.class,
                     &dg.bytes[..dg.len],
                     true,
-                    deferred,
+                    deferred > 0
+                        || (dg.class == FlowClass::Default && transport.default_sliding_source()),
+                    copy_oid.filter(|_| transport.retain_sliding_default()),
                     symbol_size,
                     now_ms,
                 );
@@ -2848,6 +2993,11 @@ impl DataPlane {
         }
         sent.clear();
         self.sealed_sent = sent;
+        // Completions drained at the end of a burst earn the same credit as
+        // completions collected when accepting the next packet. Count each
+        // batch once and exclude packets already in the output buffer.
+        let symbols = u32::try_from(out.len().saturating_sub(start)).unwrap_or(u32::MAX);
+        self.earn_retx(symbols, fast);
     }
 
     /// End of a TUN burst: wait for the outbound crypto pool to finish what was
@@ -3586,9 +3736,12 @@ impl DataPlane {
         if !own_fresh {
             if let Some(loss_ppm) = hint.loss_ppm {
                 let loss = (loss_ppm as f32) / 1_000_000.0;
-                self.transport.observe_loss(FlowClass::Realtime, loss);
-                self.transport.observe_loss(FlowClass::Bulk, loss);
-                self.transport.observe_loss(FlowClass::Default, loss);
+                self.transport
+                    .observe_loss_at(FlowClass::Realtime, loss, now_ms);
+                self.transport
+                    .observe_loss_at(FlowClass::Bulk, loss, now_ms);
+                self.transport
+                    .observe_loss_at(FlowClass::Default, loss, now_ms);
             }
             self.transport
                 .observe_unprotected(FlowClass::Bulk, hint.bare_lost, hint.bare_sent);
@@ -3794,24 +3947,40 @@ impl DataPlane {
                 if own_missing_any {
                     self.last_loss_seen_ms = Some(now_ms);
                 }
-                if sent_rt > 0 || missing_rt > 0 || channel_loss > 0.0 {
-                    self.transport
-                        .observe_loss(FlowClass::Realtime, frac_rt.max(channel_loss));
+                // A gap in any class updates the shared channel estimate
+                // for all three. Clean reports update active classes only.
+                if sent_rt != 0 || total_missing != 0 {
+                    self.transport.observe_loss_at(
+                        FlowClass::Realtime,
+                        frac_rt.max(channel_loss),
+                        now_ms,
+                    );
                 }
-                if sent_bulk > 0 || missing_bulk > 0 || channel_loss > 0.0 {
-                    self.transport
-                        .observe_loss(FlowClass::Bulk, frac_bulk.max(channel_loss));
+                if sent_bulk != 0 || total_missing != 0 {
+                    self.transport.observe_loss_at(
+                        FlowClass::Bulk,
+                        frac_bulk.max(channel_loss),
+                        now_ms,
+                    );
                 }
-                if sent_default > 0 || missing_default > 0 || channel_loss > 0.0 {
-                    self.transport
-                        .observe_loss(FlowClass::Default, frac_default.max(channel_loss));
+                if sent_default != 0 || total_missing != 0 {
+                    self.transport.observe_loss_at(
+                        FlowClass::Default,
+                        frac_default.max(channel_loss),
+                        now_ms,
+                    );
                 }
 
-                // A window may name losses from earlier ones; carry what
-                // exceeds it rather than discard the evidence.
-                self.bare_lost = self.bare_lost.saturating_add(missing_bare);
-                let lost = self.bare_lost.min(sent_bare);
-                self.bare_lost -= lost;
+                // A late NACK can name more bare losses than this window sent.
+                // Charge the remainder only to windows of the same estimate.
+                let pending = if self.rtt.queue_standing() {
+                    &mut self.queued_bare_lost
+                } else {
+                    &mut self.bare_lost
+                };
+                *pending = pending.saturating_add(missing_bare);
+                let lost = (*pending).min(sent_bare);
+                *pending -= lost;
                 self.transport
                     .observe_unprotected(FlowClass::Bulk, lost, sent_bare);
 
@@ -3860,6 +4029,10 @@ impl DataPlane {
                 // A copy that may go out as an RLNC repair does not promise
                 // its own packet: it holds no NACK back (#570).
                 let rlnc_copies = self.rlnc_send_ok(now_ms);
+                let hybrid = self.caps.rlc
+                    && rlnc_copies
+                    && self.transport.fec_codec() == FecCodec::Hybrid
+                    && !self.reorder_passthrough;
 
                 for &missing_counter in &own_missing_counters {
                     if self
@@ -3881,9 +4054,37 @@ impl DataPlane {
                         .get_with_kind(missing_counter, now_ms)
                         .map(|(ct, cls, oid, is_pt)| (ct.len(), cls, oid, is_pt))
                     else {
+                        // The send log can outlive retry history. It also
+                        // excludes control frames and other shards' NACKs.
+                        if hybrid {
+                            if let Some(FlowClass::Default) = self.sent_log.get(missing_counter) {
+                                DEFAULT_NO_HISTORY.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
                         continue;
                     };
-                    if !cls.params().arq {
+                    // Default is normally proactive-only. A negotiated
+                    // high-rate session can answer an authenticated gap
+                    // while the original one-symbol source remains useful.
+                    let timed_default = cls == FlowClass::Default && hybrid;
+                    if timed_default {
+                        if !self.rtt.has_headroom() || self.rtt.queue_standing() {
+                            DEFAULT_PATH.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        let in_window = self.rtt.srtt_ms().is_some_and(|rtt| {
+                            self.retx.default_retry_timely(missing_counter, now_ms, rtt)
+                                && !self.retx.recently_retransmitted(
+                                    missing_counter,
+                                    now_ms,
+                                    rtt.max(1),
+                                )
+                        });
+                        if !in_window {
+                            DEFAULT_WINDOW.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                    } else if !cls.params().arq {
                         continue;
                     }
                     if is_plaintext
@@ -3895,7 +4096,7 @@ impl DataPlane {
                     }
 
                     // FEC off (#560): the resend is the object alone.
-                    let extra_repair = if self.transport.fec_off() {
+                    let extra_repair = if timed_default || self.transport.fec_off() {
                         0
                     } else if self.retx.was_retransmitted(missing_counter) {
                         RETX_REPAIR_REPEAT
@@ -3918,11 +4119,42 @@ impl DataPlane {
                         .saturating_add(extra_repair)
                         .saturating_mul(RETX_COST_PER_SYMBOL);
                     let Some(left) = self.retx_budget.checked_sub(cost) else {
+                        if timed_default {
+                            DEFAULT_BUDGET.fetch_add(1, Ordering::Relaxed);
+                        }
                         break;
+                    };
+                    let retry_len = if timed_default {
+                        let Ok(len) = u16::try_from(wire_len) else {
+                            continue;
+                        };
+                        if source != 1 || len > self.transport.params_for(cls).symbol_size {
+                            continue;
+                        }
+                        if left < self.retx_reserved {
+                            DEFAULT_BUDGET.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        if !self.transport.can_slide_retry(len, now_ms) {
+                            DEFAULT_CREDIT.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        Some(len)
+                    } else {
+                        None
                     };
                     let Some((ct, _, _)) = self.sealed_for_resend(missing_counter, now_ms) else {
                         continue;
                     };
+                    // Commit both charges only after a successful seal.
+                    if let Some(len) = retry_len {
+                        if !self.transport.take_sliding_retry(len, now_ms) {
+                            continue;
+                        }
+                        DEFAULT_SCHEDULED.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        self.retx_reserved = self.retx_reserved.saturating_sub(cost);
+                    }
                     self.retx_budget = left;
                     self.retx.mark_retransmitted(missing_counter, now_ms);
 
@@ -4183,6 +4415,42 @@ impl DataPlane {
         Some(&self.tick_scratch)
     }
 
+    /// A lost last packet leaves no gap until a higher counter arrives.
+    /// Bring one report forward after a lossy Default burst, leaving room
+    /// for another attempt if that report is lost too. Any intervening
+    /// control advances the counter and disarms this early report.
+    fn tail_feedback_due(&self, now_ms: u64) -> bool {
+        // Use the session's existing jitter. The last packet must have
+        // qualified for a coded window, so clean links keep their cadence.
+        if !self.transport.default_sliding_source()
+            || self.retx_budget.saturating_sub(self.retx_reserved) < RETX_COST_PER_SYMBOL
+        {
+            return false;
+        }
+        let Some(last) = self
+            .session
+            .send_counter()
+            .checked_sub(self.session.stride())
+        else {
+            return false;
+        };
+        let Some(len) = self.sent_log.get_len(last) else {
+            return false;
+        };
+        // The report, detector grace and NACK precede the full RTT
+        // reserved for the retry itself. This spends no retry credit.
+        self.transport.can_slide_retry(len, now_ms)
+            && self.rtt.srtt_ms().is_some_and(|rtt| {
+                let needed = rtt.saturating_mul(2).saturating_add(BASE_REORDER_GRACE_MS);
+                self.retx.default_retry_in_window(
+                    last,
+                    now_ms,
+                    self.feedback_interval_ms / 3,
+                    needed,
+                )
+            })
+    }
+
     /// Periodic tick: emit a feedback `Control` packet if enough time has elapsed,
     /// and drive the periodic diagnostic logs.
     ///
@@ -4221,6 +4489,7 @@ impl DataPlane {
         // RLNC windows let go of what they kept once repairs stop (#570).
         self.rlnc_tx.sweep(now_ms);
         self.rlnc_rx.sweep(now_ms);
+        self.retx.sweep_sliding_default(now_ms);
         if self.transport.rlnc_decoder().pending() != 0 {
             self.transport.rlnc_decoder_mut().expire(now_ms);
         }
@@ -4319,7 +4588,9 @@ impl DataPlane {
         // ── periodic feedback emission ─────────────────────────────────────────
         let since_feedback = now_ms.saturating_sub(self.last_feedback_ms);
         let quiet = !self.is_active(now_ms) && since_feedback < self.keepalive_gap();
-        if !self.keepalive_wanted && (since_feedback < self.feedback_interval_ms || quiet) {
+        let periodic_due =
+            since_feedback >= self.feedback_interval_ms || self.tail_feedback_due(now_ms);
+        if !self.keepalive_wanted && (!periodic_due || quiet) {
             // Check if PLPMTUD has an in-band probe to emit between feedback ticks
             let (probing, probe) = if self.symbol_pinned {
                 (None, None)
@@ -4942,19 +5213,31 @@ impl DataPlane {
     /// Apply current `self.rtt` estimates to the loss detector and FEC
     /// controller (shared by own feedback and cross-shard `PathHint`s, #625).
     fn apply_rtt_tuning(&mut self) {
-        if let Some(upper) = self.rtt.upper_ms() {
-            self.detector.set_retry_ms(upper.max(NACK_RETRY_MIN_MS));
-        }
+        self.refresh_nack_interval();
         // Tells a reordered packet from a repair, so the detector can widen
         // its grace instead of NACKing packets that were only overtaken.
         self.detector
             .set_round_trip(self.rtt.min_ms(), self.rtt.srtt_ms());
+        self.refresh_bulk_protection();
+    }
+
+    fn refresh_nack_interval(&mut self) {
+        if let Some(upper) = self.rtt.upper_ms() {
+            self.detector.set_retry_ms(upper.max(NACK_RETRY_MIN_MS));
+        }
+    }
+
+    fn refresh_bulk_protection(&mut self) {
         let long_path = self.rtt.min_ms().is_some_and(|m| m >= PROACTIVE_MIN_RTT_MS);
         self.transport
             .set_proactive(long_path && self.rtt.has_headroom());
         let too_long = self.too_long_to_repair();
         self.transport.set_too_long_to_repair(too_long);
-        self.transport.set_queue_standing(self.rtt.queue_standing());
+        let queued = self.rtt.queue_standing();
+        self.transport.set_queue_standing(queued);
+        if !queued {
+            self.queued_bare_lost = 0;
+        }
     }
 
     /// Construct and seal a `ControlFrame::Feedback` packet into `tick_scratch`.
@@ -5409,6 +5692,199 @@ mod tests {
         assert_eq!(same.rtt.min_ms(), Some(40));
         other.adopt_path_state(&mut old);
         assert_eq!(other.rtt.min_ms(), None);
+    }
+
+    #[test]
+    fn rekey_uses_the_learned_nack_interval_only_on_the_same_path() {
+        for (rtt, interval) in [(5, 20), (40, 120)] {
+            let (mut old, mut same) = dataplane_pair(TunnelMode::L3Tun, false);
+            let (mut other, _) = dataplane_pair(TunnelMode::L3Tun, false);
+            old.rtt.on_send(1, 0);
+            old.on_feedback_rtt(1, rtt);
+            same.peer_addr = old.peer_addr;
+            other.peer_addr = "198.51.100.9:9".parse().unwrap();
+            for (dp, gap) in [(&mut same, interval), (&mut other, 100)] {
+                dp.adopt_path_state(&mut old);
+                for counter in [0, 2] {
+                    dp.detector.on_control(counter, 100);
+                }
+                assert_eq!(dp.detector.report(105).missing, [1]);
+                assert_eq!(dp.detector.report(115).missing, [1]);
+                assert!(!dp.detector.has_expired_pending(104 + gap));
+                assert_eq!(dp.detector.report(105 + gap).missing, [1]);
+            }
+        }
+    }
+
+    fn establish_long_queued_path(a: &mut DataPlane) {
+        a.rtt.on_send(1, 0);
+        a.on_feedback_rtt(1, 200);
+        a.rtt.on_send(2, 201);
+        a.on_feedback_rtt(2, 461);
+        assert!(a.rtt.queue_standing());
+        assert!(a.too_long_to_repair());
+        // The newest sample detects the queue before the smoothed RTT
+        // turns off proactive copies.
+        assert!(a.transport.bulk_proactive());
+    }
+
+    fn assert_sliding_retry(a: &mut DataPlane, expected: bool) {
+        a.transport.set_fec_codec(FecCodec::Hybrid);
+        a.transport.set_sliding_default(true);
+        for _ in 0..64 {
+            a.transport.plan_encode_with_class(500, FlowClass::Default);
+        }
+        assert_eq!(a.transport.fast_sliding_default(), expected);
+        assert_eq!(a.transport.can_slide_retry(500, 1), expected);
+    }
+
+    #[test]
+    fn hybrid_rekey_keeps_only_recent_same_path_loss() {
+        for case in ["same", "new", "roam", "stale", "pending", "queued"] {
+            let (mut old, mut next) = dataplane_pair(TunnelMode::L3Tun, false);
+            old.transport.set_fec_codec(FecCodec::Hybrid);
+            old.transport.set_sliding_default(true);
+            next.peer_addr = old.peer_addr;
+            let changed = "198.51.100.9:9".parse().unwrap();
+            if case == "new" {
+                next.peer_addr = changed;
+            }
+            let class = FlowClass::Default;
+            if case != "pending" && case != "queued" {
+                old.transport.observe_loss_at(class, 0.125, 100);
+            }
+            // Leave both a partial repair and whole retries on the old path.
+            old.transport
+                .restore_packet_protection(Default::default(), 100);
+            for _ in 0..63 {
+                old.transport.plan_encode_with_class(500, class);
+            }
+            assert!(old.transport.can_slide_retry(500, 100));
+            next.adopt_path_state(&mut old);
+            assert!(!old.transport.can_slide_retry(1, 100));
+            if case == "roam" {
+                next.set_peer_addr(changed);
+            }
+            // The fresh epoch has yet to negotiate. Ordinary sends while
+            // waiting for the peer must leave the estimate intact.
+            if case == "pending" || case == "queued" {
+                next.transport.set_queue_standing(case == "queued");
+                next.transport.observe_loss_at(class, 0.125, 110);
+                next.transport.set_queue_standing(false);
+            }
+            next.transport.set_sliding_default(false);
+            assert!(!next.transport.default_sliding_source());
+            next.transport.set_fec_codec(FecCodec::Hybrid);
+            next.transport.set_sliding_default(true);
+            assert!(!next.transport.can_slide_retry(1, 120));
+            let now = if case == "stale" { 1_100 } else { 120 };
+            for _ in 0..50 {
+                next.transport
+                    .restore_packet_protection(Default::default(), now);
+                next.transport.plan_encode_with_class(500, class);
+                assert!(!next.transport.fast_sliding_default());
+            }
+            let expected = case == "same" || case == "pending";
+            for i in 1..=16 {
+                next.transport.plan_encode_with_class(500, class);
+                assert!(next.transport.fast_sliding_default());
+                assert_eq!(next.transport.default_sliding_source(), expected, "{case}");
+                assert_eq!(
+                    next.transport.take_deferred_copies(),
+                    u32::from(expected && i % 4 == 0),
+                    "{case} packet {i}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hybrid_queue_state_follows_the_path_across_rekey_and_roam() {
+        let (mut old, mut same) = dataplane_pair(TunnelMode::L3Tun, false);
+        let (mut other, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        establish_long_queued_path(&mut old);
+        same.peer_addr = old.peer_addr;
+        other.peer_addr = "198.51.100.9:9".parse().unwrap();
+        same.adopt_path_state(&mut old);
+        assert_sliding_retry(&mut same, false);
+        other.adopt_path_state(&mut old);
+        same.set_peer_addr(other.peer_addr);
+        for dp in [&mut same, &mut other] {
+            assert_sliding_retry(dp, true);
+            assert!(!dp.transport.bulk_proactive());
+            // Heavy loss alone cannot force copies on an unmeasured path.
+            dp.transport
+                .observe_unprotected(FlowClass::Bulk, 100, 1_000);
+            assert!(dp.transport.bulk_raw_loss() > 0.05);
+            assert!(!dp.transport.bulk_proactive());
+        }
+    }
+
+    #[test]
+    fn hybrid_queue_state_survives_an_adaptive_controller_reset() {
+        let (mut a, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        establish_long_queued_path(&mut a);
+        a.bare_lost = 3;
+        a.queued_bare_lost = 5;
+        a.apply_fec_config(&yip_proto::control::FecConfig::default());
+        assert_eq!((a.bare_lost, a.queued_bare_lost), (0, 0));
+        assert!(a.transport.bulk_proactive());
+        assert_sliding_retry(&mut a, false);
+
+        a.rtt.on_send(3, 462);
+        a.on_feedback_rtt(3, 662);
+        assert!(!a.rtt.queue_standing());
+        assert_sliding_retry(&mut a, true);
+    }
+
+    #[test]
+    fn delayed_queue_losses_do_not_restart_copies_after_drain() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.transport.observe_unprotected(FlowClass::Bulk, 0, 10_000);
+        for c in 1..=100 {
+            a.sent_log.insert(c, FlowClass::Bulk, 1000);
+            a.sent_log.mark_bare(c);
+        }
+        a.rtt.on_send(34, 0);
+        feed_report(&mut a, &mut b, 34, vec![], 100);
+        let clean = a.transport.bulk_raw_loss();
+        assert!(!a.transport.bulk_proactive());
+
+        // Only one new bare packet. The gaps are from the previous window.
+        a.rtt.on_send(35, 101);
+        feed_report(&mut a, &mut b, 35, (2..33).collect(), 231);
+        assert!(a.rtt.queue_standing());
+        assert_eq!(a.queued_bare_lost, 30);
+
+        a.rtt.on_send(100, 232);
+        feed_report(&mut a, &mut b, 100, vec![], 332);
+        assert!(!a.rtt.queue_standing());
+        assert_eq!(a.queued_bare_lost, 0);
+        assert!(a.transport.bulk_raw_loss() <= clean);
+        assert!(!a.transport.bulk_proactive());
+    }
+
+    #[test]
+    fn delayed_path_losses_wait_for_an_unqueued_window() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        for c in 1..=100 {
+            a.sent_log.insert(c, FlowClass::Bulk, 1000);
+            a.sent_log.mark_bare(c);
+        }
+        a.rtt.on_send(34, 0);
+        feed_report(&mut a, &mut b, 34, vec![], 100);
+        let clean = a.transport.bulk_raw_loss();
+        feed_report(&mut a, &mut b, 34, (2..18).collect(), 101);
+
+        a.rtt.on_send(66, 102);
+        feed_report(&mut a, &mut b, 66, vec![], 232);
+        assert!(a.rtt.queue_standing());
+        assert_eq!(a.transport.bulk_raw_loss(), clean);
+
+        a.rtt.on_send(100, 233);
+        feed_report(&mut a, &mut b, 100, vec![], 333);
+        assert!(!a.rtt.queue_standing());
+        assert!(a.transport.bulk_raw_loss() > clean);
     }
 
     /// #522: the controller learns from the round trips whether a queue stands,
@@ -6665,6 +7141,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn bare_sends_keep_pending_and_framed_copy_hints() {
+        let (mut a, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        let hint = Arc::new(AtomicU64::new(u64::MAX));
+        a.share_copy_hint(Arc::clone(&hint));
+        a.object_sent(0, 0, 100);
+        assert_eq!(hint.load(Ordering::Relaxed), u64::MAX);
+
+        stock_retx(&mut a, 1, 100);
+        a.object_sent(0, 1, 100);
+        assert_eq!(hint.swap(u64::MAX, Ordering::Relaxed), 100 + ONE_COPY);
+        a.object_sent(1, 0, 101);
+        assert_eq!(hint.swap(u64::MAX, Ordering::Relaxed), 100 + ONE_COPY);
+
+        // The copy comes due on a packet that owes no copy of its own.
+        a.object_sent(2, 0, 100 + ONE_COPY);
+        assert_eq!(hint.swap(u64::MAX, Ordering::Relaxed), 0);
+        assert!(a.copy_line.is_empty());
+        assert_eq!(a.copy_out.len(), 1);
+        // The manager may consume its hint before draining that frame.
+        a.object_sent(3, 0, 101 + ONE_COPY);
+        assert_eq!(hint.load(Ordering::Relaxed), 0);
+        assert_eq!(a.copy_out.len(), 1);
+    }
+
     /// #522: only a packet owing a copy, or of an ARQ class, is kept for
     /// resending: a Default datagram without one is not.
     #[test]
@@ -7258,6 +7759,10 @@ mod tests {
         let (mut new, _) = dataplane_pair(TunnelMode::L3Tun, false);
         new.adopt_path_state(&mut old);
         assert_eq!(new.detector.grace_ms(), grace);
+        let (_, mut different) = dataplane_pair(TunnelMode::L3Tun, false);
+        assert_ne!(different.peer_addr, old.peer_addr);
+        different.adopt_path_state(&mut old);
+        assert_eq!(different.detector.excess_grace_ms(), 0);
     }
 
     /// The hold is capped, and not applied at all past the longest round trip
@@ -8399,6 +8904,58 @@ mod tests {
             a.transport.observe_loss(FlowClass::Bulk, 0.0);
         }
         assert_eq!(a.bulk_repair_ratio(), 0.0, "floor lifted again");
+    }
+
+    // Twenty source symbols make each 5% step in the non-ARQ repair
+    // ratios visible as one symbol, including the boost after a clean report.
+    fn planned_repairs(a: &mut DataPlane, class: FlowClass) -> u32 {
+        let len = 20 * usize::from(a.transport.symbol_size());
+        a.transport.plan_encode_with_class(len, class).1
+    }
+
+    #[test]
+    fn peer_report_only_primes_active_classes_but_shares_channel_loss() {
+        use FlowClass::{Bulk, Default, Realtime};
+
+        for (active, other, rt, bulk, default) in [
+            (Realtime, Bulk, 11, 0.30, 6),
+            (Bulk, Default, 6, 0.55, 6),
+            (Default, Realtime, 6, 0.30, 11),
+        ] {
+            let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+            a.sent_log.insert(1, active, 1000);
+            feed_report(&mut a, &mut b, 1, vec![], 10);
+            assert_eq!(a.last_loss_seen_ms, None);
+
+            // One of two packets in the previously active class is lost.
+            // Only that class has a clean baseline, so its ratio rises to
+            // 55%. Both the other class and the idle one see 1/10 channel
+            // loss as their first sample, giving 30% without the boost.
+            for c in 2..=11 {
+                a.sent_log
+                    .insert(c, if c <= 3 { active } else { other }, 1000);
+            }
+            feed_report(&mut a, &mut b, 11, vec![2], 20);
+            assert_eq!(a.last_loss_seen_ms, Some(20));
+            assert_eq!(planned_repairs(&mut a, Realtime), rt, "{active:?}");
+            assert!((a.bulk_repair_ratio() - bulk).abs() < 1e-6, "{active:?}");
+            assert_eq!(planned_repairs(&mut a, Default), default, "{active:?}");
+        }
+    }
+
+    #[test]
+    fn peer_report_without_sent_history_distinguishes_empty_from_missing() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        let initial = a.bulk_repair_ratio();
+        feed_report(&mut a, &mut b, 1, vec![], 10);
+        assert_eq!(a.bulk_repair_ratio(), initial);
+
+        // No denominator is available. A missing counter still counts as
+        // full channel loss, with no prior clean sample in any class.
+        feed_report(&mut a, &mut b, 3, vec![2], 20);
+        assert_eq!(planned_repairs(&mut a, FlowClass::Realtime), 10);
+        assert!((a.bulk_repair_ratio() - 0.50).abs() < 1e-6);
+        assert_eq!(planned_repairs(&mut a, FlowClass::Default), 10);
     }
 
     #[test]

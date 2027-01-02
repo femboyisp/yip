@@ -1,0 +1,167 @@
+latest-57011-4-10-200
+udp-link receiver-before dev=ipfvYA rx_drop=0 tx_drop=0
+udp-link receiver-before dev=yip0 rx_drop=0 tx_drop=0
+udp-link sender-before dev=ipfvYB rx_drop=0 tx_drop=0
+udp-link sender-before dev=yip0 rx_drop=0 tx_drop=0
+udp-gaps flow=0 count=31250 runs=1 127..128
+udp-gaps flow=1 count=31250 runs=2 25..26 72..73
+udp-link receiver-after dev=ipfvYA rx_drop=0 tx_drop=0
+udp-link receiver-after dev=yip0 rx_drop=0 tx_drop=0
+udp-link sender-after dev=ipfvYB rx_drop=0 tx_drop=0
+udp-link sender-after dev=yip0 rx_drop=0 tx_drop=0
+
+latest-57011-6-10-200
+udp-link receiver-before dev=ipfvYA rx_drop=0 tx_drop=0
+udp-link receiver-before dev=yip0 rx_drop=0 tx_drop=0
+udp-link sender-before dev=ipfvYB rx_drop=0 tx_drop=0
+udp-link sender-before dev=yip0 rx_drop=0 tx_drop=0
+udp-gaps flow=0 count=31250 runs=0
+udp-gaps flow=1 count=31250 runs=0
+udp-link receiver-after dev=ipfvYA rx_drop=0 tx_drop=0
+udp-link receiver-after dev=yip0 rx_drop=0 tx_drop=0
+udp-link sender-after dev=ipfvYB rx_drop=0 tx_drop=0
+udp-link sender-after dev=yip0 rx_drop=0 tx_drop=0
+
+latest-57012-4-10-200
+udp-link receiver-before dev=ipfvYA rx_drop=0 tx_drop=0
+udp-link receiver-before dev=yip0 rx_drop=0 tx_drop=0
+udp-link sender-before dev=ipfvYB rx_drop=0 tx_drop=0
+udp-link sender-before dev=yip0 rx_drop=0 tx_drop=0
+udp-gaps flow=0 count=31250 runs=3 47..48 90..91 228..229
+udp-gaps flow=1 count=31250 runs=5 52..53 61..62 78..79 85..86 109..110
+udp-link receiver-after dev=ipfvYA rx_drop=0 tx_drop=0
+udp-link receiver-after dev=yip0 rx_drop=0 tx_drop=0
+udp-link sender-after dev=ipfvYB rx_drop=0 tx_drop=0
+udp-link sender-after dev=yip0 rx_drop=0 tx_drop=0
+
+latest-57012-6-10-200
+udp-link receiver-before dev=ipfvYA rx_drop=0 tx_drop=0
+udp-link receiver-before dev=yip0 rx_drop=0 tx_drop=0
+udp-link sender-before dev=ipfvYB rx_drop=0 tx_drop=0
+udp-link sender-before dev=yip0 rx_drop=0 tx_drop=0
+udp-gaps flow=0 count=31250 runs=0
+udp-gaps flow=1 count=31250 runs=1 19..20
+udp-link receiver-after dev=ipfvYA rx_drop=0 tx_drop=0
+udp-link receiver-after dev=yip0 rx_drop=0 tx_drop=0
+udp-link sender-after dev=ipfvYB rx_drop=0 tx_drop=0
+udp-link sender-after dev=yip0 rx_drop=0 tx_drop=0
+
+latest-57013-4-10-200
+udp-link receiver-before dev=ipfvYA rx_drop=0 tx_drop=0
+udp-link receiver-before dev=yip0 rx_drop=0 tx_drop=0
+udp-link sender-before dev=ipfvYB rx_drop=0 tx_drop=0
+udp-link sender-before dev=yip0 rx_drop=0 tx_drop=0
+udp-gaps flow=0 count=31250 runs=0
+udp-gaps flow=1 count=31250 runs=0
+udp-link receiver-after dev=ipfvYA rx_drop=0 tx_drop=0
+udp-link receiver-after dev=yip0 rx_drop=0 tx_drop=0
+udp-link sender-after dev=ipfvYB rx_drop=0 tx_drop=0
+udp-link sender-after dev=yip0 rx_drop=0 tx_drop=0
+
+latest-57013-6-10-200
+udp-link receiver-before dev=ipfvYA rx_drop=0 tx_drop=0
+udp-link receiver-before dev=yip0 rx_drop=0 tx_drop=0
+udp-link sender-before dev=ipfvYB rx_drop=0 tx_drop=0
+udp-link sender-before dev=yip0 rx_drop=0 tx_drop=0
+udp-gaps flow=0 count=31250 runs=0
+udp-gaps flow=1 count=31250 runs=0
+udp-link receiver-after dev=ipfvYA rx_drop=0 tx_drop=0
+udp-link receiver-after dev=yip0 rx_drop=0 tx_drop=0
+udp-link sender-after dev=ipfvYB rx_drop=0 tx_drop=0
+udp-link sender-after dev=yip0 rx_drop=0 tx_drop=0
+
+latest-57011-4-15-200
+udp-link receiver-before dev=ipfvYA rx_drop=0 tx_drop=0
+udp-link receiver-before dev=yip0 rx_drop=0 tx_drop=0
+udp-link sender-before dev=ipfvYB rx_drop=0 tx_drop=0
+udp-link sender-before dev=yip0 rx_drop=0 tx_drop=0
+udp-gaps flow=0 count=31250 runs=8 10..11 36..37 66..67 122..123 2040..2044 2048..2049 2050..2051 2052..2054
+udp-gaps flow=1 count=31250 runs=6 0..1 36..37 2038..2039 2042..2043 2044..2046 2052..2053
+udp-link receiver-after dev=ipfvYA rx_drop=0 tx_drop=0
+udp-link receiver-after dev=yip0 rx_drop=0 tx_drop=0
+udp-link sender-after dev=ipfvYB rx_drop=0 tx_drop=0
+udp-link sender-after dev=yip0 rx_drop=0 tx_drop=0
+
+latest-57011-6-15-200
+udp-link receiver-before dev=ipfvYA rx_drop=0 tx_drop=0
+udp-link receiver-before dev=yip0 rx_drop=0 tx_drop=0
+udp-link sender-before dev=ipfvYB rx_drop=0 tx_drop=0
+udp-link sender-before dev=yip0 rx_drop=0 tx_drop=0
+udp-gaps flow=0 count=31250 runs=0
+udp-gaps flow=1 count=31250 runs=0
+udp-link receiver-after dev=ipfvYA rx_drop=0 tx_drop=0
+udp-link receiver-after dev=yip0 rx_drop=0 tx_drop=0
+udp-link sender-after dev=ipfvYB rx_drop=0 tx_drop=0
+udp-link sender-after dev=yip0 rx_drop=0 tx_drop=0
+
+latest-57011-4-10b-200
+udp-link receiver-before dev=ipfvYA rx_drop=0 tx_drop=0
+udp-link receiver-before dev=yip0 rx_drop=0 tx_drop=0
+udp-link sender-before dev=ipfvYB rx_drop=0 tx_drop=0
+udp-link sender-before dev=yip0 rx_drop=0 tx_drop=0
+udp-gaps flow=0 count=31250 runs=0
+udp-gaps flow=1 count=31250 runs=1 730..731
+udp-link receiver-after dev=ipfvYA rx_drop=0 tx_drop=0
+udp-link receiver-after dev=yip0 rx_drop=0 tx_drop=0
+udp-link sender-after dev=ipfvYB rx_drop=0 tx_drop=0
+udp-link sender-after dev=yip0 rx_drop=0 tx_drop=0
+
+latest-57011-6-10b-200
+udp-link receiver-before dev=ipfvYA rx_drop=0 tx_drop=0
+udp-link receiver-before dev=yip0 rx_drop=0 tx_drop=0
+udp-link sender-before dev=ipfvYB rx_drop=0 tx_drop=0
+udp-link sender-before dev=yip0 rx_drop=0 tx_drop=0
+udp-gaps flow=0 count=31250 runs=10 105..106 215..216 305..306 743..745 903..904 1137..1139 1176..1177 2317..2318 ... 28334..28335
+udp-gaps flow=1 count=31250 runs=8 304..305 741..743 1135..1138 1174..1176 2302..2303 2316..2317 2322..2325 28305..28307
+udp-link receiver-after dev=ipfvYA rx_drop=0 tx_drop=0
+udp-link receiver-after dev=yip0 rx_drop=0 tx_drop=0
+udp-link sender-after dev=ipfvYB rx_drop=0 tx_drop=0
+udp-link sender-after dev=yip0 rx_drop=0 tx_drop=0
+
+latest-57011-4-0-2000
+udp-link receiver-before dev=ipfvYA rx_drop=0 tx_drop=0
+udp-link receiver-before dev=yip0 rx_drop=0 tx_drop=0
+udp-link sender-before dev=ipfvYB rx_drop=0 tx_drop=0
+udp-link sender-before dev=yip0 rx_drop=0 tx_drop=0
+udp-gaps flow=0 count=416666 runs=825 38738..38755 39224..39603 41008..41267 41735..41889 42825..43377 43846..44097 44565..44570 45037..45073 ... 416600..416650
+udp-gaps flow=1 count=416666 runs=821 38636..38653 39121..39501 40906..41164 41633..41787 42724..43276 43744..43996 44464..44469 44938..44971 ... 416251..416281
+udp-link receiver-after dev=ipfvYA rx_drop=0 tx_drop=0
+udp-link receiver-after dev=yip0 rx_drop=0 tx_drop=0
+udp-link sender-after dev=ipfvYB rx_drop=0 tx_drop=0
+udp-link sender-after dev=yip0 rx_drop=0 tx_drop=81952
+
+latest-57011-6-0-2000
+udp-link receiver-before dev=ipfvYA rx_drop=0 tx_drop=0
+udp-link receiver-before dev=yip0 rx_drop=0 tx_drop=0
+udp-link sender-before dev=ipfvYB rx_drop=0 tx_drop=0
+udp-link sender-before dev=yip0 rx_drop=0 tx_drop=0
+udp-gaps flow=0 count=416666 runs=93 376487..376575 377485..377519 377967..378254 378257..378285 378558..378686 379594..379614 379616..379630 380022..380149 ... 411362..411681
+udp-gaps flow=1 count=416666 runs=97 375909..375996 376907..376940 377388..377676 377678..377707 378491..379131 379136..379163 380793..380922 382694..382713 ... 415827..416146
+udp-link receiver-after dev=ipfvYA rx_drop=0 tx_drop=0
+udp-link receiver-after dev=yip0 rx_drop=0 tx_drop=0
+udp-link sender-after dev=ipfvYB rx_drop=0 tx_drop=0
+udp-link sender-after dev=yip0 rx_drop=0 tx_drop=8299
+
+latest-57011-4-10-2000
+udp-link receiver-before dev=ipfvYA rx_drop=0 tx_drop=0
+udp-link receiver-before dev=yip0 rx_drop=0 tx_drop=0
+udp-link sender-before dev=ipfvYB rx_drop=0 tx_drop=0
+udp-link sender-before dev=yip0 rx_drop=0 tx_drop=0
+udp-gaps flow=0 count=416666 runs=34039 6..7 10..11 13..14 17..18 21..22 24..25 31..33 61..62 ... 416663..416664
+udp-gaps flow=1 count=416666 runs=34101 2..3 5..6 14..15 41..42 57..59 68..69 76..77 88..89 ... 416660..416661
+udp-link receiver-after dev=ipfvYA rx_drop=0 tx_drop=0
+udp-link receiver-after dev=yip0 rx_drop=0 tx_drop=0
+udp-link sender-after dev=ipfvYB rx_drop=0 tx_drop=0
+udp-link sender-after dev=yip0 rx_drop=0 tx_drop=47148
+
+latest-57011-6-10-2000
+udp-link receiver-before dev=ipfvYA rx_drop=0 tx_drop=0
+udp-link receiver-before dev=yip0 rx_drop=0 tx_drop=0
+udp-link sender-before dev=ipfvYB rx_drop=0 tx_drop=0
+udp-link sender-before dev=yip0 rx_drop=0 tx_drop=0
+udp-gaps flow=0 count=416666 runs=31101 2..3 5..6 46..47 63..64 164..165 166..167 195..197 202..203 ... 416662..416663
+udp-gaps flow=1 count=416666 runs=31046 121..122 132..133 151..152 153..154 159..160 190..191 196..197 203..204 ... 416651..416652
+udp-link receiver-after dev=ipfvYA rx_drop=0 tx_drop=0
+udp-link receiver-after dev=yip0 rx_drop=0 tx_drop=0
+udp-link sender-after dev=ipfvYB rx_drop=0 tx_drop=0
+udp-link sender-after dev=yip0 rx_drop=0 tx_drop=2394

@@ -487,14 +487,19 @@ start_yip() {
 
     CFG_A="$TMPDIR_TEST/yipA.conf"
     CFG_B="$TMPDIR_TEST/yipB.conf"
+    local host_a="$VYA_IP" host_b="$VYB_IP"
+    if [[ ${YIP_OUTER_FAMILY:-4} == 6 ]]; then
+        host_a='[fd00:10::1]'
+        host_b='[fd00:10::2]'
+    fi
     cat > "$CFG_A" <<EOF
 local_private=${PRIV_A}
 local_public=${PUB_A}
 local_pq_seed=${PQ_SEED_A}
 peer_public=${PUB_B}
 pq_public_key=${PQ_PUB_B}
-listen=${VYA_IP}:${YPORT_A}
-peer_endpoint=${VYB_IP}:${YPORT_B}
+listen=${host_a}:${YPORT_A}
+peer_endpoint=${host_b}:${YPORT_B}
 device=${YIP_TUN_DEV}
 shards=${YIP_SHARDS}
 EOF
@@ -505,8 +510,8 @@ local_public=${PUB_B}
 local_pq_seed=${PQ_SEED_B}
 peer_public=${PUB_A}
 pq_public_key=${PQ_PUB_A}
-listen=${VYB_IP}:${YPORT_B}
-peer_endpoint=${VYA_IP}:${YPORT_A}
+listen=${host_b}:${YPORT_B}
+peer_endpoint=${host_a}:${YPORT_A}
 device=${YIP_TUN_DEV}
 shards=${YIP_SHARDS}
 EOF
@@ -523,6 +528,10 @@ EOF
     fi
 
     make_pair "$NS_YA" "$NS_YB" "$VYA" "$VYB" "$VYA_IP" "$VYB_IP" || return 1
+    if [[ ${YIP_OUTER_FAMILY:-4} == 6 ]]; then
+        ip -n "$NS_YA" -6 addr add fd00:10::1/64 dev "$VYA" nodad || return 1
+        ip -n "$NS_YB" -6 addr add fd00:10::2/64 dev "$VYB" nodad || return 1
+    fi
 
     LOG_A="$TMPDIR_TEST/yipA.log"
     LOG_B="$TMPDIR_TEST/yipB.log"

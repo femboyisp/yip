@@ -7125,6 +7125,79 @@ fn prepare_inbound_batch_and_on_udp_batch_item_guards() {
 }
 
 #[test]
+fn prepare_outbound_batch_counts_routed_payloads_and_planned_symbols_separately() {
+    use yip_io::pipeline::Batch;
+    use yip_io::poll::Dispatch;
+
+    let (mut pm, _, ep) = pm_with_established_peer([1; 32], [2; 32], 100);
+    pm.set_split_tunnel_config(
+        Some(true),
+        Some(crate::control::SplitMode::Exclude),
+        Some(vec!["10.0.0.0/8".into()]),
+        None,
+        None,
+    )
+    .unwrap();
+    let PeerSessionState::Established(epochs) = &mut pm.peers[0].state else {
+        panic!("established");
+    };
+    epochs
+        .current_mut()
+        .transport_mut()
+        .set_fec_repair_ratio(0.5);
+
+    let mut blocked = dummy_tun_pkt();
+    blocked[16..20].copy_from_slice(&[10, 42, 0, 1]);
+    // The 16-byte tag pushes the larger payload past the 1,200-byte symbol size.
+    let mut large = dummy_tun_pkt();
+    large.resize(1185, 0);
+    let mut batch = Batch::new();
+    batch.push(&dummy_tun_pkt(), ep);
+    batch.push(&blocked, ep);
+    batch.push(&large, ep);
+    Dispatch::prepare_outbound_batch(&mut pm, &mut batch, 200);
+
+    let snapshot = pm.metrics.snapshot(&[]);
+    assert_eq!(snapshot.traffic.tx_packets, 2);
+    assert_eq!(snapshot.traffic.tx_bytes, 1225);
+    assert_eq!(snapshot.traffic.dropped_packets, 1);
+    assert_eq!(snapshot.split_tunnel.blocked_packets, 1);
+    assert_eq!(snapshot.split_tunnel.blocked_bytes, 40);
+    assert_eq!(snapshot.split_tunnel.overlay_packets, 2);
+    assert_eq!(snapshot.split_tunnel.overlay_bytes, 1225);
+    assert_eq!(pm.split_tunnel.telemetry.overlay_bytes, 1225);
+    // Three source symbols, one parity symbol. A deferred copy isn't sent yet.
+    assert_eq!(snapshot.fec.symbols_tx, 4);
+}
+
+#[test]
+fn prepare_outbound_batch_counts_no_symbols_when_planning_fails() {
+    use yip_io::pipeline::Batch;
+    use yip_io::poll::Dispatch;
+
+    let (mut pm, _, ep) = pm_with_established_peer([1; 32], [2; 32], 100);
+    let PeerSessionState::Established(epochs) = &mut pm.peers[0].state else {
+        panic!("established");
+    };
+    // No send counter remains for planning the packet.
+    let session = epochs.current_mut().session_mut();
+    session
+        .reserve_counters(u64::MAX - session.send_counter())
+        .unwrap();
+    let mut batch = Batch::new();
+    batch.push(&dummy_tun_pkt(), ep);
+    Dispatch::prepare_outbound_batch(&mut pm, &mut batch, 200);
+    let snapshot = pm.metrics.snapshot(&[]);
+    assert_eq!(snapshot.traffic.tx_packets, 1);
+    assert_eq!(snapshot.traffic.tx_bytes, 40);
+    assert_eq!(snapshot.split_tunnel.overlay_packets, 1);
+    assert_eq!(snapshot.split_tunnel.overlay_bytes, 40);
+    assert_eq!(snapshot.fec.symbols_tx, 0);
+    assert_eq!(pm.peers[0].tx_packets, 1);
+    assert_eq!(pm.peers[0].tx_bytes, 40);
+}
+
+#[test]
 fn prepare_outbound_batch_guards_and_counters() {
     use yip_io::pipeline::Batch;
     use yip_io::poll::Dispatch;

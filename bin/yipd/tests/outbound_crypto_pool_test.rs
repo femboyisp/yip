@@ -27,6 +27,7 @@ fn test_outbound_crypto_pool_parallel_encryption_and_in_order_drain() {
             conn_tag: 0x12345678,
             cipher: Arc::clone(&cipher),
             class: FlowClass::Realtime,
+            protection: Default::default(),
             len: pt_len,
             payload: [0u8; MAX_PACKET_LEN],
         };
@@ -92,6 +93,7 @@ fn test_outbound_crypto_pool_burst_stress_1000_packets() {
                 conn_tag: 0x87654321,
                 cipher: Arc::clone(&cipher),
                 class: FlowClass::Bulk,
+                protection: Default::default(),
                 len: pt_len,
                 payload: [0u8; MAX_PACKET_LEN],
             };

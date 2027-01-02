@@ -26,6 +26,9 @@ struct FlowStat {
 pub struct FlowTable {
     map: FxHashMap<FlowKey, FlowStat>,
     order: VecDeque<FlowKey>,
+    // This front record is fresh and already in order at this timestamp.
+    // Further observations in the same millisecond cannot change that.
+    fresh_front_ms: Option<u64>,
     max: usize,
     ttl_ms: u64,
 }
@@ -36,6 +39,7 @@ impl FlowTable {
         Self {
             map: FxHashMap::default(),
             order: VecDeque::new(),
+            fresh_front_ms: None,
             max: max.max(1),
             ttl_ms,
         }
@@ -58,6 +62,29 @@ impl FlowTable {
 
     /// Record one observed packet of `size` bytes on `key` at `now_ms`.
     pub fn observe(&mut self, key: &FlowKey, size: usize, now_ms: u64) {
+        self.record(key, size, now_ms, |_| ());
+    }
+
+    /// Outbound classification needs both the post-update count and the
+    /// heuristic. Read them while the flow record is already in hand.
+    pub(crate) fn observe_and_classify(
+        &mut self,
+        key: &FlowKey,
+        size: usize,
+        now_ms: u64,
+    ) -> (u32, Option<FlowClass>) {
+        self.record(key, size, now_ms, |stat| {
+            (stat.packets, Self::classify_stat(key, stat))
+        })
+    }
+
+    fn record<R>(
+        &mut self,
+        key: &FlowKey,
+        size: usize,
+        now_ms: u64,
+        read: impl FnOnce(&FlowStat) -> R,
+    ) -> R {
         self.evict_expired(now_ms);
         // f32::from has no usize impl; this is a documented size->float widening.
         let size_f = u16::try_from(size)
@@ -79,24 +106,26 @@ impl FlowTable {
                 }
                 stat.packets = stat.packets.saturating_add(1);
                 stat.last_ms = now_ms;
+                read(stat)
             }
             None => {
                 if self.map.len() >= self.max {
                     if let Some(old) = self.order.pop_front() {
+                        self.fresh_front_ms = None;
                         self.map.remove(&old);
                     }
                 }
-                self.map.insert(
-                    key.clone(),
-                    FlowStat {
-                        ewma_size: size_f,
-                        packets: 1,
-                        first_ms: now_ms,
-                        last_ms: now_ms,
-                        order_ms: now_ms,
-                    },
-                );
+                let stat = FlowStat {
+                    ewma_size: size_f,
+                    packets: 1,
+                    first_ms: now_ms,
+                    last_ms: now_ms,
+                    order_ms: now_ms,
+                };
+                let result = read(&stat);
+                self.map.insert(key.clone(), stat);
                 self.order.push_back(key.clone());
+                result
             }
         }
     }
@@ -113,7 +142,10 @@ impl FlowTable {
     /// `FlowClass::Bulk` (which enables reactive ARQ); large UDP flows remain unclassified
     /// here so they fall through to `FlowClass::Default` without destructive ARQ amplification.
     pub fn classify(&self, key: &FlowKey) -> Option<FlowClass> {
-        let stat = self.map.get(key)?;
+        Self::classify_stat(key, self.map.get(key)?)
+    }
+
+    fn classify_stat(key: &FlowKey, stat: &FlowStat) -> Option<FlowClass> {
         if stat.ewma_size > LARGE_BYTES {
             if key.proto == 6 {
                 return Some(FlowClass::Bulk);
@@ -138,6 +170,10 @@ impl FlowTable {
     }
 
     fn evict_expired(&mut self, now_ms: u64) {
+        if self.fresh_front_ms == Some(now_ms) {
+            return;
+        }
+        self.fresh_front_ms = None;
         let limit = self.order.len();
         for _ in 0..limit {
             let Some(front) = self.order.front() else {
@@ -156,6 +192,9 @@ impl FlowTable {
                     self.order.push_back(k);
                 }
             } else {
+                if stat.last_ms == now_ms {
+                    self.fresh_front_ms = Some(now_ms);
+                }
                 break;
             }
         }
@@ -613,6 +652,72 @@ mod tests {
                 max,
                 i
             );
+        }
+    }
+
+    #[test]
+    fn combined_observation_reads_current_count_and_class_across_eviction() {
+        let mut combined = FlowTable::new(3, 100);
+        let mut separate = FlowTable::new(3, 100);
+        let mut tcp = key(443);
+        tcp.proto = 6;
+        let udp = key(444);
+        let other = key(445);
+        let new = key(446);
+        for (k, size, t) in [
+            (&tcp, 60, 0),
+            (&tcp, 1200, 1),
+            (&udp, 80, 2),
+            (&other, 80, 3),
+            (&udp, 80, 4),
+            (&udp, 80, 5),
+            (&udp, 80, 6),
+            (&new, 80, 7),
+            (&tcp, 1500, 8),
+            (&udp, 80, 106),
+            (&udp, 1200, 207),
+            (&other, 1400, 208),
+        ] {
+            separate.observe(k, size, t);
+            assert_eq!(
+                combined.observe_and_classify(k, size, t),
+                (separate.packets(k), separate.classify(k))
+            );
+            assert_eq!(combined.order, separate.order);
+            assert_eq!(combined.len(), separate.len());
+        }
+    }
+
+    #[test]
+    fn only_a_current_front_can_skip_the_next_expiry_check() {
+        let mut table = FlowTable::new(2, 10);
+        table.observe(&key(1), 100, 1);
+        table.observe(&key(2), 100, 2);
+        assert_eq!(table.fresh_front_ms, None);
+        table.observe(&key(1), 100, 2);
+        table.observe(&key(2), 100, 2);
+        assert_eq!(table.fresh_front_ms, Some(2));
+        table.observe(&key(3), 100, 2);
+        assert_eq!(table.fresh_front_ms, None);
+        table.observe(&key(3), 100, 13);
+        assert_eq!(table.len(), 1);
+    }
+
+    #[test]
+    fn same_tick_observations_match_a_full_expiry_check() {
+        let mut fast = FlowTable::new(3, 10);
+        let mut reference = FlowTable::new(3, 10);
+        for t in [0, 1, 2, 12, 23, 22, 23, 24, u64::MAX] {
+            for port in [1, 2, 1, 2, 3, 1, 3, 1, 4, 5, 1, 2, 3] {
+                let k = key(port);
+                reference.fresh_front_ms = None;
+                reference.observe(&k, 1200, t);
+                fast.observe(&k, 1200, t);
+                assert_eq!(fast.order, reference.order);
+                for p in 1..=5 {
+                    assert_eq!(fast.packets(&key(p)), reference.packets(&key(p)));
+                }
+            }
         }
     }
 }
