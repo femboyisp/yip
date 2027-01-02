@@ -655,7 +655,9 @@ impl Carriers {
         let Some(token) = self.slot_token(pubkey) else {
             return false;
         };
-        let slot = self.slots.get_mut(&token).expect("token just found");
+        let Some(slot) = self.slots.get_mut(&token) else {
+            return false;
+        };
         slot.conn.is_connected() && slot.wbuf.queue(dg)
     }
 
@@ -755,7 +757,9 @@ impl Carriers {
     }
 
     fn dial_tls(&mut self, token: u64, now: Instant) {
-        let slot = self.slots.get_mut(&token).expect("token listed");
+        let Some(slot) = self.slots.get_mut(&token) else {
+            return;
+        };
         let stream = match tls::try_connect(slot.addr, &self.tls_sni) {
             Ok(s) => s,
             Err(e) => {
@@ -776,23 +780,33 @@ impl Carriers {
     }
 
     fn drive_dial(&mut self, token: u64, now: Instant) {
-        let slot = self.slots.get_mut(&token).expect("dialing a listed peer");
-        match slot.conn.drive_handshake(now, false) {
-            Ok(true) => {
-                // The queue can grow or drain a prefix across a retry.
-                let stream = slot.conn.stream_mut().expect("connected");
-                let fd = stream.get_ref().as_raw_fd();
-                stream
-                    .ssl_mut()
-                    .set_mode(SslMode::ACCEPT_MOVING_WRITE_BUFFER);
-                let _ = self.poller.set_write_interest(fd, token, false);
-                self.tls_connected.push(slot.pubkey);
+        let failed = {
+            let Some(slot) = self.slots.get_mut(&token) else {
+                return;
+            };
+            match slot.conn.drive_handshake(now, false) {
+                Ok(true) => match slot.conn.stream_mut() {
+                    // The queue can grow or drain a prefix across a retry.
+                    Some(stream) => {
+                        let fd = stream.get_ref().as_raw_fd();
+                        stream
+                            .ssl_mut()
+                            .set_mode(SslMode::ACCEPT_MOVING_WRITE_BUFFER);
+                        let _ = self.poller.set_write_interest(fd, token, false);
+                        self.tls_connected.push(slot.pubkey);
+                        false
+                    }
+                    None => true,
+                },
+                Ok(false) => false,
+                Err(e) => {
+                    eprintln!("carrier: TLS handshake with {} failed: {e}", slot.addr);
+                    true
+                }
             }
-            Ok(false) => {}
-            Err(e) => {
-                eprintln!("carrier: TLS handshake with {} failed: {e}", slot.addr);
-                self.teardown(token, now);
-            }
+        };
+        if failed {
+            self.teardown(token, now);
         }
     }
 
@@ -846,7 +860,12 @@ impl Carriers {
                 continue;
             }
             let _ = tcp.set_nodelay(true);
-            let acceptor = self.acceptor.as_ref().expect("bound with its listener");
+            let Some(acceptor) = self.acceptor.as_ref() else {
+                eprintln!(
+                    "carrier: TLS listener has no acceptor; closed the connection from {from}"
+                );
+                continue;
+            };
             let stream = match tls::try_accept(acceptor, tcp) {
                 Ok(s) => s,
                 Err(e) => {
@@ -884,25 +903,43 @@ impl Carriers {
     /// A completed outer TLS handshake never claims a slot by itself.
     /// Keep every accepted stream in the bounded pool until inner proof.
     fn drive_half_open(&mut self, token: u64, now: Instant) {
+        enum Step {
+            Read,
+            Stop,
+            Close,
+        }
+        let step = {
+            let Some(h) = self.half_open.get_mut(&token) else {
+                return;
+            };
+            if h.conn.is_connecting() {
+                match h.conn.drive_handshake(now, false) {
+                    Ok(true) => match h.conn.stream_mut() {
+                        Some(stream) => {
+                            stream
+                                .ssl_mut()
+                                .set_mode(SslMode::ACCEPT_MOVING_WRITE_BUFFER);
+                            Step::Read
+                        }
+                        None => Step::Close,
+                    },
+                    Ok(false) => Step::Stop,
+                    Err(_) => Step::Close,
+                }
+            } else {
+                Step::Read
+            }
+        };
+        if matches!(step, Step::Stop) {
+            return;
+        }
+        if matches!(step, Step::Close) {
+            self.close_half_open(token);
+            return;
+        }
         let Some(h) = self.half_open.get_mut(&token) else {
             return;
         };
-        if h.conn.is_connecting() {
-            match h.conn.drive_handshake(now, false) {
-                Ok(true) => {
-                    h.conn
-                        .stream_mut()
-                        .expect("connected")
-                        .ssl_mut()
-                        .set_mode(SslMode::ACCEPT_MOVING_WRITE_BUFFER);
-                }
-                Ok(false) => return,
-                Err(_) => {
-                    self.close_half_open(token);
-                    return;
-                }
-            }
-        }
         if h.wbuf.flush(&mut h.conn, &self.poller, token).is_err() {
             self.close_half_open(token);
             return;
@@ -961,10 +998,10 @@ impl Carriers {
             self.close_half_open(token);
             return None;
         }
-        let mut h = self.half_open.remove(&token).expect("pending stream");
+        let mut h = self.half_open.remove(&token)?;
         h.conn.mark_inner_confirmed();
         self.teardown(slot_token, now);
-        let slot = self.slots.get_mut(&slot_token).expect("token listed");
+        let slot = self.slots.get_mut(&slot_token)?;
         slot.conn = h.conn;
         slot.wbuf = h.wbuf;
         // The TLS reader may already have buffered more data.

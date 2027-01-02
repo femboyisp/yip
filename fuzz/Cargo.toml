@@ -14,6 +14,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 serde_json = "1"
 yip-dns = { path = "../crates/yip-dns" }
+yip-io = { path = "../crates/yip-io" }
 yip-membership = { path = "../crates/yip-membership" }
 yip-obf = { path = "../crates/yip-obf" }
 yip-proto = { path = "../crates/yip-proto" }
@@ -117,6 +118,34 @@ bench = false
 [[bin]]
 name = "fuzz_cookie_decode"
 path = "fuzz_targets/fuzz_cookie_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_mdns_packet"
+path = "fuzz_targets/fuzz_mdns_packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_af_xdp_frame"
+path = "fuzz_targets/fuzz_af_xdp_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_tun_offload"
+path = "fuzz_targets/fuzz_tun_offload.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_pmtu_classify"
+path = "fuzz_targets/fuzz_pmtu_classify.rs"
 test = false
 doc = false
 bench = false

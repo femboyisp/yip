@@ -1,6 +1,7 @@
 //! Kernel-bypass-ready packet I/O. M4 adds the io_uring backend (single ring
 //! servicing UDP + TUN/TAP), then AF_XDP. This is the only crate permitted to
 //! contain `unsafe`; every `unsafe` block must carry a `// SAFETY:` comment.
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 pub mod ack_coalesce;
 pub mod addr;
@@ -132,6 +133,10 @@ impl PeerCred {
 /// `SO_PEERCRED` for the user and primary group, `SO_PEERGROUPS` for the
 /// supplementary groups (so `usermod -aG` membership counts).
 #[cfg(target_os = "linux")]
+#[expect(
+    clippy::expect_used,
+    reason = "size_of::<ucred>() is a small constant fitting socklen_t"
+)]
 pub fn get_unix_peer_cred(stream: &std::os::unix::net::UnixStream) -> std::io::Result<PeerCred> {
     use std::os::unix::io::AsRawFd;
     let fd = stream.as_raw_fd();
@@ -168,6 +173,10 @@ pub fn get_unix_peer_cred(stream: &std::os::unix::net::UnixStream) -> std::io::R
 /// kernel cannot say (before 4.13, or no peer): membership then rests on the
 /// primary group alone, which only ever refuses more.
 #[cfg(target_os = "linux")]
+#[expect(
+    clippy::expect_used,
+    reason = "socklen_t is unsigned 32-bit and always fits usize"
+)]
 fn peer_groups(fd: std::os::unix::io::RawFd, room: usize) -> Vec<u32> {
     let gid_size = std::mem::size_of::<libc::gid_t>();
     let mut groups: Vec<libc::gid_t> = vec![0; room];
@@ -411,6 +420,10 @@ impl IoUringIo {
         if res < 0 {
             return Err(io::Error::from_raw_os_error(-res));
         }
+        #[expect(
+            clippy::expect_used,
+            reason = "non-negative CQE result always fits usize"
+        )]
         Ok(usize::try_from(res).expect("non-negative result fits usize"))
     }
 }
@@ -467,6 +480,10 @@ impl DataPlaneIo for PlainIo {
     /// Send up to `datagrams.len()` datagrams in one `sendmmsg(2)` syscall.
     ///
     /// Returns the number of datagrams accepted by the kernel (≤ input length).
+    #[expect(
+        clippy::expect_used,
+        reason = "count <= MAX_DATAGRAM_BATCH fits u32 and non-negative sendmmsg return fits usize"
+    )]
     fn send_batch(&mut self, datagrams: &[&[u8]]) -> io::Result<usize> {
         if datagrams.is_empty() {
             return Ok(0);
@@ -521,6 +538,10 @@ impl DataPlaneIo for PlainIo {
     ///
     /// Writes per-datagram byte counts into `lens` and returns the number of
     /// datagrams received (may be less than `bufs.len()`).
+    #[expect(
+        clippy::expect_used,
+        reason = "count <= MAX_DATAGRAM_BATCH fits u32 and non-negative recvmmsg lengths fit usize"
+    )]
     fn recv_batch(
         &mut self,
         bufs: &mut [[u8; MAX_WIRE_DATAGRAM]],
@@ -586,6 +607,10 @@ impl DataPlaneIo for PlainIo {
 /// it to account for bookkeeping overhead), so callers should not assume the
 /// returned kernel value matches `bytes` exactly — only that the call succeeded.
 ///
+#[expect(
+    clippy::expect_used,
+    reason = "size_of::<i32>() is 4 and fits socklen_t"
+)]
 fn set_single_buffer_opt(
     fd: std::os::fd::RawFd,
     opt_force: Option<libc::c_int>,
@@ -657,6 +682,10 @@ pub fn set_socket_buffers(sock: &UdpSocket, bytes: usize) -> io::Result<()> {
 /// anyone on the path can forge, do not shrink what the socket may send.
 ///
 /// A no-op on other platforms.
+#[expect(
+    clippy::expect_used,
+    reason = "size_of::<c_int>() is 4 and fits socklen_t"
+)]
 pub fn set_no_fragment(sock: &UdpSocket) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
@@ -705,6 +734,10 @@ pub fn set_no_fragment(sock: &UdpSocket) -> io::Result<()> {
 
 /// Whether the IPv6 socket `sock` is IPv6-only (`IPV6_V6ONLY`).
 #[cfg(target_os = "linux")]
+#[expect(
+    clippy::expect_used,
+    reason = "size_of::<c_int>() is 4 and fits socklen_t"
+)]
 fn is_v6_only(sock: &UdpSocket) -> io::Result<bool> {
     let mut value: libc::c_int = 0;
     let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())
@@ -729,6 +762,10 @@ fn is_v6_only(sock: &UdpSocket) -> io::Result<bool> {
 
 /// Whether [`set_no_fragment`] is in effect on `sock` (for both families, on
 /// a dual-stack IPv6 socket). Always `true` on other platforms.
+#[expect(
+    clippy::expect_used,
+    reason = "size_of::<c_int>() is 4 and fits socklen_t"
+)]
 pub fn is_no_fragment(sock: &UdpSocket) -> io::Result<bool> {
     #[cfg(target_os = "linux")]
     {
@@ -778,6 +815,10 @@ pub fn is_no_fragment(sock: &UdpSocket) -> io::Result<bool> {
 ///
 /// If unsupported by the kernel or running on non-Linux systems, returns `Ok(())`
 /// gracefully without failing socket creation.
+#[expect(
+    clippy::expect_used,
+    reason = "size_of::<c_int>() is 4 and fits socklen_t"
+)]
 pub fn enable_udp_gro(sock: &UdpSocket) -> io::Result<()> {
     let fd = sock.as_raw_fd();
 
@@ -868,7 +909,9 @@ pub fn unpin_current_thread() -> io::Result<()> {
 /// Choose the lowest-latency backend that initializes: io_uring if its ring
 /// builds on this kernel, else the portable plain-socket fallback.
 pub fn select_backend(socket: UdpSocket) -> Box<dyn DataPlaneIo> {
-    let clone = socket.try_clone().expect("clone udp socket");
+    let Ok(clone) = socket.try_clone() else {
+        return Box::new(PlainIo::new(socket));
+    };
     match IoUringIo::new(clone) {
         Ok(io) => Box::new(io),
         Err(_) => Box::new(PlainIo::new(socket)),

@@ -183,6 +183,10 @@ const QUIC_UNPROVEN_PER_IP: usize = 4;
 /// `min(QUIC_SYMBOL_CAP, mds − QUIC_YIP_OVERHEAD)`. At the fixed
 /// [`QUIC_MTU`], `mds` is 1162 and this is exactly 1120; the `min` only
 /// matters if quinn ever offers less.
+#[expect(
+    clippy::expect_used,
+    reason = "capped <= QUIC_SYMBOL_CAP (1120) fits u16"
+)]
 fn quic_symbol_size(mds: usize) -> u16 {
     let avail = mds.saturating_sub(QUIC_YIP_OVERHEAD);
     let capped = avail.min(usize::from(QUIC_SYMBOL_CAP));
@@ -338,6 +342,10 @@ fn transport_config() -> Arc<TransportConfig> {
 }
 
 /// Generate a throwaway self-signed server certificate for the outer costume.
+#[expect(
+    clippy::expect_used,
+    reason = "static localhost throwaway cert generation"
+)]
 fn gen_cert() -> (CertificateDer<'static>, PrivatePkcs8KeyDer<'static>) {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])
         .expect("self-signed cert generation");
@@ -348,6 +356,10 @@ fn gen_cert() -> (CertificateDer<'static>, PrivatePkcs8KeyDer<'static>) {
 
 /// Build the QUIC server config (throwaway cert + ALPN `h3` + the spike's
 /// `TransportConfig`). One `Endpoint` carries this to *accept*.
+#[expect(
+    clippy::expect_used,
+    reason = "throwaway self-signed cert and rustls->quinn server config conversion are infallible"
+)]
 fn server_config() -> ServerConfig {
     install_ring_provider();
     let (cert, key) = gen_cert();
@@ -364,6 +376,10 @@ fn server_config() -> ServerConfig {
 
 /// Build the QUIC client config (accept-any-cert verifier + ALPN `h3` + the
 /// spike's `TransportConfig`). The same `Endpoint` uses this to *connect*.
+#[expect(
+    clippy::expect_used,
+    reason = "rustls->quinn client config conversion is infallible"
+)]
 fn client_config() -> ClientConfig {
     install_ring_provider();
     let mut tls = rustls::ClientConfig::builder()

@@ -192,15 +192,18 @@ impl PeerManager {
         // `HANDSHAKE_TOTAL_MS` elapses. `current` is never touched by either
         // path — abandoning just clears `epochs.rekey`, leaving the live
         // session exactly as it was; `needs_rekey` tries again next interval.
-        let (started_ms, last_sent_ms, retry_ms, target, rk_via_relay) = {
-            let rekey = epochs.rekey.as_ref().expect("checked is_some above");
-            (
-                rekey.started_ms,
-                rekey.last_sent_ms,
-                rekey.retry_ms,
-                rekey.target,
-                rekey.via_relay,
-            )
+        let Some((started_ms, last_sent_ms, retry_ms, target, rk_via_relay)) =
+            epochs.rekey.as_ref().map(|rekey| {
+                (
+                    rekey.started_ms,
+                    rekey.last_sent_ms,
+                    rekey.retry_ms,
+                    rekey.target,
+                    rekey.via_relay,
+                )
+            })
+        else {
+            return;
         };
         if now_ms.saturating_sub(started_ms) >= HANDSHAKE_TOTAL_MS {
             epochs.rekey = None;
@@ -209,7 +212,9 @@ impl PeerManager {
         if now_ms.saturating_sub(last_sent_ms) < retry_ms {
             return;
         }
-        let rekey = epochs.rekey.as_mut().expect("checked is_some above");
+        let Some(rekey) = epochs.rekey.as_mut() else {
+            return;
+        };
         // As for a cold start (#568): a peer that started after the Init was
         // made refuses it, so one that goes unanswered gets a new timestamp,
         // after 4, 12, 28... s.

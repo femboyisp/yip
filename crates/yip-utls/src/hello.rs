@@ -152,6 +152,10 @@ pub fn craft(params: &ClientHelloParams, rng: &mut dyn RandomSource) -> Vec<u8> 
     wrap_handshake_message(body.into_bytes())
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "ClientHello body is ~512 bytes, well below u24"
+)]
 fn wrap_handshake_message(body: Vec<u8>) -> Vec<u8> {
     let mut msg = Vec::with_capacity(4 + body.len());
     msg.push(HANDSHAKE_TYPE_CLIENT_HELLO);
@@ -401,6 +405,10 @@ fn shuffle<T>(rng: &mut dyn RandomSource, items: &mut [T]) {
 
 /// A uniform-ish index in `0..bound`, computed from 4 random bytes via
 /// Lemire's multiply-shift method (no modulo bias, no `as` casts).
+#[expect(
+    clippy::expect_used,
+    reason = "extension list bound <= 32 fits u64 and scaled result < bound fits usize"
+)]
 fn rand_index(rng: &mut dyn RandomSource, bound: usize) -> usize {
     let mut buf = [0u8; 4];
     rng.fill(&mut buf);

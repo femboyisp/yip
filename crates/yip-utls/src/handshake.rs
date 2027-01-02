@@ -360,6 +360,7 @@ fn hkdf_extract_for_suite(salt: &[u8], ikm: &[u8], suite: u16) -> Vec<u8> {
 
 /// `HKDF-Extract(salt, ikm) = HMAC-SHA256(salt, ikm)` (RFC 5869 §2.2) — the
 /// SHA-256-only convenience wrapper the RFC 8448 test vectors use.
+#[expect(clippy::expect_used, reason = "SHA-256 HMAC output is always 32 bytes")]
 pub fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> [u8; 32] {
     hkdf_extract_for_suite(salt, ikm, SUITE_AES_128_GCM_SHA256)
         .try_into()
@@ -369,6 +370,10 @@ pub fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> [u8; 32] {
 /// `HKDF-Expand(prk, info, len)` (RFC 5869 §2.3): `T(0) = ""`, `T(n) =
 /// HMAC-Hash(prk, T(n-1) ‖ info ‖ n)`, output = `T(1) ‖ T(2) ‖ …` truncated
 /// to `len`, using the negotiated `suite`'s key-schedule hash.
+#[expect(
+    clippy::expect_used,
+    reason = "TLS 1.3 key/IV lengths are <= 48 bytes, far below 255 * hash_len"
+)]
 fn hkdf_expand_for_suite(prk: &[u8], info: &[u8], len: usize, suite: u16) -> Vec<u8> {
     let key = hmac::Key::new(hmac_algorithm_for_suite(suite), prk);
     let mut out = Vec::with_capacity(len);
@@ -395,6 +400,10 @@ fn hkdf_expand_for_suite(prk: &[u8], info: &[u8], len: usize, suite: u16) -> Vec
 /// `HkdfLabel = u16(len) ‖ u8(len("tls13 "+label)) ‖ "tls13 "+label ‖
 /// u8(len(context)) ‖ context`, then `HKDF-Expand(secret, HkdfLabel, len)`,
 /// using the negotiated `suite`'s key-schedule hash.
+#[expect(
+    clippy::expect_used,
+    reason = "TLS 1.3 labels, transcript hashes, and key lengths fit u8/u16"
+)]
 fn hkdf_expand_label_for_suite(
     secret: &[u8],
     label: &[u8],
@@ -447,12 +456,20 @@ fn derive_secret_for_suite(
 /// `Derive-Secret(secret, label, transcript_hash) =
 /// HKDF-Expand-Label(secret, label, transcript_hash, 32)` (RFC 8446 §7.1),
 /// fixed to SHA-256 — the convenience wrapper the RFC 8448 test vectors use.
+#[expect(
+    clippy::expect_used,
+    reason = "SHA-256 Derive-Secret output is always 32 bytes"
+)]
 pub fn derive_secret(secret: &[u8], label: &[u8], transcript_hash: &[u8]) -> [u8; 32] {
     let v = derive_secret_for_suite(secret, label, transcript_hash, SUITE_AES_128_GCM_SHA256);
     v.try_into()
         .expect("SHA-256 Derive-Secret output is always 32 bytes")
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "caller requests exactly 12 bytes for TLS 1.3 IV"
+)]
 fn iv12(v: Vec<u8>) -> [u8; 12] {
     v.try_into()
         .expect("hkdf_expand_label(..., 12) always returns exactly 12 bytes")

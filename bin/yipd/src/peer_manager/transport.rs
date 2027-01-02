@@ -191,10 +191,9 @@ impl PeerManager {
         if let Some(why) = self.transport_refusal(idx, t) {
             return Err(why);
         }
-        let carriers = self
-            .carriers
-            .as_mut()
-            .expect("refused above without carriers");
+        let Some(carriers) = self.carriers.as_mut() else {
+            return Err(self.carriers_refusal.to_owned());
+        };
         if t == TransportMode::Tls {
             carriers.prepare_tls(&self.peers[idx].pubkey)?;
         }
@@ -245,10 +244,9 @@ impl PeerManager {
         if let Some(why) = self.transport_refusal(idx, t) {
             return Err(why);
         }
-        let carriers = self
-            .carriers
-            .as_mut()
-            .expect("refused above without carriers");
+        let Some(carriers) = self.carriers.as_mut() else {
+            return Err(self.carriers_refusal.to_owned());
+        };
         if t == TransportMode::Tls {
             carriers.prepare_tls(&self.peers[idx].pubkey)?;
         }
@@ -272,8 +270,10 @@ impl PeerManager {
             return;
         };
         if t.is_costume() {
-            c.set_route(pubkey, endpoint, t, Instant::now())
-                .expect("reload validated all destinations and detached moving peers");
+            if let Err(e) = c.set_route(pubkey, endpoint, t, Instant::now()) {
+                eprintln!("yipd: carrier route refresh failed: {e}");
+                return;
+            }
         }
         // Established sessions already follow the configured endpoint.
         // A cold Init has its own retry target and can carry a cookie for
@@ -391,14 +391,16 @@ impl PeerManager {
             collect_out(disp, tun, out);
             if let Some(token) = d.verify_tls_slot {
                 if let Some(peer) = self.take_proven_sender() {
-                    self.carriers
-                        .as_mut()
-                        .expect("carried ingress")
-                        .prove_tls_dial(token, &peer);
+                    if let Some(c) = self.carriers.as_mut() {
+                        c.prove_tls_dial(token, &peer);
+                    }
                 }
             } else if let Some(handle) = d.quic_handle {
                 let proven = self.take_proven_sender();
-                let c = self.carriers.as_mut().expect("carried ingress");
+                let Some(c) = self.carriers.as_mut() else {
+                    let _ = out.extract_if(start.., |reply| reply.dst == d.src);
+                    continue;
+                };
                 if let Some(peer) = proven {
                     c.prove_quic(handle, &peer);
                 }
@@ -440,10 +442,11 @@ impl PeerManager {
                     continue;
                 }
                 let sender = self.take_proven_sender();
-                let c = self
-                    .carriers
-                    .as_mut()
-                    .expect("delivering from a TLS carrier");
+                let Some(c) = self.carriers.as_mut() else {
+                    out.truncate(start);
+                    tun.truncate(before);
+                    continue;
+                };
                 let Some(pubkey) = sender else {
                     // on_udp may also release scheduled traffic for other peers.
                     for dg in out.extract_if(start.., |d| d.dst == src) {
