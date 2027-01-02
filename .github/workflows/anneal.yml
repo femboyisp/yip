@@ -13,6 +13,7 @@ on:
       - 'crates/yip-transport/src/gf256.rs'
       - 'crates/yip-transport/src/pmtu.rs'
       - 'crates/yip-crypto/src/replay_math.rs'
+      - 'crates/yip-dns/src/name_ptr.rs'
       - '.github/workflows/anneal.yml'
   pull_request:
   schedule:
@@ -44,7 +45,7 @@ jobs:
           anneal=true
           if [ "${{ github.event_name }}" = pull_request ] &&
              files="$(git diff --name-only --no-renames "origin/${{ github.base_ref }}...HEAD")" &&
-             ! grep -qE '^(verify/anneal/|crates/yip-transport/src/(gf256|pmtu)\.rs$|crates/yip-crypto/src/replay_math\.rs$|\.github/workflows/anneal\.yml$)' <<<"$files"; then
+             ! grep -qE '^(verify/anneal/|crates/yip-transport/src/(gf256|pmtu)\.rs$|crates/yip-crypto/src/replay_math\.rs$|crates/yip-dns/src/name_ptr\.rs$|\.github/workflows/anneal\.yml$)' <<<"$files"; then
             anneal=false
           fi
           echo "anneal=$anneal" | tee -a "$GITHUB_OUTPUT"
