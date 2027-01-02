@@ -205,6 +205,10 @@ impl SplitRuntime {
         if let Some(policy) = desired {
             let applied = Arc::new(Mutex::new(Some(policy)));
             if active_domains {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "active domain rules spawn the app worker earlier in apply"
+                )]
                 let sync = self
                     .apps
                     .as_ref()

@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 //! `yip-ctrl` CLI and coordination service entrypoint (#370).
 //!
@@ -6,7 +7,7 @@
 //! - `yip-ctrl serve --listen <addr> --db <path> --admin-token-file <path> [--trusted-proxy <ip,...>]
 //!   [--netmap-signing-key <path>] [--netmap-previous-key <path>] [--netmap-new-key] [--relay-signing-key <path> [--relay-dwell-secs <s>] [--relay-hydrate-timeout-secs <s>]
 //!   [--relay-max-moves <n>] [--relay-unhealthy-hold-secs <s>]]`
-//! - `yip-ctrl mesh create --db <path> --name <name> [--ipv4-cidr <cidr>] [--ipv6-cidr <cidr>] [--ca-addr <addr>] [--ca-public <hex>]`
+//! - `yip-ctrl mesh create --db <path> --name <name> [--ipv4-cidr <cidr>] [--ipv6-cidr <cidr>] [--ca-addr <addr>] [--ca-public <hex>] [--allow-all <true|false>]`
 //! - `yip-ctrl ticket create --db <path> --mesh <mesh_id> [--max-uses <n>] [--ttl-secs <secs>] [--bootstrap-token <hex>]`
 
 use std::collections::HashMap;
@@ -56,6 +57,17 @@ fn num_flag<T: std::str::FromStr>(flags: &HashMap<String, String>, name: &str, d
             eprintln!("error: invalid --{name} '{s}'");
             std::process::exit(2);
         }),
+    }
+}
+
+/// A `--flag <true|false>`, or `default` when absent. Anything else is an error,
+/// so a misspelt `--allow-all no` can't create an open mesh.
+fn bool_flag(flags: &HashMap<String, String>, name: &str, default: bool) -> Result<bool, String> {
+    match flags.get(name).map(String::as_str) {
+        None => Ok(default),
+        Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        Some(other) => Err(format!("--{name} must be true or false, not '{other}'")),
     }
 }
 
@@ -110,7 +122,7 @@ fn print_usage() {
              [--netmap-signing-key <path> (default <db>.netmap-key)] [--netmap-previous-key <path>] [--netmap-new-key]\n      \
              [--relay-signing-key <path> [--relay-dwell-secs 50] [--relay-hydrate-timeout-secs 60]\n      \
              [--relay-max-moves 50] [--relay-unhealthy-hold-secs 600]]\n  \
-           yip-ctrl mesh create --db <sqlite-path> --name <name> [--ipv4-cidr 10.42.0.0/16] [--ipv6-cidr <cidr>] [--ca-addr <ip:port>] [--ca-public <hex64>]\n  \
+           yip-ctrl mesh create --db <sqlite-path> --name <name> [--ipv4-cidr 10.42.0.0/16] [--ipv6-cidr <cidr>] [--ca-addr <ip:port>] [--ca-public <hex64>] [--allow-all <true|false> (default true)]\n  \
            yip-ctrl ticket create --db <sqlite-path> --mesh <mesh_id> [--max-uses 1] [--ttl-secs 3600] [--bootstrap-token <hex>]"
     );
 }
@@ -318,7 +330,10 @@ async fn main() {
                         .collect()
                 })
                 .unwrap_or_default();
-            let allow_all = flags.get("allow-all").map(|s| s != "false").unwrap_or(true);
+            let allow_all = bool_flag(&flags, "allow-all", true).unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(2);
+            });
             let store =
                 StoreHandle::open(&db, Arc::new(PresenceHub::new()), Arc::new(RelayHub::new()))
                     .unwrap_or_else(|e| {
@@ -339,7 +354,11 @@ async fn main() {
                     eprintln!("error: create mesh failed: {e}");
                     std::process::exit(1);
                 });
-            println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&resp)
+                    .unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"))
+            );
         }
         "ticket" if args.get(1).map(String::as_str) == Some("create") => {
             let flags = parse_flags(&args[2..]);
@@ -387,7 +406,11 @@ async fn main() {
                     eprintln!("error: create ticket failed: {e}");
                     std::process::exit(1);
                 });
-            println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&resp)
+                    .unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"))
+            );
         }
         _ => {
             print_usage();
@@ -402,6 +425,23 @@ mod tests {
 
     fn flags(args: &[&str]) -> HashMap<String, String> {
         parse_flags(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn bool_flags_accept_only_true_and_false() {
+        let read = |args: &[&str], default| bool_flag(&flags(args), "allow-all", default);
+        assert_eq!(read(&[], true), Ok(true));
+        assert_eq!(read(&[], false), Ok(false));
+        assert_eq!(read(&["--allow-all"], false), Ok(true));
+        assert_eq!(read(&["--allow-all", "true"], false), Ok(true));
+        assert_eq!(read(&["--allow-all", "false"], true), Ok(false));
+        assert_eq!(read(&["--allow-all=false"], true), Ok(false));
+        for bad in ["no", "0", "False", ""] {
+            assert_eq!(
+                read(&["--allow-all", bad], true),
+                Err(format!("--allow-all must be true or false, not '{bad}'"))
+            );
+        }
     }
 
     #[test]

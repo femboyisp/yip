@@ -10,12 +10,18 @@
 ///
 /// Computes the updated checksum in O(1) time without rescanning the entire packet.
 #[inline]
-pub fn update_csum_16(old_csum: u16, old_val: u16, new_val: u16) -> u16 {
+pub const fn update_csum_16(old_csum: u16, old_val: u16, new_val: u16) -> u16 {
     // RFC 1624 Equation 3: HC' = ~(~HC + ~m + m')
-    // Max sum is 3 * 0xFFFF = 0x2FFFD. Folding (sum & 0xFFFF) + (sum >> 16) is at most
-    // 0xFFFD + 2 = 0xFFFF, strictly fitting in 16 bits with no second carry.
-    let sum = u32::from(!old_csum) + u32::from(!old_val) + u32::from(new_val);
+    // Max sum is 3 * 0xFFFF = 0x2FFFD. The first fold `(sum & 0xFFFF) + (sum >> 16)`
+    // can reach 0x10000 when `sum == 0x1FFFF` (e.g. old_csum=0, old_val=0, new_val=1),
+    // so a second fold guarantees the result strictly fits in 16 bits (`<= 0xFFFF`).
+    let sum = (!old_csum as u32) + (!old_val as u32) + (new_val as u32);
     let folded = (sum & 0xffff) + (sum >> 16);
+    let folded = (folded & 0xffff) + (folded >> 16);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "two one's-complement folds guarantee folded <= 0xFFFF"
+    )]
     let mut new_csum = !(folded as u16);
     if new_csum == 0 {
         new_csum = 0xffff;
@@ -790,5 +796,15 @@ mod tests {
         over_offset[32] = 0x80; // 32B > 24B tcp_len
         assert!(!clamp_tcp_mss(&mut over_offset, 1380));
         assert!(!clamp_tcp_mss(&mut over_offset, 1380));
+    }
+
+    #[test]
+    fn update_csum_16_handles_second_carry_at_0x1ffff() {
+        // sum = !0 + !0 + 1 = 0x1FFFF -> first fold = 0x10000 -> second fold = 1 -> !1 = 0xFFFE.
+        assert_eq!(update_csum_16(0x0000, 0x0000, 0x0001), 0xfffe);
+        // sum = !1 + !1 + 3 = 0x1FFFF -> 0xFFFE.
+        assert_eq!(update_csum_16(0x0001, 0x0001, 0x0003), 0xfffe);
+        // sum = !0x0100 + !0x05B4 + 0x06B5 = 0xFEFF + 0xFA4B + 0x06B5 = 0x1FFFF -> 0xFFFE.
+        assert_eq!(update_csum_16(0x0100, 0x05b4, 0x06b5), 0xfffe);
     }
 }

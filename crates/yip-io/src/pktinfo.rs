@@ -24,6 +24,10 @@ pub fn enable(sock: &impl AsRawFd, ipv6: bool) -> io::Result<()> {
 }
 
 /// Turn on the boolean socket option `level`/`name`.
+#[expect(
+    clippy::expect_used,
+    reason = "size_of::<c_int>() is 4 and fits socklen_t"
+)]
 fn set_flag(sock: &impl AsRawFd, level: libc::c_int, name: libc::c_int) -> io::Result<()> {
     let on: libc::c_int = 1;
     let len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())
@@ -53,6 +57,10 @@ struct Control([u8; 256]);
 /// Receive one datagram into `buf`: its length, its sender, and the local
 /// address it was sent to, if [`enable`] was called and the kernel said.
 /// Blocks or not as `sock` does.
+#[expect(
+    clippy::expect_used,
+    reason = "size_of::<sockaddr_storage>() is a small constant fitting socklen_t"
+)]
 pub fn recv(
     sock: &impl AsRawFd,
     buf: &mut [u8],
@@ -133,6 +141,10 @@ fn can_be_source(ip: IpAddr) -> bool {
 /// kernel picks if `None`. On an `AF_INET6` socket an IPv4 `src` is sent as
 /// its IPv4-mapped form, which the kernel accepts for an IPv4-mapped `dst`;
 /// an IPv6 `src` for an IPv4 `dst` is refused. Blocks or not as `sock` does.
+#[expect(
+    clippy::expect_used,
+    reason = "in_pktinfo/in6_pktinfo sizes and CMSG_SPACE/CMSG_LEN are small constants fitting u32/usize"
+)]
 pub fn send(
     sock: &impl AsRawFd,
     payload: &[u8],

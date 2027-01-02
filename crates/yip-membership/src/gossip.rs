@@ -25,6 +25,10 @@ pub enum GossipMsg {
 impl GossipMsg {
     /// Serialize `self` onto `out`: a one-byte discriminant, then a
     /// `u16`-length-prefixed, variant-specific body.
+    #[expect(
+        clippy::expect_used,
+        reason = "gossip message entry/record lengths are bounded well below u16::MAX"
+    )]
     pub fn encode(&self, out: &mut Vec<u8>) {
         match self {
             GossipMsg::Digest(entries) => {

@@ -44,6 +44,10 @@ pub struct Record {
 /// appends the v2 extension block `[RECORD_EXT_VERSION_2(1) | tag_count(u16 BE)
 /// | (tag(1) | len(u16 BE) | val)*]`; when `r.tags` is empty, the output is
 /// byte-identical to v1.
+#[expect(
+    clippy::expect_used,
+    reason = "record cert/endpoint/tag counts and lengths are bounded well below u16::MAX"
+)]
 pub fn record_signing_body(r: &Record) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&r.node_id);

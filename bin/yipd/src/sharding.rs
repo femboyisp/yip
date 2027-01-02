@@ -28,9 +28,14 @@ pub fn shard_for_addr(addr: Ipv6Addr, num_shards: usize) -> usize {
     }
     let octets = addr.octets();
     let hash = if octets[0] == 0xfd {
-        u64::from_be_bytes(octets[1..9].try_into().expect("slice has length 8"))
+        u64::from_be_bytes([
+            octets[1], octets[2], octets[3], octets[4], octets[5], octets[6], octets[7], octets[8],
+        ])
     } else {
-        u64::from_be_bytes(octets[8..16].try_into().expect("slice has length 8"))
+        u64::from_be_bytes([
+            octets[8], octets[9], octets[10], octets[11], octets[12], octets[13], octets[14],
+            octets[15],
+        ])
     };
     (hash % num_shards as u64) as usize
 }
@@ -100,8 +105,10 @@ pub fn shard_for_wire_header(header: &[u8], num_shards: usize) -> usize {
     if num_shards <= 1 || header.len() < 10 {
         return 0;
     }
-    let conn_tag = u64::from_be_bytes(header[0..8].try_into().expect("slice has length 8"));
-    let object_id = u16::from_be_bytes(header[8..10].try_into().expect("slice has length 2"));
+    let conn_tag = u64::from_be_bytes([
+        header[0], header[1], header[2], header[3], header[4], header[5], header[6], header[7],
+    ]);
+    let object_id = u16::from_be_bytes([header[8], header[9]]);
     shard_for_fec_symbol(conn_tag, object_id, num_shards)
 }
 
@@ -1050,6 +1057,10 @@ pub enum ShardMsg {
     HandshakeForward(Vec<u8>, std::net::SocketAddr),
     /// Control packet opened by another shard, for this one to act on as well.
     SharedControl(SharedControlMsg),
+    /// Path RTT and loss hint measured by another shard on this epoch (#625),
+    /// so idle shards start new flows with accurate proactive protection and
+    /// retry timing.
+    PathHint(PathHintMsg),
     /// Another shard saw the peer use a rekey's new epoch: switch to it.
     EpochConfirmed {
         peer_pk: [u8; 32],
@@ -1278,6 +1289,15 @@ pub struct SharedControlMsg {
     pub counter: u64,
     pub payload: Vec<u8>,
     pub src: std::net::SocketAddr,
+}
+
+/// Path RTT and loss observations measured by one shard and shared with the
+/// other shards on the same peer epoch (#625).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathHintMsg {
+    pub peer_pk: [u8; 32],
+    pub conn_tag: u64,
+    pub hint: crate::dataplane::PathHint,
 }
 
 /// Backwards-compatible alias for cross-shard packet messages.
@@ -1671,6 +1691,7 @@ pub(crate) fn share_with_shards<const CAP: usize>(
                 | ShardMsg::PeerDatagram(..)
                 | ShardMsg::HandshakeForward(..)
                 | ShardMsg::SharedControl(_)
+                | ShardMsg::PathHint(_)
                 // Said again while data keeps coming from there.
                 | ShardMsg::DataFrom { .. }
                 | ShardMsg::ForceRekey { .. } => {
@@ -1914,6 +1935,7 @@ pub(crate) fn apply_peer_msg(
         | ShardMsg::PeerDatagram(..)
         | ShardMsg::HandshakeForward(..)
         | ShardMsg::SharedControl(_)
+        | ShardMsg::PathHint(_)
         | ShardMsg::DataFrom { .. }
         | ShardMsg::ForceRekey { .. } => {}
     }
@@ -3361,6 +3383,9 @@ pub fn run_sharded(config: Config, num_shards: usize) -> io::Result<()> {
                                             &mut udp_scratch,
                                         );
                                         share_with_shards(&mut manager, &tx_channels);
+                                    }
+                                    ShardMsg::PathHint(msg) => {
+                                        manager.on_shared_path_hint(msg, cached_now_ms);
                                     }
                                     ShardMsg::PeerRemoval(_)
                                     | ShardMsg::RemovePeer(_)
@@ -6477,5 +6502,15 @@ mod tests {
                 .count();
             assert_eq!((routes, epochs), if again { (0, 1) } else { (1, 0) });
         }
+    }
+
+    #[test]
+    fn shard_for_addr_hashes_fd00_and_non_fd_distinctly() {
+        // fd00::/8 hashes octets[1..9] (low byte = octet[8] = 1 -> shard 1);
+        // non-fd00 hashes octets[8..16] (low byte = octet[15] = 2 -> shard 2).
+        let mesh = Ipv6Addr::new(0xfd00, 0, 0, 0, 0x0100, 0, 0, 0x0002);
+        let non_mesh = Ipv6Addr::new(0xfe80, 0, 0, 0, 0x0100, 0, 0, 0x0002);
+        assert_eq!(shard_for_addr(mesh, 4), 1);
+        assert_eq!(shard_for_addr(non_mesh, 4), 2);
     }
 }

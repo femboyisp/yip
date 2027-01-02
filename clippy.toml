@@ -1,0 +1,7 @@
+# Workspace Clippy configuration (aligns with workspace MSRV and prepares
+# test-exempt panic/unwrap guardrails).
+msrv = "1.89.0"
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
