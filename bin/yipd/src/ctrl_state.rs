@@ -633,6 +633,8 @@ pub struct CliControl {
     pub accept_routes: Option<String>,
     /// `control_accept_split_dns=` (comma-separated domains).
     pub accept_split_dns: Option<String>,
+    /// `control_max_offline=` (seconds, 0 for no limit).
+    pub max_offline: Option<String>,
     /// Configure host OS DNS automatically (`--accept-dns` -> `dns_mode=auto`).
     pub accept_dns: bool,
 }
@@ -656,6 +658,7 @@ impl std::fmt::Debug for CliControl {
             .field("allow_exit", &self.allow_exit)
             .field("accept_routes", &self.accept_routes)
             .field("accept_split_dns", &self.accept_split_dns)
+            .field("max_offline", &self.max_offline)
             .field("accept_dns", &self.accept_dns)
             .finish()
     }
@@ -694,6 +697,7 @@ pub fn parse_cli_control(
             "--allow-exit" => cli.allow_exit = true,
             "--accept-routes" => cli.accept_routes = Some(value()?),
             "--accept-split-dns" => cli.accept_split_dns = Some(value()?),
+            "--control-max-offline" => cli.max_offline = Some(value()?),
             "--accept-dns" => cli.accept_dns = true,
             other => {
                 return Err(io::Error::new(
@@ -815,6 +819,9 @@ pub fn cli_config(cli: &CliControl, enroll: EnrollFn<'_>) -> io::Result<Config> 
     }
     if let Some(d) = &cli.accept_split_dns {
         lines.push(("control_accept_split_dns", d));
+    }
+    if let Some(s) = &cli.max_offline {
+        lines.push(("control_max_offline", s));
     }
     let mut config = Config::parse(&config_text(&lines))?;
     if cli.accept_dns {
@@ -1032,12 +1039,68 @@ impl NetmapCache {
     /// from rev 0), and the next save replaces it. Every case but a missing
     /// file is logged once.
     pub fn load(path: &Path, seal: &NetmapSeal, trust: &NetmapTrust) -> Self {
-        Self::read(path, seal, trust).unwrap_or_else(|why| {
+        Self::load_with_max_age(path, seal, trust, None).0
+    }
+
+    /// True iff `observed` strictly exceeds `limit` (`control_max_offline=`
+    /// expiry boundary: a map whose age equals the limit is still kept).
+    fn exceeds_max_age(observed: std::time::Duration, limit: std::time::Duration) -> bool {
+        observed > limit
+    }
+
+    /// How old a map dated `modified` is at `now`. `None`: it is dated more
+    /// than a minute ahead (a clock that was set back, or is not set yet).
+    fn age_at(
+        modified: std::time::SystemTime,
+        now: std::time::SystemTime,
+    ) -> Option<std::time::Duration> {
+        const SKEW: std::time::Duration = std::time::Duration::from_secs(60);
+        match now.duration_since(modified) {
+            Ok(age) => Some(age),
+            Err(ahead) => (ahead.duration() <= SKEW).then_some(std::time::Duration::ZERO),
+        }
+    }
+
+    /// [`Self::load`] with an optional `max_age` ceiling (`control_max_offline=`).
+    /// The file's modification time is when the controller last confirmed the
+    /// map. If that is longer ago than `max_age`, or cannot be told, logs once
+    /// and returns an empty map so stale cached peers are not loaded after a
+    /// long outage. Also returns the file's age, so the sync client can carry
+    /// the remaining offline budget across restarts.
+    pub fn load_with_max_age(
+        path: &Path,
+        seal: &NetmapSeal,
+        trust: &NetmapTrust,
+        max_age: Option<std::time::Duration>,
+    ) -> (Self, Option<std::time::Duration>) {
+        let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        let age = modified.and_then(|t| Self::age_at(t, std::time::SystemTime::now()));
+        if max_age.is_some() && modified.is_some() && age.is_none() {
+            eprintln!(
+                "yipd: ignoring cached controller map {} (it is dated in the future, so \
+                 control_max_offline cannot be checked)",
+                path.display()
+            );
+            return (Self::default(), None);
+        }
+        if let (Some(limit), Some(observed)) = (max_age, age) {
+            if Self::exceeds_max_age(observed, limit) {
+                eprintln!(
+                    "yipd: ignoring cached controller map {} (age {}s exceeds control_max_offline={}s)",
+                    path.display(),
+                    observed.as_secs(),
+                    limit.as_secs()
+                );
+                return (Self::default(), None);
+            }
+        }
+        let cache = Self::read(path, seal, trust).unwrap_or_else(|why| {
             if let Some(line) = why.message(path) {
                 eprintln!("{line}");
             }
             Self::default()
-        })
+        });
+        (cache, age)
     }
 
     /// Reads, opens and verifies a saved map, saying why one is not used.
@@ -1087,7 +1150,19 @@ impl NetmapCache {
 
     /// Saves the map sealed (mode 0600, atomically).
     pub fn save(&self, path: &Path, seal: &NetmapSeal) -> io::Result<()> {
-        crate::peer_manager::write_private_atomic(path, &seal.seal(&self.to_json()?)?)
+        self.save_dated(path, seal, None)
+    }
+
+    /// [`Self::save`], dating the file `confirmed`: when the controller last
+    /// confirmed the map (`control_max_offline=`).
+    pub fn save_dated(
+        &self,
+        path: &Path,
+        seal: &NetmapSeal,
+        confirmed: Option<std::time::SystemTime>,
+    ) -> io::Result<()> {
+        let sealed = seal.seal(&self.to_json()?)?;
+        crate::peer_manager::write_private_atomic_dated(path, &sealed, confirmed)
     }
 }
 
@@ -1934,9 +2009,12 @@ mod tests {
                 "10.9.0.0/16",
                 "--accept-split-dns",
                 "corp.example",
+                "--control-max-offline",
+                "0",
             ]),
         )
         .unwrap();
+        assert_eq!(d.max_offline.as_deref(), Some("0"));
         assert_eq!(d.accept_split_dns.as_deref(), Some("corp.example"));
         assert_eq!(d.url, "u");
         assert_eq!(d.accept_routes.as_deref(), Some("10.9.0.0/16"));
@@ -2002,10 +2080,12 @@ mod tests {
             listen: "0.0.0.0:51820".into(),
             state: Some(dir.join("a.ctrl")),
             allow_unsigned_map: true,
+            max_offline: Some("0".into()),
             ..CliControl::default()
         };
         let c = cli_config(&cli, &unsigned_ctrl).unwrap();
         assert!(c.control_allow_unsigned_map);
+        assert_eq!(c.control_max_offline, 0);
         assert_eq!(c.control_public, None);
 
         let cli = CliControl {
@@ -2020,6 +2100,7 @@ mod tests {
         let c = cli_config(&cli, &|_: &EnrollParams<'_>| Ok((response(None), None))).unwrap();
         assert_eq!(c.control_public, Some(ctrl_pub()));
         assert!(!c.control_allow_unsigned_map);
+        assert_eq!(c.control_max_offline, 86_400, "a day unless told otherwise");
         assert!(!c.control_require_signed_map);
 
         let cli = CliControl {
@@ -2411,6 +2492,70 @@ mod tests {
             );
         }
         r
+    }
+
+    #[test]
+    fn a_map_older_than_max_age_is_ignored_and_younger_or_equal_is_kept() {
+        let dir = test_dir("max-age");
+        let (path, _) = sealed_sample(&dir);
+        let seal = seal_for(7, "m1", "n1");
+        let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(100))
+            .unwrap();
+        drop(f);
+        // No limit: kept, age reported.
+        let (m, age) = NetmapCache::load_with_max_age(&path, &seal, &unpinned(), None);
+        assert_eq!(m, sample_map());
+        assert!(age.unwrap() >= std::time::Duration::from_secs(100));
+        // Limit above the age: kept.
+        let (m, age) = NetmapCache::load_with_max_age(
+            &path,
+            &seal,
+            &unpinned(),
+            Some(std::time::Duration::from_secs(500)),
+        );
+        assert_eq!(m, sample_map());
+        assert!(age.is_some());
+        // Limit below the age: ignored, no age.
+        let (m, age) = NetmapCache::load_with_max_age(
+            &path,
+            &seal,
+            &unpinned(),
+            Some(std::time::Duration::from_secs(50)),
+        );
+        assert_eq!(m, NetmapCache::default());
+        assert_eq!(age, None);
+        // Exact boundary: age == limit is kept, age == limit + 1ns expires.
+        let limit = std::time::Duration::from_secs(60);
+        assert!(!NetmapCache::exceeds_max_age(limit, limit));
+        assert!(NetmapCache::exceeds_max_age(
+            limit + std::time::Duration::from_nanos(1),
+            limit
+        ));
+        // Dated ahead: a little is clock skew; more, and its age is unknown.
+        let now = std::time::SystemTime::now();
+        assert_eq!(NetmapCache::age_at(now - limit, now), Some(limit));
+        assert_eq!(
+            NetmapCache::age_at(now + limit, now),
+            Some(std::time::Duration::ZERO)
+        );
+        assert_eq!(
+            NetmapCache::age_at(now + limit + std::time::Duration::from_nanos(1), now),
+            None
+        );
+        let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.set_modified(now + std::time::Duration::from_secs(3_600))
+            .unwrap();
+        drop(f);
+        let (m, age) = NetmapCache::load_with_max_age(&path, &seal, &unpinned(), Some(limit));
+        assert_eq!((m, age), (NetmapCache::default(), None));
+        let (m, _) = NetmapCache::load_with_max_age(&path, &seal, &unpinned(), None);
+        assert_eq!(m, sample_map(), "without a limit its date does not matter");
+        // No file is not an old file.
+        let gone = dir.join("none");
+        let (m, age) = NetmapCache::load_with_max_age(&gone, &seal, &unpinned(), Some(limit));
+        assert_eq!((m, age), (NetmapCache::default(), None));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

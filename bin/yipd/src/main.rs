@@ -136,6 +136,10 @@ fn write_daemon_usage(out: &mut dyn std::io::Write) -> std::io::Result<()> {
     )?;
     writeln!(
         out,
+        "      --control-max-offline <SECONDS> Drop the controller's peers after this long without it (default: 86400, 0: never)"
+    )?;
+    writeln!(
+        out,
         "      --allow-exit        Accept default routes (an exit) from the controller"
     )?;
     writeln!(

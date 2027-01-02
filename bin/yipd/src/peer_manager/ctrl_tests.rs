@@ -424,6 +424,7 @@ fn offline_client_with(
             key: pin,
             state: None,
             require,
+            max_offline: None,
         },
     )
     .unwrap()

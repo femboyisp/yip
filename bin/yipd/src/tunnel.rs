@@ -1025,6 +1025,7 @@ pub(crate) fn configure_manager(
                     key: config.control_public,
                     state: config.control_state.clone(),
                     require: config.control_require_signed_map,
+                    max_offline: control_max_offline_duration(config.control_max_offline),
                 },
             ) {
                 Ok(client) => manager.set_ctrl_sync(Some(client)),
@@ -1048,6 +1049,11 @@ pub(crate) fn configure_manager(
     }
     manager.set_crypto_workers(config.crypto_workers);
     Ok(())
+}
+
+/// Convert `control_max_offline` seconds into an optional duration (`0` = disabled).
+fn control_max_offline_duration(secs: u64) -> Option<std::time::Duration> {
+    (secs > 0).then(|| std::time::Duration::from_secs(secs))
 }
 
 /// Clamps the reactor poll timeout (in milliseconds) to the soonest scheduled micro-jitter
@@ -1895,6 +1901,19 @@ device=yip0
         let listen = exit_listen(&cfg);
         assert!(listen.tcp);
         assert_eq!(listen.port, bound_port);
+    }
+
+    #[test]
+    fn control_max_offline_duration_maps_zero_to_none() {
+        assert_eq!(control_max_offline_duration(0), None);
+        assert_eq!(
+            control_max_offline_duration(1),
+            Some(std::time::Duration::from_secs(1))
+        );
+        assert_eq!(
+            control_max_offline_duration(300),
+            Some(std::time::Duration::from_secs(300))
+        );
     }
 
     #[test]

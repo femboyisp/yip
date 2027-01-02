@@ -488,6 +488,11 @@ impl TrafficDefenseConfig {
     }
 }
 
+/// `control_max_offline` when unset: a day. A removed node cannot keep using
+/// one that is cut off from the controller for longer, and an operator has a
+/// day to bring a failed controller back.
+const DEFAULT_CONTROL_MAX_OFFLINE: u64 = 24 * 60 * 60;
+
 /// Static configuration for one yip tunnel endpoint.
 #[derive(Clone)]
 pub struct Config {
@@ -714,6 +719,13 @@ pub struct Config {
     /// certificate and the last network map, so later starts skip enrolment
     /// and run while the controller is down.
     pub control_state: Option<std::path::PathBuf>,
+    /// Maximum time in seconds that controller-sourced peers stay active
+    /// without a successful controller sync (`control_max_offline=`, default
+    /// 24 hours, `0` = no limit, otherwise at least 120). When non-zero, a
+    /// node offline longer than this drops controller-sourced peers (and
+    /// ignores a `<state>.netmap` last confirmed longer ago than this on
+    /// startup) until the next successful sync restores them.
+    pub control_max_offline: u64,
     /// Accept routes from the controller that cover `0.0.0.0/0` or `::/0`
     /// (exit nodes) (`control_allow_exit=`).
     pub control_allow_exit: bool,
@@ -849,6 +861,7 @@ impl std::fmt::Debug for Config {
             )
             .field("control_public", &self.control_public)
             .field("control_state", &self.control_state)
+            .field("control_max_offline", &self.control_max_offline)
             .field("dns_enabled", &self.dns_enabled)
             .field("dns_listen", &self.dns_listen)
             .field("dns_mode", &self.dns_mode)
@@ -1989,6 +2002,7 @@ impl Config {
         let mut control_require_signed_map = false;
         let mut control_endpoint: Option<String> = None;
         let mut control_state: Option<std::path::PathBuf> = None;
+        let mut control_max_offline = DEFAULT_CONTROL_MAX_OFFLINE;
         let mut control_allow_exit = false;
         let mut control_accept_v4 = Vec::new();
         let mut control_accept_v6 = Vec::new();
@@ -2723,6 +2737,26 @@ impl Config {
                         control_state = Some(std::path::PathBuf::from(clean));
                     }
                 }
+                "control_max_offline" => {
+                    let clean = unquote(val);
+                    control_max_offline = clean.parse::<u64>().map_err(|e| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid control_max_offline '{clean}': {e}"),
+                        )
+                    })?;
+                    // A dead connection is noticed after 60 s, and a new one
+                    // can wait 30 s and then stay silent for 25 s.
+                    if (1..120).contains(&control_max_offline) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "invalid control_max_offline '{clean}': use 0 (off) or at \
+                                 least 120 seconds"
+                            ),
+                        ));
+                    }
+                }
                 "control_endpoint" => {
                     let clean = unquote(val);
                     if !clean.is_empty() {
@@ -3306,6 +3340,7 @@ impl Config {
             control_require_signed_map,
             control_endpoint,
             control_state,
+            control_max_offline,
             control_allow_exit,
             control_accept_v4,
             control_accept_v6,
@@ -5553,6 +5588,7 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
              control_ticket = 'yip-tkt-1'\n\
              control_ca = \"/etc/yip/ca.pem\"\n\
              control_state = '/var/lib/yip/n.ctrl'\n\
+             control_max_offline = 300\n\
              control_insecure = yes\n\
              control_allow_exit = on\n\
              control_public = \"0101010101010101010101010101010101010101010101010101010101010101\"\n\
@@ -5573,6 +5609,7 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
             c.control_state,
             Some(std::path::PathBuf::from("/var/lib/yip/n.ctrl"))
         );
+        assert_eq!(c.control_max_offline, 300);
         assert!(c.control_insecure && c.control_allow_exit);
         assert!(!c.require_exit && c.exit_local.is_empty());
         assert_eq!(c.control_public, Some([1; 32]));
@@ -5614,6 +5651,23 @@ local_public=0000000000000000000000000000000000000000000000000000000000000002
         assert_eq!(c.control_public, None);
         assert!(!c.control_allow_unsigned_map);
         assert!(!c.control_require_signed_map, "off by default until 0.4.0");
+
+        // Unset, a node that cannot reach its controller keeps its peers a day.
+        let c = Config::parse(&format!("{CTRL_BASE}control_url=https://c\n")).unwrap();
+        assert_eq!(c.control_max_offline, 86_400);
+        // control_max_offline is off, or long enough for an idle controller.
+        for (given, ok) in [("0", true), ("1", false), ("119", false), ("120", true)] {
+            let c = Config::parse(&format!(
+                "{CTRL_BASE}control_url=https://c\ncontrol_max_offline={given}\n"
+            ));
+            match c {
+                Ok(c) => assert!(ok && c.control_max_offline.to_string() == given, "{given}"),
+                Err(e) => assert!(
+                    !ok && e.to_string().contains("at least 120"),
+                    "{given}: {e}"
+                ),
+            }
+        }
 
         // An empty control_url is no controller, so there are no peers.
         let err = Config::parse(&format!("{CTRL_BASE}control_url=\"\"\n")).unwrap_err();

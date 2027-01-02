@@ -151,7 +151,7 @@ fn killing_yip_ctrl_leaves_peers_up_and_restarting_resumes_deltas() {
             .verifying_key()
             .to_bytes()
     );
-    let start = |pin: [u8; 32], sk: SigningKey| {
+    let start = |pin: [u8; 32], sk: SigningKey, max_offline: Option<Duration>| {
         CtrlSyncClient::start(
             &ctrl_url,
             &CtrlOptions::default(),
@@ -168,6 +168,7 @@ fn killing_yip_ctrl_leaves_peers_up_and_restarting_resumes_deltas() {
                 key: Some(pin),
                 state: None,
                 require: false,
+                max_offline,
             },
         )
         .expect("start sync")
@@ -179,6 +180,7 @@ fn killing_yip_ctrl_leaves_peers_up_and_restarting_resumes_deltas() {
             .verifying_key()
             .to_bytes(),
         sk_a.clone(),
+        None,
     );
     std::thread::sleep(Duration::from_millis(500));
     assert!(
@@ -188,7 +190,7 @@ fn killing_yip_ctrl_leaves_peers_up_and_restarting_resumes_deltas() {
     assert_eq!(wrong.last_rev(), 0);
     drop(wrong);
 
-    let sync_client = start(pinned, sk_a);
+    let sync_client = start(pinned, sk_a.clone(), None);
     pm_a.set_ctrl_sync(Some(sync_client));
 
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -239,7 +241,7 @@ fn killing_yip_ctrl_leaves_peers_up_and_restarting_resumes_deltas() {
 
     let kp_c = yip_crypto::generate_keypair();
     let sk_c = SigningKey::from_bytes(&[0x33; 32]);
-    let (_enr_c, _) = enroll_with_controller(&EnrollParams {
+    let (enr_c, _) = enroll_with_controller(&EnrollParams {
         control_url: &ctrl_url,
         opts: &CtrlOptions::default(),
         ticket: &ticket.ticket,
@@ -272,8 +274,59 @@ fn killing_yip_ctrl_leaves_peers_up_and_restarting_resumes_deltas() {
         .iter()
         .any(|p| p.public_key == kp_c.public));
 
-    drop(pm_a);
+    // 7. With `control_max_offline`, a node cut off from yip-ctrl does not keep
+    //    a removed node for good: C is removed while A cannot hear of it.
+    let limited = start(pinned, sk_a, Some(Duration::from_secs(2)));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while limited.last_rev() == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_ne!(limited.last_rev(), 0, "A must sync again");
+    pm_a.set_ctrl_sync(Some(limited));
     let _ = shutdown2.send(true);
+    rt.block_on(store2.delete_node(mesh.mesh_id.clone(), enr_c.node_id))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !pm_a.list_peers().is_empty() && Instant::now() < deadline {
+        pm_a.poll_ctrl_sync();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        pm_a.list_peers().is_empty(),
+        "past the limit A must drop the controller's peers"
+    );
+
+    // 8. Once yip-ctrl answers again, B comes back and C does not.
+    let shutdown3 = rt.block_on(async {
+        let listener = TcpListener::bind(ctrl_addr).await.unwrap();
+        let (tx, rx) = watch::channel(false);
+        let state = CtrlServerState {
+            enroll_limiter: Arc::new(yip_ctrl::http::EnrollLimiter::new(u32::MAX)),
+            trusted_proxies: Default::default(),
+            relay_key: None,
+            netmap_key: netmap_key(),
+            relay_hub: store2.relay_hub().clone(),
+            relay_nudge: Default::default(),
+            relay_poll_hold: yip_ctrl::relay_http::RELAY_LONG_POLL_TIMEOUT,
+            relay_clock: Default::default(),
+            store: store2.clone(),
+            admin_token: Arc::new("admin-secret".into()),
+        };
+        tokio::spawn(async move {
+            let _ = serve_http(listener, state, rx).await;
+        });
+        tx
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while pm_a.list_peers().is_empty() && Instant::now() < deadline {
+        pm_a.poll_ctrl_sync();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let back: Vec<_> = pm_a.list_peers().iter().map(|p| p.public_key).collect();
+    assert_eq!(back, [kp_b.public], "only B comes back");
+
+    drop(pm_a);
+    let _ = shutdown3.send(true);
     drop(store2);
     let _ = std::fs::remove_dir_all(&dir);
 }
