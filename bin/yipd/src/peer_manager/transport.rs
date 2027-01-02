@@ -394,17 +394,14 @@ impl PeerManager {
                     if let Some(c) = self.carriers.as_mut() {
                         c.prove_tls_dial(token, &peer);
                     } else {
-                        // `ExtractIf` puts back anything the caller does not
-                        // yield. Drain these replies so they are not sent raw.
-                        out.extract_if(start.., |reply| reply.dst == d.src)
-                            .for_each(drop);
+                        // No carrier left to send these on the stream.
+                        discard_replies_to(out, start, d.src);
                     }
                 }
             } else if let Some(handle) = d.quic_handle {
                 let proven = self.take_proven_sender();
                 let Some(c) = self.carriers.as_mut() else {
-                    out.extract_if(start.., |reply| reply.dst == d.src)
-                        .for_each(drop);
+                    discard_replies_to(out, start, d.src);
                     continue;
                 };
                 if let Some(peer) = proven {
@@ -544,6 +541,15 @@ impl PeerManager {
     }
 }
 
+/// Drop replies to `dst` that this batch appended. Datagrams already in
+/// `out` before `start`, and replies to anyone else, stay.
+///
+/// The iterator has to be consumed. Dropping it puts every element back.
+fn discard_replies_to(out: &mut Vec<EgressDatagram>, start: usize, dst: SocketAddr) {
+    out.extract_if(start.., |reply| reply.dst == dst)
+        .for_each(drop);
+}
+
 /// Copy an `on_udp` outcome: inner packets to `tun`, datagrams to `out`.
 fn collect_out(disp: DispatchOut<'_>, tun: &mut Vec<Vec<u8>>, out: &mut Vec<EgressDatagram>) {
     match disp {
@@ -559,5 +565,29 @@ fn collect_out(disp: DispatchOut<'_>, tun: &mut Vec<Vec<u8>>, out: &mut Vec<Egre
             tun.extend(batch.iter().cloned());
             out.extend(pkts.iter().cloned());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dg(dst: SocketAddr) -> EgressDatagram {
+        EgressDatagram {
+            fate: 1,
+            dst,
+            bytes: vec![1],
+            df_clear: false,
+        }
+    }
+
+    #[test]
+    fn discard_replies_to_removes_only_that_destination_after_start() {
+        let peer: SocketAddr = "192.0.2.1:9".parse().unwrap();
+        let other: SocketAddr = "192.0.2.2:9".parse().unwrap();
+        let mut out = vec![dg(peer), dg(peer), dg(other), dg(peer)];
+        discard_replies_to(&mut out, 1, peer);
+        let left: Vec<SocketAddr> = out.iter().map(|d| d.dst).collect();
+        assert_eq!(left, vec![peer, other]);
     }
 }
