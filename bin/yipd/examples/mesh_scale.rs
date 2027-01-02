@@ -14,7 +14,9 @@
 //!    turn in this one process, and the gate takes the ratio of the
 //!    medians: one measurement each swung both ways by more than the
 //!    budget, on main too;
-//! 4. `tick` cost with N established peers.
+//! 4. `tick` cost with N established peers;
+//! 5. RSS, tick cost and egress after every peer has sent data and gone
+//!    idle, then delivery when the live spokes resume.
 //!
 //! Only the last `--live` spokes are kept after their handshake (the rest
 //! are dropped once established), so the hub's state is measured, not the
@@ -35,6 +37,9 @@
 //! the small mesh's, default unchecked) and `--max-idle-egress-per-peer`
 //! (datagrams/s the hub sends per idle peer, default unchecked; set
 //! `YIP_REKEY_INTERVAL_MS` below the idle window to include rekeys).
+//! The RSS, per-peer tick and idle egress limits apply in both idle phases.
+//! `--max-idle-growth-kib-per-peer` bounds the extra RSS between the two
+//! settled phases (default unchecked).
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -52,6 +57,7 @@ struct Args {
     max_ratio: f64,
     max_tick_ratio: f64,
     max_kib_per_peer: f64,
+    max_idle_growth_kib_per_peer: f64,
     min_established_pct: f64,
     max_tick_ns_per_peer: f64,
     max_idle_egress_per_peer: f64,
@@ -68,6 +74,7 @@ fn parse_args() -> Args {
         max_ratio: 3.0,
         max_tick_ratio: f64::INFINITY,
         max_kib_per_peer: f64::INFINITY,
+        max_idle_growth_kib_per_peer: f64::INFINITY,
         min_established_pct: 100.0,
         max_tick_ns_per_peer: f64::INFINITY,
         max_idle_egress_per_peer: f64::INFINITY,
@@ -83,6 +90,10 @@ fn parse_args() -> Args {
             "--max-ratio" => a.max_ratio = val().parse().expect("--max-ratio"),
             "--max-tick-ratio" => a.max_tick_ratio = val().parse().expect("--max-tick-ratio"),
             "--max-kib-per-peer" => a.max_kib_per_peer = val().parse().expect("--max-kib-per-peer"),
+            "--max-idle-growth-kib-per-peer" => {
+                a.max_idle_growth_kib_per_peer =
+                    val().parse().expect("--max-idle-growth-kib-per-peer");
+            }
             "--max-idle-egress-per-peer" => {
                 a.max_idle_egress_per_peer = val().parse().expect("--max-idle-egress-per-peer");
             }
@@ -104,14 +115,23 @@ fn parse_args() -> Args {
     a
 }
 
-fn rss() -> u64 {
+/// Linux reports VmRSS in KiB. Keep that unit for both per-peer gates.
+fn rss_kib() -> f64 {
     std::fs::read_to_string("/proc/self/status")
         .unwrap_or_default()
         .lines()
         .find_map(|l| l.strip_prefix("VmRSS:"))
         .and_then(|v| v.split_whitespace().next())
-        .and_then(|kb| kb.parse::<u64>().ok())
-        .map_or(0, |kb| kb * 1024)
+        .and_then(|kb| kb.parse().ok())
+        .unwrap_or(0.0)
+}
+
+fn rss_growth_kib(start_kib: f64) -> f64 {
+    (rss_kib() - start_kib).max(0.0)
+}
+
+fn count_f64(count: usize) -> f64 {
+    f64::from(u32::try_from(count).expect("mesh count fits u32"))
 }
 
 fn udp_out(out: &DispatchOut<'_>) -> Vec<Vec<u8>> {
@@ -138,8 +158,8 @@ struct Spoke {
 }
 
 fn endpoint(i: usize) -> SocketAddr {
-    let i = u32::try_from(i).expect("peer index fits u32");
-    SocketAddr::from(([10, (i >> 16) as u8, (i >> 8) as u8, i as u8], 40_000))
+    let [_, a, b, c] = u32::try_from(i).expect("peer index fits u32").to_be_bytes();
+    SocketAddr::from(([10, a, b, c], 40_000))
 }
 
 const HUB_EP: ([u8; 4], u16) = ([192, 0, 2, 1], 443);
@@ -195,12 +215,12 @@ struct Mesh {
     /// Handshakes that took a second round trip: the hub answered the
     /// first Init with a cookie (its load gate, #566).
     cookie_handshakes: usize,
-    /// What each spoke would send next once established (its queued data
-    /// packet), held back: the budgets are for sessions that are up and
-    /// idle. Delivered afterwards for the figures without a gate.
+    /// The first data packet from each spoke that won't be kept live.
+    /// Hold these back until the connected-only measurement is complete.
     queued: Vec<(SocketAddr, Vec<Vec<u8>>)>,
-    rss_configured: u64,
-    rss_established: u64,
+    rss_start_kib: f64,
+    rss_configured_kib: f64,
+    rss_established_kib: f64,
     idle_datagrams_per_sec: f64,
 }
 
@@ -229,7 +249,7 @@ fn build_mesh(n: usize, live: usize, obf: bool) -> Mesh {
         })
         .collect();
 
-    let rss0 = rss();
+    let rss_start_kib = rss_kib();
     let mut hub = PeerManager::new(
         hub_kp.private,
         hub_kp.public,
@@ -243,7 +263,7 @@ fn build_mesh(n: usize, live: usize, obf: bool) -> Mesh {
         hub.set_obf_psk(Some(psk));
     }
     drop(cfgs);
-    let rss_configured = rss().saturating_sub(rss0);
+    let rss_configured_kib = rss_growth_kib(rss_start_kib);
 
     let mut live_spokes = Vec::with_capacity(live);
     let mut handshake_time = Duration::ZERO;
@@ -297,7 +317,11 @@ fn build_mesh(n: usize, live: usize, obf: bool) -> Mesh {
             }
             if is_established(&pm) {
                 done_in = Some(rounds);
-                queued.push((ep, std::mem::take(&mut to_hub)));
+                if i + live < n {
+                    queued.push((ep, std::mem::take(&mut to_hub)));
+                } else {
+                    to_hub.clear();
+                }
             }
         }
         match done_in {
@@ -312,7 +336,7 @@ fn build_mesh(n: usize, live: usize, obf: bool) -> Mesh {
             live_spokes.push(Spoke { pm, ep, packet });
         }
     }
-    let rss_established = rss().saturating_sub(rss0);
+    let rss_established_kib = rss_growth_kib(rss_start_kib);
     Mesh {
         hub,
         live: live_spokes,
@@ -320,8 +344,9 @@ fn build_mesh(n: usize, live: usize, obf: bool) -> Mesh {
         established,
         cookie_handshakes,
         queued,
-        rss_configured,
-        rss_established,
+        rss_start_kib,
+        rss_configured_kib,
+        rss_established_kib,
         idle_datagrams_per_sec: 0.0,
     }
 }
@@ -351,13 +376,13 @@ fn ingress_ns(mesh: &mut Mesh, packets: usize, start_ms: u64) -> (f64, usize) {
         hub_time += t.elapsed();
         sent += dgs.len();
     }
-    (hub_time.as_nanos() as f64 / sent.max(1) as f64, got)
+    (hub_time.as_secs_f64() * 1e9 / count_f64(sent.max(1)), got)
 }
 
 /// Mean `tick` cost, and the datagrams those ticks sent (idle traffic), in
 /// steady state: one simulated minute of 50 ms ticks first lets one-off
 /// start-up work (MTU probing, the first keepalives) finish.
-fn tick_us(mesh: &mut Mesh, ticks: u64, start_ms: u64) -> f64 {
+fn tick_us(mesh: &mut Mesh, ticks: u32, start_ms: u64) -> f64 {
     let settle_until = start_ms + 60_000;
     let mut t_ms = start_ms;
     while t_ms < settle_until {
@@ -369,7 +394,7 @@ fn tick_us(mesh: &mut Mesh, ticks: u64, start_ms: u64) -> f64 {
     let mut sent = 0usize;
     let mut sizes = std::collections::BTreeMap::new();
     for j in 0..ticks {
-        if let Some(out) = mesh.hub.tick(start_ms + 10 * j) {
+        if let Some(out) = mesh.hub.tick(start_ms + 10 * u64::from(j)) {
             sent += out.len();
             for d in out {
                 *sizes
@@ -381,8 +406,8 @@ fn tick_us(mesh: &mut Mesh, ticks: u64, start_ms: u64) -> f64 {
     if std::env::var_os("MESH_SIZES").is_some() {
         eprintln!("idle egress by (type, size bucket): {sizes:?}");
     }
-    let us = t.elapsed().as_secs_f64() * 1e6 / ticks as f64;
-    mesh.idle_datagrams_per_sec = sent as f64 / (ticks as f64 * 0.010);
+    let us = t.elapsed().as_secs_f64() * 1e6 / f64::from(ticks);
+    mesh.idle_datagrams_per_sec = count_f64(sent) / (f64::from(ticks) * 0.010);
     us
 }
 
@@ -402,15 +427,15 @@ fn main() {
 
     let mut small = build_mesh(args.live, args.live, args.obf);
     let mut big = build_mesh(args.peers, args.live, args.obf);
-    let n = args.peers.max(1) as f64;
+    let n = count_f64(args.peers.max(1));
     println!(
         "  {} peers: {} established; configured +{:.1} MiB ({:.0} B/peer), established +{:.1} MiB ({:.0} B/peer)",
         args.peers,
         big.established,
-        big.rss_configured as f64 / 1048576.0,
-        big.rss_configured as f64 / n,
-        big.rss_established as f64 / 1048576.0,
-        big.rss_established as f64 / n,
+        big.rss_configured_kib / 1024.0,
+        big.rss_configured_kib * 1024.0 / n,
+        big.rss_established_kib / 1024.0,
+        big.rss_established_kib * 1024.0 / n,
     );
     let hs_per_sec = n / big.handshake_time.as_secs_f64().max(1e-9);
     println!(
@@ -422,9 +447,10 @@ fn main() {
     let mut small_runs = Vec::with_capacity(INGRESS_ROUNDS);
     let mut big_runs = Vec::with_capacity(INGRESS_ROUNDS);
     let (mut small_got, mut big_got) = (0, 0);
+    let round_ms = u64::try_from(args.packets / 64).expect("round duration fits u64") + 10;
     for r in 0..INGRESS_ROUNDS {
         // `ingress_ns` moves the clock 1 ms per 64 packets; rounds follow on.
-        let start = 1_000 + r as u64 * (args.packets as u64 / 64 + 10);
+        let start = 1_000 + u64::try_from(r).expect("round index fits u64") * round_ms;
         let measure = |mesh: &mut Mesh, runs: &mut Vec<f64>, got: &mut usize| {
             let (ns, g) = ingress_ns(mesh, args.packets, start);
             runs.push(ns);
@@ -457,6 +483,7 @@ fn main() {
         args.live
     );
     let big_tick = tick_us(&mut big, 200, 10_000);
+    let idle_kib = rss_growth_kib(big.rss_start_kib) / n;
     let ratio = big_ns / small_ns.max(1.0);
     println!(
         "  {} peers: ingress median {big_ns:.0} ns/datagram ({big_got} delivered, {ratio:.2}x baseline), tick {big_tick:.1} us ({:.1}x baseline)",
@@ -464,7 +491,7 @@ fn main() {
         big_tick / small_tick.max(1e-9)
     );
 
-    let established_pct = 100.0 * big.established as f64 / n;
+    let established_pct = 100.0 * count_f64(big.established) / n;
     check(
         established_pct >= args.min_established_pct,
         format!(
@@ -472,7 +499,7 @@ fn main() {
             args.min_established_pct
         ),
     );
-    let kib_per_peer = big.rss_established as f64 / n / 1024.0;
+    let kib_per_peer = big.rss_established_kib / n;
     check(
         kib_per_peer <= args.max_kib_per_peer,
         format!(
@@ -488,7 +515,7 @@ fn main() {
             args.max_tick_ns_per_peer
         ),
     );
-    let small_hs = args.live as f64 / small.handshake_time.as_secs_f64().max(1e-9);
+    let small_hs = count_f64(args.live) / small.handshake_time.as_secs_f64().max(1e-9);
     let hs_ratio = hs_per_sec / small_hs.max(1e-9);
     check(
         hs_ratio >= args.min_handshake_ratio,
@@ -527,25 +554,68 @@ fn main() {
         ),
     );
 
-    // Information, no gate: the same hub after every spoke's queued data
-    // packet has arrived.
-    let rss_before = rss();
-    let mut delivered = 0usize;
+    // The live spokes already sent data. Count actual inner deliveries
+    // from the rest, so a dropped packet can't make the budget look good.
+    let mut activated = 0;
     for (ep, dgs) in std::mem::take(&mut big.queued) {
+        let mut got = 0;
         for dg in &dgs {
-            if !matches!(big.hub.on_udp(ep, dg, 80_000), DispatchOut::None) {
-                delivered += 1;
-            }
+            got += delivered(&big.hub.on_udp(ep, dg, 80_000));
         }
+        activated += usize::from(got == 1);
     }
-    let data_kib = rss().saturating_sub(rss_before) as f64 / n / 1024.0;
-    let data_tick = tick_us(&mut big, 200, 90_000);
-    let data_idle = (big.idle_datagrams_per_sec - small.idle_datagrams_per_sec).max(0.0) / n;
-    println!(
-        "  info (no gate), after one data packet from every spoke ({delivered} datagrams): \
-         +{data_kib:.0} KiB RSS per peer ({:.0} in all), tick {:.1} ns per peer, idle egress {data_idle:.2}/s per peer",
-        kib_per_peer + data_kib,
-        data_tick * 1_000.0 / n
+    let expected = big.established.saturating_sub(big.live.len());
+    check(
+        activated == expected,
+        format!("first packet delivered from {activated}/{expected} previously idle spokes"),
+    );
+
+    // Include the feedback and repair window right after the burst.
+    for now in (80_000..90_000).step_by(50) {
+        let _ = big.hub.tick(now);
+    }
+    // Measure 50 s after settling, covering two keepalive periods and
+    // (with the CI rekey interval) the end of an unanswered rekey round.
+    // Count all egress, and sample RSS after ticks have run as well.
+    let data_tick = tick_us(&mut big, 5_000, 90_000) * 1_000.0 / n;
+    let data_idle = big.idle_datagrams_per_sec / n;
+    let data_kib = rss_growth_kib(big.rss_start_kib) / n;
+    check(
+        idle_kib.max(data_kib) <= args.max_kib_per_peer,
+        format!(
+            "idle RSS per peer: {idle_kib:.0} KiB before data, {data_kib:.0} KiB after (<= {})",
+            args.max_kib_per_peer
+        ),
+    );
+    let growth = data_kib - idle_kib;
+    check(
+        growth <= args.max_idle_growth_kib_per_peer,
+        format!(
+            "idle after data: {growth:+.1} KiB RSS per peer (growth <= {})",
+            args.max_idle_growth_kib_per_peer
+        ),
+    );
+    check(
+        data_tick <= args.max_tick_ns_per_peer,
+        format!(
+            "idle after data: tick {data_tick:.1} ns per peer (<= {})",
+            args.max_tick_ns_per_peer
+        ),
+    );
+    check(
+        data_idle <= args.max_idle_egress_per_peer,
+        format!(
+            "idle after data: egress {data_idle:.3}/s per peer (<= {})",
+            args.max_idle_egress_per_peer
+        ),
+    );
+    let (_, resumed) = ingress_ns(&mut big, args.live, 200_000);
+    check(
+        resumed == args.live,
+        format!(
+            "first packet after idle delivered from {resumed}/{} live spokes",
+            args.live
+        ),
     );
     if args.gate && !failures.is_empty() {
         eprintln!("mesh_scale: {} budget(s) failed", failures.len());

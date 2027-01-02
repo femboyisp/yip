@@ -1794,7 +1794,15 @@ mod tests {
         shards[1].open(sealed.counter, &sealed.ciphertext).unwrap();
         assert!(shards.iter().all(|s| !s.carried_data()));
         assert!(!sender.carried_data());
-        shards[3].note_data();
+        shards[3].note_worker_data();
+        shards[2].note_worker_data();
+        assert!(shards[0].take_worker_data());
+        assert!(!shards[0].take_worker_data());
+        shards[0].note_data();
+        assert!(!shards[0].take_worker_data());
+        shards[1].note_worker_data();
+        assert!(!sender.take_worker_data());
+        assert!(shards[0].take_worker_data());
         assert!(shards.iter().all(Session::carried_data));
         assert!(!sender.carried_data(), "a different key set");
         let (_, other) = sharded_receivers();

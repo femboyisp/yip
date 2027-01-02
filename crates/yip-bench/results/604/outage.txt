@@ -1,0 +1,33 @@
+Before a 135s two-way outage
+PING 10.9.0.1 (10.9.0.1) 56(84) bytes of data.
+
+--- 10.9.0.1 ping statistics ---
+2 packets transmitted, 2 received, 0% packet loss, time 201ms
+rtt min/avg/max/mdev = 0.410/10.681/20.953/10.271 ms
+65s quiet
+		udp dport 7557 @th,64,8 0x0 counter packets 28 bytes 35336
+		udp dport 7557 counter packets 34 bytes 35858
+		udp dport 7557 @th,64,8 0x0 counter packets 40 bytes 50480
+		udp dport 7557 counter packets 46 bytes 51002
+135s quiet, past the 90s rekey deadline
+		udp dport 7557 @th,64,8 0x0 counter packets 28 bytes 35336
+		udp dport 7557 counter packets 36 bytes 36032
+		udp dport 7557 @th,64,8 0x0 counter packets 40 bytes 50480
+		udp dport 7557 counter packets 48 bytes 51176
+First packet back
+PING 10.9.0.1 (10.9.0.1) 1364(1392) bytes of data.
+1372 bytes from 10.9.0.1: icmp_seq=1 ttl=64 time=0.374 ms
+
+--- 10.9.0.1 ping statistics ---
+1 packets transmitted, 1 received, 0% packet loss, time 0ms
+rtt min/avg/max/mdev = 0.374/0.374/0.374/0.000 ms
+PING 10.9.0.2 (10.9.0.2) 56(84) bytes of data.
+
+--- 10.9.0.2 ping statistics ---
+30 packets transmitted, 30 received, 0% packet loss, time 6030ms
+rtt min/avg/max/mdev = 0.258/0.382/0.531/0.058 ms
+After resuming traffic
+		udp dport 7557 @th,64,8 0x0 counter packets 29 bytes 36598
+		udp dport 7557 counter packets 308 bytes 70040
+		udp dport 7557 @th,64,8 0x0 counter packets 41 bytes 51742
+		udp dport 7557 counter packets 320 bytes 85208

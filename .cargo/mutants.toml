@@ -118,7 +118,7 @@
 #     `CryptoError::Handshake`, making all mutations within the manual ByteDecode_12 loop
 #     equivalent mutants.
 # 15. `replace < with (<=|==|>) in FecReassembler::push_inner`, only the repair-shard
-#     length checks (yip-transport/src/fec.rs lines 1282 and 1287):
+#     length checks (yip-transport/src/fec.rs lines 1329 and 1334):
 #     `if shard_buf.len() < state.shard_len { shard_buf.resize(..) }` and
 #     `if copy_len < state.shard_len { shard_buf[copy_len..].fill(0) }`.
 #     Every buffer in `repair_pool` is resized to the object's `shard_len` by
@@ -127,7 +127,7 @@
 #     (index >= K) passed the `expected_wire_len` guard, which for it is
 #     `object_size.min(sym) == shard_len`, so `copy_len == shard_len` and the fill is of
 #     an empty range or not done. Each mutant leaves the shard bytes the same.
-#     The other `<` checks in `push_inner` (line 1293, `total_count < state.k`, among
+#     The other `<` checks in `push_inner` (line 1340, `total_count < state.k`, among
 #     them) are mutated and caught.
 # 16. `replace < with > in reconstruct_missing_sources` (yip-transport/src/rs.rs ~line 298)
 #     `if rows.len() < k { return None; }`.
@@ -166,7 +166,7 @@
 #     When `last_source_len == sym`, reading directly from `&ciphertext[(k - 1) * sym..]`
 #     vs reading from `&arena.last_source_pad[..sym]` (into which `&ciphertext[(k - 1) * sym..]`
 #     was copied) produces mathematically identical byte slices.
-# 25. `replace || with && in FecReassembler::push_inner` (yip-transport/src/fec.rs line 1179)
+# 25. `replace || with && in FecReassembler::push_inner` (yip-transport/src/fec.rs line 1226)
 #     `if k == 0 || k >= 255 { return None; }`. Every way `k` is reached is already in
 #     1..=254: `geometry_from_symbol` returns `Known` only for `k < 255`, `resolve_pending`
 #     returns `None` for `k >= 255`, an object in flight keeps the `k` one of those gave,

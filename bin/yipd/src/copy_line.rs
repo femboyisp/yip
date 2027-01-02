@@ -125,6 +125,11 @@ impl CopyLine {
         old.clear();
     }
 
+    /// A new path has no measured bursts. Leave already scheduled copies alone.
+    pub fn reset_loss_runs(&mut self) {
+        self.burst_run = 1.0;
+    }
+
     /// Count `n` more objects sent to the peer.
     pub fn on_sent(&mut self, n: u64) {
         self.sent = self.sent.saturating_add(n);
@@ -253,13 +258,15 @@ impl CopyLine {
     }
 
     /// Fold in a loss report's missing counters: runs of counters `stride`
-    /// apart are one burst. Counters may come in any order.
-    pub fn observe_missing(&mut self, missing: &[u64], stride: u64) {
-        if missing.is_empty() {
+    /// apart are one burst. Counters may come in any order and may
+    /// include earlier objects that predate the current path.
+    pub fn observe_missing(&mut self, missing: &[u64], stride: u64, path_start: u64) {
+        let mut sorted = missing.to_vec();
+        sorted.retain(|&c| c >= path_start);
+        if sorted.is_empty() {
             return;
         }
         let stride = stride.max(1);
-        let mut sorted = missing.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
         let runs = 1 + sorted
@@ -426,14 +433,14 @@ mod tests {
         let mut line = CopyLine::new();
         // Isolated losses: the floor.
         for _ in 0..100 {
-            line.observe_missing(&[10, 20, 30], 1);
+            line.observe_missing(&[10, 20, 30], 1, 0);
         }
         assert!((line.burst_run() - 1.0).abs() < 1e-9);
         assert_eq!(line.depth(), MIN_DEPTH);
         // Runs of 8 (with stride 2, as on a two-shard session).
         let run: Vec<u64> = (0..8).map(|i| 100 + 2 * i).collect();
         for _ in 0..200 {
-            line.observe_missing(&run, 2);
+            line.observe_missing(&run, 2, 0);
         }
         assert!(
             (line.burst_run() - 8.0).abs() < 1e-3,
@@ -444,12 +451,12 @@ mod tests {
         // Very long runs are capped.
         let long: Vec<u64> = (0..64).collect();
         for _ in 0..200 {
-            line.observe_missing(&long, 1);
+            line.observe_missing(&long, 1, 0);
         }
         assert_eq!(line.depth(), MAX_DEPTH);
         // An empty report says nothing.
         let before = line.burst_run();
-        line.observe_missing(&[], 1);
+        line.observe_missing(&[], 1, 0);
         assert!((line.burst_run() - before).abs() < f64::EPSILON);
     }
 
@@ -457,7 +464,7 @@ mod tests {
     fn one_report_moves_the_run_estimate_by_its_gain() {
         let mut line = CopyLine::new();
         // Unsorted, with a duplicate: one run of 4 and one of 1.
-        line.observe_missing(&[13, 10, 12, 11, 11, 40], 1);
+        line.observe_missing(&[13, 10, 12, 11, 11, 40], 1, 0);
         let want = 1.0 + RUN_GAIN * (2.5 - 1.0);
         assert!(
             (line.burst_run() - want).abs() < 1e-12,
@@ -466,7 +473,7 @@ mod tests {
         );
         // Stride 0 is treated as 1.
         let mut s0 = CopyLine::new();
-        s0.observe_missing(&[1, 2], 0);
+        s0.observe_missing(&[1, 2], 0, 0);
         assert!((s0.burst_run() - (1.0 + RUN_GAIN)).abs() < 1e-12);
     }
 

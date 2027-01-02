@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::thread::{Builder, JoinHandle};
 use yip_crypto::session::ChaCha20Poly1305Cipher;
 use yip_io::spsc::{spsc_pair, SpscConsumer, SpscProducer};
-use yip_transport::FlowClass;
+use yip_transport::{FlowClass, PacketProtection};
 
 pub const QUEUE_CAP: usize = 512;
 pub const ROB_CAP: usize = 2048;
@@ -32,6 +32,7 @@ pub struct EncryptTask {
     pub conn_tag: u64,
     pub cipher: Arc<ChaCha20Poly1305Cipher>,
     pub class: FlowClass,
+    pub protection: PacketProtection,
     pub len: usize,
     pub payload: [u8; MAX_PACKET_LEN],
 }
@@ -43,6 +44,7 @@ pub struct CompletedDatagram {
     pub dst: SocketAddr,
     pub counter: u64,
     pub class: FlowClass,
+    pub protection: PacketProtection,
     pub len: usize,
     pub bytes: [u8; MAX_PACKET_LEN],
 }
@@ -125,6 +127,7 @@ impl OutboundCryptoPool {
                                                 dst: task.dst,
                                                 counter: task.counter,
                                                 class: task.class,
+                                                protection: task.protection,
                                                 len: sealed_len,
                                                 bytes: task.payload,
                                             };

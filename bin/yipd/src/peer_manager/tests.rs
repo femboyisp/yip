@@ -5239,6 +5239,62 @@ fn rendezvous_traffic_is_paced_and_reaches_every_peer() {
     );
 }
 
+/// A synchronized resume must spread periodic interface reads across ticks
+/// on both the handshake shard and the data-only shards.
+#[test]
+fn local_mtu_refreshes_are_bounded_and_reach_every_active_peer() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static READS: AtomicUsize = AtomicUsize::new(0);
+    let count = MTU_REFRESHES_PER_TICK * 2 + 1;
+    for shard in [0, 1] {
+        let local = generate_keypair();
+        let configs: Vec<_> = (1..=u8::try_from(count).unwrap())
+            .map(|n| peer_cfg(n, &format!("192.0.2.{n}:7000")))
+            .collect();
+        let mut pm = PeerManager::new(
+            local.private,
+            local.public,
+            &configs,
+            TunnelMode::L3Tun,
+            None,
+            None,
+            false,
+        );
+        pm.set_num_shards(2);
+        pm.set_shard_id(shard);
+        let first_read = 1;
+        let now = first_read + yip_transport::plpmtu::REPROBE_INTERVAL_MS;
+        for (i, peer) in pm.peers.iter_mut().enumerate() {
+            let mut dp = fake_established_dataplane(
+                u64::try_from(i + 1).unwrap(),
+                configs[i].endpoint.unwrap(),
+            );
+            dp.set_local_mtu_lookup(|_| {
+                READS.fetch_add(1, Ordering::Relaxed);
+                Ok(1100) // below the first probe tier, immediately at the ceiling
+            });
+            let _ = dp.tick(first_read);
+            let _ = dp.on_tun_packet(&dummy_tun_pkt(), now);
+            peer.state = PeerSessionState::Established(Box::new(crate::epoch::EpochSet::new(
+                Box::new(dp),
+                now,
+            )));
+        }
+        assert_eq!(READS.swap(0, Ordering::Relaxed), count);
+        for (tick, expected) in [MTU_REFRESHES_PER_TICK, MTU_REFRESHES_PER_TICK, 1, 0]
+            .into_iter()
+            .enumerate()
+        {
+            let _ = pm.tick(now + u64::try_from(tick).unwrap() * 10);
+            assert_eq!(
+                READS.swap(0, Ordering::Relaxed),
+                expected,
+                "shard {shard} tick {tick}"
+            );
+        }
+    }
+}
+
 /// #388: an idle established peer is ticked at most every IDLE_PEER_TICK_MS,
 /// skipped in between without touching its `Peer`, and woken by traffic.
 #[test]
@@ -14494,6 +14550,43 @@ fn a_silent_restarted_peer_is_reached_again() {
     assert_ne!(established_tag(&a, 0), old);
     assert_eq!(established_tag(&a, 0), established_tag(&b, 0));
     assert!(inits < 10, "one handshake, not one every tick: {inits}");
+}
+
+/// #604: a scheduled round that timed out in silence must wake even if
+/// shard zero never sends data and worker requests are too far apart to
+/// trigger the continuous unanswered traffic detector.
+#[test]
+fn sparse_worker_data_wakes_a_silent_rekey() {
+    let mut pair = ShardedPair::new(2);
+    pair.a[0].rekey_interval_ms = 20_000;
+    let original = ShardedPair::tag(&pair.a[0]);
+    assert!(!pair.a[1].on_tun(&dummy_tun_pkt(), 1).is_empty());
+    assert!(!has_handshake_init(pair.a[0].tick(1)));
+    let start = 60_000;
+    assert!(has_handshake_init(pair.a[0].tick(start)));
+    assert!(has_handshake_init(
+        pair.a[0].tick(start + HANDSHAKE_RETRY_MS)
+    ));
+    let end = start + HANDSHAKE_TOTAL_MS;
+    for now in (start + 2 * HANDSHAKE_RETRY_MS..=end + 5_000).step_by(1_000) {
+        assert!(
+            !has_handshake_init(pair.a[0].tick(now)),
+            "unexpected retry at {now}"
+        );
+    }
+    let resumed = end + 5_001;
+    let mut woke = false;
+    for now in (resumed..=resumed + 40_000).step_by(20_000) {
+        assert!(!pair.a[1].on_tun(&dummy_tun_pkt(), now).is_empty());
+        pair.a[1].tick(now);
+        pair.sync(now);
+        if has_handshake_init(pair.a[0].tick(now + IDLE_PEER_TICK_MS)) {
+            woke = true;
+            break;
+        }
+    }
+    assert!(woke, "a sparse worker request should wake shard zero");
+    assert_eq!(ShardedPair::tag(&pair.a[0]), original);
 }
 
 /// #618: a worker shard's data goes unanswered: it asks shard 0, once.

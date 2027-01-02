@@ -95,6 +95,8 @@ pub struct EpochSet {
     pub(crate) previous: Option<Box<DataPlane>>,
     pub(crate) previous_retire_ms: u64,
     pub(crate) rekey: Option<RekeyInFlight>,
+    /// A timed-out round must not immediately start over for an absent peer.
+    pub(crate) rekey_timed_out: bool,
     pub(crate) force_rekey: bool,
     /// The current epoch's step clock looks out of line with the peer's (see
     /// [`DataPlane::count_failed_open`]): it wants a new handshake.
@@ -134,6 +136,7 @@ impl EpochSet {
             previous: None,
             previous_retire_ms: 0,
             rekey: None,
+            rekey_timed_out: false,
             force_rekey: false,
             desync_rekey: false,
             unproven: false,
@@ -368,13 +371,7 @@ impl EpochSet {
         }
     }
 
-    /// Open an inbound datagram against the epochs in order (current, then the
-    /// responder's `next`, then the grace `previous`). Each `DataPlane` fails
-    /// closed on a wrong key (cheap failed AEAD, no misdecrypt), so a wrong
-    /// epoch simply yields `Outcome::None` and we try the next. A NON-None
-    /// result under `next` means the peer has switched to the new epoch →
-    /// promote it (responder confirmed-switch). Steady state (no next/previous)
-    /// is a single try, identical to today.
+    /// Deliver an already opened symbol to the epoch that opened it.
     pub fn inbound_preopened_single_symbol(
         &mut self,
         epoch: u64,
@@ -445,17 +442,8 @@ impl EpochSet {
         if !matches!(out, EpochInboundInto::None) {
             return out;
         }
-        if let Some(next) = self.next.as_mut() {
-            let out = Self::own(next.dp.on_udp_datagram(dg, now_ms));
-            let opened = next.dp.last_opened();
-            self.unproven &= !opened;
-            if !matches!(out, EpochInbound::None) {
-                if !opened {
-                    return Self::from_owned_into(out, tun_buf);
-                }
-                self.promote_next(now_ms);
-                return Self::from_owned_into(self.reorder_through_current(out, now_ms), tun_buf);
-            }
+        if let Some(out) = self.open_next(dg, now_ms) {
+            return Self::from_owned_into(out, tun_buf);
         }
         if let Some(prev) = self.previous.as_mut() {
             let out = Self::own(prev.on_udp_datagram(dg, now_ms));
@@ -468,6 +456,23 @@ impl EpochSet {
         EpochInboundInto::None
     }
 
+    /// If the first confirmation was lost, a keepalive may be the only
+    /// packet the responder sees under the new keys. It authenticates even
+    /// when there is nothing to deliver or send back. Conversely, feedback
+    /// on a partial FEC object alone cannot confirm a switch.
+    fn open_next(&mut self, dg: &[u8], now_ms: u64) -> Option<EpochInbound> {
+        let next = self.next.as_mut()?;
+        let out = Self::own(next.dp.on_udp_datagram(dg, now_ms));
+        if !next.dp.last_opened() {
+            return (!matches!(out, EpochInbound::None)).then_some(out);
+        }
+        self.unproven = false;
+        self.promote_next(now_ms);
+        // Order the confirming packet behind anything the old epoch held.
+        Some(self.reorder_through_current(out, now_ms))
+    }
+
+    /// Try current, the responder's unconfirmed next epoch, then previous.
     pub fn inbound_open(&mut self, dg: &[u8], now_ms: u64) -> EpochInbound {
         // current
         let out = Self::own(self.current.on_udp_datagram(dg, now_ms));
@@ -476,21 +481,8 @@ impl EpochSet {
             return out;
         }
         // next (responder-side unconfirmed new epoch)
-        if let Some(next) = self.next.as_mut() {
-            let out = Self::own(next.dp.on_udp_datagram(dg, now_ms));
-            let opened = next.dp.last_opened();
-            self.unproven &= !opened;
-            if !matches!(out, EpochInbound::None) {
-                if !opened {
-                    return out;
-                }
-                // Confirmed: promote next -> current, old current -> previous.
-                // `next` opens one packet before it is promoted, and its own empty
-                // buffer passes that straight on: place it behind what the old
-                // epoch holds.
-                self.promote_next(now_ms);
-                return self.reorder_through_current(out, now_ms);
-            }
+        if let Some(out) = self.open_next(dg, now_ms) {
+            return out;
         }
         // previous (grace): its inner packets go through current's reorder
         // buffer, which holds what the old epoch left behind a gap.
@@ -700,6 +692,7 @@ impl EpochSet {
         // The rekey schedule counts from the switch; the key steps from when
         // the epoch was installed (see `NextEpoch::created_ms`).
         self.current_created_ms = now_ms;
+        self.rekey_timed_out = false;
         self.current.set_created_on_ratchet_clock(new.created_ms);
         self.previous = Some(old);
         self.desync_rekey_pending = false;
@@ -763,6 +756,7 @@ impl EpochSet {
         self.previous = Some(old);
         self.previous_retire_ms = now_ms.saturating_add(PREVIOUS_EPOCH_GRACE_MS);
         self.rekey = None;
+        self.rekey_timed_out = false;
         self.force_rekey = false;
         self.desync_rekey_pending = false;
         self.epoch = self.epoch.saturating_add(1);
@@ -878,6 +872,21 @@ impl EpochSet {
         self.force_rekey
     }
 
+    /// Always try the scheduled Init and a retry. If the peer has gone
+    /// silent, keep accepting late replies until the usual timeout but
+    /// wait for data or a keepalive before sending more Inits (#604).
+    pub(crate) fn rekey_paused(&self, now_ms: u64) -> bool {
+        let tried = self
+            .rekey
+            .as_ref()
+            .map_or(self.rekey_timed_out, |r| r.last_sent_ms != r.started_ms);
+        tried
+            && !self.force_rekey
+            && self
+                .current
+                .silent_for_rekey(self.current_created_ms, now_ms)
+    }
+
     /// Initiator schedule: rekey when `current` is old enough, none in flight,
     /// and this side is the glare-winner — OR the loser-fallback fires
     /// (`current` aged past 2× the interval and the winner never rekeyed),
@@ -897,6 +906,9 @@ impl EpochSet {
         // Either side: the one that restarted may have nothing to send.
         if self.force_rekey || self.current.unanswered(now_ms) {
             return true;
+        }
+        if self.rekey_paused(now_ms) {
+            return false;
         }
         let age = now_ms.saturating_sub(self.current_created_ms);
         // A shard count from the peer that the replay state was not sized for
@@ -1511,8 +1523,12 @@ mod tests {
         );
         assert!(set.previous.is_some(), "the new epoch was promoted");
 
-        // The repair arrives late, under the old keys.
+        // A second rekey is pending when the repair arrives. It still
+        // belongs to the previous epoch and cannot confirm the next one.
+        set.install_next(epoch_pair().1, [0x32; 32], vec![], None, 4);
         assert_eq!(deliver(&mut set, &lost, 4), vec![1100, 1200, 1300]);
+        assert_eq!(set.epoch(), 2);
+        assert!(set.next.is_some());
     }
 
     /// The initiator's switch (`promote_from_rekey`) keeps the same order.
@@ -1646,6 +1662,34 @@ mod tests {
         match feed(&mut peer_old, &mut set, &old_payload, 501) {
             EpochInbound::Tun(got) => assert_eq!(got, old_payload),
             _ => panic!("expected old-epoch frame to still open via previous"),
+        }
+    }
+
+    #[test]
+    fn a_keepalive_that_needs_no_reply_confirms_the_next_epoch() {
+        for into in [false, true] {
+            let (_, us) = epoch_pair();
+            let (mut peer, next) = epoch_pair();
+            let mut set = EpochSet::new(us, 0);
+            let tag = next.conn_tag();
+            set.install_next(next, [0; 32], Vec::new(), None, 1);
+            let now = crate::dataplane::IDLE_KEEPALIVE_MS;
+            let dg = &peer.tick(now).expect("keepalive")[0].bytes;
+            let mut corrupt = dg.clone();
+            *corrupt.last_mut().unwrap() ^= 1;
+            for bytes in [&corrupt, dg] {
+                if into {
+                    assert!(matches!(
+                        set.inbound_open_into(bytes, now, &mut Vec::new()),
+                        EpochInboundInto::None
+                    ));
+                } else {
+                    assert!(matches!(set.inbound_open(bytes, now), EpochInbound::None));
+                }
+                assert_eq!(set.current().conn_tag() == tag, bytes == dg);
+            }
+            assert!(set.take_control_heard().is_some());
+            assert!(set.next.is_none());
         }
     }
 
@@ -1865,6 +1909,28 @@ mod tests {
         assert!(set.needs_rekey(mine, true, 1_000));
         assert!(!set.needs_rekey(2 * mine - 1, false, 1_000));
         assert!(set.needs_rekey(2 * mine, false, 1_000));
+    }
+
+    #[test]
+    fn rekey_pause_counts_from_activity_and_never_blocks_a_forced_round() {
+        let (_peer, us) = epoch_pair();
+        let created = 10_000;
+        let mut set = EpochSet::new(us, created);
+        let silence = 2 * crate::dataplane::IDLE_KEEPALIVE_MS;
+        set.current.note_data();
+        set.rekey_timed_out = true;
+        assert!(!set.rekey_paused(created + silence - 1));
+        assert!(set.rekey_paused(created + silence));
+
+        let sent = created + silence + 1;
+        set.current.on_tun_packet(&[0x45; 60], sent);
+        assert!(!set.rekey_paused(sent + silence - 1));
+        let now = sent + silence;
+        assert!(set.rekey_paused(now));
+        assert!(!set.needs_rekey(now, true, 1_000));
+        set.trigger_rekey();
+        assert!(!set.rekey_paused(now));
+        assert!(set.needs_rekey(now, true, 1_000));
     }
 
     #[test]

@@ -178,6 +178,10 @@ fn fec_offer_now() -> FecCodec {
 }
 
 const SENT_LOG_CAPACITY: usize = 32_768;
+/// Recent non-feedback controls, held separately so even a full data log
+/// can tell a missing probe from an evicted packet (#522). A normal search
+/// uses at most nine probes, a black-hole round two more.
+const CONTROL_LOG_CAPACITY: usize = 64;
 
 /// The receiver's least reordering grace: a gap younger than this is not yet
 /// reported, and one an original fills at 80% of it or later widens it (a
@@ -476,6 +480,8 @@ pub struct SentLog {
     class_totals: [usize; 4],
     /// Counters sent without parity, ascending, bounded like `order`.
     bare: VecDeque<u64>,
+    /// Probes, their acks and other controls excluded from loss estimates.
+    controls: VecDeque<u64>,
 }
 
 impl SentLog {
@@ -489,6 +495,7 @@ impl SentLog {
             order: VecDeque::new(),
             class_totals: [0; 4],
             bare: VecDeque::new(),
+            controls: VecDeque::new(),
         }
     }
 
@@ -510,6 +517,15 @@ impl SentLog {
         }
         self.class_totals[usize::from(wire_glue::class_to_flags(class))] += 1;
         self.order.push_back((counter, class, len));
+    }
+
+    /// Record a non-feedback control. These are sealed in counter order
+    /// and never reserve the large data log on an idle peer.
+    fn mark_control(&mut self, counter: u64) {
+        if self.controls.len() == CONTROL_LOG_CAPACITY {
+            self.controls.pop_front();
+        }
+        self.controls.push_back(counter);
     }
 
     /// Note that `counter`, a Bulk packet or a feedback report, carries no parity.
@@ -730,6 +746,9 @@ pub struct DataPlane {
     detector: LossDetector,
     mac_table: MacTable,
     last_loss_report_high: u64,
+    /// Earlier counters may still need ARQ after roaming, but their gaps
+    /// do not describe the new path.
+    path_counter_start: u64,
 
     // Feedback / log timers (mirror what ingress thread holds in tunnel.rs).
     last_feedback_ms: u64,
@@ -738,6 +757,9 @@ pub struct DataPlane {
     /// When this session last sent or received DATA (not control: counting
     /// control would let two idle peers keep each other's feedback going).
     last_traffic_ms: u64,
+    /// Authenticated controls and worker traffic wake a paused rekey,
+    /// without restarting this shard's periodic feedback.
+    last_rekey_activity_ms: u64,
     /// The first and the newest data sent since anything the peer sealed was
     /// last heard; see [`Self::unanswered`].
     unanswered: Option<(u64, u64)>,
@@ -1313,9 +1335,11 @@ impl DataPlane {
             },
             mac_table: MacTable::new(DEFAULT_MAC_TABLE_CAPACITY, DEFAULT_MAC_TABLE_TTL_MS),
             last_loss_report_high: 0,
+            path_counter_start: 0,
             last_feedback_ms: 0,
             keepalive_wanted: false,
             last_traffic_ms: 0,
+            last_rekey_activity_ms: 0,
             unanswered: None,
             last_sweep_ms: 0,
             obf_on,
@@ -1491,6 +1515,11 @@ impl DataPlane {
                 self.set_df_clear(false);
                 self.df_raise = DfClearRaise::default();
                 self.rtt.reset();
+                self.transport.reset_path_loss();
+                self.path_counter_start = self.session.send_counter();
+                self.copy_line.reset_loss_runs();
+                self.bare_lost = 0;
+                self.last_loss_seen_ms = None;
                 self.detector.set_retry_ms(NACK_RETRY_DEFAULT_MS);
                 self.detector.reset_reorder();
                 self.pending_path_hint = None;
@@ -1641,16 +1670,19 @@ impl DataPlane {
     pub fn adopt_path_state(&mut self, old: &mut Self) {
         self.inherit_peer_shards(old);
         std::mem::swap(&mut self.reorder_buffer, &mut old.reorder_buffer);
+        self.detector.adopt_reorder_from(&old.detector);
+        self.transport.adopt_controllers_from(&old.transport);
         // Another address, another path: from a relay to direct, say.
         if old.peer_addr == self.peer_addr {
             self.rtt = old.rtt.for_new_counters();
             self.last_own_feedback_ms = old.last_own_feedback_ms;
             self.last_path_hint_ms = old.last_path_hint_ms;
+            self.last_loss_seen_ms = old.last_loss_seen_ms;
+            self.copy_line.adopt_from(&mut old.copy_line);
+        } else {
+            self.transport.reset_path_loss();
+            old.copy_line.clear();
         }
-        self.detector.adopt_reorder_from(&old.detector);
-        self.transport.adopt_controllers_from(&old.transport);
-        // The loss runs carry over; copies owed under the old keys do not.
-        self.copy_line.adopt_from(&mut old.copy_line);
         old.copy_out.clear();
         self.transport.set_symbol_size(old.transport.symbol_size());
         self.plpmtu = old.plpmtu.clone();
@@ -1685,7 +1717,6 @@ impl DataPlane {
             self.blackhole_note = old.blackhole_note.take();
         }
         self.gap_feedback_interval_ms = old.gap_feedback_interval_ms;
-        self.last_loss_seen_ms = old.last_loss_seen_ms;
         old.reorder_passthrough = true;
         self.held_for_previous = false;
         self.set_held_for_previous(old.has_outstanding_repairs());
@@ -2622,7 +2653,8 @@ impl DataPlane {
         let buffer_retx = deferred > 0
             || (class.params().arq
                 && (!self.short_path()
-                    || counter < CLEAN_RETX_WARMUP_PACKETS
+                    || counter.saturating_sub(self.path_counter_start)
+                        < CLEAN_RETX_WARMUP_PACKETS
                     || repair > 0
                     || self
                         .last_loss_seen_ms
@@ -2732,6 +2764,7 @@ impl DataPlane {
                 conn_tag: self.conn_tag,
                 cipher: Arc::clone(&self.send_cipher),
                 class,
+                protection: self.transport.take_packet_protection(),
                 len: inner_len,
                 payload: [0u8; MAX_OUTBOUND_LEN],
             };
@@ -2805,6 +2838,7 @@ impl DataPlane {
         let mut sent = std::mem::take(&mut self.sealed_sent);
         let rlnc_tx = &mut self.rlnc_tx;
         pool.drain_completed(|dg| {
+            transport.restore_packet_protection(dg.protection, now_ms);
             let deferred = frame_symbols_with_class_into(
                 transport,
                 sent_log,
@@ -3235,7 +3269,6 @@ impl DataPlane {
             single_is_inner = true;
             self.tun_drained_count = 1;
         } else {
-            warm_drained(&mut self.tun_drained);
             let l2 = self.l2;
             let tun_drained = &mut self.tun_drained;
             let tun_drained_count = &mut self.tun_drained_count;
@@ -3245,6 +3278,7 @@ impl DataPlane {
                     *tun_drained_count = 1;
                     return;
                 }
+                warm_drained(tun_drained);
                 if single_is_inner {
                     if !tun_drained.is_empty() {
                         tun_drained[0].clear();
@@ -3608,6 +3642,7 @@ impl DataPlane {
         ) {
             self.detector.on_control(counter, now_ms);
             self.control_heard = Some(ControlHeard { path_ack: None });
+            self.last_rekey_activity_ms = now_ms;
             self.unanswered = None;
             return Outcome::None;
         }
@@ -3619,6 +3654,7 @@ impl DataPlane {
         // The detector saw this control counter; it is immediately resolved.
         self.detector.on_control(counter, now_ms);
         self.control_heard = Some(ControlHeard { path_ack: None });
+        self.last_rekey_activity_ms = now_ms;
         self.unanswered = None;
 
         // Decode the ControlFrame.
@@ -3645,7 +3681,7 @@ impl DataPlane {
                 Outcome::None
             }
 
-            ControlFrame::Feedback(report) => {
+            ControlFrame::Feedback(mut report) => {
                 // Reports reach every shard, but a counter only means
                 // something to the shard whose sequence it belongs to.
                 let own_high = self.is_own_counter(report.high_counter);
@@ -3654,6 +3690,14 @@ impl DataPlane {
                 } else {
                     None
                 };
+
+                // Probes share the data counter sequence and can fail even
+                // before leaving this host (#522). Only the sending shard
+                // knows which gaps are controls. Keep the fallback for data
+                // that aged out of the sent log on a busy, long path.
+                report.missing.retain(|&c| {
+                    self.is_own_counter(c) && self.sent_log.controls.binary_search(&c).is_err()
+                });
 
                 // Attribute missing counters to flow classes and size buckets via the sent-log.
                 // Only inspect counters belonging to this shard's stride (#625):
@@ -3674,7 +3718,7 @@ impl DataPlane {
                     own_missing_any = true;
                     own_missing_counters.push(c);
                     // A repeated NACK asks again; it is not new loss.
-                    if !self.reported_missing.insert(c) {
+                    if c < self.path_counter_start || !self.reported_missing.insert(c) {
                         continue;
                     }
                     if self.sent_log.is_bare(c) {
@@ -3719,30 +3763,30 @@ impl DataPlane {
                 }
 
                 let mut sent_bare: u32 = 0;
-                let (sent_rt, sent_bulk, sent_default) =
-                    if own_high && report.high_counter > self.last_loss_report_high {
-                        let start = if self.last_loss_report_high == 0 {
-                            self.sent_log.order.front().map(|(c, _, _)| *c).unwrap_or(0)
-                        } else {
-                            self.last_loss_report_high.saturating_add(1)
-                        };
-                        self.last_loss_report_high = report.high_counter;
-                        sent_bare = self.sent_log.count_bare(start, report.high_counter);
-                        let window_counts = self
-                            .sent_log
-                            .count_classes_in_range(start, report.high_counter);
-                        (
-                            window_counts.realtime,
-                            window_counts.bulk,
-                            window_counts.default,
-                        )
+                let ClassCounts {
+                    realtime: sent_rt,
+                    bulk: sent_bulk,
+                    default: sent_default,
+                } = if advanced_high {
+                    let start = if self.last_loss_report_high == 0 {
+                        self.sent_log.order.front().map(|(c, _, _)| *c).unwrap_or(0)
                     } else {
-                        (
-                            self.sent_log.count_class(FlowClass::Realtime),
-                            self.sent_log.count_class(FlowClass::Bulk),
-                            self.sent_log.count_class(FlowClass::Default),
-                        )
+                        self.last_loss_report_high.saturating_add(1)
                     };
+                    let start = start.max(self.path_counter_start);
+                    self.last_loss_report_high = report.high_counter;
+                    sent_bare = self.sent_log.count_bare(start, report.high_counter);
+                    self.sent_log
+                        .count_classes_in_range(start, report.high_counter)
+                } else if [missing_rt, missing_bulk, missing_default, unmapped_missing] != [0; 4] {
+                    // Only a fresh local gap needs the late-loss fallback.
+                    // A repeated or foreign report is no evidence that
+                    // anything in our sent log arrived successfully.
+                    self.sent_log
+                        .count_classes_in_range(self.path_counter_start, u64::MAX)
+                } else {
+                    ClassCounts::default()
+                };
 
                 if unmapped_missing > 0 {
                     let total_class_sent = sent_default
@@ -3791,7 +3835,10 @@ impl DataPlane {
                 let frac_bulk = compute_frac(missing_bulk, sent_bulk);
                 let frac_default = compute_frac(missing_default, sent_default);
 
-                if own_missing_any {
+                if own_missing_counters
+                    .iter()
+                    .any(|&c| c >= self.path_counter_start)
+                {
                     self.last_loss_seen_ms = Some(now_ms);
                 }
                 if sent_rt > 0 || missing_rt > 0 || channel_loss > 0.0 {
@@ -3852,8 +3899,13 @@ impl DataPlane {
 
                 // How long the peer's loss runs are sets how far copies
                 // are spaced from their packets.
-                self.copy_line
-                    .observe_missing(&own_missing_counters, self.session.stride());
+                if own_high {
+                    self.copy_line.observe_missing(
+                        &own_missing_counters,
+                        self.session.stride(),
+                        self.path_counter_start,
+                    );
+                }
                 // Copies already due go now, so only those still ahead of
                 // their time hold a NACK back.
                 self.release_copies(now_ms);
@@ -4049,6 +4101,7 @@ impl DataPlane {
                         return Outcome::None;
                     }
                 };
+                self.sent_log.mark_control(sealed.counter);
                 self.rtt.on_send(sealed.counter, now_ms);
                 self.retx_scratch.clear();
                 let mut pkt = Vec::with_capacity(1 + 8 + sealed.ciphertext.len());
@@ -4121,6 +4174,7 @@ impl DataPlane {
                 self.tick_scratch.clear();
                 return false;
             };
+            self.sent_log.mark_control(sealed.counter);
             self.rtt.on_send(sealed.counter, now_ms);
             let wire_counter = self.session.wire_counter(sealed.counter);
             let dg = &mut self.tick_scratch[i];
@@ -4162,6 +4216,7 @@ impl DataPlane {
                 return None;
             }
         };
+        self.sent_log.mark_control(sealed.counter);
         self.rtt.on_send(sealed.counter, now_ms);
         if self.tick_scratch.is_empty() {
             self.tick_scratch.push(yip_io::poll::EgressDatagram {
@@ -4191,12 +4246,22 @@ impl DataPlane {
     /// feedback packet was built (the caller must send it to the peer).
     /// Returns `None` if no feedback interval has elapsed.
     pub fn tick(&mut self, now_ms: u64) -> Option<&[yip_io::poll::EgressDatagram]> {
+        self.tick_with_mtu_budget(now_ms, &mut 1)
+    }
+
+    /// Peer managers share a periodic lookup budget across all sessions
+    /// visited on one dispatch. Standalone sessions can always refresh.
+    pub(crate) fn tick_with_mtu_budget(
+        &mut self,
+        now_ms: u64,
+        refreshes_left: &mut usize,
+    ) -> Option<&[yip_io::poll::EgressDatagram]> {
         // Before anything that may return early: an idle session's keys step
         // on the clock whatever it sends.
         self.step_keys(now_ms);
         self.refresh_egress_df_clear();
         // Also before: an interface too narrow for the data must not wait.
-        self.check_local_mtu(now_ms);
+        self.check_local_mtu(now_ms, refreshes_left);
         if self.tun_drained.len() > DRAINED_SCRATCH_CAP {
             self.tun_drained.truncate(DRAINED_SCRATCH_CAP);
             self.tun_drained.shrink_to_fit();
@@ -4227,10 +4292,10 @@ impl DataPlane {
 
         self.refresh_reorder_hold();
         self.tick_tun_drained_count = 0;
-        warm_drained(&mut self.tick_tun_drained);
         let tick_drained = &mut self.tick_tun_drained;
         let tick_drained_count = &mut self.tick_tun_drained_count;
         self.reorder_buffer.poll_timeouts(now_ms, |pkt| {
+            warm_drained(tick_drained);
             if *tick_drained_count < tick_drained.len() {
                 tick_drained[*tick_drained_count].clear();
                 tick_drained[*tick_drained_count].extend_from_slice(pkt);
@@ -4320,8 +4385,11 @@ impl DataPlane {
         let since_feedback = now_ms.saturating_sub(self.last_feedback_ms);
         let quiet = !self.is_active(now_ms) && since_feedback < self.keepalive_gap();
         if !self.keepalive_wanted && (since_feedback < self.feedback_interval_ms || quiet) {
-            // Check if PLPMTUD has an in-band probe to emit between feedback ticks
-            let (probing, probe) = if self.symbol_pinned {
+            // Let pending probes finish. Wait for data to repeat the search:
+            // lost controls alone can keep feedback active on an idle path.
+            let (probing, probe) = if self.symbol_pinned
+                || (!self.recent_data(now_ms) && !self.plpmtu.probe_pending(self.last_traffic_ms))
+            {
                 (None, None)
             } else {
                 (
@@ -4354,14 +4422,24 @@ impl DataPlane {
         }
     }
 
-    /// How long a TCP gap is worth holding open for the peer to repair: the
-    /// first repair round, plus two retries in case a NACK or repair is lost.
+    fn recent_data(&self, now_ms: u64) -> bool {
+        now_ms.saturating_sub(self.last_traffic_ms) < FEEDBACK_LINGER_MS
+    }
+
     /// Whether this session moved data within [`FEEDBACK_LINGER_MS`], or still
     /// has repairs outstanding. Idle sessions get no periodic feedback, and
     /// `PeerManager::tick` visits them less often.
     pub fn is_active(&self, now_ms: u64) -> bool {
-        now_ms.saturating_sub(self.last_traffic_ms) < FEEDBACK_LINGER_MS
-            || self.detector.has_outstanding()
+        self.recent_data(now_ms) || self.detector.has_outstanding()
+    }
+
+    /// A connected idle peer sends a keepalive at least every 25 seconds.
+    /// Allow a lost keepalive before pausing unanswered rekey retries.
+    pub(crate) fn silent_for_rekey(&self, established_ms: u64, now_ms: u64) -> bool {
+        let last = established_ms
+            .max(self.last_traffic_ms)
+            .max(self.last_rekey_activity_ms);
+        now_ms.saturating_sub(last) >= 2 * IDLE_KEEPALIVE_MS && !self.detector.has_outstanding()
     }
 
     /// Whether data (not control) moved under this epoch's keys, sent or
@@ -4399,9 +4477,23 @@ impl DataPlane {
     /// Record that data moved under this epoch's keys (see
     /// [`carried_data`](Self::carried_data)).
     pub(crate) fn note_data(&self) {
-        self.session.note_data();
+        if self.shard.0 == 0 {
+            self.session.note_data();
+        } else {
+            self.session.note_worker_data();
+        }
     }
 
+    /// Shards start their clocks separately. Timestamp the notification on
+    /// the owner on its next visit, even if that visit is an idle tick.
+    pub(crate) fn poll_worker_data(&mut self, now_ms: u64) {
+        if self.session.take_worker_data() {
+            self.last_rekey_activity_ms = now_ms;
+        }
+    }
+
+    /// How long a TCP gap is worth holding open for the peer to repair: the
+    /// first repair round, plus two retries in case a NACK or repair is lost.
     fn repair_hold_ms(&self) -> u64 {
         let floor = yip_transport::reorder::DEFAULT_REORDER_DEADLINE_MS;
         if self.too_long_to_repair() {
@@ -4812,7 +4904,7 @@ impl DataPlane {
     /// symbol size to fit it at once. Without fragmentation a larger datagram
     /// cannot leave this host at all, so this needs no probing and cannot be
     /// forged (RFC 8899 §4.4). Refusals are looked at once a second at most.
-    fn check_local_mtu(&mut self, now_ms: u64) {
+    fn check_local_mtu(&mut self, now_ms: u64, refreshes_left: &mut usize) {
         if !self.local_mtu_enabled || self.symbol_pinned {
             return;
         }
@@ -4827,16 +4919,32 @@ impl DataPlane {
             }
         }
         let new_addr = self.local_mtu_for != Some(dst);
-        let due = self.local_mtu_pending
-            && now_ms.saturating_sub(self.local_mtu_read_ms) >= LOCAL_MTU_MIN_INTERVAL_MS;
-        if !(new_addr || due) || dst.ip().is_unspecified() {
+        let elapsed = now_ms.saturating_sub(self.local_mtu_read_ms);
+        let due = self.local_mtu_pending && elapsed >= LOCAL_MTU_MIN_INTERVAL_MS;
+        if dst.ip().is_unspecified() {
             return;
+        }
+        // A larger interface produces no send error. Spread these synchronous
+        // lookups across ticks, leaving deferred peers due. A new route or a
+        // send refusal must still be handled even if the budget is exhausted.
+        if !new_addr && !due {
+            if *refreshes_left == 0
+                || elapsed < yip_transport::plpmtu::REPROBE_INTERVAL_MS
+                || !self.recent_data(now_ms)
+                || !self.plpmtu.at_local_ceiling()
+            {
+                return;
+            }
+            *refreshes_left -= 1;
         }
         self.local_mtu_for = Some(dst);
         self.local_mtu_read_ms = now_ms;
         self.local_mtu_pending = false;
         if let Ok(mtu) = (self.local_mtu_lookup)(dst) {
             self.fit_local_mtu(mtu, dst, extra);
+        } else if new_addr {
+            // A new path with no local MTU information inherits no limit.
+            self.plpmtu.set_probe_ceiling(u16::MAX);
         }
     }
 
@@ -4856,7 +4964,14 @@ impl DataPlane {
         let fit = u16::try_from(mtu.saturating_sub(overhead))
             .unwrap_or(u16::MAX)
             .max(LOCAL_MTU_MIN_SYMBOL);
+        // Probes use the entire symbol budget even when every data object
+        // fits in less. Bound them before deciding whether to cut data.
+        self.plpmtu.set_probe_ceiling(fit);
         let from = self.transport.symbol_size();
+        // Avoid scanning the sent log on a refresh when all symbols fit.
+        if from <= fit {
+            return false;
+        }
         // Nothing to do while no datagram can be larger than the interface
         // takes: a 1448-byte symbol size on a 1500-byte IPv4 link carries
         // 1416-byte objects at most, which fit.
@@ -4903,6 +5018,11 @@ impl DataPlane {
             self.bh.suspect_sym = 0;
         }
         self.bh_enabled = on;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_local_mtu_lookup(&mut self, lookup: fn(SocketAddr) -> std::io::Result<u32>) {
+        self.local_mtu_lookup = lookup;
     }
 
     /// Whether the black-hole and local MTU checks are on, and where the
@@ -5396,6 +5516,63 @@ mod tests {
         assert!(a.fec_adaptive_status().bulk_proactive);
     }
 
+    #[test]
+    fn startup_loss_evidence_follows_the_path() {
+        let copies = |a: &mut DataPlane| {
+            let mut tcp = [0u8; 1040];
+            tcp[0] = 0x45;
+            tcp[2..4].copy_from_slice(&1040u16.to_be_bytes());
+            tcp[9] = 6;
+            tcp[32] = 0x50;
+            tcp[33] = 0x18;
+            a.transport.set_proactive(true);
+            for i in 1..=17 {
+                let class = a.transport.classify(&tcp, false, i);
+                assert_eq!(class, FlowClass::Bulk);
+                a.transport.plan_encode_with_class(1056, class);
+            }
+            a.transport.take_deferred_copies()
+        };
+        let (mut old, mut other) = dataplane_pair(TunnelMode::L3Tun, false);
+        let (mut same, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        old.transport.observe_unprotected(FlowClass::Bulk, 1, 100);
+        same.adopt_path_state(&mut old);
+        assert_eq!(copies(&mut same), 2, "same path");
+        other.adopt_path_state(&mut old);
+        assert_eq!(copies(&mut other), 1, "rekey to another path");
+        old.set_peer_addr(other.peer_addr);
+        assert_eq!(copies(&mut old), 1, "roam within the epoch");
+    }
+
+    #[test]
+    fn delayed_feedback_after_a_roam_still_repairs_only_on_the_new_path() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        stock_retx(&mut a, 10, 0);
+        a.session.reserve_counters(10).unwrap();
+        a.copy_line
+            .observe_missing(&(0..10).collect::<Vec<_>>(), 1, 0);
+        assert!(a.copy_line.burst_run() > 1.0);
+        let new_addr = "198.51.100.9:9".parse().unwrap();
+        a.set_peer_addr(new_addr);
+        let fresh = a.bulk_repair_ratio();
+        let resent = report_datagrams(&mut a, &mut b, 9, vec![4, 5], 20);
+        assert!(!resent.is_empty());
+        assert!(resent.iter().all(|dg| dg.dst == new_addr));
+        assert_eq!(a.copy_line.burst_run(), 1.0);
+        assert_eq!(a.bulk_repair_ratio(), fresh);
+        assert_eq!(a.last_loss_seen_ms, None);
+        a.sent_log.insert(10, FlowClass::Bulk, 1000);
+        feed_report(&mut a, &mut b, 10, vec![], 30);
+        assert!(a.bulk_repair_ratio() < fresh);
+        // A report may span both paths. Only the new path's isolated
+        // gap counts, even if it was the first packet on that path.
+        feed_report(&mut a, &mut b, 11, vec![8, 9, 10], 40);
+        assert_eq!(a.copy_line.burst_run(), 1.0);
+        assert!(a.bulk_repair_ratio() > fresh);
+        assert_eq!(a.last_loss_seen_ms, Some(40));
+        assert!(a.reported_missing.contains(&10));
+    }
+
     /// The round trips of a relay say nothing about the direct path after it.
     #[test]
     fn round_trips_carry_over_only_on_the_same_path() {
@@ -5691,6 +5868,56 @@ mod tests {
         }
         let distinct: std::collections::HashSet<_> = gaps.iter().collect();
         assert!(distinct.len() > 1, "keepalive gaps never vary: {gaps:?}");
+    }
+
+    #[test]
+    fn coarse_ticks_retry_an_overdue_mtu_probe_once_per_burst() {
+        let (mut a, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.settle_capabilities();
+        for now in (0..60_000).step_by(10) {
+            a.tick(now);
+        }
+        assert!(a.plpmtu.is_converged());
+        for burst in [60_000, 120_000] {
+            assert!(!a.on_tun_packet(&[0x45; 60], burst).is_empty());
+            let mut probes = Vec::new();
+            for now in (burst..burst + 60_000).step_by(50) {
+                if a.tick(now)
+                    .is_some_and(|sent| sent.iter().any(|d| d.bytes.len() >= 1_000))
+                {
+                    probes.push(now);
+                }
+            }
+            assert_eq!(
+                probes.len(),
+                usize::from(yip_transport::plpmtu::MAX_PROBE_ATTEMPTS)
+            );
+            assert!(probes[0] <= burst + FEEDBACK_LINGER_MS + 50, "{probes:?}");
+            assert!(a.plpmtu.is_converged());
+        }
+    }
+
+    #[test]
+    fn idle_path_defers_mtu_reprobes_until_traffic_resumes() {
+        let (mut a, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.settle_capabilities();
+        let mut probes = 0;
+        for now in (0..60_000).step_by(10) {
+            if let Some(sent) = a.tick(now) {
+                probes += sent.iter().filter(|d| d.bytes.len() >= 1_000).count();
+            }
+        }
+        assert_eq!(
+            probes,
+            usize::from(yip_transport::plpmtu::MAX_PROBE_ATTEMPTS)
+        );
+        assert!(a.plpmtu.is_converged());
+        assert!(!a.on_tun_packet(&[0x45; 60], 60_000).is_empty());
+        // The first tick can send feedback. An overdue probe follows it.
+        assert!((60_000..60_030).any(|now| a
+            .tick(now)
+            .is_some_and(|sent| sent.iter().any(|d| d.bytes.len() >= 1_000))));
+        assert!(!a.plpmtu.is_converged());
     }
 
     #[test]
@@ -6082,6 +6309,8 @@ mod tests {
         );
         // Within the linger window, feedback flows on its 30 ms cadence.
         assert!(b.tick(200).is_some(), "active receiver sends feedback");
+        assert!(b.tun_drained.iter().all(|p| p.capacity() == 0));
+        assert!(b.tick_tun_drained.iter().all(|p| p.capacity() == 0));
         // Exactly every feedback interval while active.
         let small = |out: Option<&[yip_io::poll::EgressDatagram]>| {
             out.is_some_and(|o| o.iter().any(|d| d.bytes.len() < 1_000))
@@ -6900,6 +7129,105 @@ mod tests {
         );
     }
 
+    /// #522: if a short opening request is lost, there may be no more data
+    /// until TCP times out. The next control packet reveals the gap.
+    #[test]
+    fn feedback_recovers_a_lost_first_tcp_request() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        let mut tcp = vec![0u8; 40];
+        tcp[0] = 0x45;
+        tcp[2..4].copy_from_slice(&40u16.to_be_bytes());
+        tcp[9] = 6;
+        tcp[32] = 0x50;
+        tcp[33] = 0x02; // SYN
+        for packet in a.on_tun_packet(&tcp, 0) {
+            let _ = b.on_udp_datagram(&packet.bytes, 31);
+        }
+        tcp.resize(77, 0x5a);
+        tcp[2..4].copy_from_slice(&77u16.to_be_bytes());
+        tcp[24..28].copy_from_slice(&1u32.to_be_bytes());
+        tcp[33] = 0x18; // PSH, ACK
+        let dropped = data_wire_counter(&a.on_tun_packet(&tcp, 62)[0]);
+        let control = a.emit_control(&ControlFrame::Shards(1), 92).unwrap();
+        let _ = b.on_udp_datagram(&control[0].bytes, 123);
+        let report = b.detector.report(130);
+        assert_eq!(report.missing, [dropped]);
+        let repairs = report_datagrams(&mut a, &mut b, report.high_counter, report.missing, 161);
+        assert!(repairs.iter().any(|dg| matches!(
+            b.on_udp_datagram(&dg.bytes, 192),
+            Outcome::TunWrite(bytes) | Outcome::TunWriteThenSend(bytes, _) if bytes == tcp
+        )));
+    }
+
+    /// #522: three failed MTU probes make real holes in the peer's report.
+    /// With or without them the same lost data must get the same protection.
+    #[test]
+    fn missing_probes_do_not_drive_bulk_parity_or_retransmission() {
+        let run = |drop_probes: bool, drop_data: bool| {
+            let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+            let mut bulk = [0u8; 1000];
+            bulk[0] = 0x45;
+            bulk[1] = 0x20; // DSCP CS1
+            bulk[2..4].copy_from_slice(&1000u16.to_be_bytes());
+            bulk[9] = 6;
+            for i in 0..10 {
+                if drop_probes && i == 5 {
+                    let probe = ControlFrame::MtuProbe {
+                        probe_id: 2,
+                        target_symbol_size: yip_transport::plpmtu::probe_len(1436),
+                        padding: vec![0; yip_transport::plpmtu::probe_padding_len(1436)],
+                    };
+                    for _ in 0..3 {
+                        assert_eq!(a.emit_control(&probe, i).unwrap()[0].bytes.len(), 1472);
+                    }
+                }
+                let data = a.on_tun_packet(&bulk, i);
+                if !(drop_data && (i == 6 || i == 7)) {
+                    for dg in data {
+                        let _ = b.on_udp_datagram(&dg.bytes, i);
+                    }
+                }
+            }
+            assert_eq!(a.sent_log.count_class(FlowClass::Bulk), 10);
+            let report = b.detector.report(50);
+            let losses = if drop_data { 2 } else { 0 };
+            assert_eq!(
+                report.missing.len(),
+                losses + if drop_probes { 3 } else { 0 }
+            );
+            let repairs = feed_report(&mut a, &mut b, report.high_counter, report.missing, 51);
+            assert_eq!(repairs, losses);
+            assert_eq!(a.reported_missing.len(), losses);
+            assert_eq!(a.last_loss_seen_ms, drop_data.then_some(51));
+            (a.bulk_repair_ratio(), a.transport.bulk_raw_loss())
+        };
+        let clean = run(false, false);
+        let lossy = run(false, true);
+        assert!(lossy.0 > clean.0);
+        assert_eq!(run(true, false), clean);
+        assert_eq!(run(true, true), lossy);
+    }
+
+    /// A busy path can send more than a log's worth of packets in one RTT.
+    /// Older data still counts, while probes and another shard's gaps do not.
+    #[test]
+    fn missing_data_older_than_the_sent_log_still_drives_bulk_parity() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.set_shard(1, 2);
+        a.sent_log = SentLog::new(8);
+        let probes = a.blackhole_round(1416, 1);
+        assert!(a.emit_controls(&probes, 1)); // counters 1 and 3
+        assert_eq!(a.sent_log.order.capacity(), 0);
+        for c in (5..=21).step_by(2) {
+            a.sent_log.insert(c, FlowClass::Bulk, 1000);
+        }
+        assert_eq!(a.sent_log.get(5), None);
+        let before = a.bulk_repair_ratio();
+        feed_report(&mut a, &mut b, 21, vec![1, 3, 5, 6], 100);
+        assert_eq!(a.reported_missing, BTreeSet::from([5]));
+        assert!(a.bulk_repair_ratio() > before);
+    }
+
     /// Repair traffic is bounded by traffic sent, so a congested path is not
     /// answered with ever more load.
     #[test]
@@ -7301,6 +7629,46 @@ mod tests {
             assert_eq!(a.tick_scratch.len(), reports, "{holes} holes");
             assert_eq!(a.gap_feedback_interval_ms, interval, "{holes} holes");
         }
+    }
+
+    #[test]
+    fn empty_feedback_before_the_first_high_counter_has_no_loss_sample() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.sent_log.insert(0, FlowClass::Bulk, 1000);
+        let initial = a.bulk_repair_ratio();
+        feed_report(&mut a, &mut b, 0, vec![], 5);
+        assert_eq!(a.bulk_repair_ratio(), initial);
+        feed_report(&mut a, &mut b, 1, vec![], 10);
+        assert!(a.bulk_repair_ratio() < initial);
+    }
+
+    #[test]
+    fn foreign_and_repeated_reports_do_not_decay_the_local_loss_estimate() {
+        let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.set_shard(1, 2);
+        for c in (1..200).step_by(2) {
+            a.sent_log.insert(c, FlowClass::Bulk, 1000);
+            a.sent_log.mark_bare(c);
+        }
+        feed_report(&mut a, &mut b, 199, vec![], 10);
+        let clean = a.bulk_repair_ratio();
+        // A foreign high counter can still report fresh local loss.
+        feed_report(&mut a, &mut b, 200, vec![1, 3, 5], 20);
+        let measured = a.bulk_repair_ratio();
+        assert!(measured > clean);
+        assert!((measured - 0.1).abs() < 1e-6, "{measured}");
+        assert_eq!(a.bare_lost, 3);
+        for high in [200, 202, 199, 197] {
+            feed_report(&mut a, &mut b, high, vec![2, 4, 6], 30);
+            feed_report(&mut a, &mut b, high, vec![1, 3, 5], 40);
+            assert_eq!(a.bulk_repair_ratio(), measured);
+            assert_eq!(a.bare_lost, 3);
+        }
+        a.sent_log.insert(201, FlowClass::Bulk, 1000);
+        a.sent_log.mark_bare(201);
+        feed_report(&mut a, &mut b, 201, vec![], 50);
+        assert_eq!(a.bare_lost, 2);
+        assert_ne!(a.bulk_repair_ratio(), measured);
     }
 
     /// Feedback is broadcast to every shard. One shard's counters say nothing
@@ -7873,6 +8241,39 @@ mod tests {
         assert!(!repairs.is_empty(), "a repairs");
         assert_eq!(data_wire_counter(&repairs[0]), plain, "under its old phase");
         assert!(delivers(&mut b, &repairs, boundary + 10));
+    }
+
+    #[test]
+    fn outbound_workers_keep_syn_copies_with_their_own_packet() {
+        let (mut a, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.set_crypto_workers(2);
+        let mut syn = [0u8; 40];
+        syn[0] = 0x45;
+        syn[2..4].copy_from_slice(&40u16.to_be_bytes());
+        syn[9] = 6;
+        syn[32] = 0x50;
+        syn[33] = 0x02;
+        // Keep the other flow above the small-packet threshold so it
+        // stays Default even after a burst of packets.
+        let mut udp = [0u8; 300];
+        udp[0] = 0x45;
+        udp[2..4].copy_from_slice(&300u16.to_be_bytes());
+        udp[9] = 17;
+        udp[24..26].copy_from_slice(&280u16.to_be_bytes());
+        let mut out = Vec::new();
+        for _ in 0..32 {
+            a.on_tun_into(&syn, 100, &mut out);
+            a.on_tun_into(&udp, 100, &mut out);
+        }
+        a.finish_tun(100, &mut out);
+        let mut by_fate = std::collections::BTreeMap::new();
+        for dg in out {
+            *by_fate.entry(dg.fate).or_insert(0) += 1;
+        }
+        assert_eq!(by_fate.len(), 64);
+        for (index, count) in by_fate.values().enumerate() {
+            assert_eq!(*count, if index % 2 == 0 { 3 } else { 1 }, "packet {index}");
+        }
     }
 
     #[test]
@@ -8985,6 +9386,82 @@ mod tests {
         Ok(1100)
     }
 
+    /// Exercise the sealed probes and the peer's acks across more than two
+    /// reprobe intervals. Even if every data object fits, probing stops at
+    /// the interface budget, including the outer IP family and relay wrap.
+    #[test]
+    fn probes_fit_the_local_udp_path() {
+        for (dst, mtu, relay, final_payload) in [
+            (TEST_ADDR_B, 1500, false, 1472),
+            ("[::ffff:203.0.113.2]:51820", 1500, false, 1472),
+            ("[2001:db8::2]:51820", 1500, false, 1452),
+            ("[2001:db8::2]:51820", 1492, false, 1444),
+            ("[2001:db8::2]:3478", 1500, true, 1452 - 33),
+        ] {
+            let (mut a, mut b) = dataplane_pair(TunnelMode::L3Tun, false);
+            let dst = dst.parse().unwrap();
+            if relay {
+                a.set_local_mtu_check(true, Some((dst, 33)));
+            } else {
+                a.set_peer_addr(dst);
+            }
+            a.local_mtu_lookup = if mtu == 1500 { mtu_1500 } else { |_| Ok(1492) };
+            let mut lengths = Vec::new();
+            for now in (1000..40_000).step_by(10) {
+                a.last_traffic_ms = now;
+                let Some(out) = a.tick(now) else { continue };
+                let packet = &out[0].bytes;
+                if packet.len() > 1000 {
+                    lengths.push(packet.len());
+                }
+                if let Outcome::Send(ack) = b.on_udp_datagram(packet, now) {
+                    let _ = a.on_udp_datagram(&ack[0].bytes, now);
+                }
+            }
+            assert_eq!(lengths, [1320 + 36, final_payload], "{dst} mtu {mtu}");
+            assert!(a.plpmtu.is_converged());
+            assert_eq!(
+                usize::from(a.plpmtu.current_symbol_size()),
+                final_payload - 36
+            );
+            assert!(a.bh.round.is_none());
+        }
+    }
+
+    #[test]
+    fn a_larger_local_mtu_restarts_probing_only_on_active_paths() {
+        let (mut a, _) = dataplane_pair(TunnelMode::L3Tun, false);
+        a.set_peer_addr("[2001:db8::2]:51820".parse().unwrap());
+        a.local_mtu_lookup = |_| Ok(1492);
+        a.check_local_mtu(0, &mut 0);
+        for now in [1000, 2000] {
+            let (id, target, _) = a.plpmtu.on_tick(now).unwrap();
+            assert_eq!(a.plpmtu.on_ack(id, target), Some(target));
+        }
+        assert!(a.plpmtu.at_local_ceiling());
+        assert_eq!(a.plpmtu.current_symbol_size(), 1408);
+        a.local_mtu_lookup = mtu_1500;
+        let interval = yip_transport::plpmtu::REPROBE_INTERVAL_MS;
+        a.last_traffic_ms = interval - 1;
+        let mut budget = 1;
+        a.check_local_mtu(interval - 1, &mut budget);
+        assert!(a.plpmtu.at_local_ceiling(), "before the refresh interval");
+        a.check_local_mtu(2 * interval, &mut budget);
+        assert!(a.plpmtu.at_local_ceiling(), "idle path");
+        a.last_traffic_ms = 2 * interval;
+        a.check_local_mtu(2 * interval, &mut 0);
+        assert!(a.plpmtu.at_local_ceiling(), "deferred until the next tick");
+        a.check_local_mtu(2 * interval + 1, &mut budget);
+        assert_eq!(budget, 0);
+        assert_eq!(a.plpmtu.candidate_symbol_size(), Some(1416));
+
+        // The new tier still needs a probe, so a refresh would waste a slot.
+        let mut budget = 1;
+        a.last_traffic_ms = 3 * interval + 1;
+        a.check_local_mtu(a.last_traffic_ms, &mut budget);
+        assert_eq!(budget, 1);
+    }
+
     /// A local interface narrower than the data (a 1450-byte Docker bridge,
     /// say) cuts the symbol size at the first tick, with no probing; a
     /// 1500-byte one leaves the 1416-byte objects alone (#538).
@@ -9066,7 +9543,7 @@ mod tests {
         let _ = a.tick(20);
         assert_eq!(a.transport.symbol_size(), 1448, "nothing refused yet");
         yip_io::local_mtu::note_too_big(a.peer_addr);
-        let _ = a.tick(2_000);
+        let _ = a.tick_with_mtu_budget(2_000, &mut 0);
         assert_eq!(a.transport.symbol_size(), 1386);
     }
 
@@ -9778,8 +10255,8 @@ mod tests {
         Ok(1500)
     }
 
-    /// The interface MTU is read for a new address, then only after a
-    /// refusal toward the peer, once a second at most.
+    /// Before the periodic refresh, the interface MTU is read for a new
+    /// address, then only after a refusal toward the peer, once a second at most.
     #[test]
     fn local_mtu_is_read_again_only_after_a_refusal() {
         let (mut a, _b) = pair_at_configured_symbol_size();

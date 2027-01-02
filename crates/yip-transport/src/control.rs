@@ -43,8 +43,8 @@ const PROBE_INTERVAL: u32 = 128;
 /// lost that probing as often would leak more loss than protection lets through.
 const PROBE_INTERVAL_HIGH_LOSS: u32 = 1_024;
 
-/// While protecting proactively, an object goes out bare at least this often
-/// whatever the packet rate (#522). At a few hundred packets a second, one in
+/// Outside TCP startup, the clock adds bare objects to the regular
+/// count-based probes (#522). At a few hundred packets a second, one in
 /// [`PROBE_INTERVAL_HIGH_LOSS`] is a probe every few seconds: the estimate,
 /// and the copies it switches on, then outlive the loss by minutes.
 const PROBE_MAX_GAP_MS: u64 = 20;
@@ -108,6 +108,8 @@ pub struct AdaptiveController {
     too_long_to_repair: bool,
     /// See [`Self::set_queue_standing`].
     queue_standing: bool,
+    /// Loss reported off a standing queue, excluding the initial prior.
+    observed_loss: bool,
     /// Like `raw_loss`, over the packets reported since the queue built up.
     queued_loss: (f64, f64),
 }
@@ -177,6 +179,7 @@ impl AdaptiveController {
             proactive: false,
             too_long_to_repair: false,
             queue_standing: false,
+            observed_loss: false,
             queued_loss: (0.0, 0.0),
         }
     }
@@ -283,8 +286,13 @@ impl AdaptiveController {
         self.prev_loss = 0.0;
         self.loss_velocity = 0.0;
         self.initialized = false;
+        self.observed_loss = false;
         self.raw_loss = RAW_LOSS_PRIOR;
+        self.queued_loss = (0.0, 0.0);
         self.raw_loss_decayed_ms = None;
+        self.since_probe = 0;
+        self.last_probe_ms = 0;
+        self.parity_credit = 0.0;
     }
 
     /// Update from an observed loss fraction (0.0..=1.0).
@@ -300,6 +308,8 @@ impl AdaptiveController {
     /// Applies a velocity boost when a sharp loss surge is detected.
     pub fn observe_loss(&mut self, loss_fraction: f32) {
         let loss = loss_fraction.clamp(0.0, 1.0);
+        // A gap despite protection is evidence even before a bare probe is lost.
+        self.observed_loss |= !self.queue_standing && loss > 0.0;
         let velocity = if self.initialized {
             loss - self.prev_loss
         } else {
@@ -364,6 +374,7 @@ impl AdaptiveController {
         let seen = if self.queue_standing {
             &mut self.queued_loss
         } else {
+            self.observed_loss |= lost > 0;
             &mut self.raw_loss
         };
         seen.0 += f64::from(lost.min(sent));
@@ -460,6 +471,15 @@ impl AdaptiveController {
     /// - A non-ARQ class without one (`Default`) protects one-symbol objects once
     ///   loss is seen, up to `MAX_DUPLICATES_PER_SEC`.
     pub fn next_repair_count(&mut self, source_symbols: u32, now_ms: u64) -> u32 {
+        self.next_repair_count_for(source_symbols, now_ms, false)
+    }
+
+    pub(crate) fn next_repair_count_for(
+        &mut self,
+        source_symbols: u32,
+        now_ms: u64,
+        tcp_startup: bool,
+    ) -> u32 {
         if source_symbols == 0 || self.max_ratio <= f32::EPSILON {
             return 0;
         }
@@ -476,17 +496,20 @@ impl AdaptiveController {
             // wire cost grows with throughput.
             let mut refused = false;
             if (self.proactive || forced) && self.raw_loss() >= PROACTIVE_MIN_LOSS {
+                // Avoid timed holes in slow start even on a fresh path. The
+                // 1% prior buys one copy. Only observed loss warrants two.
+                let opening = tcp_startup && !self.queue_standing;
                 let (want, probe_interval) = if self.raw_loss() >= PROACTIVE_DOUBLE_LOSS {
                     let want = 2 - u32::from(self.queue_standing);
                     (want, PROBE_INTERVAL_HIGH_LOSS)
                 } else {
-                    (1, PROBE_INTERVAL)
+                    (1 + u32::from(opening && self.observed_loss), PROBE_INTERVAL)
                 };
                 self.since_probe += 1;
-                // The clock only adds probes to a flow that sends enough
-                // objects between them, and never where repair is too slow
-                // for anything but copies.
+                // Keep count-based samples and feedback during startup.
+                // A timed probe would leave a hole in each small flight.
                 let timed = !forced
+                    && !opening
                     && self.since_probe >= PROBE_MIN_OBJECTS
                     && now_ms.saturating_sub(self.last_probe_ms) >= PROBE_MAX_GAP_MS;
                 if self.since_probe >= probe_interval || timed {
@@ -783,6 +806,60 @@ mod tests {
         // Without proactive protection, one-symbol objects still wait for ARQ.
         c.set_proactive(false);
         assert_eq!(emitted(&mut c, 1, 1_000), 0);
+    }
+
+    #[test]
+    fn tcp_startup_requires_loss_outside_a_queue_for_an_extra_copy() {
+        let mut c = AdaptiveController::new_for(FlowClass::Bulk.params());
+        c.set_proactive(true);
+        // No timed holes or second copies during the first flights.
+        // Keep the regular count-based probe to measure the raw loss.
+        for n in 1..=u64::from(PROBE_INTERVAL) {
+            let copies = c.next_repair_count_for(1, n, true);
+            assert_eq!(
+                copies,
+                u32::from(n < u64::from(PROBE_INTERVAL)),
+                "packet {n}"
+            );
+        }
+        let now = u64::from(PROBE_INTERVAL) + 1;
+        c.observe_loss(0.0);
+        c.observe_unprotected(0, 1);
+        assert_eq!(c.next_repair_count_for(1, now, true), 1, "clean feedback");
+        c.set_queue_standing(true);
+        c.observe_loss(0.05);
+        c.observe_unprotected(5, 100);
+        c.set_queue_standing(false);
+        assert_eq!(c.next_repair_count_for(1, now, true), 1);
+        c.observe_unprotected(1, 100);
+        assert_eq!(c.next_repair_count_for(1, now, true), 2);
+        c.set_queue_standing(true);
+        assert_eq!(c.next_repair_count_for(1, now, true), 1, "queue formed");
+        c.set_queue_standing(false);
+        c.reset();
+        assert_eq!(c.next_repair_count_for(1, now, true), 1, "new path");
+        c.observe_loss(0.01);
+        assert_eq!(c.next_repair_count_for(1, now, true), 2, "residual loss");
+    }
+
+    #[test]
+    fn startup_respects_the_path_and_the_copy_budget() {
+        let mut c = AdaptiveController::new_for(FlowClass::Bulk.params());
+        assert_eq!(c.next_repair_count_for(1, 0, true), 0);
+        c.set_proactive(true);
+        c.set_queue_standing(true);
+        assert_eq!(c.next_repair_count_for(1, 0, true), 1);
+        c.set_queue_standing(false);
+        c.observe_unprotected(1, 100);
+        let doubled = (0..400)
+            .filter(|_| c.next_repair_count_for(1, 0, true) == 2)
+            .count();
+        assert_eq!(doubled, 199, "one copy spent before the burst");
+        c.observe_unprotected(0, 100_000);
+        assert_eq!(c.next_repair_count_for(1, 1_000, true), 0, "clean path");
+        c.observe_unprotected(10_000, 100_000);
+        c.set_max_ratio(0.0);
+        assert_eq!(c.next_repair_count_for(1, 2_000, true), 0, "FEC off");
     }
 
     #[test]

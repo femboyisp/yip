@@ -1,0 +1,5 @@
+== 5. IPv6 link MTU 1492
+[PASS] IPv6 underlay: 0% packet loss
+[PASS] a: 0 too_big drops
+[PASS] b: 0 too_big drops
+ALL PASSED

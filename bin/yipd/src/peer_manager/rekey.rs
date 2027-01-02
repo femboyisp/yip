@@ -40,7 +40,7 @@ impl PeerManager {
     /// mirrors `tick_dispatch`'s same-named local — whether `idx` is
     /// relay-reached). Starts a fresh initiator rekey handshake when due,
     /// retransmits one already in flight, or abandons it — entirely
-    /// alongside `epochs.current`, which this function never touches: a
+    /// alongside `epochs.current`, whose keys stay in place: a
     /// failed/abandoned rekey is therefore a no-op on the live session
     /// (fail-closed). Any egress produced is pushed onto `self.tick_egress`.
     ///
@@ -74,6 +74,9 @@ impl PeerManager {
         if self.num_shards > 1 && self.shard_id != 0 {
             return;
         }
+        // Only the owner consumes the worker hint. Check it before
+        // deciding whether to resume a paused round after a timeout.
+        epochs.current_mut().poll_worker_data(now_ms);
         epochs.poll_desync_rekey(now_ms);
         if epochs.rekey.is_none() {
             // Glare tiebreak: reuse the EXACT static-key-order comparison
@@ -191,7 +194,8 @@ impl PeerManager {
         // `HandshakingState`'s cold-start arm) or abandon it once
         // `HANDSHAKE_TOTAL_MS` elapses. `current` is never touched by either
         // path — abandoning just clears `epochs.rekey`, leaving the live
-        // session exactly as it was; `needs_rekey` tries again next interval.
+        // session exactly as it was. For an absent peer both retries and
+        // new rounds wait for activity. Keepalives and key steps continue.
         let Some((started_ms, last_sent_ms, retry_ms, target, rk_via_relay)) =
             epochs.rekey.as_ref().map(|rekey| {
                 (
@@ -207,9 +211,10 @@ impl PeerManager {
         };
         if now_ms.saturating_sub(started_ms) >= HANDSHAKE_TOTAL_MS {
             epochs.rekey = None;
+            epochs.rekey_timed_out = true;
             return;
         }
-        if now_ms.saturating_sub(last_sent_ms) < retry_ms {
+        if now_ms.saturating_sub(last_sent_ms) < retry_ms || epochs.rekey_paused(now_ms) {
             return;
         }
         let Some(rekey) = epochs.rekey.as_mut() else {
@@ -914,11 +919,13 @@ impl PeerManager {
             pending
                 .iter()
                 .flat_map(|inner| {
-                    self.peers[idx].tx_bytes += inner.len() as u64;
+                    let bytes = u64::try_from(inner.len()).unwrap_or(u64::MAX);
+                    self.peers[idx].tx_bytes += bytes;
                     self.peers[idx].tx_packets += 1;
-                    self.metrics.record_tx(inner.len() as u64, 1);
+                    self.metrics.record_tx(bytes, 1);
                     let out = dp.on_tun_packet(inner, now_ms);
-                    self.metrics.record_fec_tx(out.len() as u64);
+                    self.metrics
+                        .record_fec_tx(u64::try_from(out.len()).unwrap_or(u64::MAX));
                     out.to_vec()
                 })
                 .collect()
@@ -1141,7 +1148,7 @@ mod tests {
         let out = pm.tick(100).map(<[EgressDatagram]>::to_vec).unwrap();
         let first_init = out
             .iter()
-            .find(|d| d.bytes.first() == Some(&(PacketType::HandshakeInit as u8)))
+            .find(|d| d.bytes.first() == Some(&u8::from(PacketType::HandshakeInit)))
             .expect("rekey Init on the triggering tick")
             .bytes
             .clone();
@@ -1162,13 +1169,72 @@ mod tests {
             .unwrap();
         let retransmit = out2
             .iter()
-            .find(|d| d.bytes.first() == Some(&(PacketType::HandshakeInit as u8)) && d.dst == ep)
+            .find(|d| d.bytes.first() == Some(&u8::from(PacketType::HandshakeInit)) && d.dst == ep)
             .expect("retransmitted rekey Init");
         assert_eq!(
             retransmit.bytes, first_init,
             "retransmit must resend the exact same Init bytes"
         );
         assert_eq!(established_tag(&pm, 0), Some(tag));
+    }
+
+    #[test]
+    fn silent_rekey_waits_through_timeout_and_restarts_on_data() {
+        let (mut pm, tag, _) = pm_with_established_peer([1; 32], [2; 32], 60_000);
+        let start = 60_000;
+        assert!(has_handshake_init(pm.tick(start)));
+        assert!(has_handshake_init(pm.tick(start + HANDSHAKE_RETRY_MS)));
+        let end = start + HANDSHAKE_TOTAL_MS;
+        for now in (start + 2 * HANDSHAKE_RETRY_MS..=end + 5_000).step_by(1_000) {
+            assert!(!has_handshake_init(pm.tick(now)), "retry at {now}");
+        }
+        assert_eq!(established_tag(&pm, 0), Some(tag));
+        let PeerSessionState::Established(epochs) = &pm.peers[0].state else {
+            panic!("expected a live session");
+        };
+        assert!(epochs.rekey.is_none(), "the pending handshake expired");
+        assert!(pm.idle_until_ms[0] > end + 5_000);
+        let now = end + 5_001;
+        assert!(!pm.on_tun(&dummy_tun_pkt(), now).is_empty());
+        assert!(has_handshake_init(pm.tick(now)), "data wakes the rekey");
+    }
+
+    #[test]
+    fn an_authenticated_keepalive_resumes_a_paused_rekey() {
+        let (mut a, mut b, ep_a, ep_b, ..) = established_pm_pair(20_000);
+        assert!(!a.on_tun(&dummy_tun_pkt(), 10).is_empty());
+        let start = 60_000;
+        assert!(has_handshake_init(a.tick(start)));
+        assert!(has_handshake_init(a.tick(start + HANDSHAKE_RETRY_MS)));
+        let now = start + 2 * HANDSHAKE_RETRY_MS;
+        assert!(!has_handshake_init(a.tick(now)));
+        assert!(a.idle_until_ms[0] > now);
+
+        let keepalive = b
+            .tick(now)
+            .unwrap()
+            .iter()
+            .find(|d| d.bytes.first() == Some(&u8::from(PacketType::Control)))
+            .expect("idle peer sends control");
+        a.on_udp(ep_b, &keepalive.bytes, now + 1);
+        // Control leaves the idle tick cadence alone. It should release
+        // the pause by the next visit, without any data being sent.
+        let PeerSessionState::Established(epochs) = &a.peers[0].state else {
+            panic!("expected a live session");
+        };
+        assert!(!epochs.rekey_paused(now + 1));
+        assert!(!epochs.current().is_active(now + 1));
+        let now = now + IDLE_PEER_TICK_MS;
+        let init = a
+            .tick(now)
+            .unwrap()
+            .iter()
+            .find(|d| d.bytes.first() == Some(&u8::from(PacketType::HandshakeInit)))
+            .expect("keepalive wakes the pending round");
+        let response = resp_bytes(&b.on_udp(ep_a, &init.bytes, now + 2));
+        assert_eq!(response.len(), 1);
+        a.on_udp(ep_b, &response[0], now + 3);
+        assert_eq!(a.metrics().snapshot(&[]).crypto.current_epoch, 2);
     }
 
     #[test]
@@ -1209,7 +1275,7 @@ mod tests {
         // it (the grace window).
         let old_payload = vec![0xAAu8; 24];
         let old_frame = pm_b.on_tun(&old_payload, 50)[0].bytes.clone();
-        assert_eq!(old_frame[0], PacketType::Data as u8);
+        assert_eq!(old_frame[0], u8::from(PacketType::Data));
 
         // Drive a rekey `Init` directly (bypassing `tick`'s glare-winner
         // scheduling, which depends on the random keypair ordering — Task 4
@@ -1374,11 +1440,15 @@ mod tests {
 
         // Complete the rekey on A: this drives `rekey_resp_core`'s
         // prime-emit over the 2 queued `pending_tun` packets.
+        let before_bytes = pm_a.peers[0].tx_bytes;
+        let before_packets = pm_a.peers[0].tx_packets;
         let out = pm_a.on_udp(ep_b, &resp[0], 100);
         let primed: Vec<EgressDatagram> = match out {
             DispatchOut::Udp(e) => e.to_vec(),
             _ => panic!("expected Udp egress (the primed new-epoch frames)"),
         };
+        assert_eq!(pm_a.peers[0].tx_bytes - before_bytes, 80);
+        assert_eq!(pm_a.peers[0].tx_packets - before_packets, 2);
         assert!(
             primed.len() >= 2,
             "2 distinct pending_tun packets must prime at least 2 egress datagrams, got {}",
@@ -1640,7 +1710,7 @@ mod tests {
         // B still sends on the OLD epoch (current untouched throughout): a
         // frame it emits now still carries the OLD tag.
         let still_old = pm_b.on_tun(&dummy_tun_pkt(), 100_000);
-        assert_eq!(still_old[0].bytes[0], PacketType::Data as u8);
+        assert_eq!(still_old[0].bytes[0], u8::from(PacketType::Data));
     }
 
     #[test]
@@ -1840,7 +1910,7 @@ mod tests {
             .collect();
         for t in (10..interval * 4).step_by(5) {
             for (from_a, d) in std::mem::take(&mut wire) {
-                if d.bytes.first() == Some(&(PacketType::HandshakeInit as u8)) {
+                if d.bytes.first() == Some(&u8::from(PacketType::HandshakeInit)) {
                     inits += 1;
                 }
                 let back = if from_a {
